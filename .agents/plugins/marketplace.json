@@ -1,0 +1,17 @@
+{
+  "name": "ts6-mobile-client",
+  "interface": {
+    "displayName": "TS6 Mobile Client"
+  },
+  "plugins": [
+    {
+      "name": "pstack",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/michael-denyer/pstack-claude.git",
+        "path": "plugins/pstack",
+        "sha": "843f044e93e711ab78a4dbbf617570ca0873f676"
+      }
+    }
+  ]
+}

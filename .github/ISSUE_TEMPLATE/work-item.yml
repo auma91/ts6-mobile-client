@@ -1,0 +1,38 @@
+name: Story, task, bug, or spike
+description: Track one change, investigation, or user-facing outcome.
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Work type
+      options:
+        - Story
+        - Task
+        - Bug
+        - Spike
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Outcome or problem
+      description: Describe what should change. For a bug, include steps to reproduce when known.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Describe how to verify the change or what evidence the investigation should produce.
+    validations:
+      required: true
+  - type: input
+    id: parent
+    attributes:
+      label: Parent issue
+      description: Add the epic issue number or URL if this belongs to one.
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: Dependencies
+      description: List any blocking issue numbers, environment requirements, or decisions.

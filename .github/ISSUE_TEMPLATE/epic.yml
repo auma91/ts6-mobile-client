@@ -1,0 +1,22 @@
+name: Epic
+description: Track a milestone that spans several issues.
+body:
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Outcome
+      description: What should users or contributors be able to do when this work lands?
+    validations:
+      required: true
+  - type: textarea
+    id: completion
+    attributes:
+      label: Completion criteria
+      description: What would demonstrate that the whole milestone works?
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope and dependencies
+      description: Capture decisions or dependencies that affect the sub-issues.
