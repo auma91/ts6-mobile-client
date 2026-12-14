@@ -84,6 +84,11 @@ def preflight(command, env, model):
                 pending.discard(request_id)
                 if not pending:
                     break
+            if pending:
+                raise SystemExit(
+                    "Codex app server did not complete its preflight. Hook trust and model availability "
+                    "are unverified. Check CLI startup and local state access before changing hook trust."
+                )
             return status, available
         finally:
             timer.cancel()
