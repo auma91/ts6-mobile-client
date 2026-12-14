@@ -9,3 +9,5 @@ Start with the [product and feature matrix](docs/product.md), [screen concepts](
 See the [project backlog](BACKLOG.md) for milestones and tasks.
 
 See [engineering setup](docs/engineering-setup.md) for Codex, PStack, and the development workflow.
+
+Run `cargo test --workspace --locked` with stable Rust to exercise the first [offline session scenarios](fixtures/README.md).
