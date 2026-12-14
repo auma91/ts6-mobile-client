@@ -38,7 +38,7 @@ All shipped features are standard. No ads, subscription, cosmetic store, boosts,
 
 ## Decision and delivery path
 
-The owner approved the native direction, scope, compact illustrated night design, [architecture](architecture.md), Apache-2.0 for original code and [quality bar](verification.md). Separate Astra review remains pending. Keep working on the approved contracts while independent review is unavailable.
+The owner approved the native direction, scope, compact illustrated night design, [architecture](architecture.md), Apache-2.0 for original code and [quality bar](verification.md) in the Astra planning session. Use the [engineering handoff](sessions.md) to continue. Independent engineering review remains a separate gate.
 
 **Windows → handoff → Mac.** Establish Rust contracts and synthetic scenarios first. Prove real server entry and media feasibility early alongside native Android previews. Integrate a daily-use Android client, target a signed candidate on physical hardware, then transfer reproducible evidence. If hardware, access or media blocks a candidate, hand off a named preview with open gates. Use the same contracts on Mac for native phone and tablet implementation, review and polish.
 

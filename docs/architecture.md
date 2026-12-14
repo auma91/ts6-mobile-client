@@ -1,6 +1,6 @@
 # Shared engine and native clients
 
-Product baseline approved December 14, 2026. Separate Astra engineering review is pending. The owner's diagrams 05–06 put a single Rust core behind two native shells. Retain that ownership and direct server path. Split control traffic from real-time data. All signatures below are design sketches.
+Product baseline approved December 14, 2026 in the Astra planning session. Independent review of engineering changes remains required. The owner's diagrams 05–06 put a single Rust core behind two native shells. Retain that ownership and direct server path. Split control traffic from real-time data. All signatures below are design sketches.
 
 ```mermaid
 flowchart TD

@@ -47,7 +47,7 @@ def session_flags(config):
     ]
 
 
-def preflight(command, env, model):
+def preflight(command, env):
     expected = ROOT / ".codex/hooks.json"
     with subprocess.Popen(
         command + ["app-server", "--strict-config", "--listen", "stdio://"], cwd=ROOT, env=env,
@@ -57,7 +57,7 @@ def preflight(command, env, model):
         timer.start()
         try:
             status = "missing"
-            available = False
+            available = set()
             pending = {2, 3}
             for message in (
                 {"id": 1, "method": "initialize", "params": {"clientInfo": {
@@ -80,7 +80,7 @@ def preflight(command, env, model):
                             status = hook["trustStatus"]
                             break
                 elif request_id == 3:
-                    available = any(entry.get("model") == model for entry in reply.get("result", {}).get("data", []))
+                    available = {entry.get("model") for entry in reply.get("result", {}).get("data", [])}
                 pending.discard(request_id)
                 if not pending:
                     break
@@ -106,15 +106,16 @@ def main():
     config = read_toml(ROOT / ".codex/config.toml")
     sol = config["agents"]["default_subagent_model"]
     scoped = runtime + session_flags(config)
-    status, available = preflight(runtime + ["--config", 'model_provider="openai"'], env, sol)
+    model = "gpt-6.3-astra" if args.principal else sol
+    status, available = preflight(runtime + ["--config", 'model_provider="openai"'], env)
     if status != "trusted":
         raise SystemExit(f"Sol dispatch hook is {status}. Review and trust 'Checking Sol routing' in this checkout's Codex /hooks before launching PStack.")
-    if not available:
-        raise SystemExit(f"{sol} is absent from the OpenAI model catalog for this session. PStack was not started.")
+    for required in dict.fromkeys((sol, model)):
+        if required not in available:
+            raise SystemExit(f"{required} is absent from the OpenAI model catalog for this session. PStack was not started.")
     if args.check:
         print(f"Sol dispatch hook is trusted for this checkout and {sol} is available.")
         return
-    model = "gpt-6.3-astra" if args.principal else sol
     effort = "high" if args.high or args.principal else "medium"
     command = scoped + ["--model", model, "--config", f'model_reasoning_effort="{effort}"']
     raise SystemExit(subprocess.call(command, cwd=ROOT, env=env))

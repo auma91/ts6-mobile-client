@@ -1,5 +1,7 @@
 # macOS handoff
 
+Start [Session 4](sessions.md) only after Windows has pushed `docs/MAC_HANDOFF.md`. Check out its named branch and verify the recorded implementation commit is present before running the handoff checks. Preserve outstanding Android issues and open device gates.
+
 Use a trusted clone of the same GitHub repository. Restore Git, Node 24, Python 3.11 or later, GitHub CLI, Codex authorization, and the [existing GitHub Project](https://github.com/users/auma91/projects/4/views/1). Install an Xcode version supported by the Mac and the intended iOS device or simulator. Open Xcode once to finish its first-run setup and confirm `xcodebuild -version` and `xcrun devicectl --version`. Store signing identities in Keychain and provisioning material outside source control.
 
 ## Restore PStack
@@ -14,7 +16,7 @@ bun --version
 python3 scripts/check_repository.py
 ```
 
-Open the pinned Codex CLI from the repository root. Trust the project and review **Checking Sol routing** in `/hooks`. Run `python3 scripts/run_pstack.py --check`, then start PStack with `python3 scripts/run_pstack.py`. Wait for the pinned plugin to load, confirm the expected skills, and repeat routing verification on the new host. Use [model routing](pstack-routing.md) for worker and principal sessions. Resume from the board and remote branches, then recreate worktrees locally as needed.
+Open the pinned Codex CLI from the repository root. Trust the project and review **Checking Sol routing** in `/hooks`. Run `python3 scripts/run_pstack.py --check`, then start PStack with `python3 scripts/run_pstack.py --high`. Wait for the pinned plugin to load, confirm the expected skills, and repeat routing verification on the new host. Use [model routing](pstack-routing.md) for worker and principal sessions. Resume from the board and remote branches, then recreate worktrees locally as needed.
 
 ## Add GStack iOS QA when there is an iOS target
 

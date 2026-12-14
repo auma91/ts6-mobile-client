@@ -28,17 +28,9 @@ Before handing Windows editing work to a worker, verify a read-only shell comman
 
 ### Baseline handoff, December 14, 2026
 
-The owner approved the full client baseline and compact illustrated night direction. The planning checkout was on `codex/repository-setup` at `1d52e38`. Confirm the remote base and setup integration before assigning worktrees. Do not assume the setup changes are on `master`.
+The owner approved the full client baseline in the Astra planning session. The Windows host CLI verified **28/28 planned issues, 3 milestones, 25 sub-issues and 44 blocker links** on the [project](https://github.com/users/auma91/projects/4/views/1). The original setup issue is separate. The import is finished. Use the live board for all changes. Keep private originals and lab credentials local.
 
-The local repository check passed. The managed session could not initialize the CLI's SQLite state, so live hook trust and model availability remain unverified. No worker was dispatched. Rerun preflight on the supported trusted host. Use the separate Astra principal for consequential engineering decisions. No arena, cross-family judgment or blind review has passed. Continue approved local contract work without claiming independent verification.
-
-GitHub CLI could not reach the API here. The private project has not been reconciled. Keep private originals and lab credentials local and attach the planning revision to the import evidence.
-
-### One-time import
-
-For the one-time baseline import, run `python scripts/seed_project.py` for an offline dependency check. After approval and principal review, the coordinator runs `python scripts/seed_project.py --inspect`, compares **all** existing scopes, including drafts, and reconciles overlaps before publishing. With the reviewed inventory unchanged, `python scripts/seed_project.py --publish DIGEST` creates public issues and milestones and adds them to the private project. Replace DIGEST with the inspection output. Owner roles describe work boundaries. Assign a concrete worker and absolute checkout on dispatch.
-
-After a partial import, run `python scripts/seed_project.py --resume ORIGINAL_DIGEST` with the original reviewed digest. The importer checks GitHub's remaining quota, waits for the reported reset if exhausted, validates marked issues and links, and reuses existing board items. If the inventory changed, inspect again and reconcile before publishing with a new digest. The final GitHub CLI read lists all issues and verifies milestones, parents, blockers and status. Repeat just this read with `python scripts/seed_project.py --verify`. Retire the one-time importer, its test, input and these instructions after verification. GitHub then remains the only task list.
+The Windows host passed the Sol hook and model check. This does not prove a worker can execute a shell or write to an isolated worktree. Use the [Session 3 entry checks](sessions.md) before fan-out. Start from the approved planning branch and the work for [#3](https://github.com/auma91/ts6-mobile-client/issues/3). Check their actual merge status before selecting a base. Independent engineering reviews remain open.
 
 ### Ongoing tracking
 
