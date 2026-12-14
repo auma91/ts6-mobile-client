@@ -1,6 +1,10 @@
 # TeamSpeak Mobile Client
 
-A replacement mobile app for TeamSpeak 6, starting with iOS. Android support is planned.
+A free, open-source native client for TeamSpeak 3 and 6 in early development. iPhone and iPad guide the experience. The Windows phase validates the shared Rust engine on Android first. There is no installable client yet.
+
+The approved goal is [feature coverage on existing servers](docs/compatibility.md). Original project code uses [Apache-2.0](LICENSE). Third-party components retain their own licenses.
+
+Start with the [product and feature matrix](docs/product.md), [screen concepts](DESIGN.md), [architecture and decisions](docs/architecture.md), [protocol and license evidence](docs/research.md), [threat model](docs/threat-model.md) and [release checks](docs/verification.md).
 
 See the [project backlog](BACKLOG.md) for milestones and tasks.
 

@@ -1,6 +1,8 @@
 # Local toolchains, credentials, and agent evidence
 /.tools/
 /.audit/
+# Owner-provided references contain private account and conversation data.
+/docs/references/originals/
 /.agents/skills/gstack-ios-qa
 /.agents/skills/gstack-ios-fix
 /.agents/skills/gstack-ios-design-review

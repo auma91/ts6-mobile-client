@@ -1,0 +1,320 @@
+[
+  {
+    "id": "W",
+    "title": "Windows | Shared engine and Android candidate",
+    "owner": "Integration lead",
+    "scope": "Milestone evidence and sign-off",
+    "depends": [],
+    "accept": "Demonstrate a signed Android release candidate on existing servers with core, advanced, Discord-style and media coverage. Keep the milestone open if the Mac handoff uses a preview."
+  },
+  {
+    "id": "contracts",
+    "title": "Freeze shared session contracts, synthetic fixtures and mock ports",
+    "parent": "W",
+    "owner": "Coordinator",
+    "scope": "contract, fixtures, workspace manifests and CI foundations",
+    "depends": [],
+    "accept": "Version commands, deltas, errors, snapshots and capabilities. Replay architecture scenarios deterministically. Publish mock transport, audio and key ports plus fixture hashes. Verify routing before worker dispatch."
+  },
+  {
+    "id": "rights",
+    "title": "Qualify the protocol adapter and redistribution path",
+    "parent": "W",
+    "owner": "Protocol research lead",
+    "scope": "isolated research checkout and public provenance conclusions",
+    "depends": [
+      "contracts"
+    ],
+    "accept": "Time-box the rights and dependency experiment. Pin and inspect ReSpeak, declaration data, cancellation, identification, resolver and license closure. Record allowed endpoints and truthful client identity or block live integration. No proprietary inputs in Git."
+  },
+  {
+    "id": "binding",
+    "title": "Prove Rust to Kotlin binding reliability",
+    "parent": "W",
+    "owner": "Bindings lead",
+    "scope": "bindings/android and ABI smoke tests",
+    "depends": [
+      "contracts"
+    ],
+    "accept": "Generate from clean inputs. Pass 10k changes, 100 cancellations, overflow and double close, check ARM64 and emulator packaging. Record cost and choose UniFFI or documented fallback."
+  },
+  {
+    "id": "voice",
+    "title": "Prove portable duplex voice and mute safety",
+    "parent": "W",
+    "owner": "Audio lead",
+    "scope": "Rust voice module and synthetic vectors",
+    "depends": [
+      "contracts"
+    ],
+    "accept": "Meet audio experiment deadlines. Test jitter, loss, codec limits, per-speaker gain, PTT release, deafen and stale frame rejection. Publish counters and buffer ownership."
+  },
+  {
+    "id": "ui",
+    "title": "Build native Android navigation, messaging and call screens",
+    "parent": "W",
+    "owner": "Android design lead",
+    "scope": "android/feature with contract mocks",
+    "depends": [
+      "contracts"
+    ],
+    "accept": "Demonstrate inbox, server tree, join, chat, stage, share, minimized view, profile and search. Capture denied, offline, dark/light, large type and TalkBack results. Verify persistent mic and Stop. Use production components with replaceable adapters. No throwaway frontend."
+  },
+  {
+    "id": "qa",
+    "title": "Build reproducible interoperability and regression harnesses",
+    "parent": "W",
+    "owner": "QA lead",
+    "scope": "qa and synthetic lab definitions",
+    "depends": [
+      "contracts"
+    ],
+    "accept": "Record controlled TS3 and TS6 configurations and legal prerequisites. Replay deterministic faults, collect sanitized metrics and compare snapshots. Verify canary redaction with failing inputs."
+  },
+  {
+    "id": "inventory",
+    "title": "Verify desktop workflows against stock peers",
+    "parent": "W",
+    "owner": "Compatibility lead",
+    "scope": "qa/coverage and sanitized reference results",
+    "depends": [
+      "qa"
+    ],
+    "accept": "Record exact client and server builds, roles, OS, visible outcomes and negative cases for docs/compatibility.md. Include account services, camera, recording, multi-stream and file storage. Separate external constraints from missing implementation."
+  },
+  {
+    "id": "network",
+    "title": "Establish authorized full-client connectivity",
+    "parent": "W",
+    "owner": "Protocol lead",
+    "scope": "Rust transport adapter",
+    "depends": [
+      "rights",
+      "qa"
+    ],
+    "accept": "Pass the protocol experiment on authorized targets. Record TS3 and TS6 separately, including denial, cancellation, server events and reconnect. Keep unsupported combinations explicit."
+  },
+  {
+    "id": "store",
+    "title": "Protect identities, bookmarks and local data",
+    "parent": "W",
+    "owner": "Persistence lead",
+    "scope": "Rust store and Android key port",
+    "depends": [
+      "contracts"
+    ],
+    "accept": "Round-trip synthetic identities, verify server trust change, encrypted export, backup exclusion, failed migration, lock, deletion and profile isolation. Confirm no private content in logs."
+  },
+  {
+    "id": "messaging",
+    "title": "Integrate channel, member, message and file workflows",
+    "parent": "W",
+    "owner": "Session lead",
+    "scope": "Rust session and file modules",
+    "depends": [
+      "network",
+      "store"
+    ],
+    "accept": "Verify Core tree, membership, talk power, moderation, chat and classic file rows end to end. Test lost acknowledgements, changed target, quotas, duplicate sends and transfer cancellation."
+  },
+  {
+    "id": "device",
+    "title": "Validate native Android audio and lifecycle on hardware",
+    "parent": "W",
+    "owner": "Android audio lead",
+    "scope": "android/audio and service adapters",
+    "depends": [
+      "binding",
+      "voice"
+    ],
+    "accept": "Demonstrate duplex audio on physical hardware with permissions, service lifetime, Bluetooth, speaker, lock, interruption, loss of focus and 20 route cycles. Record latency and gate closure."
+  },
+  {
+    "id": "stream",
+    "title": "Establish the TS6 screen sharing path with stock peers",
+    "parent": "W",
+    "owner": "Media lead",
+    "scope": "isolated media experiment and sanitized result",
+    "depends": [
+      "network",
+      "binding"
+    ],
+    "accept": "Run the three-day media experiment. Split discovery, watching, publishing, optional audio and revocation. Record positive and negative controls and a go or blocked verdict. A blocked verdict holds implementation and full release."
+  },
+  {
+    "id": "integrate",
+    "title": "Connect the Android experience to the real engine",
+    "parent": "W",
+    "owner": "Android integration lead",
+    "scope": "android/app and composition root",
+    "depends": [
+      "ui",
+      "device",
+      "messaging"
+    ],
+    "accept": "Complete all Core flows with real adapters. Pass error recovery, privacy states, background behavior and matched screenshot review. Build clean release variant without mocks."
+  },
+  {
+    "id": "share",
+    "title": "Deliver verified Android viewing and screen broadcast",
+    "parent": "W",
+    "owner": "Media lead",
+    "scope": "media adapter and android/media",
+    "depends": [
+      "stream",
+      "integrate"
+    ],
+    "accept": "Requires positive experiment and cleared rights. Pass the media gate in both directions, MediaProjection consent, persistent stop, audio isolation and negative TS3 capability checks. Keep blocked if no authorized path. Cover camera, direct calls, multi-stream viewing, native capture audio and picture-in-picture wherever supported."
+  },
+  {
+    "id": "advanced",
+    "title": "Complete advanced TeamSpeak workflows and account integrations",
+    "parent": "W",
+    "owner": "Session integration lead",
+    "scope": "Rust session extensions and Android administration surfaces",
+    "depends": [
+      "inventory",
+      "integrate"
+    ],
+    "accept": "Deliver multi-server transmit isolation, whispers, recording with consent, channel and permission administration, reports, privilege keys and feasible existing account integrations. Compare each operation to desktop and document actual service constraints."
+  },
+  {
+    "id": "expression",
+    "title": "Complete messaging, media presentation and personalization",
+    "parent": "W",
+    "owner": "Android experience lead",
+    "scope": "Android chat, profile and preferences surfaces",
+    "depends": [
+      "inventory",
+      "integrate"
+    ],
+    "accept": "Deliver quick switching, contextual replies, expressive media, emoji and profile editing, private defaults, file workflows and all supported shared actions. Verify receiver rendering, device-only labels, accessibility and gesture alternatives."
+  },
+  {
+    "id": "candidate",
+    "title": "Qualify and sign the complete Android candidate",
+    "parent": "W",
+    "owner": "Release lead",
+    "scope": "Android release evidence and packaging",
+    "depends": [
+      "share",
+      "advanced",
+      "expression"
+    ],
+    "accept": "Pass all Android gates including live stock-peer media, coverage reconciliation, accessibility and independent review. Attach signed artifact hash, exact support matrix and evidenced limitations."
+  },
+  {
+    "id": "H",
+    "title": "Handoff | Reproduce shared behavior on Mac",
+    "owner": "Integration lead",
+    "scope": "Milestone evidence and sign-off",
+    "depends": [],
+    "accept": "Verify a clean clone on Mac from the Windows handoff SHA with identical Rust fixture results and a preserved list of open gates."
+  },
+  {
+    "id": "pack",
+    "title": "Seal the Windows handoff and record remaining gates",
+    "parent": "H",
+    "owner": "Coordinator",
+    "scope": "handoff evidence and artifact manifest",
+    "depends": [
+      "integrate",
+      "stream"
+    ],
+    "accept": "Target a signed candidate. If delayed, identify the build as a preview and preserve all open Android work. Record remote SHA, toolchains, hashes, commands, signed-off contracts and sanitized blockers."
+  },
+  {
+    "id": "restore",
+    "title": "Reproduce the shared core from a clean Mac clone",
+    "parent": "H",
+    "owner": "Mac integration lead",
+    "scope": "Mac setup evidence",
+    "depends": [
+      "pack"
+    ],
+    "accept": "Restore pinned tools, check Sol hook and Astra availability, replay Rust and compare hashes. Verify fresh worktrees, project access and private reference handoff. Resolve differences before Apple work."
+  },
+  {
+    "id": "M",
+    "title": "Mac | Native iPhone and iPad release",
+    "owner": "Integration lead",
+    "scope": "Milestone evidence and sign-off",
+    "depends": [
+      "restore"
+    ],
+    "accept": "Deliver signed, accessible phone and tablet builds with cross-platform interoperability, media proof and clean release inspection."
+  },
+  {
+    "id": "swift",
+    "title": "Prove native Swift bindings and Keychain integration",
+    "parent": "M",
+    "owner": "Apple bindings lead",
+    "scope": "bindings/apple and apple/secure",
+    "depends": [
+      "restore"
+    ],
+    "accept": "Run the same cancellation, resync and disposal contract tests in Swift. Verify secure import, restart, backup, loss and deletion on real hardware."
+  },
+  {
+    "id": "appleUI",
+    "title": "Build native SwiftUI and UIKit phone and tablet flows",
+    "parent": "M",
+    "owner": "Apple design lead",
+    "scope": "apple/features with mock projections",
+    "depends": [
+      "restore"
+    ],
+    "accept": "Exercise all design states on compact and regular layouts, keyboard and split view. Verify accessible navigation and restoration. Run GStack ios-design-review and record findings. Cover advanced actions and the complete messaging and personalization inventory with real integrations verified at polish."
+  },
+  {
+    "id": "appleAudio",
+    "title": "Integrate native voice, routing and lifecycle on Apple devices",
+    "parent": "M",
+    "owner": "Apple audio lead",
+    "scope": "apple/audio",
+    "depends": [
+      "swift"
+    ],
+    "accept": "Pass voice and lifecycle gates on iPhone and iPad including Bluetooth, interruptions, screen lock, PTT and safe resume. Attach latency, power and route traces."
+  },
+  {
+    "id": "appleMedia",
+    "title": "Prove TS6 viewing and publishing on iPhone and iPad",
+    "parent": "M",
+    "owner": "Apple media lead",
+    "scope": "apple/media",
+    "depends": [
+      "swift",
+      "stream"
+    ],
+    "accept": "Require cleared media path. Validate SDK availability and older-system fallback. Pass watch and share gates with desktop on both device classes, including revoke, background, orientation and audio privacy. Include camera, direct calls, supported audio sources, multi-stream viewing and picture-in-picture."
+  },
+  {
+    "id": "polish",
+    "title": "Integrate, audit and polish both Apple layouts",
+    "parent": "M",
+    "owner": "Apple integration and QA lead",
+    "scope": "apple/app and device evidence",
+    "depends": [
+      "appleUI",
+      "appleAudio",
+      "appleMedia",
+      "advanced",
+      "expression"
+    ],
+    "accept": "Compare real flows against design and Android behavior. Run GStack ios-qa and ios-design-review on phone and tablet during integration and final polish. Fix and retest all blocking defects. Reconcile every desktop and Discord-style outcome against the current reference release. Integrate shared advanced capabilities and verify mobile equivalents on each device."
+  },
+  {
+    "id": "ship",
+    "title": "Qualify signed native releases and publish the support matrix",
+    "parent": "M",
+    "owner": "Release lead",
+    "scope": "release evidence, notices and store packaging",
+    "depends": [
+      "polish",
+      "share",
+      "candidate"
+    ],
+    "accept": "Verify both platform matrices, stock and cross-mobile tests, usability, independent review and distribution rights. Run ios-clean and inspect signed archives. Provide reproducible source and release notes. Maintainer controls distribution."
+  }
+]

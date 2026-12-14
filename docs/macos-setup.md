@@ -18,7 +18,7 @@ Open the pinned Codex CLI from the repository root. Trust the project and review
 
 ## Add GStack iOS QA when there is an iOS target
 
-Keep PStack as the engineering workflow. GStack is optional for device QA once the project has a runnable Debug app. Use the upstream macOS guide for the connected iPhone or iPad, Xcode tooling, Developer Mode, and local signing. The device bridge is a Debug-only dependency. Verify a Release build excludes it before distribution and keep tokens, device identifiers, and signing files local.
+Keep PStack as the engineering workflow. Run GStack `ios-qa` and `ios-design-review` on a runnable Debug app during integration and again during polish. Record device class, OS, scenario, redacted evidence and retest results for both iPhone and iPad against [the release gates](verification.md). Use the upstream macOS guide for Xcode tooling, Developer Mode and local signing. Keep the device bridge Debug-only. Run `ios-clean` and inspect the Release archive for bridge symbols, endpoints and dependencies before distribution. Keep tokens, device identifiers and signing files local.
 
 Keep GStack’s checkout and generated files under ignored `.tools/` so its default workflow catalogue stays outside the project’s Codex skill directory. This sequence stages the release in its own checkout, then exposes only the rendered iOS skills to the app repo. Run it from the app repo root once device QA is needed.
 

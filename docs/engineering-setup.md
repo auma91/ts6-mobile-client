@@ -26,6 +26,20 @@ Before handing Windows editing work to a worker, verify a read-only shell comman
 
 ## GitHub and task evidence
 
+### Baseline handoff, December 14, 2026
+
+The owner approved the full client baseline and compact illustrated night direction. The planning checkout was on `codex/repository-setup` at `1d52e38`. Confirm the remote base and setup integration before assigning worktrees. Do not assume the setup changes are on `master`.
+
+The local repository check passed. The managed session could not initialize the CLI's SQLite state, so live hook trust and model availability remain unverified. No worker was dispatched. Rerun preflight on the supported trusted host. Use the separate Astra principal for consequential engineering decisions. No arena, cross-family judgment or blind review has passed. Continue approved local contract work without claiming independent verification.
+
+GitHub CLI could not reach the API here. The private project has not been reconciled. Keep private originals and lab credentials local and attach the planning revision to the import evidence.
+
+### One-time import
+
+For the one-time baseline import, run `python scripts/seed_project.py` for an offline dependency check. After approval and principal review, the coordinator runs `python scripts/seed_project.py --inspect`, compares **all** existing scopes, including drafts, and reconciles overlaps before publishing. With the reviewed inventory unchanged, `python scripts/seed_project.py --publish DIGEST` creates public issues and milestones and adds them to the private project. Replace DIGEST with the inspection output. Owner roles describe work boundaries. Assign a concrete worker and absolute checkout on dispatch. Verify parents, blockers and status on GitHub. On interruption inspect again, repair any incomplete relationships and resume. Preserve in-progress work. Retire the one-time importer, input and this paragraph after verification. GitHub then remains the only task list.
+
+### Ongoing tracking
+
 Use the existing [GitHub Project](https://github.com/users/auma91/projects/4/views/1) as the authoritative board and [repository issues](https://github.com/auma91/ts6-mobile-client/issues) for scope and acceptance. The board is private and the repository is public. Each collaborator needs their own repository and Projects permissions. For GitHub CLI, verify `gh auth status` and use `gh auth login --hostname github.com --scopes project` for initial GitHub.com authorization. Use `gh auth refresh -h github.com -s project` if an existing authorized CLI login lacks that scope.
 
 ```text
