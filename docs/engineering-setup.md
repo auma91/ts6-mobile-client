@@ -36,7 +36,9 @@ GitHub CLI could not reach the API here. The private project has not been reconc
 
 ### One-time import
 
-For the one-time baseline import, run `python scripts/seed_project.py` for an offline dependency check. After approval and principal review, the coordinator runs `python scripts/seed_project.py --inspect`, compares **all** existing scopes, including drafts, and reconciles overlaps before publishing. With the reviewed inventory unchanged, `python scripts/seed_project.py --publish DIGEST` creates public issues and milestones and adds them to the private project. Replace DIGEST with the inspection output. Owner roles describe work boundaries. Assign a concrete worker and absolute checkout on dispatch. Verify parents, blockers and status on GitHub. On interruption inspect again, repair any incomplete relationships and resume. Preserve in-progress work. Retire the one-time importer, input and this paragraph after verification. GitHub then remains the only task list.
+For the one-time baseline import, run `python scripts/seed_project.py` for an offline dependency check. After approval and principal review, the coordinator runs `python scripts/seed_project.py --inspect`, compares **all** existing scopes, including drafts, and reconciles overlaps before publishing. With the reviewed inventory unchanged, `python scripts/seed_project.py --publish DIGEST` creates public issues and milestones and adds them to the private project. Replace DIGEST with the inspection output. Owner roles describe work boundaries. Assign a concrete worker and absolute checkout on dispatch.
+
+After a partial import, run `python scripts/seed_project.py --resume ORIGINAL_DIGEST` with the original reviewed digest. The importer validates marked issues and links, checks the remaining inventory for changes and reuses existing project items. If the inventory changed, inspect again and reconcile before publishing with a new digest. Verify parents, blockers and status on GitHub. Retire the one-time importer, its test, input and these instructions after verification. GitHub then remains the only task list.
 
 ### Ongoing tracking
 
