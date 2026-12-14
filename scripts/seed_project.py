@@ -1,6 +1,7 @@
 """One-time GitHub seed. Offline by default. Retire with baseline.json after verification."""
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -59,8 +60,26 @@ def marker(key):
     return f"<!-- ts6-baseline-v1:{key} -->"
 
 
+def wait_for_quota():
+    """Use the REST quota endpoint before making any GraphQL requests."""
+    for attempt in range(2):
+        limits = gh("api", "rate_limit")["resources"]
+        empty = [limits[resource] for resource in ("graphql", "core")
+                 if limits[resource]["remaining"] == 0]
+        if not empty:
+            return
+        reset = max(bucket["reset"] for bucket in empty)
+        when = datetime.fromtimestamp(reset, timezone.utc).astimezone().isoformat(timespec="seconds")
+        require(not attempt, f"GitHub quota still exhausted. Next reported reset {when}.")
+        print(f"GitHub quota exhausted. Waiting until just after {when}. "
+              "Leave this window open or press Ctrl+C to stop.", flush=True)
+        time.sleep(max(5, reset - time.time() + 5))
+
+
 def project_items():
-    items = gh("project", "item-list", *PROJECT, "--limit", "1000", "--format", "json")
+    items = gh("project", "item-list", *PROJECT, "--limit", "50", "--format", "json")
+    if items["totalCount"] > 50:
+        items = gh("project", "item-list", *PROJECT, "--limit", str(items["totalCount"]), "--format", "json")
     require(items["totalCount"] == len(items["items"]), "Project result truncated")
     return items["items"]
 
@@ -87,25 +106,32 @@ def validate_links(plan, known):
                 f"Reconcile parent and blockers on {url} before retry")
 
 
-def ensure_membership(issue):
-    url = issue["url"]
-    for attempt, delay in enumerate((0, 0, 1, 2, 4)):
+def ensure_membership(issues):
+    """Reconcile one batch after creation, including any workflow-added items."""
+    pending = {i["url"]: i for i in issues}
+    if not pending:
+        return
+    for attempt, delay in enumerate((0, 1, 3, 6)):
         if delay:
             time.sleep(delay)
-        item = next((i for i in project_items() if item_url(i) == url), None)
-        if item is not None and item.get("status"):
+        board = {item_url(i): i.get("status") for i in project_items()}
+        for url, issue in list(pending.items()):
+            if url not in board:
+                if attempt == 0:
+                    require(issue["state"] == "OPEN", f"Review closed issue {url}")
+                    gh("project", "item-add", *PROJECT, "--url", url, "--format", "json")
+                continue
+            if not board[url]:
+                require(issue["state"] == "OPEN", f"Review closed issue {url}")
+                gh("project", "item-edit", *PROJECT, "--url", url, "--field", "Status",
+                   "--value", "Todo", raw=True)
+            del pending[url]
+        if not pending:
             return
-        require(issue["state"] == "OPEN", f"Review closed issue {url}")
-        if item is not None:
-            gh("project", "item-edit", *PROJECT, "--url", url, "--field", "Status",
-               "--value", "Todo", raw=True)
-            return
-        if attempt == 0:
-            gh("project", "item-add", *PROJECT, "--url", url, "--format", "json")
-    raise SystemExit(f"Could not verify project membership for {url}. Inspect before retry.")
+    raise SystemExit(f"Missing project membership for {', '.join(pending)}. Inspect before retry.")
 
 
-def inventory(plan, *, resume=False):
+def inventory(plan, *, resume=False, report=False):
     repo = gh("repo", "view", REPO, "--json", "nameWithOwner,hasIssuesEnabled,viewerPermission")
     require(repo["nameWithOwner"] == REPO and repo["hasIssuesEnabled"], "Check repository")
     project = gh("project", "view", *PROJECT, "--format", "json")
@@ -115,7 +141,9 @@ def inventory(plan, *, resume=False):
     require(any(f["name"] == "Status" and any(o["name"] == "Todo" for o in f.get("options", []))
                 for f in fields["fields"]), "Missing Todo status")
     items = project_items()
-    issues = gh("issue", "list", "-R", REPO, "--state", "all", "-L", "1000", "--json", FIELDS)
+    issues = gh("issue", "list", "-R", REPO, "--state", "all", "-L", "50", "--json", FIELDS)
+    if len(issues) == 50:
+        issues = gh("issue", "list", "-R", REPO, "--state", "all", "-L", "1000", "--json", FIELDS)
     require(len(issues) < 1000, "Issue list may be truncated")
     milestones = gh("api", "--paginate", "--slurp", f"repos/{REPO}/milestones?state=all&per_page=100")
     milestones = {m["title"]: m["state"] for page in milestones for m in page}
@@ -123,7 +151,8 @@ def inventory(plan, *, resume=False):
     titles = {r["title"].casefold() for r in plan.values()}
     for issue in issues:
         keys = [k for k in plan if marker(k) in (issue["body"] or "")]
-        print(issue["url"], issue["title"])
+        if not report:
+            print(issue["url"], issue["title"])
         if keys:
             key = keys[0]
             require(len(keys) == 1 and key not in known and issue["title"] == plan[key]["title"],
@@ -138,7 +167,13 @@ def inventory(plan, *, resume=False):
             board[url] = item.get("status")
         if (item.get("title") or "").casefold() in titles:
             require(any(i["url"] == url for i in known.values()), "Reconcile board duplicate")
-        print(item["id"], item.get("title"))
+        if not report:
+            print(item["id"], item.get("title"))
+    if report:
+        print(f"GitHub CLI inventory for {REPO} ({len(issues)} issues)")
+        for issue in sorted(issues, key=lambda row: row["number"]):
+            status = board.get(issue["url"]) or "No board status"
+            print(f"#{issue['number']:<3} {issue['state']:<6} {status:<16} {issue['title']}")
     # Reconstruct the reviewed inventory by excluding only this import's marked rows.
     owned = set()
     created_milestones = set()
@@ -157,7 +192,8 @@ def inventory(plan, *, resume=False):
     return known, board, milestones, digest
 
 
-def publish(plan, known, milestones):
+def publish(plan, known, board, milestones):
+    validate_links(plan, known)
     for key, row in plan.items():
         group = plan[row.get("parent", key)]
         milestone = group["title"]
@@ -182,39 +218,56 @@ def publish(plan, known, milestones):
                 args.extend(["--blocked-by", ",".join(map(str, deps))])
             url = gh(*args, raw=True).splitlines()[-1]
             require(url.startswith(f"https://github.com/{REPO}/issues/"), "Unexpected issue URL")
-        else:
-            url = known[key]["url"]
-        current = gh("issue", "view", url, "--json", FIELDS)
-        require(current["url"] == url and marker(key) in current["body"] and current["title"] == row["title"], url)
-        known[key] = current
-        validate_links(plan, known)
-        ensure_membership(current)
-        print(key, url)
+            current = gh("issue", "view", url, "--json", FIELDS)
+            require(current["url"] == url and marker(key) in current["body"] and current["title"] == row["title"], url)
+            known[key] = current
+            validate_links(plan, known)
+            print("Created", key, url, flush=True)
+    ensure_membership(i for i in known.values() if not board.get(i["url"]))
+
+
+def verify(plan):
+    verified, board, milestones, _ = inventory(plan, report=True)
+    missing = [row["title"] for key, row in plan.items() if key not in verified]
+    require(not missing, f"Missing planned issues: {', '.join(missing)}")
+    validate_links(plan, verified)
+    groups = [row["title"] for row in plan.values() if "parent" not in row]
+    require(all(name in milestones for name in groups), "Missing milestone.")
+    for issue in verified.values():
+        status = board.get(issue["url"])
+        require(status in ("Todo", "In Progress", "Done"), f"Check board status for {issue['url']}")
+        require((status == "Done") == (issue["state"] == "CLOSED"),
+                f"Review issue state and project status for {issue['url']}")
+    children = sum(bool(i.get("parent")) for i in verified.values())
+    blockers = sum(i["blockedBy"]["totalCount"] for i in verified.values())
+    print(f"Import verified. {len(verified)}/{len(plan)} planned issues on the board, "
+          f"{len(groups)} milestones, {children} sub-issues, {blockers} blocker links.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--inspect", action="store_true", help="Read remote inventory for duplicate review")
+    modes.add_argument("--verify", action="store_true", help="List all GitHub issues and verify the import without writes")
     modes.add_argument("--publish", metavar="DIGEST", help="Create public issues after approval and review")
     modes.add_argument("--resume", metavar="ORIGINAL_DIGEST", help="Continue a partial import against the original inventory")
     args = parser.parse_args()
     plan = load_plan()
+    if args.inspect or args.publish or args.resume or args.verify:
+        wait_for_quota()
+    if args.verify:
+        verify(plan)
+        return
     for key, row in plan.items():
         print(key, row["title"], "|", row["owner"], "| after", *row["depends"])
     if args.inspect or args.publish or args.resume:
-        known, _, milestones, digest = inventory(plan, resume=bool(args.resume))
+        known, board, milestones, digest = inventory(plan, resume=bool(args.resume))
         if args.inspect:
             print("Review existing scopes for overlap. Inventory digest", digest)
         else:
             require((args.resume or args.publish) == digest, "Inventory changed. Inspect again.")
-            publish(plan, known, milestones)
-            verified, board, _, _ = inventory(plan)
-            validate_links(plan, verified)
-            require(verified.keys() == plan.keys() and all(
-                    board.get(i["url"]) in ("Todo", "In Progress", "Done") for i in verified.values()),
-                    "Incomplete board. Inspect and reconcile before resuming.")
-            print("Verified issues, relationships, milestones and project status.")
+            publish(plan, known, board, milestones)
+            verify(plan)
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ class ProjectImportTests(unittest.TestCase):
     def test_auto_added_issue_keeps_existing_status(self):
         with patch.object(seed, "project_items", return_value=[dict(self.item, status="In Progress")]), \
                 patch.object(seed, "gh") as cli:
-            seed.ensure_membership(self.issue)
+            seed.ensure_membership([self.issue])
         cli.assert_not_called()
 
     def test_race_rechecks_exact_url_and_sets_only_blank_status(self):
@@ -27,7 +27,7 @@ class ProjectImportTests(unittest.TestCase):
         with patch.object(seed, "project_items", side_effect=[[], [other], [self.item]]), \
                 patch.object(seed.time, "sleep"), \
                 patch.object(subprocess, "check_output", side_effect=[duplicate, ""]) as cli:
-            seed.ensure_membership(self.issue)
+            seed.ensure_membership([self.issue])
         commands = [call.args[0] for call in cli.call_args_list]
         self.assertEqual([cmd[2] for cmd in commands], ["item-add", "item-edit"])
         self.assertEqual(commands[-1][-4:], ["--field", "Status", "--value", "Todo"])
@@ -37,8 +37,32 @@ class ProjectImportTests(unittest.TestCase):
         with patch.object(seed, "project_items", return_value=[]), \
                 patch.object(subprocess, "check_output", side_effect=denied) as cli, \
                 contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            seed.ensure_membership(self.issue)
+            seed.ensure_membership([self.issue])
         self.assertEqual(cli.call_count, 1)
+
+    def test_waits_for_graphql_reset_and_rechecks_before_proceeding(self):
+        exhausted = {"resources": {"core": {"remaining": 2500}, "graphql": {"remaining": 0, "reset": 1100}}}
+        ready = {"resources": {"core": {"remaining": 2500}, "graphql": {"remaining": 5000}}}
+        with patch.object(seed, "gh", side_effect=[exhausted, ready]) as cli, \
+                patch.object(seed.time, "time", return_value=1000), \
+                patch.object(seed.time, "sleep") as sleep, contextlib.redirect_stdout(io.StringIO()):
+            seed.wait_for_quota()
+        sleep.assert_called_once_with(105)
+        self.assertEqual([c.args for c in cli.call_args_list], [("api", "rate_limit")] * 2)
+
+    def test_batch_reads_once_for_auto_added_issues(self):
+        issues = [dict(self.issue, url=self.issue["url"] + str(i)) for i in range(28)]
+        items = [dict(content={"url": i["url"]}, status="Todo") for i in issues]
+        with patch.object(seed, "project_items", return_value=items) as read, patch.object(seed, "gh") as cli:
+            seed.ensure_membership(issues)
+        read.assert_called_once_with()
+        cli.assert_not_called()
+
+    def test_read_only_verification_reports_missing_issues(self):
+        with patch.object(seed, "inventory", return_value=({}, {}, {}, "")), \
+                patch.object(seed, "gh") as cli, self.assertRaisesRegex(SystemExit, "Missing planned issues"):
+            seed.verify(seed.load_plan())
+        cli.assert_not_called()
 
     def test_resume_only_excludes_verified_import_rows(self):
         plan = seed.load_plan()
