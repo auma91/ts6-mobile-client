@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -49,6 +50,54 @@ class ProjectImportTests(unittest.TestCase):
             seed.wait_for_quota()
         sleep.assert_called_once_with(105)
         self.assertEqual([c.args for c in cli.call_args_list], [("api", "rate_limit")] * 2)
+
+    def test_graphql_rejection_refreshes_inventory_after_reset(self):
+        quota = json.dumps({"resources": {"core": {"remaining": 3000},
+                                          "graphql": {"remaining": 1, "reset": 1100}}})
+        repo = json.dumps({"nameWithOwner": seed.REPO, "hasIssuesEnabled": True})
+        limited = subprocess.CalledProcessError(1, "gh", stderr="gh: API rate limit exceeded for user ID 1.")
+        responses = [quota, repo, limited, quota, quota, repo, json.dumps(self.page([], 0)),
+                     "[]", "[[]]"]
+        with patch.object(seed.sys, "argv", ["seed_project.py", "--inspect"]), \
+                patch.object(subprocess, "check_output", side_effect=responses) as cli, \
+                patch.object(seed.time, "time", return_value=1000), patch.object(seed.time, "sleep") as sleep, \
+                contextlib.redirect_stdout(io.StringIO()):
+            seed.main()
+        sleep.assert_called_once_with(105)
+        self.assertEqual([c.args[0][1:3] for c in cli.call_args_list],
+                         [["api", "rate_limit"], ["repo", "view"], ["api", "graphql"],
+                          ["api", "rate_limit"], ["api", "rate_limit"], ["repo", "view"],
+                          ["api", "graphql"], ["issue", "list"], ["api", "--paginate"]])
+
+    @staticmethod
+    def page(nodes, count, cursor=None):
+        project = {"url": "https://github.com/users/auma91/projects/4", "closed": False,
+                   "field": {"options": [{"name": "Todo"}]},
+                   "items": {"totalCount": count, "nodes": nodes,
+                             "pageInfo": {"hasNextPage": bool(cursor), "endCursor": cursor}}}
+        return {"data": {"user": {"projectV2": project}}}
+
+    def test_project_query_keeps_titles_status_and_url_across_pages(self):
+        issue = {"id": "issue", "content": {"title": "Check", "url": self.issue["url"]},
+                 "status": {"name": "In Progress"}}
+        draft = {"id": "draft", "content": {"title": "Draft"}, "status": None}
+        with patch.object(seed, "gh", side_effect=[self.page([issue], 2, "next"), self.page([draft], 2)]) as cli:
+            items = seed.project_items()
+        self.assertEqual(cli.call_args.args[-1], "after=next")
+        self.assertEqual(seed.item_url(items[0]), self.issue["url"])
+        self.assertEqual(items[0]["status"], "In Progress")
+        self.assertEqual(items[1]["title"], "Draft")
+        self.assertIsNone(items[1]["status"])
+
+    def test_quota_error_during_write_does_not_replay_after_inventory_change(self):
+        with patch.object(seed.sys, "argv", ["seed_project.py", "--resume", "original"]), \
+                patch.object(seed, "gh", return_value={"nameWithOwner": seed.REPO, "hasIssuesEnabled": True}), \
+                patch.object(seed, "wait_for_quota"), \
+                patch.object(seed, "inventory", side_effect=[({}, {}, {}, "original"), ({}, {}, {}, "changed")]), \
+                patch.object(seed, "publish", side_effect=seed.GraphQLQuotaExceeded("issue create")) as publish, \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "Inventory changed"):
+            seed.main()
+        publish.assert_called_once()
 
     def test_batch_reads_once_for_auto_added_issues(self):
         issues = [dict(self.issue, url=self.issue["url"] + str(i)) for i in range(28)]

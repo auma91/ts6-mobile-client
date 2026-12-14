@@ -15,6 +15,40 @@ GH = shutil.which("gh") or str(ROOT / ".tools/bin/gh.exe")
 REPO = "auma91/ts6-mobile-client"
 PROJECT = ("4", "--owner", "auma91")
 FIELDS = "number,title,body,url,state,parent,blockedBy,milestone"
+# gh project item-list fetches every item's first 100 field values. Only Status
+# and the content identity are needed to match the reviewed inventory.
+BOARD_QUERY = """
+query Board($after: String) {
+  user(login: "auma91") {
+    projectV2(number: 4) {
+      url
+      closed
+      field(name: "Status") {
+        ... on ProjectV2SingleSelectField { options { name } }
+      }
+      items(first: 50, after: $after) {
+        totalCount
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          content {
+            ... on Issue { title url }
+            ... on PullRequest { title url }
+            ... on DraftIssue { title }
+          }
+          status: fieldValueByName(name: "Status") {
+            ... on ProjectV2ItemFieldSingleSelectValue { name }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+class GraphQLQuotaExceeded(Exception):
+    """The initial quota check can become stale during a multi-call import."""
 
 
 def require(condition, message):
@@ -28,6 +62,9 @@ def gh(*args, raw=False):
                                          stderr=subprocess.PIPE)
     except subprocess.CalledProcessError as error:
         message = error.stderr or ""
+        if ("api rate limit exceeded" in message.lower()
+                and ("graphql" in message.lower() or args[:2] == ("api", "graphql"))):
+            raise GraphQLQuotaExceeded(" ".join(args[:2])) from error
         if (args[:2] == ("project", "item-add")
                 and "Content already exists in this project" in message
                 and "addProjectV2ItemById" in message):
@@ -60,12 +97,13 @@ def marker(key):
     return f"<!-- ts6-baseline-v1:{key} -->"
 
 
-def wait_for_quota():
-    """Use the REST quota endpoint before making any GraphQL requests."""
+def wait_for_quota(*, rejected=False):
+    """After a primary GraphQL rejection, honor reset even if REST still reports points."""
     for attempt in range(2):
         limits = gh("api", "rate_limit")["resources"]
         empty = [limits[resource] for resource in ("graphql", "core")
-                 if limits[resource]["remaining"] == 0]
+                 if limits[resource]["remaining"] == 0
+                 or (resource == "graphql" and rejected and attempt == 0)]
         if not empty:
             return
         reset = max(bucket["reset"] for bucket in empty)
@@ -77,11 +115,29 @@ def wait_for_quota():
 
 
 def project_items():
-    items = gh("project", "item-list", *PROJECT, "--limit", "50", "--format", "json")
-    if items["totalCount"] > 50:
-        items = gh("project", "item-list", *PROJECT, "--limit", str(items["totalCount"]), "--format", "json")
-    require(items["totalCount"] == len(items["items"]), "Project result truncated")
-    return items["items"]
+    items = []
+    cursor = None
+    while True:
+        params = ["-f", f"after={cursor}"] if cursor else []
+        response = gh("api", "graphql", "-f", f"query={BOARD_QUERY}", *params)
+        require(not response.get("errors"), "Project query returned errors. Check GitHub access.")
+        project = ((response.get("data") or {}).get("user") or {}).get("projectV2")
+        require(project and project["url"].rstrip("/") == "https://github.com/users/auma91/projects/4"
+                and not project["closed"], "Check project")
+        options = (project.get("field") or {}).get("options", [])
+        require(any(o["name"] == "Todo" for o in options), "Missing Todo status")
+        page = project["items"]
+        for node in page["nodes"]:
+            content = node.get("content") or {}
+            items.append({"id": node["id"], "content": content, "title": content.get("title"),
+                          "status": (node.get("status") or {}).get("name")})
+        info = page["pageInfo"]
+        if not info["hasNextPage"]:
+            require(page["totalCount"] == len({i["id"] for i in items}) == len(items),
+                    "Project result truncated or changed during pagination")
+            return items
+        require(info["endCursor"] and info["endCursor"] != cursor, "Project pagination stalled")
+        cursor = info["endCursor"]
 
 
 def item_url(item):
@@ -132,14 +188,6 @@ def ensure_membership(issues):
 
 
 def inventory(plan, *, resume=False, report=False):
-    repo = gh("repo", "view", REPO, "--json", "nameWithOwner,hasIssuesEnabled,viewerPermission")
-    require(repo["nameWithOwner"] == REPO and repo["hasIssuesEnabled"], "Check repository")
-    project = gh("project", "view", *PROJECT, "--format", "json")
-    require(project["url"].rstrip("/") == "https://github.com/users/auma91/projects/4"
-            and not project["closed"], "Check project")
-    fields = gh("project", "field-list", *PROJECT, "--limit", "100", "--format", "json")
-    require(any(f["name"] == "Status" and any(o["name"] == "Todo" for o in f.get("options", []))
-                for f in fields["fields"]), "Missing Todo status")
     items = project_items()
     issues = gh("issue", "list", "-R", REPO, "--state", "all", "-L", "50", "--json", FIELDS)
     if len(issues) == 50:
@@ -244,6 +292,21 @@ def verify(plan):
           f"{len(groups)} milestones, {children} sub-issues, {blockers} blocker links.")
 
 
+def sync(plan, args):
+    repo = gh("repo", "view", REPO, "--json", "nameWithOwner,hasIssuesEnabled,viewerPermission")
+    require(repo["nameWithOwner"] == REPO and repo["hasIssuesEnabled"], "Check repository")
+    if args.verify:
+        verify(plan)
+        return
+    known, board, milestones, digest = inventory(plan, resume=bool(args.resume))
+    if args.inspect:
+        print("Review existing scopes for overlap. Inventory digest", digest)
+        return
+    require((args.resume or args.publish) == digest, "Inventory changed. Inspect again.")
+    publish(plan, known, board, milestones)
+    verify(plan)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
@@ -253,21 +316,20 @@ def main():
     modes.add_argument("--resume", metavar="ORIGINAL_DIGEST", help="Continue a partial import against the original inventory")
     args = parser.parse_args()
     plan = load_plan()
-    if args.inspect or args.publish or args.resume or args.verify:
-        wait_for_quota()
-    if args.verify:
-        verify(plan)
+    if not (args.inspect or args.publish or args.resume or args.verify):
+        for key, row in plan.items():
+            print(key, row["title"], "|", row["owner"], "| after", *row["depends"])
         return
-    for key, row in plan.items():
-        print(key, row["title"], "|", row["owner"], "| after", *row["depends"])
-    if args.inspect or args.publish or args.resume:
-        known, board, milestones, digest = inventory(plan, resume=bool(args.resume))
-        if args.inspect:
-            print("Review existing scopes for overlap. Inventory digest", digest)
-        else:
-            require((args.resume or args.publish) == digest, "Inventory changed. Inspect again.")
-            publish(plan, known, board, milestones)
-            verify(plan)
+    for attempt in range(2):
+        wait_for_quota(rejected=bool(attempt))
+        try:
+            sync(plan, args)
+            return
+        except GraphQLQuotaExceeded as error:
+            require(not attempt, f"GitHub still rate-limited {error}. Stop and inspect before retry.")
+            print(f"GitHub rate-limited {error}. Checking reset time before refreshing inventory.", flush=True)
+            # Never repeat an individual write. Re-read the board, markers and
+            # relationships and revalidate the reviewed digest before continuing.
 
 
 if __name__ == "__main__":
