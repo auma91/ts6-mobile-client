@@ -1,2 +1,79 @@
+model = "gpt-6.2-sol"
+model_reasoning_effort = "medium"
+sandbox_mode = "workspace-write"
+approval_policy = "never"
+
+[sandbox_workspace_write]
+network_access = false
+
+[agents]
+enabled = false
+default_subagent_model = "gpt-6.2-sol"
+default_subagent_reasoning_effort = "medium"
+max_threads = 4
+max_depth = 2
+
 [plugins."pstack@ts6-mobile-client"]
-enabled = true
+enabled = false
+
+# The launcher forwards this catalogue as a session override. Codex 0.177.4
+# ignores project-layer skill selectors when deciding which skills to expose.
+[skills]
+config = [
+  { name = "pstack:automate-me", enabled = false },
+  { name = "pstack:babysit", enabled = false },
+  { name = "pstack:bro", enabled = false },
+  { name = "pstack:correct", enabled = false },
+  { name = "pstack:create-formal-verification-skill", enabled = false },
+  { name = "pstack:deslop", enabled = false },
+  { name = "pstack:figure-it-out", enabled = false },
+  { name = "pstack:fix-ci", enabled = false },
+  { name = "pstack:fix-merge-conflicts", enabled = false },
+  { name = "pstack:get-pr-comments", enabled = false },
+  { name = "pstack:how", enabled = false },
+  { name = "pstack:ketchup", enabled = false },
+  { name = "pstack:ketchup-video", enabled = false },
+  { name = "pstack:maintain-formal-verification-skill", enabled = false },
+  { name = "pstack:make-pr-easy-to-review", enabled = false },
+  { name = "pstack:no-comments", enabled = false },
+  { name = "pstack:no-prose", enabled = false },
+  { name = "pstack:poteto-help", enabled = false },
+  { name = "pstack:principle-attack-the-premise", enabled = false },
+  { name = "pstack:principle-boundary-discipline", enabled = false },
+  { name = "pstack:principle-build-the-lever", enabled = false },
+  { name = "pstack:principle-encode-lessons-in-structure", enabled = false },
+  { name = "pstack:principle-exhaust-the-design-space", enabled = false },
+  { name = "pstack:principle-experience-first", enabled = false },
+  { name = "pstack:principle-explain-the-number", enabled = false },
+  { name = "pstack:principle-fix-root-causes", enabled = false },
+  { name = "pstack:principle-foundational-thinking", enabled = false },
+  { name = "pstack:principle-guard-the-context-window", enabled = false },
+  { name = "pstack:principle-laziness-protocol", enabled = false },
+  { name = "pstack:principle-make-operations-idempotent", enabled = false },
+  { name = "pstack:principle-migrate-callers-then-delete-legacy-apis", enabled = false },
+  { name = "pstack:principle-minimize-reader-load", enabled = false },
+  { name = "pstack:principle-model-the-domain", enabled = false },
+  { name = "pstack:principle-never-block-on-the-human", enabled = false },
+  { name = "pstack:principle-outcome-oriented-execution", enabled = false },
+  { name = "pstack:principle-prove-it-works", enabled = false },
+  { name = "pstack:principle-redesign-from-first-principles", enabled = false },
+  { name = "pstack:principle-separate-before-serializing-shared-state", enabled = false },
+  { name = "pstack:principle-sequence-verifiable-units", enabled = false },
+  { name = "pstack:principle-subtract-before-you-add", enabled = false },
+  { name = "pstack:principle-test-behavior-not-implementation", enabled = false },
+  { name = "pstack:principle-type-system-discipline", enabled = false },
+  { name = "pstack:recall", enabled = false },
+  { name = "pstack:reflect", enabled = false },
+  { name = "pstack:reframe", enabled = false },
+  { name = "pstack:setup-pstack", enabled = false },
+  { name = "pstack:sharpen", enabled = false },
+  { name = "pstack:statechart", enabled = false },
+  { name = "pstack:teach", enabled = false },
+  { name = "pstack:technical-writing", enabled = false },
+  { name = "pstack:thermo-nuclear-code-quality-review", enabled = false },
+  { name = "pstack:thermo-nuclear-review", enabled = false },
+  { name = "pstack:thermos", enabled = false },
+  { name = "pstack:typescript-best-practices", enabled = false },
+  { name = "pstack:what-did-i-get-done", enabled = false },
+  { name = "pstack:why", enabled = false },
+]

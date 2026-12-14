@@ -1,0 +1,50 @@
+# macOS handoff
+
+Use a trusted clone of the same GitHub repository. Restore Git, Node 24, Python 3.11 or later, GitHub CLI, Codex authorization, and the [existing GitHub Project](https://github.com/users/auma91/projects/4/views/1). Install an Xcode version supported by the Mac and the intended iOS device or simulator. Open Xcode once to finish its first-run setup and confirm `xcodebuild -version` and `xcrun devicectl --version`. Store signing identities in Keychain and provisioning material outside source control.
+
+## Restore PStack
+
+From the clone root, install the same pinned local Codex and Bun versions and check the repository.
+
+```sh
+npm install --prefix .tools/pstack --no-save --package-lock=false @openai/codex@0.177.4 bun@1.4.5
+export PATH="$PWD/.tools/pstack/node_modules/.bin:$PATH"
+codex --version
+bun --version
+python3 scripts/check_repository.py
+```
+
+Open the pinned Codex CLI from the repository root. Trust the project and review **Checking Sol routing** in `/hooks`. Run `python3 scripts/run_pstack.py --check`, then start PStack with `python3 scripts/run_pstack.py`. Wait for the pinned plugin to load, confirm the expected skills, and repeat routing verification on the new host. Use [model routing](pstack-routing.md) for worker and principal sessions. Resume from the board and remote branches, then recreate worktrees locally as needed.
+
+## Add GStack iOS QA when there is an iOS target
+
+Keep PStack as the engineering workflow. GStack is optional for device QA once the project has a runnable Debug app. Use the upstream macOS guide for the connected iPhone or iPad, Xcode tooling, Developer Mode, and local signing. The device bridge is a Debug-only dependency. Verify a Release build excludes it before distribution and keep tokens, device identifiers, and signing files local.
+
+Keep GStack’s checkout and generated files under ignored `.tools/` so its default workflow catalogue stays outside the project’s Codex skill directory. This sequence stages the release in its own checkout, then exposes only the rendered iOS skills to the app repo. Run it from the app repo root once device QA is needed.
+
+```sh
+git clone --branch v1.111.2.0 --depth 1 https://github.com/garrytan/gstack.git .tools/gstack
+(cd .tools/gstack && ./setup --host codex --local --pack ios)
+for skill in ios-qa ios-fix ios-design-review ios-sync ios-clean; do
+  source_dir="$PWD/.tools/gstack/.agents/skills/gstack-$skill"
+  test -f "$source_dir/SKILL.md" || break
+  target=".agents/skills/gstack-$skill"
+  if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+    ln -s "$source_dir" "$target"
+  fi
+done
+```
+
+Check `/skills` lists the five new entries before using them. Keep the local links out of commits. If upstream changes its generated paths, inspect the pinned checkout and follow its install guide before linking them.
+
+| Skill | Use |
+| --- | --- |
+| `ios-qa` | Exercise a flow on a physical device and record what happened |
+| `ios-fix` | Reproduce and verify a scoped iOS device fix |
+| `ios-design-review` | Compare the app running on a device with Apple interface guidance |
+| `ios-sync` | Regenerate the QA bridge when its schema or pinned tooling changes |
+| `ios-clean` | Remove QA instrumentation and confirm the release path is clean |
+
+Device pairing, bridge setup, deployment, and Release build verification happen on the Mac after a runnable app exists. For normal app tests begin with the project’s actual Xcode test entry points. Use device QA for behaviors that need the physical hardware.
+
+[GStack installation](https://github.com/garrytan/gstack/blob/v1.111.2.0/docs/install.md) · [GStack iOS setup](https://github.com/garrytan/gstack/blob/v1.111.2.0/docs/howto-ios-testing-with-gstack.md) · [Apple Xcode requirements](https://developer.apple.com/xcode/system-requirements/)
