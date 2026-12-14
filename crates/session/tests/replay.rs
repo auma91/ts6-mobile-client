@@ -48,7 +48,9 @@ fn replay() -> Vec<Snapshot> {
                 id => Share::Choosing(id.parse().unwrap()),
             },
         };
-        transport.0.push_back((n(0), input(f[1], n(2), n(3)), expected));
+        transport
+            .0
+            .push_back((n(0), input(f[1], n(2), n(3)), expected));
     }
 
     let mut session = Session::default();
