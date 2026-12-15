@@ -22,7 +22,7 @@ use ts6_session::{
     },
     transport::{
         Attempt, AuthenticatedPeer, Backend, Driver, Event, Failure, FailureOrigin, Incoming,
-        KeyRequest, PeerFingerprint, VerifiedPeer,
+        KeyRequest, PeerFingerprint, Phase as DriverPhase, VerifiedPeer, QUIT_TIMEOUT_MS,
     },
 };
 
@@ -67,6 +67,19 @@ fn packet(epoch: u64, number: u16, kind: u8, payload: &[u8]) -> Vec<u8> {
     [tag.as_slice(), &header, &body].concat()
 }
 
+#[derive(Clone, Copy)]
+enum Fault {
+    Block,
+    Interrupt,
+    Short,
+    Lost,
+    Cancel,
+    Expire,
+    MoveAtExpiry,
+    CancelAtExpiry,
+    RebindAtExpiry,
+}
+
 #[derive(Default)]
 struct Lab {
     peer: RefCell<Option<VerifiedPeer>>,
@@ -77,7 +90,10 @@ struct Lab {
     input: Cell<Option<Vec<u8>>>,
     metadata: Cell<Option<Ingress>>,
     writes: RefCell<Vec<Vec<u8>>>,
-    block: Cell<bool>,
+    attempts: Cell<usize>,
+    fault: Cell<Option<Fault>>,
+    after_recv: Cell<Option<u64>>,
+    quit_result: Cell<Option<Result<(), Failure>>>,
     turn: Cell<bool>,
     step: Cell<Option<Step>>,
     token: Cell<Option<SetupToken>>,
@@ -95,6 +111,9 @@ impl Port for &Lab {
     }
 
     fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        if let Some(now) = self.after_recv.take() {
+            self.now.set(now);
+        }
         let packet = self.input.take().ok_or(io::ErrorKind::WouldBlock)?;
         buf[..packet.len()].copy_from_slice(&packet);
         Ok((packet.len(), binding(1).peer))
@@ -102,8 +121,29 @@ impl Port for &Lab {
 
     fn send_to(&mut self, bytes: &[u8], peer: SocketAddr) -> io::Result<usize> {
         assert_eq!(peer, binding(1).peer);
-        if self.block.take() {
-            return Err(io::ErrorKind::WouldBlock.into());
+        self.attempts.set(self.attempts.get() + 1);
+        match self.fault.take() {
+            Some(Fault::Block) => return Err(io::ErrorKind::WouldBlock.into()),
+            Some(Fault::Interrupt) => return Err(io::ErrorKind::Interrupted.into()),
+            Some(Fault::Short) => return Ok(bytes.len() - 1),
+            Some(Fault::Lost) => return Err(io::ErrorKind::ConnectionReset.into()),
+            Some(Fault::Cancel) => self.binding.set(None),
+            Some(Fault::Expire) => self.now.set(QUIT_TIMEOUT_MS),
+            Some(Fault::MoveAtExpiry) => {
+                self.now.set(QUIT_TIMEOUT_MS);
+                let mut route = self.route.get().unwrap();
+                route.room = id(22);
+                self.route.set(Some(route));
+            }
+            Some(Fault::CancelAtExpiry) => {
+                self.now.set(QUIT_TIMEOUT_MS);
+                self.binding.set(None);
+            }
+            Some(Fault::RebindAtExpiry) => {
+                self.now.set(QUIT_TIMEOUT_MS);
+                self.binding.set(Some(binding(2)));
+            }
+            None => {}
         }
         self.writes.borrow_mut().push(bytes.to_vec());
         Ok(bytes.len())
@@ -161,6 +201,7 @@ struct Link<'a> {
     context: Context,
     sequence: u64,
     channel: Option<Channel<&'a Lab>>,
+    closing: Option<Closing<&'a Lab, &'a Lab>>,
 }
 
 impl<'a> Backend for &'a Lab {
@@ -189,6 +230,7 @@ impl<'a> Backend for &'a Lab {
             context: Context::new(id(1), id(2), epoch),
             sequence: 0,
             channel: None,
+            closing: None,
         })
     }
 
@@ -260,12 +302,18 @@ impl<'a> Backend for &'a Lab {
             .send(command, self.route.get())
     }
 
-    fn quit(&mut self, _: &mut Link<'a>, _: u64) -> Result<(), Failure> {
-        Err(Failure::Lost)
+    fn quit(&mut self, link: &mut Link<'a>, deadline: u64) -> Result<(), Failure> {
+        let channel = link.channel.take().ok_or(Failure::Lost)?;
+        link.closing = Some(channel.begin_quit(*self, deadline)?);
+        Ok(())
     }
 
-    fn poll_quit(&mut self, _: &mut Link<'a>) -> Poll<Result<(), Failure>> {
-        Poll::Ready(Err(Failure::Lost))
+    fn poll_quit(&mut self, link: &mut Link<'a>) -> Poll<Result<(), Failure>> {
+        let result = link.closing.as_mut().unwrap().poll_quit();
+        if let Poll::Ready(outcome) = result {
+            self.quit_result.set(Some(outcome));
+        }
+        result
     }
 }
 
@@ -529,7 +577,7 @@ fn blocked_ack_keeps_original_roster_evidence_and_chat_sequence() {
     let mut metadata = lab.metadata.get().unwrap();
     metadata.stamp = Some(original);
     lab.metadata.set(Some(metadata));
-    lab.block.set(true);
+    lab.fault.set(Some(Fault::Block));
     assert!(matches!(client.turn(), Step::BlockedUntil(_)));
     let newer = client.view(2);
     metadata.stamp = Some(newer);
@@ -835,4 +883,320 @@ fn withdrawn_route_rejects_before_taking_the_draft() {
     assert!(client.chat.draft_text(draft) == Some("keep"));
     assert_eq!(client.chat.attempts().count(), 0);
     assert!(lab.writes.borrow().is_empty());
+}
+
+#[test]
+fn quit_keeps_the_chat_cursor_and_ledger_and_only_its_result_confirms_acceptance() {
+    let lab = Lab::default();
+    let driver = RefCell::new(Driver::new(&lab, &lab));
+    let mut client = Client::new(&lab, &driver);
+    client.send(1, "hi");
+    assert!(matches!(client.turn(), Step::Progress));
+    client.input(packet(1, 1, 6, &[0, 1]), 4);
+    assert!(matches!(client.turn(), Step::Progress));
+    client.input(packet(1, 1, 0x22, OK), 5);
+    client.update(5, Update::Ack(id(1), true));
+    client.membership(2, RECEIVE_ONLY);
+    client.control.close();
+    client.control.close();
+    assert_eq!(driver.borrow().phase(), DriverPhase::Closing);
+    let mut expected = CommandsWithAcks::new(
+        [1; 64].into(),
+        7,
+        START,
+        Position {
+            packet_id: 2,
+            ..START
+        },
+        START,
+        START,
+    );
+    let quit = b"clientdisconnect reasonid=8 reasonmsg=Shutdown return_code=3";
+    assert_eq!(lab.writes.borrow().len(), 3);
+    assert!(lab.writes.borrow()[2] == expected.seal_command(quit).unwrap()[0].as_bytes());
+
+    lab.now.set(500); // past normal retransmission
+    assert!(driver.borrow_mut().poll().is_none());
+    assert_eq!(lab.attempts.get(), 3);
+    let done = b"error id=0 msg=ok return_code=3";
+    let mut forged = packet(1, 2, 0x22, done);
+    forged[0] ^= 1;
+    for (sequence, bytes) in [
+        (6, packet(1, 2, 6, &[0, 2])),
+        (7, forged),
+        (8, packet(1, 2, 0x22, OK)),
+        (
+            9,
+            packet(1, 3, 0x22, b"error id=0 msg=ok return_code=3 return_code=3"),
+        ),
+        (10, packet(1, 4, 0x22, NOTICE)),
+    ] {
+        client.input(bytes, sequence);
+        assert!(driver.borrow_mut().poll().is_none());
+        assert_eq!(driver.borrow().phase(), DriverPhase::Closing);
+        assert_eq!(lab.quit_result.get(), None);
+    }
+    client.input(packet(1, 5, 0x22, done), 11);
+    assert!(driver.borrow_mut().poll().is_none());
+    assert_eq!(lab.quit_result.get(), Some(Ok(())));
+    assert_eq!(driver.borrow().phase(), DriverPhase::Closed);
+    assert!(lab.writes.borrow()[3..].iter().all(|p| p[12] == 6));
+}
+
+#[test]
+fn close_never_steps_a_sealed_chat_batch_or_skips_its_positions() {
+    for sent in [false, true] {
+        let lab = Lab::default();
+        let driver = RefCell::new(Driver::new(&lab, &lab));
+        let mut client = Client::new(&lab, &driver);
+        client.send(1, "once");
+        if sent {
+            assert!(matches!(client.turn(), Step::Progress));
+            lab.now.set(250);
+        }
+        client.control.close();
+        assert_eq!(driver.borrow().phase(), DriverPhase::Closed);
+        assert_eq!(lab.attempts.get(), usize::from(sent));
+    }
+}
+
+#[test]
+fn queued_result_blocked_ack_or_partial_response_cannot_cross_the_quit_write() {
+    enum Input {
+        Queued,
+        Blocked,
+        Prefix,
+    }
+    for input in [Input::Queued, Input::Blocked, Input::Prefix] {
+        let lab = Lab::default();
+        let driver = RefCell::new(Driver::new(&lab, &lab));
+        let mut client = Client::new(&lab, &driver);
+        match input {
+            Input::Queued => client.input(packet(1, 1, 0x22, OK), 4),
+            Input::Blocked => {
+                client.input(packet(1, 1, 0x22, OK), 4);
+                lab.fault.set(Some(Fault::Block));
+                assert!(matches!(client.turn(), Step::BlockedUntil(_)));
+            }
+            Input::Prefix => {
+                client.input(packet(1, 1, 0x32, b"error id=0 "), 4);
+                assert!(matches!(client.turn(), Step::Progress));
+            }
+        }
+        let before = lab.attempts.get();
+        client.control.close();
+        assert_eq!(driver.borrow().phase(), DriverPhase::Closed);
+        assert_eq!(lab.quit_result.get(), None);
+        assert_eq!(lab.attempts.get(), before);
+    }
+}
+
+#[test]
+fn ambiguous_or_invalidated_quit_write_ends_the_attempt() {
+    for fault in [
+        Fault::Block,
+        Fault::Interrupt,
+        Fault::Short,
+        Fault::Lost,
+        Fault::Cancel,
+        Fault::Expire,
+    ] {
+        let lab = Lab::default();
+        let driver = RefCell::new(Driver::new(&lab, &lab));
+        let mut client = Client::new(&lab, &driver);
+        lab.fault.set(Some(fault));
+        client.control.close();
+        client.control.close();
+        assert_eq!(driver.borrow().phase(), DriverPhase::Closed);
+        client.input(packet(1, 1, 0x22, OK), 4);
+        assert!(driver.borrow_mut().poll().is_none());
+        assert_eq!(lab.quit_result.get(), None);
+        assert_eq!(lab.attempts.get(), 1);
+    }
+}
+
+#[test]
+fn expired_or_withdrawn_authority_blocks_quit_and_reply_ack() {
+    let revoke: [fn(&Lab); 4] = [
+        |lab| lab.after_recv.set(Some(QUIT_TIMEOUT_MS)),
+        |lab| lab.route.set(None),
+        |lab| lab.binding.set(Some(binding(2))),
+        |lab| {
+            let route = lab.route.get().unwrap();
+            lab.route.set(Some(Route {
+                room: id(22),
+                ..route
+            }));
+        },
+    ];
+    for written in [false, true] {
+        for withdraw in revoke {
+            let lab = Lab::default();
+            let driver = RefCell::new(Driver::new(&lab, &lab));
+            let mut client = Client::new(&lab, &driver);
+            if written {
+                client.control.close();
+                client.input(packet(1, 1, 0x22, OK), 4);
+            }
+            withdraw(&lab);
+            if written {
+                assert!(driver.borrow_mut().poll().is_none());
+            } else {
+                client.control.close();
+            }
+            assert_eq!(driver.borrow().phase(), DriverPhase::Closed);
+            assert_ne!(lab.quit_result.get(), Some(Ok(())));
+            assert_eq!(lab.attempts.get(), usize::from(written));
+        }
+    }
+}
+
+#[test]
+fn final_quit_denial_survives_expired_or_blocked_ack_and_prevents_restart() {
+    for fault in [None, Some(Fault::Expire), Some(Fault::Block)] {
+        let lab = Lab::default();
+        let driver = RefCell::new(Driver::new(&lab, &lab));
+        let mut client = Client::new(&lab, &driver);
+        let context = client.control.snapshot().context;
+        client.control.close();
+        lab.now.set(QUIT_TIMEOUT_MS - 1);
+        client.input(packet(1, 1, 0x22, DENIED), 4);
+        let expired_on_read = fault.is_none();
+        if expired_on_read {
+            lab.after_recv.set(Some(QUIT_TIMEOUT_MS));
+        }
+        lab.fault.set(fault);
+        assert!(matches!(
+            driver.borrow_mut().poll(),
+            Some((owner, Event::Failed(Failure::Protocol))) if owner == context
+        ));
+        assert_eq!(lab.attempts.get(), if expired_on_read { 1 } else { 2 });
+        assert_eq!(lab.quit_result.get(), Some(Err(Failure::Protocol)));
+        assert_eq!(driver.borrow().phase(), DriverPhase::Closed);
+        let next = Context::new(context.server, context.identity, id(2));
+        assert_eq!(
+            driver.borrow_mut().start(next, None),
+            Err(Failure::Protocol)
+        );
+    }
+}
+
+#[test]
+fn expired_receive_cannot_confirm_success_or_promote_an_unmatched_denial() {
+    for (response, sequence) in [
+        (OK, 4),
+        (DENIED, 3),
+        (b"error id=1 msg=other return_code=1".as_slice(), 4),
+    ] {
+        let lab = Lab::default();
+        let driver = RefCell::new(Driver::new(&lab, &lab));
+        let mut client = Client::new(&lab, &driver);
+        client.control.close();
+        lab.now.set(QUIT_TIMEOUT_MS - 1);
+        client.input(packet(1, 1, 0x22, response), sequence);
+        lab.after_recv.set(Some(QUIT_TIMEOUT_MS));
+        assert!(driver.borrow_mut().poll().is_none());
+        assert_eq!(lab.attempts.get(), 1);
+        assert_eq!(driver.borrow().phase(), DriverPhase::Closed);
+        assert_eq!(lab.quit_result.get(), Some(Err(Failure::Timeout)));
+    }
+}
+
+#[test]
+fn final_ack_never_releases_late_success_or_an_unowned_denial() {
+    let other = b"error id=1 msg=other return_code=1";
+    for (response, sequence, fault, expected) in [
+        (OK, 4, Fault::Expire, Failure::Timeout),
+        (DENIED, 4, Fault::MoveAtExpiry, Failure::Lost),
+        (DENIED, 4, Fault::CancelAtExpiry, Failure::Lost),
+        (DENIED, 4, Fault::RebindAtExpiry, Failure::Stale),
+        (DENIED, 3, Fault::Expire, Failure::Timeout),
+        (other, 4, Fault::Expire, Failure::Timeout),
+    ] {
+        let lab = Lab::default();
+        let driver = RefCell::new(Driver::new(&lab, &lab));
+        let mut client = Client::new(&lab, &driver);
+        client.control.close();
+        lab.now.set(QUIT_TIMEOUT_MS - 1);
+        client.input(packet(1, 1, 0x22, response), sequence);
+        lab.fault.set(Some(fault));
+        assert!(driver.borrow_mut().poll().is_none());
+        assert_eq!(lab.attempts.get(), 2);
+        assert_eq!(driver.borrow().phase(), DriverPhase::Closed);
+        assert_eq!(lab.quit_result.get(), Some(Err(expected)));
+    }
+}
+
+#[test]
+fn blocked_reply_keeps_its_origin_and_cancellation_during_ack_wins() {
+    for cancel in [false, true] {
+        let lab = Lab::default();
+        let driver = RefCell::new(Driver::new(&lab, &lab));
+        let mut client = Client::new(&lab, &driver);
+        client.control.close();
+        client.input(packet(1, 1, 0x22, OK), 4);
+        lab.fault.set(Some(Fault::Block));
+        assert!(driver.borrow_mut().poll().is_none());
+        assert_eq!(driver.borrow().phase(), DriverPhase::Closing);
+        assert_eq!(lab.quit_result.get(), None);
+        lab.metadata.set(None);
+        lab.now.set(250);
+        if cancel {
+            lab.fault.set(Some(Fault::Cancel));
+        }
+        assert!(driver.borrow_mut().poll().is_none());
+        assert_eq!(driver.borrow().phase(), DriverPhase::Closed);
+        let expected = if cancel { Err(Failure::Lost) } else { Ok(()) };
+        assert_eq!(lab.quit_result.get(), Some(expected));
+        assert_eq!(lab.attempts.get(), 3); // quit and two ACK attempts
+        assert_eq!(lab.writes.borrow()[1][12], 6);
+    }
+}
+
+#[test]
+fn original_session_deadline_still_bounds_a_longer_quit_drain() {
+    let lab = Lab::default();
+    let driver = RefCell::new(Driver::new(&lab, &lab));
+    let mut client = Client::new(&lab, &driver);
+    lab.now.set(29_999);
+    client.control.close();
+    assert_eq!(driver.borrow().phase(), DriverPhase::Closing);
+    client.input(packet(1, 1, 0x22, OK), 4);
+    lab.after_recv.set(Some(30_000));
+    assert!(driver.borrow_mut().poll().is_none());
+    assert_eq!(lab.quit_result.get(), Some(Err(Failure::Timeout)));
+    assert_eq!(lab.attempts.get(), 1);
+    assert_eq!(driver.borrow().phase(), DriverPhase::Closed);
+}
+
+#[test]
+fn stale_ingress_cannot_confirm_quit_and_a_matching_denial_is_terminal() {
+    for denied in [false, true] {
+        let lab = Lab::default();
+        let driver = RefCell::new(Driver::new(&lab, &lab));
+        let mut client = Client::new(&lab, &driver);
+        client.input(packet(1, 1, 0x22, NOTICE), 8);
+        assert!(matches!(client.turn(), Step::Notification(_)));
+        client.control.close();
+        client.input(packet(1, 2, 0x22, OK), 9);
+        let mut stale = lab.metadata.get().unwrap();
+        stale.route.room = id(22);
+        lab.metadata.set(Some(stale));
+        assert!(driver.borrow_mut().poll().is_none());
+        assert_eq!(driver.borrow().phase(), DriverPhase::Closing);
+        assert_eq!(lab.attempts.get(), 2);
+        if denied {
+            client.input(packet(1, 2, 0x22, DENIED), 10);
+            assert!(matches!(
+                driver.borrow_mut().poll(),
+                Some((_, Event::Failed(Failure::Protocol)))
+            ));
+            assert_eq!(lab.quit_result.get(), Some(Err(Failure::Protocol)));
+        } else {
+            client.input(packet(1, 2, 0x22, OK), 8);
+            assert!(driver.borrow_mut().poll().is_none());
+            assert_eq!(lab.quit_result.get(), Some(Err(Failure::Stale)));
+        }
+        assert_eq!(driver.borrow().phase(), DriverPhase::Closed);
+    }
 }
