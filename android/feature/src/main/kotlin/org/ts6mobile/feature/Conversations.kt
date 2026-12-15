@@ -186,6 +186,7 @@ internal fun Finder(
     label: String,
     modifier: Modifier = Modifier,
     short: Boolean = false,
+    showSearchIcon: Boolean = true,
 ) {
     val p = LocalPalette.current
     val fieldStyle = if (short) MaterialTheme.typography.bodyMedium.copy(lineHeight = TextUnit.Unspecified)
@@ -198,7 +199,7 @@ internal fun Finder(
         modifier = modifier.fillMaxWidth().semantics { if (short) contentDescription = label },
         shape = corners,
         singleLine = true,
-        leadingIcon = { Symbol(Glyph.Search, tint = p.secondary) },
+        leadingIcon = if (showSearchIcon) { { Symbol(Glyph.Search, tint = p.secondary) } } else null,
         trailingIcon = if (query.isEmpty()) null else {
             { GlyphButton(Glyph.Close, "Clear search", { update("") }) }
         },

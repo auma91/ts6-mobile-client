@@ -2,16 +2,28 @@ package org.ts6mobile.feature
 
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -19,6 +31,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -54,7 +68,7 @@ class ClientRecreationTest {
         compose.onNode(composer).assertIsDisplayed().performTextInput("Keep the lantern ready")
         draft.assertIsDisplayed()
         compose.onNode(expandCall).performClick()
-        waitForImeToClose()
+        waitForIme(visible = false)
         compose.openShareOptions()
         compose.onNodeWithText("Review demo consent").performScrollTo().performClick()
         val staleConsent = compose.runOnIdle { requireNotNull(adapter.state?.consent) }
@@ -81,10 +95,44 @@ class ClientRecreationTest {
         ).performScrollTo().assertIsDisplayed()
         compose.onNodeWithContentDescription("Profile, Kai").performClick()
         compose.onNodeWithContentDescription("Settings").performClick()
-        compose.onNodeWithText("Find a setting").performTextInput("appearance")
-        compose.onNode(
-            hasText("Dark") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton),
-        ).performScrollTo().assertIsDisplayed().assertIsSelected()
+        val finder = compose.onNode(hasSetTextAction())
+        finder.performClick().performTextInput("appearance")
+        waitForIme(visible = true)
+        finder.assertTextContains("appearance").assertIsFocused().assertIsDisplayed()
+        compose.onNodeWithContentDescription("Back").assertIsDisplayed()
+        compose.onNode(settingsResults).assertHeightIsAtLeast(48.dp)
+        compose.onNode(darkAppearanceRadio).performScrollTo().assertIsDisplayed().assertIsSelected()
+        waitForIme(visible = true)
+        finder.assertIsFocused().assertIsDisplayed()
+    }
+
+    @Test
+    fun settingsSearchKeepsFocusAndScrollsResultsInAShortPane() {
+        val paneHeight = mutableStateOf(320.dp)
+        compose.setContent {
+            var query by remember { mutableStateOf("") }
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale = 2f)) {
+                ClientTheme(dark = true) {
+                    Box(Modifier.size(width = 320.dp, height = paneHeight.value)) {
+                        Settings(
+                            query = query, search = { query = it }, appearance = Appearance.Dark, chooseAppearance = {},
+                            micAllowed = false, openMic = {}, openConnection = {}, openIdentity = {}, back = {},
+                        )
+                    }
+                }
+            }
+        }
+
+        val finder = compose.onNode(hasSetTextAction())
+        finder.performTextInput("appear")
+        compose.runOnIdle { paneHeight.value = 160.dp }
+        finder.assertIsFocused().assertIsDisplayed().performTextInput("ance")
+        finder.assertTextContains("appearance")
+        compose.onNodeWithContentDescription("Back").assertIsDisplayed()
+        compose.onNode(hasText("Settings") and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)).assertIsDisplayed()
+        compose.onNode(settingsResults).assertHeightIsAtLeast(48.dp)
+        compose.onNode(darkAppearanceRadio).performScrollTo().assertIsDisplayed().assertIsSelected()
+        finder.assertIsFocused().assertIsDisplayed()
     }
 
     @Test
@@ -128,7 +176,7 @@ class ClientRecreationTest {
         scenario.moveToState(Lifecycle.State.CREATED).moveToState(Lifecycle.State.RESUMED)
         compose.onNodeWithContentDescription("Stop sharing").assertDoesNotExist()
         compose.onNodeWithContentDescription("Mic off. Unmute demo microphone").assertIsDisplayed()
-        waitForImeToClose()
+        waitForIme(visible = false)
         draft.assertIsDisplayed()
         compose.runOnIdle { assertEquals(Call(consent.room), requireNotNull(adapter.state).call) }
     }
@@ -141,10 +189,13 @@ class ClientRecreationTest {
         ClientApp(adapter)
     }
 
-    private fun waitForImeToClose() {
+    private fun waitForIme(visible: Boolean) {
         // Window inset changes run on the device clock and can move targets after Compose idles.
         compose.waitUntil(timeoutMillis = 5_000) {
-            compose.runOnUiThread { readImeBottom?.invoke() == 0 }
+            compose.runOnUiThread { readImeBottom?.invoke()?.let { it > 0 } == visible }
         }
     }
 }
+
+private val settingsResults = SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange)
+private val darkAppearanceRadio = hasText("Dark") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton)
