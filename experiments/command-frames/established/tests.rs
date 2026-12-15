@@ -46,6 +46,7 @@ fn ack(pos: Position, id: u16) -> Vec<u8> {
 #[derive(Default)]
 struct Wire {
     now: Duration,
+    samples: VecDeque<Duration>,
     cancelled: bool,
     cancel_on_send: bool,
     expire_on_read: bool,
@@ -70,7 +71,10 @@ impl Wire {
 
 impl Port for &RefCell<Wire> {
     fn sample(&mut self) -> Option<(Binding, Duration)> {
-        let w = self.borrow();
+        let mut w = self.borrow_mut();
+        if let Some(now) = w.samples.pop_front() {
+            w.now = now;
+        }
         (!w.cancelled).then_some((w.live.unwrap_or(BINDING), w.now))
     }
 
@@ -279,6 +283,37 @@ fn command_backpressure_and_loss_share_a_finite_budget() {
 }
 
 #[test]
+fn matched_ack_must_still_be_in_time_at_receipt_dispatch() {
+    for dispatch_ms in [749, 750] {
+        let wire = RefCell::new(Wire::default());
+        let mut driver = owner(&wire);
+        driver.submit(BINDING, b"command").unwrap();
+        for ms in [0, 250, 500] {
+            wire.borrow_mut().now = Duration::from_millis(ms);
+            progress(&mut driver);
+        }
+        wire.borrow_mut().push(&ack(START, START.packet_id));
+        wire.borrow_mut().samples = [749, 749, dispatch_ms].map(Duration::from_millis).into();
+        let result = driver.step(BINDING);
+        if dispatch_ms == 750 {
+            assert_eq!(result.err(), Some(Error::RetryLimit));
+            assert_eq!(driver.step(BINDING).err(), Some(Error::Closed));
+        } else {
+            assert!(matches!(
+                result,
+                Ok(Step::Receipt {
+                    batch_complete: true,
+                    ..
+                })
+            ));
+            wire.borrow_mut().now = Duration::from_millis(750);
+            assert!(matches!(driver.step(BINDING), Ok(Step::IdleUntil(END))));
+        }
+        assert_eq!(wire.borrow().writes.len(), 3);
+    }
+}
+
+#[test]
 fn blocked_retry_cannot_resend_a_retired_packet() {
     let wire = RefCell::new(Wire::default());
     let mut driver = owner(&wire);
@@ -340,20 +375,28 @@ fn duplicate_reply_budget_is_finite_even_with_a_stationary_clock() {
 }
 
 #[test]
-fn partial_write_in_either_direction_closes_without_delivery_or_tail_send() {
+fn cancellation_takes_priority_over_short_writes_and_send_errors_in_both_directions() {
     for reply in [true, false] {
-        let wire = RefCell::new(Wire::default());
-        let mut driver = owner(&wire);
-        if reply {
-            wire.borrow_mut()
-                .push(&server(START, MODERN_COMMAND, b"answer"));
-        } else {
-            driver.submit(BINDING, b"command").unwrap();
+        for cancel in [false, true] {
+            for result in [Ok(1), Err(io::ErrorKind::BrokenPipe.into())] {
+                let wire = RefCell::new(Wire {
+                    cancel_on_send: cancel,
+                    results: [result].into(),
+                    ..Wire::default()
+                });
+                let mut driver = owner(&wire);
+                if reply {
+                    wire.borrow_mut()
+                        .push(&server(START, MODERN_COMMAND, b"answer"));
+                } else {
+                    driver.submit(BINDING, b"command").unwrap();
+                }
+                let expected = if cancel { Error::Cancelled } else { Error::Io };
+                assert_eq!(driver.step(BINDING).err(), Some(expected));
+                assert_eq!(driver.step(BINDING).err(), Some(Error::Closed));
+                assert_eq!(wire.borrow().writes.len(), 1);
+            }
         }
-        wire.borrow_mut().results.push_back(Ok(1));
-        assert_eq!(driver.step(BINDING).err(), Some(Error::Io));
-        assert_eq!(driver.step(BINDING).err(), Some(Error::Closed));
-        assert_eq!(wire.borrow().writes.len(), 1);
     }
 }
 

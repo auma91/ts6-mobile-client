@@ -172,16 +172,20 @@ impl<P: Port> Established<P> {
         if active.binding != binding {
             return Err(Error::Stale);
         }
-        active.check()?;
+        let cutoff = active.check()?;
         let result = work(&mut active)?;
         active.check()?;
+        // Matching an ACK removes its flight, but its cutoff still governs dispatch.
+        if active.now >= cutoff {
+            return Err(Error::RetryLimit);
+        }
         self.0 = Some(active);
         Ok(result)
     }
 }
 
 impl<P: Port> Active<P> {
-    fn check(&mut self) -> Result<(), Error> {
+    fn check(&mut self) -> Result<Duration, Error> {
         let (live, now) = self.port.sample().ok_or(Error::Cancelled)?;
         if live != self.binding {
             return Err(Error::Stale);
@@ -192,11 +196,12 @@ impl<P: Port> Active<P> {
         if now >= self.deadline {
             return Err(Error::Expired);
         }
-        if now >= self.cutoff() {
+        let cutoff = self.cutoff();
+        if now >= cutoff {
             return Err(Error::RetryLimit);
         }
         self.now = now;
-        Ok(())
+        Ok(cutoff)
     }
 
     fn step(&mut self) -> Result<Step, Error> {
@@ -276,8 +281,9 @@ impl<P: Port> Active<P> {
         let mut reply = self.reply.take().ok_or(Error::Framing)?;
         self.check()?;
         if self.now >= reply.writes.due {
-            let sent = send(&mut self.port, self.binding.peer, &reply.ack)?;
+            let result = send(&mut self.port, self.binding.peer, &reply.ack);
             self.check()?;
+            let sent = result?;
             reply.writes.record(self.now, sent)?;
             if sent {
                 return Ok(reply.command.map_or(Step::Progress, Step::Command));
@@ -301,12 +307,13 @@ impl<P: Port> Active<P> {
         if self.now < packet.writes.due {
             return Ok(Step::IdleUntil(packet.writes.due.min(self.cutoff())));
         }
-        let sent = send(
+        let result = send(
             &mut self.port,
             self.binding.peer,
             &self.frames.pending()[index],
-        )?;
+        );
         self.check()?;
+        let sent = result?;
         let packet = &mut self.flight[index];
         packet.writes.record(self.now, sent)?;
         if sent {
