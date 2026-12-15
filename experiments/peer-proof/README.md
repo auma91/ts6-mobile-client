@@ -59,9 +59,11 @@ cancellation. The material remains unconfirmed even when every check passes.
 ## Disposable clientek self-check
 
 For a synthetic exchange only, use [`DisposableClientEk::prepare`](handshake/clientek.rs)
-with the solved challenge, original attempt and endpoint. It draws a fresh
-P-256 key from OS entropy (at most eight scalar draws) and a separate ten-byte
-alpha. Keep the returned pair together on the serialized setup owner. Issue
+with the solved challenge, original attempt and endpoint. Init1 checks the
+attempt, endpoint and deadline before the provider draws a fresh P-256 key
+from OS entropy (at most eight scalar draws) and a separate ten-byte alpha.
+If the deadline passes during generation, timeout takes precedence over an
+entropy error. Keep the returned pair together on the serialized setup owner. Issue
 the response locally with `first`, then consume it with `derive_candidate`.
 Drop both halves on cancellation, expiry or failure. The existing
 `OsDisposable` path still discards its key before drawing alpha.

@@ -5,6 +5,53 @@ fn prepare(time: &Cell<u64>) -> (Response<Time<'_>>, DisposableClientEk) {
     DisposableClientEk::prepare(solved(time), attempt(), endpoint()).expect("fresh step 4")
 }
 
+#[test]
+fn rejected_setup_never_requests_entropy() {
+    for (active, destination, now, failure) in [
+        (newer_attempt(), endpoint(), 0, Failure::Stale),
+        (attempt(), other_endpoint(), 0, Failure::Endpoint),
+        (attempt(), endpoint(), DEADLINE, Failure::Timeout),
+    ] {
+        let time = Cell::new(0);
+        let challenge = solved(&time);
+        time.set(now);
+        let mut draws = 0;
+        let result = DisposableClientEk::prepare_fixture(challenge, active, destination, |_| {
+            draws += 1;
+            None
+        });
+        assert_eq!(draws, 0);
+        assert_eq!(result.err(), Some(Error::Init1(failure)));
+    }
+}
+
+#[test]
+fn original_deadline_takes_precedence_over_failed_key_or_alpha_draw() {
+    for fail_at in [1, 2] {
+        for (finish, expected) in [
+            (DEADLINE - 1, Error::EntropyUnavailable),
+            (DEADLINE, Error::Init1(Failure::Timeout)),
+        ] {
+            let time = Cell::new(0);
+            let challenge = solved(&time);
+            time.set(DEADLINE - 1);
+            let mut draws = 0;
+            let result =
+                DisposableClientEk::prepare_fixture(challenge, attempt(), endpoint(), |out| {
+                    draws += 1;
+                    if draws == fail_at {
+                        time.set(finish);
+                        return None;
+                    }
+                    out.fill(13);
+                    Some(())
+                });
+            assert_eq!(draws, fail_at);
+            assert_eq!(result.err(), Some(expected));
+        }
+    }
+}
+
 fn candidate<'a>(
     response: Response<Time<'a>>,
     fixture: &Fixture,
