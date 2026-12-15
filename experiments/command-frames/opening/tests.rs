@@ -273,6 +273,32 @@ fn ambiguous_continuations_never_complete_a_prefix() {
 }
 
 #[test]
+fn lowercase_suffix_can_complete_only_a_fixed_width_beta() {
+    for head in ["A".repeat(68), r"\/".repeat(68)] {
+        let prefix = format!("initivexpand2 beta={head}");
+        let rest = b"aaaa l=AQ== omega=Ag== proof=Aw==";
+        let command = [prefix.as_bytes(), rest].concat();
+        let mut rx = receiver(0);
+        pending(&mut rx, &packet(0, 0x32, prefix.as_bytes()));
+        delivered(&mut rx, &packet(1, 0x32, rest), &command);
+        let mut rx = receiver(0);
+        pending(&mut rx, &packet(0, 0x32, prefix.as_bytes()));
+        pending(&mut rx, &packet(1, 0x22, &rest[..2]));
+        delivered(&mut rx, &packet(2, 0x32, &rest[2..]), &command);
+    }
+    for (field, len) in [("beta", 67), ("beta", 72), ("omega", 68)] {
+        let prefix = format!("initivexpand2 {field}={}", "A".repeat(len));
+        let mut rx = receiver(0);
+        pending(&mut rx, &packet(0, 0x32, prefix.as_bytes()));
+        terminal(
+            rx,
+            &packet(1, 0x32, b"aaaa l=AQ=="),
+            OpeningError::InvalidEnvelope,
+        );
+    }
+}
+
+#[test]
 fn every_split_of_a_synthetic_handoff_preserves_the_exact_envelope() {
     let command = concat!(
         r"initivexpand2 proof=AQ== l=\/wA= omega=+/8= ",
