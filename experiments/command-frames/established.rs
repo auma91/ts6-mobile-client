@@ -77,6 +77,7 @@ struct Active<P> {
     wrote_command: bool,
     reply: Option<Reply>,
     duplicates_left: usize,
+    command_order_uncertain: bool,
 }
 
 struct Flight {
@@ -138,6 +139,7 @@ impl<P: Port> Established<P> {
             wrote_command: false,
             reply: None,
             duplicates_left: 2 * FRAGMENT_LIMIT,
+            command_order_uncertain: false,
         };
         active.check()?;
         Ok(Self(Some(active)))
@@ -201,6 +203,7 @@ impl<P: Port> Established<P> {
             wrote_command: active.wrote_command,
             reply: active.reply,
             duplicates_left: active.duplicates_left,
+            command_order_uncertain: active.command_order_uncertain,
         };
         next.check()?;
         Ok((Established(Some(next)), evidence))
@@ -212,6 +215,14 @@ impl<P: Port> Established<P> {
         self.0
             .as_ref()
             .is_none_or(|active| active.reply.is_some() || !active.frames.at_command_boundary())
+    }
+
+    /// Sticky hint for withdrawing optional membership evidence. An unexpected
+    /// command ID is checked before authentication and cannot prove packet loss.
+    pub fn command_order_uncertain(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|active| active.command_order_uncertain)
     }
 
     /// For strictly ordered request/response phases only. Reject even the
@@ -366,7 +377,12 @@ impl<P: Port> Active<P> {
         }
         let (event, ack) = match self.frames.receive(packet) {
             Ok(pair) => pair,
-            Err(error) => return rejected(error),
+            Err(error) => {
+                if error == FrameError::UnexpectedPacketId {
+                    self.command_order_uncertain = true;
+                }
+                return rejected(error);
+            }
         };
         // A matched ACK retires only an already-written fragment. A
         // retransmission of a prior command cannot advance the new phase.

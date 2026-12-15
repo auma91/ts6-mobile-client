@@ -33,22 +33,33 @@ fn attempt() -> Attempt {
     }
 }
 fn address() -> SocketAddr {
-    ([192, 0, 2, 27], 9987).into()
+    ([127, 0, 0, 1], 9987).into()
 }
 
 fn resolver(time: &Time) -> Resolver<NoDns, Time> {
-    let mut r = Resolver::new(attempt().server, "192.0.2.27", NoDns, time.clone(), 30000).unwrap();
+    preview(time, address())
+}
+
+fn preview(time: &Time, endpoint: SocketAddr) -> Resolver<NoDns, Time> {
+    let mut r = Resolver::new(
+        attempt().server,
+        &endpoint.to_string(),
+        NoDns,
+        time.clone(),
+        30000,
+    )
+    .unwrap();
     let mut handle = r.resolve(attempt(), 1200).unwrap();
     assert_eq!(
         r.poll_resolution(&mut handle),
-        Poll::Ready(Ok((attempt(), address())))
+        Poll::Ready(Ok((attempt(), endpoint)))
     );
     r
 }
 
 fn test_build() -> ClientBuild<'static> {
     // Fictional test metadata, never a shipping build or an accepted signature.
-    ClientBuild::new(MobileOs::Android, "Test 0.0", &[0x35; 64], 0x01020304).unwrap()
+    ClientBuild::loopback_fixture(MobileOs::Android, "Test 0.0", &[0x35; 64], 0x01020304).unwrap()
 }
 
 fn begin(time: &Time) -> Opening<Time> {
@@ -126,7 +137,7 @@ fn only_the_current_approved_destination_and_epoch_can_start() {
         start(NonZeroU64::new(4).unwrap(), address()),
         Err(Failure::Stale)
     ));
-    let other = ([192, 0, 2, 27], 9988).into();
+    let other = SocketAddr::new(address().ip(), 9988);
     assert!(matches!(
         start(attempt().epoch, other),
         Err(Failure::Endpoint)
@@ -136,6 +147,69 @@ fn only_the_current_approved_destination_and_epoch_can_start() {
         start(attempt().epoch, address()),
         Err(Failure::Endpoint)
     ));
+}
+
+#[test]
+fn non_loopback_opening_checks_the_executable_before_exposing_revision() {
+    let endpoint = ([192, 0, 2, 27], 9987).into();
+    for (platform, matches_host) in [
+        (ClientPlatform::Windows, cfg!(target_os = "windows")),
+        (ClientPlatform::Android, cfg!(target_os = "android")),
+        (ClientPlatform::Ios, cfg!(target_os = "ios")),
+    ] {
+        let build = ClientBuild::new(platform, "Test 0.0", &[0x35; 64], 0x01020304).unwrap();
+        let mut resolver = preview(&Time::default(), endpoint);
+        let mut begin = |addr| resolver.begin_init1(attempt().epoch, addr, &build, 100, [1; 4]);
+        assert!(matches!(begin(address()), Err(Failure::Endpoint)));
+        let result = begin(endpoint);
+        if matches_host {
+            let mut opening = result.unwrap();
+            let (dest, hello) = opening.outbound().unwrap().unwrap();
+            assert_eq!(dest, endpoint);
+            assert_eq!(&hello[13..17], &[1, 2, 3, 4]);
+        } else {
+            assert!(matches!(result, Err(Failure::InvalidState)));
+        }
+        assert!(matches!(begin(endpoint), Err(Failure::Endpoint)));
+    }
+}
+
+#[test]
+fn loopback_requires_an_explicit_fixture_for_foreign_metadata() {
+    for (platform, matches_host) in [
+        (ClientPlatform::Windows, cfg!(target_os = "windows")),
+        (ClientPlatform::Android, cfg!(target_os = "android")),
+        (ClientPlatform::Ios, cfg!(target_os = "ios")),
+    ] {
+        let ordinary = ClientBuild::new(platform, "Test 0.0", &[0x35; 64], 0x01020304).unwrap();
+        let open = |endpoint, build: &ClientBuild<'_>| {
+            preview(&Time::default(), endpoint).begin_init1(
+                attempt().epoch,
+                endpoint,
+                build,
+                100,
+                [1; 4],
+            )
+        };
+        assert_eq!(open(address(), &ordinary).is_ok(), matches_host);
+        let fixture = ClientBuild::loopback_fixture(platform, "Test 0.0", &[0x35; 64], 0x01020304);
+        if platform == ClientPlatform::Windows {
+            assert!(matches!(fixture, Err(Failure::InvalidState)));
+            continue;
+        }
+        let fixture = fixture.unwrap();
+        assert!(open(address(), &fixture).is_ok());
+        assert!(matches!(
+            open(([192, 0, 2, 27], 9987).into(), &fixture),
+            Err(Failure::InvalidState)
+        ));
+    }
+}
+
+#[test]
+fn unsupported_executable_has_no_platform_fallback() {
+    assert_eq!(ClientPlatform::for_target("linux"), None);
+    assert_eq!(ClientPlatform::for_target("unknown"), None);
 }
 
 #[test]
@@ -150,6 +224,7 @@ fn require_explicit_metadata_without_a_desktop_fallback() {
         ("v", &[1; 64], 0),
     ] {
         assert!(ClientBuild::new(MobileOs::Android, version, sign, revision).is_err());
+        assert!(ClientBuild::new(ClientPlatform::Windows, version, sign, revision).is_err());
     }
     let build = ClientBuild::new(MobileOs::Ios, "Example", &[2; 64], 1).unwrap();
     assert_eq!(build.platform(), MobileOs::Ios);
@@ -176,7 +251,7 @@ fn reject_packets_outside_the_attempt_address_or_expected_stage() {
         ..attempt()
     };
     let other = ([192, 0, 2, 28], 9987).into();
-    let wrong_port = ([192, 0, 2, 27], 9990).into();
+    let wrong_port = SocketAddr::new(address().ip(), 9990);
     for (owner, source) in [
         (stale, address()),
         (wrong_server, address()),
