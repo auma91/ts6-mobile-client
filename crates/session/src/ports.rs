@@ -1,6 +1,7 @@
 //! Host boundaries for the synchronous session contract. Mock ports never open devices.
 use crate::control::{AudioCapture, Command, Context, Error, InitialTree};
 use crate::files::ApprovedTransfer;
+use crate::transport::{Failure, KeyRequest, SetupToken};
 use crate::{ChannelId, RequestId};
 use std::num::NonZeroU64;
 
@@ -15,6 +16,7 @@ pub struct Admission<'a> {
     pub(crate) issued: Context,
     // Only this synchronous bind can install the tree for the issued context.
     pub(crate) initial: &'a mut InitialTree,
+    pub(crate) token: Option<SetupToken>,
 }
 
 impl Admission<'_> {
@@ -29,7 +31,7 @@ pub trait Transport {
     fn check_attempt(
         &mut self,
         _previous: Option<Context>,
-        _candidate: Context,
+        _request: &mut KeyRequest,
         _channel: ChannelId,
     ) -> Result<(), Error> {
         Ok(())
@@ -72,6 +74,17 @@ pub trait KeyPort {
     /// can enforce the full context. Pair-based ports use the default lookup.
     fn unlock_for_attempt(&self, context: Context) -> Result<NonZeroU64, Error> {
         self.unlock(context.server, context.identity)
+    }
+
+    /// Check the verified peer for this setup without accessing local keys.
+    /// Pair-based ports alone cannot authorize Driver authentication.
+    fn verify_peer(&self, _token: SetupToken) -> Result<(), Failure> {
+        Err(Failure::Authentication)
+    }
+
+    /// Resolve only for the same connection that passed verification.
+    fn unlock_for_connection(&self, _request: &KeyRequest) -> Result<NonZeroU64, Error> {
+        Err(Error::Unverified)
     }
 }
 
@@ -148,6 +161,16 @@ pub mod mock {
         pub locked: bool,
     }
     impl KeyPort for MockKey {
+        #[cfg(test)]
+        fn verify_peer(&self, _: SetupToken) -> Result<(), Failure> {
+            Ok(())
+        }
+
+        #[cfg(test)]
+        fn unlock_for_connection(&self, request: &KeyRequest) -> Result<NonZeroU64, Error> {
+            self.unlock_for_attempt(request.context())
+        }
+
         fn unlock(&self, server: NonZeroU64, identity: NonZeroU64) -> Result<NonZeroU64, Error> {
             if self.locked || (server, identity) != (self.server, self.identity) {
                 Err(Error::KeyUnavailable)
