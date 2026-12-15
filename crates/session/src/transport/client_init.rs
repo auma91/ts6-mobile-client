@@ -4,8 +4,9 @@
 
 use super::{
     init1::{ClientBuild, MobileOs},
-    Authentication, VerifiedPeer,
+    Authentication, PeerFingerprint, SetupToken, VerifiedPeer,
 };
+use crate::control::Context;
 
 #[cfg(test)]
 mod tests;
@@ -23,6 +24,41 @@ pub enum Error {
     InputUnavailable,
     InvalidInput,
     Limit,
+}
+
+/// One serialization attempt for the setup that supplied this evidence.
+/// The backend holds it only until encoding or cancellation.
+pub struct SetupBinding {
+    context: Context,
+    token: SetupToken,
+    fingerprint: PeerFingerprint,
+}
+
+impl SetupBinding {
+    pub fn context(&self) -> Context {
+        self.context
+    }
+
+    pub fn matches(&self, token: SetupToken) -> bool {
+        self.token == token
+    }
+
+    /// Fingerprint for the connection's authorization policy.
+    pub fn fingerprint(&self) -> PeerFingerprint {
+        self.fingerprint
+    }
+}
+
+impl VerifiedPeer {
+    /// Capture the serializer binding before giving the peer evidence to the
+    /// key port. Keep the binding on this exact pending connection.
+    pub fn client_init_binding(&self) -> SetupBinding {
+        SetupBinding {
+            context: self.context(),
+            token: self.token,
+            fingerprint: self.fingerprint(),
+        }
+    }
 }
 
 /// A borrowed, already transformed server password in its wire representation.
@@ -65,25 +101,26 @@ pub struct ClientInput<'a> {
 /// The backend keeps capture closed for the muted join.
 ///
 /// Input is requested only after the setup binding and policy checks pass.
+/// Each call consumes the binding, including on error.
 /// The consumer receives a private borrow for this call. Keep the command and
 /// its input out of logs, diagnostics and persistent state.
 pub fn encode<'a>(
     authentication: &Authentication,
-    peer: &VerifiedPeer,
+    binding: SetupBinding,
     build: &ClientBuild<'_>,
     hardware_id: &str,
-    authorize: impl FnOnce(&VerifiedPeer, &ClientBuild<'_>, &str) -> bool,
+    authorize: impl FnOnce(&SetupBinding, &ClientBuild<'_>, &str) -> bool,
     provide: impl FnOnce(&Authentication) -> Result<ClientInput<'a>, Error>,
     consume: impl FnOnce(&str),
 ) -> Result<(), Error> {
-    if authentication.context() != peer.context() || !peer.matches(authentication.token()) {
+    if authentication.context() != binding.context() || !binding.matches(authentication.token()) {
         return Err(Error::StaleSetup);
     }
     validate_text(hardware_id, MAX_FIELD)?;
     if hardware_id.is_empty() {
         return Err(Error::InvalidInput);
     }
-    if !authorize(peer, build, hardware_id) {
+    if !authorize(&binding, build, hardware_id) {
         return Err(Error::Unauthorized);
     }
     let input = provide(authentication)?;
