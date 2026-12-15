@@ -46,7 +46,9 @@ use std::num::{NonZeroU16, NonZeroU64};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 
+pub mod init1;
 pub mod resolver;
+pub mod welcome;
 
 #[cfg(test)]
 mod tests;
@@ -214,26 +216,29 @@ pub enum FailureOrigin {
     Bound(Context),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Incoming {
     Admitted,
     Synchronized(ChannelId),
+    /// Synchronized placement and its complete tree share one sequence.
+    Welcome(welcome::InitialView),
     Update(Update),
 }
 
 impl Incoming {
-    fn placement(self) -> Option<ChannelId> {
+    fn placement(&self) -> Option<ChannelId> {
         match self {
+            Self::Welcome(view) => Some(view.channel),
             Self::Synchronized(channel)
             | Self::Update(Update::Placement(channel) | Update::MoveConfirmed(_, channel)) => {
-                Some(channel)
+                Some(*channel)
             }
             _ => None,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Frame {
     pub context: Context,
     pub sequence: u64,
@@ -354,7 +359,12 @@ enum State<B: Backend> {
     Verified(B::Connection, Option<VerifiedPeer>),
     Authenticating(B::Connection, Authentication),
     Synchronizing(B::Connection, Authentication),
-    AwaitingControl(ChannelId, B::Connection, Authentication),
+    AwaitingControl(
+        ChannelId,
+        Option<welcome::InitialView>,
+        B::Connection,
+        Authentication,
+    ),
     Ready(Writes<B::Request>, B::Connection),
     Closing(B::Connection),
     Closed,
@@ -728,13 +738,13 @@ impl<B: Backend, C: Clock> Driver<B, C> {
             &mut KeyRequest::new(candidate),
             admission.channel,
         )?;
-        let State::AwaitingControl(_, _, authentication) = &self.state else {
+        let State::AwaitingControl(_, _, _, authentication) = &self.state else {
             unreachable!()
         };
         if admission.handle != authentication.handle {
             return Err(Error::KeyUnavailable);
         }
-        let State::AwaitingControl(channel, mut connection, _) = self.take_state() else {
+        let State::AwaitingControl(channel, view, mut connection, _) = self.take_state() else {
             unreachable!()
         };
         self.backend.bind_context(&mut connection, issued);
@@ -765,6 +775,13 @@ impl<B: Backend, C: Clock> Driver<B, C> {
                 Error::WrongTarget
             });
         }
+        // AwaitingControl freezes the synchronization sequence. Inspection
+        // only prefetched later frames, so the first bound update stays next.
+        if let Some(view) = view {
+            admission.initial.sequence = self.sequence;
+            admission.initial.rooms = view.rooms;
+            admission.initial.names = view.names;
+        }
         self.last = Some(issued);
         self.owner = Some(issued);
         self.state = State::Ready(writes, connection);
@@ -790,7 +807,7 @@ impl<B: Backend, C: Clock> Driver<B, C> {
                     }
                     queue.dead.get_or_insert(reason);
                 }
-                Poll::Ready(Ok(frame)) if frame.sequence > self.sequence => {
+                Poll::Ready(Ok(frame)) if self.fresh_frame(&frame) => {
                     if Some(frame.context) == bound.or(self.last) {
                         match frame.incoming {
                             Incoming::Admitted => queue.admitted = true,
@@ -882,7 +899,7 @@ impl<B: Backend, C: Clock> Driver<B, C> {
     fn release(&mut self, state: State<B>) -> Option<Failure> {
         let (mut connection, bound, admitted, limit) = match state {
             State::Authenticating(connection, _) => (connection, None, false, self.deadline),
-            State::Synchronizing(connection, _) | State::AwaitingControl(_, connection, _) => {
+            State::Synchronizing(connection, _) | State::AwaitingControl(_, _, connection, _) => {
                 (connection, None, true, self.deadline)
             }
             State::Ready(writes, connection) => {
@@ -894,6 +911,21 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         };
         let queue = self.inspect_queue(&mut connection, bound, |_| {});
         self.finish_connection(connection, queue, admitted, limit)
+    }
+
+    fn fresh_frame(&self, frame: &Frame) -> bool {
+        if frame.sequence <= self.sequence {
+            return false;
+        }
+        // A welcome belongs only to its original setup, even during queue
+        // inspection. A retagged view must never advance the bound stream.
+        let Incoming::Welcome(view) = &frame.incoming else {
+            return true;
+        };
+        self.setup_token == Some(view.token)
+            && self.last.is_some_and(|scope| {
+                frame.context == Context::new(scope.server, scope.identity, scope.epoch)
+            })
     }
 
     fn owns_failure(&self, bound: Option<Context>, origin: FailureOrigin) -> bool {
@@ -988,7 +1020,7 @@ impl<B: Backend, C: Clock> Driver<B, C> {
                         }
                         Err(_) => return Ok((state, None)),
                     };
-                    if frame.sequence <= self.sequence {
+                    if !self.fresh_frame(&frame) {
                         return Ok((state, None));
                     }
                     if frame.context != context {
@@ -1068,9 +1100,16 @@ impl<B: Backend, C: Clock> Driver<B, C> {
                 Some(Event::Admitted),
             )),
             (State::Synchronizing(connection, auth), Incoming::Synchronized(channel)) => Ok((
-                State::AwaitingControl(channel, connection, auth),
+                State::AwaitingControl(channel, None, connection, auth),
                 Some(Event::Ready(channel)),
             )),
+            (State::Synchronizing(connection, auth), Incoming::Welcome(view)) => {
+                let channel = view.channel;
+                Ok((
+                    State::AwaitingControl(channel, Some(view), connection, auth),
+                    Some(Event::Ready(channel)),
+                ))
+            }
             (State::Ready(mut writes, connection), Incoming::Update(update)) => {
                 let event = writes
                     .accept(update)
