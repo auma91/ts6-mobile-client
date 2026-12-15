@@ -39,7 +39,7 @@ class CoverageTests(unittest.TestCase):
                 "status": "verified_equivalent", "reason": None, "evidence": evidence}
 
     def document(self, *results):
-        return {"schema": 1, "pairs": [self.pair()], "results": list(results)}
+        return {"schema": 2, "pairs": [self.pair()], "results": list(results)}
 
     def validate(self, document):
         inventory.validate_evidence(document, self.plan, self.operations)
@@ -63,6 +63,38 @@ class CoverageTests(unittest.TestCase):
                 else:
                     self.assert_invalid(doc)
 
+    def test_additional_channel_codecs_have_independent_comparisons(self):
+        operation = "voice_codec_additional"
+        self.assertIn(operation, self.operations)
+        for codec in inventory.CODECS:
+            for case in inventory.CASES:
+                with self.subTest(codec=codec, case=case):
+                    claim = self.result(operation, case, "mobile-to-mobile")
+                    doc = self.document(claim, self.result(operation, case))
+                    doc["pairs"][0]["servers"][0]["codec"] = codec
+                    if codec in ("none", "opus-voice", "opus-music"):
+                        self.assert_invalid(doc)
+                    else:
+                        self.validate(doc)
+                        doc["results"][1] = self.result("voice_codec", case)
+                        self.assert_invalid(doc)
+
+    def test_additional_codec_control_cannot_cover_a_different_codec(self):
+        operation = "voice_codec_additional"
+        self.assertIn(operation, self.operations)
+        control = self.result(operation)
+        claim = self.result(operation, direction="mobile-to-mobile")
+        doc = self.document(control, claim)
+        doc["pairs"][0]["servers"][0]["codec"] = "celt-mono"
+        other_pair = self.pair()
+        other_pair["id"] = 2
+        other_pair["servers"][0]["codec"] = "speex-wideband"
+        doc["pairs"].append(other_pair)
+        claim["pair"] = 2
+        self.assert_invalid(doc)
+        doc["results"].append(dict(control, pair=2))
+        self.validate(doc)
+
     def test_checked_in_plan_leaves_all_live_cells_open(self):
         self.assertEqual(self.plan["matrix"], {
             "ts3-hosted": "untested", "ts3-self-hosted": "untested",
@@ -74,7 +106,7 @@ class CoverageTests(unittest.TestCase):
                     "community_resume", "legacy_media_control", "reactions",
                     "return_to_busy_room", "stay_in_control", "share_during_voice"}
         self.assertLessEqual(required, self.operations.keys())
-        self.validate({"schema": 1, "pairs": [], "results": []})
+        self.validate({"schema": 2, "pairs": [], "results": []})
         result = self.cli()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(b"4 open live matrix cells", result.stdout)
@@ -150,6 +182,64 @@ class CoverageTests(unittest.TestCase):
         doc["results"].append(self.result(direction="stock-to-mobile"))
         self.assert_invalid(doc)
 
+    def test_open_mobile_gaps_and_hardware_blocks_need_no_endpoint(self):
+        for operation, stock, mobile in (
+            ("screen_watch", "stock-to-stock", "stock-to-mobile"),
+            ("screen_publish", "stock-to-stock", "mobile-to-stock"),
+            ("screen_watch", "stock-to-stock", "mobile-to-mobile"),
+            ("rail_switcher", "stock-local", "mobile-local"),
+        ):
+            with self.subTest(direction=mobile):
+                claim = self.result(operation, direction=mobile)
+                doc = self.document(self.result(operation, direction=stock), claim)
+                doc["pairs"][0]["mobile"] = None
+                self.assert_invalid(doc)
+                for status, reason in (("unimplemented", "client_gap"), ("blocked", "hardware")):
+                    with self.subTest(status=status):
+                        original_evidence = claim["evidence"]
+                        claim.update(status=status, reason=reason)
+                        self.assert_invalid(doc)
+                        claim["evidence"] = None
+                        self.validate(doc)
+                        claim["evidence"] = original_evidence
+
+    def test_observed_mobile_result_requires_endpoint_for_each_mobile_side(self):
+        for operation, available, stock, mobile in (
+            ("screen_watch", "recipient", "stock-to-stock", "stock-to-mobile"),
+            ("screen_publish", "source", "stock-to-stock", "mobile-to-stock"),
+            ("rail_switcher", "source", "stock-local", "mobile-local"),
+        ):
+            with self.subTest(direction=mobile):
+                claim = self.result(operation, direction=mobile)
+                doc = self.document(self.result(operation, direction=stock), claim)
+                endpoints = doc["pairs"][0]["mobile"]
+                missing = "source" if available == "recipient" else "recipient"
+                endpoints[missing] = None
+                self.validate(doc)
+                endpoints[missing], endpoints[available] = endpoints[available], None
+                self.assert_invalid(doc)
+                claim.update(status="blocked", reason="hardware", evidence=None)
+                self.validate(doc)
+        doc = self.document(self.result(), self.result(direction="mobile-to-mobile"))
+        doc["pairs"][0]["mobile"]["recipient"] = None
+        self.assert_invalid(doc)
+
+    def test_external_limits_and_defects_need_actual_mobile_lane_endpoints(self):
+        claim = self.result(direction="stock-to-mobile")
+        doc = self.document(self.result(), claim)
+        claim.update(status="unsupported_external", reason={
+            "dependency": "platform", "alternative": "stock_control", "retest": "os_change",
+        })
+        claim["evidence"].update(actor="limited", peer="unavailable")
+        endpoints = doc["pairs"][0]["mobile"]
+        endpoints["source"] = None
+        self.validate(doc)
+        doc["pairs"][0]["mobile"] = None
+        self.assert_invalid(doc)
+        claim.update(status="defect", reason=None)
+        claim["evidence"].update(actor="mismatch", peer="matched")
+        self.assert_invalid(doc)
+
     def test_server_os_can_be_unavailable_only_in_a_hosted_cell(self):
         doc = self.document(self.result())
         server = doc["pairs"][0]["servers"][0]
@@ -219,6 +309,42 @@ class CoverageTests(unittest.TestCase):
                 self.validate(self.document(control))
                 self.assert_invalid(self.document(claim, control))
 
+    def test_mobile_external_limit_requires_corresponding_stock_outcome_or_blocker(self):
+        for alternative in ("alternate_build", "alternate_configuration", "documented_path"):
+            with self.subTest(alternative=alternative):
+                claim = self.result(direction="stock-to-mobile")
+                claim.update(status="unsupported_external", reason={
+                    "dependency": "platform", "alternative": alternative, "retest": "os_change",
+                })
+                claim["evidence"].update(actor="limited", peer="unavailable")
+                self.assert_invalid(self.document(claim))
+
+                control = self.result()
+                self.validate(self.document(claim, control))
+                control["evidence"].update(actor="limited", peer="unavailable")
+                control.update(status="unsupported_external", reason=dict(claim["reason"]))
+                self.validate(self.document(claim, control))
+                control["reason"]["dependency"] = "network"
+                self.assert_invalid(self.document(claim, control))
+
+                control.update(status="blocked", reason="lab_access", evidence=None)
+                self.validate(self.document(claim, control))
+                self.assert_invalid(self.document(dict(control, reason="stock_control")))
+                self.assert_invalid(self.document(claim, dict(control, case="negative")))
+                self.assert_invalid(self.document(claim, dict(control, operation="screen_publish")))
+                doc = self.document(claim, dict(control, pair=2))
+                doc["pairs"].append(dict(self.pair(), id=2, network=2))
+                self.assert_invalid(doc)
+                defect = self.result()
+                defect["status"] = "defect"
+                defect["evidence"]["peer"] = "mismatch"
+                for invalid_control in (
+                    dict(control, reason="stock_control"), dict(control, reason="client_gap"),
+                    dict(control, status="untested", reason=None), defect,
+                ):
+                    self.assert_invalid(self.document(claim, invalid_control))
+                self.assert_invalid(self.document(self.result(direction="stock-to-mobile"), control))
+
     def test_defect_needs_a_mismatch_and_cannot_pass_as_a_control(self):
         control = self.result()
         control["status"] = "defect"
@@ -275,6 +401,33 @@ class CoverageTests(unittest.TestCase):
                 doc["pairs"][0]["service"] = "myteamspeak"
                 self.validate(doc)
                 negative["evidence"]["roles"] = ["signed_out", "unavailable_recipient"]
+                self.assert_invalid(doc)
+
+    def test_account_sync_revocation_and_sign_out_are_independent(self):
+        for operation, other_operation, negative_roles in (
+            ("account_sync", "account_sync_sign_out", ["signed_in", "signed_in"]),
+            ("account_sync_sign_out", "account_sync", ["signed_out", "signed_in"]),
+        ):
+            with self.subTest(operation=operation):
+                self.assertIn(operation, self.operations)
+                positive = self.result(operation)
+                control = self.result(operation, "negative")
+                claim = self.result(operation, "negative", "mobile-to-stock")
+                self.assertEqual(positive["evidence"]["roles"], ["signed_in", "signed_in"])
+                self.assertEqual(control["evidence"]["roles"], negative_roles)
+                doc = self.document(positive, control, claim)
+                pair = doc["pairs"][0]
+                pair["service"] = "myteamspeak"
+                self.assert_invalid(doc)
+                pair["stock"]["recipient"]["device"] = 3
+                self.validate(doc)
+                pair["mobile"]["source"]["device"] = 3
+                self.assert_invalid(doc)
+                pair["mobile"]["source"]["device"] = 2
+                doc["results"][1] = self.result(other_operation, "negative")
+                self.assert_invalid(doc)
+                doc["results"][1] = control
+                claim["evidence"]["roles"] = [negative_roles[0], "unavailable_recipient"]
                 self.assert_invalid(doc)
 
     def test_address_like_metadata_is_rejected_without_echo_for_every_endpoint(self):
@@ -341,7 +494,8 @@ class CoverageTests(unittest.TestCase):
         results = [self.cli(marker)]
         for payload in (
             json.dumps(doc).encode(),
-            b'{"schema": 1, "schema": 1, "pairs": [], "results": []}',
+            b'{"schema": 2, "schema": 2, "pairs": [], "results": []}',
+            b'{"schema": 1, "pairs": [], "results": []}',
             b'{"schema": NaN, "pairs": [], "results": []}',
             b"[" * 1200 + marker.encode() + b"]" * 1200,
             b" " * inventory.MAX_INPUT_BYTES + marker.encode(),
