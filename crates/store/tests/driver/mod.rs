@@ -17,7 +17,7 @@ struct Lab {
 }
 
 fn endpoint() -> SocketAddr {
-    ([192, 0, 2, 1], 9987).into()
+    ([127, 0, 0, 1], 9987).into()
 }
 
 impl Backend for &Lab {
