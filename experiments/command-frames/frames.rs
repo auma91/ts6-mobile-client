@@ -13,10 +13,14 @@ type CommandCipher = Eax<Aes128, U8>;
 
 const COMMAND: u8 = 2;
 const MODERN_COMMAND: u8 = 0x20 | COMMAND;
+const BOUNDARY: u8 = MODERN_COMMAND | 0x10;
 const DATAGRAM_LIMIT: usize = 500;
 const TAG_LEN: usize = 8;
 const SERVER_HEADER_LEN: usize = 3;
 const CLIENT_HEADER_LEN: usize = 5;
+const CLIENT_PAYLOAD: usize = DATAGRAM_LIMIT - TAG_LEN - CLIENT_HEADER_LEN;
+const COMMAND_LIMIT: usize = 64 * 1024;
+const FRAGMENT_LIMIT: usize = COMMAND_LIMIT.div_ceil(CLIENT_PAYLOAD);
 
 enum Direction {
     FromServer = 0x30,
@@ -31,6 +35,9 @@ pub enum FrameError {
     AuthenticationFailed,
     EncryptionFailed,
     Exhausted,
+    AssemblyPending,
+    IncompleteCommand,
+    SessionFailed,
 }
 
 /// The first unused packet in one direction, supplied by session establishment.
@@ -51,7 +58,7 @@ impl Position {
 }
 
 /// The caller can retain these exact bytes for retransmission.
-pub struct Datagram(Vec<u8>);
+pub struct Datagram(Zeroizing<Vec<u8>>);
 
 impl Datagram {
     pub fn as_bytes(&self) -> &[u8] {
@@ -68,16 +75,23 @@ impl Plaintext {
     }
 }
 
+struct Assembly {
+    bytes: Zeroizing<Vec<u8>>,
+    fragments: usize,
+}
+
 /// Sole owner of both cursors for one established client session.
 pub struct CommandFrames {
     iv: Zeroizing<[u8; 64]>,
     client_id: u16,
     inbound: Option<Position>,
     outbound: Option<Position>,
+    pending: Option<Assembly>,
+    failed: bool,
 }
 
 impl CommandFrames {
-    /// Construct once per fresh IV. Never reconstruct from a prior session snapshot.
+    /// Construct once per fresh IV at known command boundaries in both directions.
     pub fn new(
         iv: Zeroizing<[u8; 64]>,
         client_id: u16,
@@ -89,6 +103,8 @@ impl CommandFrames {
             client_id,
             inbound: Some(next_inbound),
             outbound: Some(next_outbound),
+            pending: None,
+            failed: false,
         }
     }
 
@@ -109,61 +125,170 @@ impl CommandFrames {
         (CommandCipher::new((&*key).into()), nonce)
     }
 
-    /// Seal the next client packet. Length errors leave its position unused.
+    /// Seal a complete command that fits in one client packet.
     pub fn seal(&mut self, command: &[u8]) -> Result<Datagram, FrameError> {
-        const OVERHEAD: usize = TAG_LEN + CLIENT_HEADER_LEN;
-        if command.is_empty() || command.len() > DATAGRAM_LIMIT - OVERHEAD {
+        if command.is_empty() || command.len() > CLIENT_PAYLOAD {
             return Err(FrameError::InvalidLength);
         }
+        self.seal_packet(command, MODERN_COMMAND)
+    }
+
+    /// Seal a whole command. Retain the ordered datagrams for exact retransmission.
+    pub fn seal_command(&mut self, command: &[u8]) -> Result<Vec<Datagram>, FrameError> {
+        if command.is_empty() || command.len() > COMMAND_LIMIT {
+            return Err(FrameError::InvalidLength);
+        }
+        let chunks = command.chunks(CLIENT_PAYLOAD);
+        let count = chunks.len();
+        // Prove every position exists before using the first nonce.
+        let mut next = self.outbound;
+        for _ in 0..count {
+            next = next.ok_or(self.closed_error())?.successor();
+        }
+
+        let mut packets = Vec::with_capacity(count);
+        for (i, chunk) in chunks.enumerate() {
+            let boundary = count > 1 && (i == 0 || i + 1 == count);
+            let header = if boundary { BOUNDARY } else { MODERN_COMMAND };
+            packets.push(self.seal_packet(chunk, header)?);
+        }
+        Ok(packets)
+    }
+
+    fn seal_packet(&mut self, command: &[u8], flagged: u8) -> Result<Datagram, FrameError> {
+        const OVERHEAD: usize = TAG_LEN + CLIENT_HEADER_LEN;
 
         // An unexpected encryption error must never make this nonce reusable.
-        let pos = self.outbound.take().ok_or(FrameError::Exhausted)?;
+        let pos = self.outbound.take().ok_or(self.closed_error())?;
         let (cipher, nonce) = self.derive(Direction::FromClient, pos);
-        let mut frame = Vec::with_capacity(OVERHEAD + command.len());
+        let mut frame = Zeroizing::new(Vec::with_capacity(OVERHEAD + command.len()));
         frame.extend_from_slice(&[0; TAG_LEN]);
         frame.extend_from_slice(&pos.packet_id.to_be_bytes());
         frame.extend_from_slice(&self.client_id.to_be_bytes());
-        frame.push(MODERN_COMMAND);
+        frame.push(flagged);
         frame.extend_from_slice(command);
 
         let (prefix, body) = frame.split_at_mut(OVERHEAD);
         let (tag, header) = prefix.split_at_mut(TAG_LEN);
-        let result = cipher.encrypt_in_place_detached((&*nonce).into(), header, body);
-        match result {
-            Ok(mac) => tag.copy_from_slice(&mac),
-            Err(_) => {
-                frame.zeroize();
-                return Err(FrameError::EncryptionFailed);
-            }
-        }
+        let mac = cipher
+            .encrypt_in_place_detached((&*nonce).into(), header, body)
+            .map_err(|_| FrameError::EncryptionFailed)?;
+        tag.copy_from_slice(&mac);
         self.outbound = pos.successor();
         Ok(Datagram(frame))
     }
 
-    /// Accept only the next server packet. Failed opens leave the cursor untouched.
+    /// Single-packet compatibility path. Never consume a boundary or continuation.
     pub fn open(&mut self, datagram: &[u8]) -> Result<Plaintext, FrameError> {
-        let pos = self.inbound.ok_or(FrameError::Exhausted)?;
-        if datagram.len() <= TAG_LEN + SERVER_HEADER_LEN || datagram.len() > DATAGRAM_LIMIT {
+        if self.pending.is_some() {
+            return Err(FrameError::AssemblyPending);
+        }
+        self.open_packet(datagram, false).map(|(_, body)| body)
+    }
+
+    /// Accept the next server packet. None consumes a fragment without delivering bytes.
+    /// On timeout or ambiguous truncation, drop the entire session.
+    pub fn receive(&mut self, datagram: &[u8]) -> Result<Option<Plaintext>, FrameError> {
+        let (boundary, body) = self.open_packet(datagram, true)?;
+        if self.pending.is_none() && !boundary {
+            return Ok(Some(body));
+        }
+
+        let last = boundary && self.pending.is_some();
+        let mut assembly = self.pending.take().unwrap_or_else(|| Assembly {
+            // Never reallocate and leave an old plaintext allocation behind.
+            bytes: Zeroizing::new(Vec::with_capacity(COMMAND_LIMIT)),
+            fragments: 0,
+        });
+        assembly.fragments += 1;
+        let total = assembly.bytes.len() + body.as_bytes().len();
+        // A non-final fragment must leave space and a packet ID for the end marker.
+        let reserve = usize::from(!last);
+        if total + reserve > COMMAND_LIMIT
+            || assembly.fragments + reserve > FRAGMENT_LIMIT
+            || (!last && self.inbound.is_none())
+        {
+            return Err(self.fail_session());
+        }
+        assembly.bytes.extend_from_slice(body.as_bytes());
+        if last {
+            Ok(Some(Plaintext(assembly.bytes)))
+        } else {
+            self.pending = Some(assembly);
+            Ok(None)
+        }
+    }
+
+    /// Consume the session at end of input or on cancellation. Never resume a prefix.
+    pub fn finish(self) -> Result<(), FrameError> {
+        if self.failed {
+            Err(FrameError::SessionFailed)
+        } else if self.pending.is_some() {
+            Err(FrameError::IncompleteCommand)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn fail_session(&mut self) -> FrameError {
+        self.pending = None;
+        self.inbound = None;
+        self.outbound = None;
+        self.iv.zeroize();
+        self.failed = true;
+        FrameError::SessionFailed
+    }
+
+    fn closed_error(&self) -> FrameError {
+        if self.failed {
+            FrameError::SessionFailed
+        } else {
+            FrameError::Exhausted
+        }
+    }
+
+    fn open_packet(
+        &mut self,
+        datagram: &[u8],
+        allow_fragments: bool,
+    ) -> Result<(bool, Plaintext), FrameError> {
+        let pos = self.inbound.ok_or(self.closed_error())?;
+        if datagram.len() < TAG_LEN + SERVER_HEADER_LEN || datagram.len() > DATAGRAM_LIMIT {
             return Err(FrameError::InvalidLength);
         }
         let (tag, packet) = datagram
             .split_first_chunk::<TAG_LEN>()
             .ok_or(FrameError::InvalidLength)?;
         let (header, ciphertext) = packet.split_at(SERVER_HEADER_LEN);
-        if header[2] != MODERN_COMMAND {
+        let boundary = header[2] == BOUNDARY;
+        if boundary && !allow_fragments {
             return Err(FrameError::UnsupportedHeader);
         }
+        let invalid = if ciphertext.is_empty() {
+            Some(FrameError::InvalidLength)
+        } else if !boundary && header[2] != MODERN_COMMAND {
+            Some(FrameError::UnsupportedHeader)
+        } else {
+            None
+        };
         if header[..2] != pos.packet_id.to_be_bytes() {
-            return Err(FrameError::UnexpectedPacketId);
+            return Err(invalid.unwrap_or(FrameError::UnexpectedPacketId));
         }
 
         let (cipher, nonce) = self.derive(Direction::FromServer, pos);
         let mut body = Zeroizing::new(ciphertext.to_vec());
-        cipher
+        if cipher
             .decrypt_in_place_detached((&*nonce).into(), header, &mut body, tag.into())
-            .map_err(|_| FrameError::AuthenticationFailed)?;
+            .is_err()
+        {
+            return Err(invalid.unwrap_or(FrameError::AuthenticationFailed));
+        }
+        // Only authenticated input can make a framing error terminal.
+        if invalid.is_some() {
+            return Err(self.fail_session());
+        }
         self.inbound = pos.successor();
-        Ok(Plaintext(body))
+        Ok((boundary, Plaintext(body)))
     }
 }
 
