@@ -1,6 +1,7 @@
 package org.ts6mobile.feature
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
@@ -16,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.InputModeManager
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.testTag
@@ -52,6 +55,7 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.withKeyDown
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -261,11 +265,7 @@ class ClientFlowTest {
     fun compactInboxShowsDeviceAudioWhileSharing() {
         val height = mutableStateOf(512.dp)
         compose.setContent {
-            CompositionLocalProvider(LocalDensity provides Density(1f, fontScale = 1.5f)) {
-                Box(Modifier.size(600.dp, height.value).consumeWindowInsets(WindowInsets.safeDrawing.union(WindowInsets.ime))) {
-                    ClientApp()
-                }
-            }
+            TestViewport(600.dp, height.value) { ClientApp() }
         }
         openCampfire()
         compose.openShareOptions()
@@ -289,11 +289,7 @@ class ClientFlowTest {
     fun conversationSearchShowsMatchesAboveTheLandscapeKeyboard() {
         val height = mutableStateOf(304.dp)
         compose.setContent {
-            CompositionLocalProvider(LocalDensity provides Density(1f, fontScale = 1.5f)) {
-                Box(Modifier.size(600.dp, height.value).consumeWindowInsets(WindowInsets.safeDrawing.union(WindowInsets.ime))) {
-                    ClientApp()
-                }
-            }
+            TestViewport(600.dp, height.value) { ClientApp() }
         }
         compose.onNodeWithText("Mira").performScrollTo().performClick()
         compose.onNodeWithContentDescription("Search this conversation").performClick()
@@ -317,11 +313,7 @@ class ClientFlowTest {
     fun compactSplitKeepsChannelAndChatSearchResultsReachableDuringACall() {
         val height = mutableStateOf(580.dp)
         compose.setContent {
-            CompositionLocalProvider(LocalDensity provides Density(0.75f, fontScale = 1.5f)) {
-                Box(Modifier.size(800.dp, height.value).consumeWindowInsets(WindowInsets.safeDrawing.union(WindowInsets.ime))) {
-                    ClientApp()
-                }
-            }
+            TestViewport(800.dp, height.value) { ClientApp() }
         }
         openCampfire()
         compose.onNodeWithContentDescription("Open channel chat").performClick()
@@ -831,6 +823,24 @@ class ClientFlowTest {
 }
 
 internal val composer = hasTestTag(ComposerTag) and hasSetTextAction()
+
+// These logical panes already exclude the keyboard and system bars. Fit the
+// whole pane on the host so a narrow device cannot silently skip a breakpoint.
+@Composable
+internal fun TestViewport(width: Dp, height: Dp, fontScale: Float = 1.5f, content: @Composable () -> Unit) {
+    BoxWithConstraints(Modifier.consumeWindowInsets(WindowInsets.safeDrawing.union(WindowInsets.ime))) {
+        val scale = minOf(1f, constraints.maxWidth / width.value, constraints.maxHeight / height.value)
+        val density = Density(scale, fontScale)
+        CompositionLocalProvider(LocalDensity provides density) {
+            Box(
+                Modifier.size(width, height).onSizeChanged { measured ->
+                    assertEquals(with(density) { width.roundToPx() }, measured.width)
+                    assertEquals(with(density) { height.roundToPx() }, measured.height)
+                },
+            ) { content() }
+        }
+    }
+}
 
 internal fun ComposeTestRule.openShareOptions() {
     onNodeWithText("Share").assertIsDisplayed().performClick()

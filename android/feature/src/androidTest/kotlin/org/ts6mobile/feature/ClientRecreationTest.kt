@@ -151,14 +151,12 @@ class ClientRecreationTest {
         lateinit var mode: InputModeManager
         compose.setContent {
             mode = LocalInputModeManager.current
-            CompositionLocalProvider(LocalDensity provides Density(1f, fontScale = 1f)) {
+            TestViewport(600.dp, height.value, fontScale = 1f) {
                 ClientTheme(dark = true) {
-                    Box(Modifier.size(600.dp, height.value)) {
-                        Settings(
-                            query = "appearance", search = {}, appearance = Appearance.Dark, chooseAppearance = {},
-                            micAllowed = false, openMic = {}, openConnection = {}, openIdentity = {}, back = {},
-                        )
-                    }
+                    Settings(
+                        query = "appearance", search = {}, appearance = Appearance.Dark, chooseAppearance = {},
+                        micAllowed = false, openMic = {}, openConnection = {}, openIdentity = {}, back = {},
+                    )
                 }
             }
         }
