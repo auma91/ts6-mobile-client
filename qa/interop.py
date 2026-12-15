@@ -1,10 +1,15 @@
-"""Compare sanitized observations with versioned offline lab scenarios."""
+"""Produce or compare observations for versioned offline lab scenarios."""
 
 import json
 import re
 import stat
 import sys
 from pathlib import Path
+
+if __package__:
+    from .replay import run_case
+else:
+    from replay import run_case
 
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -94,7 +99,7 @@ def valid_field(field, value):
     return type(value) is str and value in ENUM_FIELDS.get(field, ())
 
 
-def load_catalogue():
+def load_catalogue(*, check_expectations=True):
     document = read_file(FIXTURES / "scenarios.json")
     if not has_fields(document, {"schema", "cases"}) or document["schema"] != 1:
         raise InvalidInput
@@ -116,7 +121,8 @@ def load_catalogue():
                     or not bounded_integer(at_ms) or not bounded_integer(deadline)
                     or not previous_deadline < at_ms <= deadline):
                 raise InvalidInput
-            if not step["expect"] or not all(valid_field(*item) for item in step["expect"].items()):
+            if check_expectations and (
+                    not step["expect"] or not all(valid_field(*item) for item in step["expect"].items())):
                 raise InvalidInput
             previous_deadline = deadline
             seen_steps.add(step_id)
@@ -151,8 +157,11 @@ def validate_trace(trace, plans):
             raise InvalidInput
         previous_ms = -1
         for observation, step in zip(observations, steps):
-            if (not has_fields(observation, {"step", "observed_ms", "snapshot"})
-                    or observation["step"] != step["step"]):
+            fields = {"step", "observed_ms", "snapshot"}
+            recovery = case["case"] == "session" and step["step"] == "recovered"
+            if recovery:
+                fields.update(("restored_ms", "ready_ms"))
+            if not has_fields(observation, fields) or observation["step"] != step["step"]:
                 raise InvalidInput
             observed_ms, snapshot = observation["observed_ms"], observation["snapshot"]
             if not bounded_integer(observed_ms) or observed_ms < previous_ms:
@@ -160,6 +169,15 @@ def validate_trace(trace, plans):
             if not has_fields(snapshot, step["expect"].keys()) or not all(
                     valid_field(*item) for item in snapshot.items()):
                 raise InvalidInput
+            if recovery:
+                restored, ready = observation["restored_ms"], observation["ready_ms"]
+                if restored is not None and not (bounded_integer(restored) and step["at_ms"] <= restored <= observed_ms):
+                    raise InvalidInput
+                if ready is not None and not (bounded_integer(ready) and restored is not None
+                                              and restored <= ready <= observed_ms):
+                    raise InvalidInput
+                if snapshot["connection"] == "ready" and ready is None:
+                    raise InvalidInput
             previous_ms = observed_ms
 
 
@@ -179,7 +197,9 @@ def metrics_for(plans, cases):
     plan_steps = {plan["case"]: plan["steps"] for plan in plans}
     stimulus = next(step for step in plan_steps["session"] if step["step"] == "recovered")
     recovered = steps["session"]["recovered"]
-    recovery_ms = recovered["observed_ms"] - stimulus["at_ms"]
+    recovery_ms = None
+    if recovered["snapshot"] == stimulus["expect"] and recovered["ready_ms"] is not None:
+        recovery_ms = recovered["ready_ms"] - recovered["restored_ms"]
 
     def observed_increments(case, field):
         return counter_increments(obs["snapshot"][field] for obs in steps[case].values())
@@ -198,7 +218,7 @@ def metrics_for(plans, cases):
         extra_chat_attempts = sum(max(0, actual - allowed) for actual, allowed in zip(chat_attempts, chat_budget))
 
     metrics = {
-        "recovery_ms": recovery_ms if recovery_ms >= 0 and recovered["snapshot"] == stimulus["expect"] else None,
+        "recovery_ms": recovery_ms,
         "extra_chat_attempts": extra_chat_attempts,
         "voice_frames_after_close": counter_total("voice", "voice_frames", after="ptt_active"),
         "slots_after_cancel": max(steps["cancel"][step]["snapshot"]["occupied_slots"]
@@ -246,6 +266,11 @@ def main(args):
             profile = args[1]
             emit(sample(plans_for(load_catalogue(), profile), profile))
             return 0
+        if len(args) == 2 and args[0] == "replay" and args[1] in PROFILES:
+            profile = args[1]
+            plans = plans_for(load_catalogue(check_expectations=False), profile)
+            emit({"schema": 1, "profile": profile, "cases": [run_case(plan, profile) for plan in plans]})
+            return 0
         if args and args[0] == "compare" and len(args) <= 2:
             trace = read_observations(args[1:])
             if type(trace) is not dict or trace.get("profile") not in PROFILES:
@@ -258,7 +283,7 @@ def main(args):
     except (InvalidInput, OSError, ValueError, RecursionError, KeyError, TypeError, AttributeError, StopIteration):
         print("Rejected interoperability input.", file=sys.stderr)
         return 2
-    print("Usage: interop.py sample {ts3|ts6} or interop.py compare [FILE]", file=sys.stderr)
+    print("Usage: interop.py {sample|replay} {ts3|ts6} or interop.py compare [FILE]", file=sys.stderr)
     return 2
 
 

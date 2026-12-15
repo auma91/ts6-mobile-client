@@ -7,7 +7,7 @@
       {"step": "moved", "observed_ms": 211, "snapshot": {"connection": "ready", "epoch": 1, "room": "voice", "visible_rooms": 3, "mic": "closed", "result": "ok"}},
       {"step": "link_lost", "observed_ms": 304, "snapshot": {"connection": "reconnecting", "epoch": 1, "room": "none", "visible_rooms": 0, "mic": "closed", "result": "link_lost"}},
       {"step": "stale_move_ignored", "observed_ms": 400, "snapshot": {"connection": "reconnecting", "epoch": 1, "room": "none", "visible_rooms": 0, "mic": "closed", "result": "link_lost"}},
-      {"step": "recovered", "observed_ms": 537, "snapshot": {"connection": "ready", "epoch": 2, "room": "lobby", "visible_rooms": 3, "mic": "closed", "result": "ok", "group_preserved": true}},
+      {"step": "recovered", "observed_ms": 537, "restored_ms": 500, "ready_ms": 537, "snapshot": {"connection": "ready", "epoch": 2, "room": "lobby", "visible_rooms": 3, "mic": "closed", "result": "ok", "group_preserved": true}},
       {"step": "disconnected", "observed_ms": 826, "snapshot": {"connection": "closed", "epoch": 2, "room": "none", "visible_rooms": 0, "mic": "closed", "occupied_slots": 0}}
     ]},
     {"case": "cancel", "observations": [
