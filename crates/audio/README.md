@@ -36,9 +36,11 @@ This handles -32768 without clipping, rounding or allocation.
   the ring. An all-zero frame after onset closes it immediately.
 - Timestamp each device slice on the sender's monotonic clock. Before
   copying its first sample, check the slice against the current frame
-  start plus the number of buffered samples. Advance the frame clock by
-  exactly 20 ms per frame. Allow 1 ms for timestamp rounding. A gap,
-  timestamp overflow or full-ring publication failure closes the ring.
+  start plus the number of buffered samples. A fractional offset can round
+  to either adjacent millisecond. Allow at most 1 ms of drift from that
+  interval and correct the next frame boundary without retiming queued PCM.
+  A rewind, gap, timestamp overflow or full-ring publication failure closes
+  the ring, including while waiting for onset.
 
 Closure invalidates queued PCM immediately. Use `CaptureSender::transmit_next`
 for the synchronous send. It checks the original session token, frame age

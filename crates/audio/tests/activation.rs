@@ -145,7 +145,7 @@ fn fragmented_capture_tolerates_rounding_and_caps_the_longest_tail() {
     burst[..FRAME_SAMPLES].fill(1000);
     assert_eq!(input.capture(&burst[..1], 0), 0);
     assert_eq!(input.capture(&burst[1..], 0), 2);
-    for expected in [0, 19] {
+    for expected in [0, 20] {
         assert_eq!(sender.transmit_next(&owner, 40, |_, ts| ts), Some(expected));
     }
     for time in [40, 60, 80, 100] {
@@ -154,6 +154,62 @@ fn fragmented_capture_tolerates_rounding_and_caps_the_longest_tail() {
     }
     assert_eq!(input.capture(&[1; FRAME_SAMPLES], 120), 0);
     assert!(sender.is_closed());
+}
+
+#[test]
+fn a_slow_device_clock_does_not_close_a_continuous_talk_burst() {
+    for sign in [-1i64, 1] {
+        let (owner, mut input, mut sender) = armed(config(0));
+        for index in 0..=2000 {
+            let timestamp = (20 * index + sign * (index / 500)) as u64;
+            assert_eq!(
+                input.capture(&[1000; FRAME_SAMPLES], timestamp),
+                1,
+                "frame {index}"
+            );
+            assert_eq!(
+                sender.transmit_next(&owner, timestamp + 20, |_, ts| ts),
+                Some(timestamp)
+            );
+        }
+    }
+}
+
+#[test]
+fn quiet_frames_do_not_authorize_a_clock_reset_before_onset() {
+    for next in [20, 40, 63, 1000] {
+        let (owner, mut input, mut sender) = armed(config(0));
+        assert_eq!(input.capture(&[0; FRAME_SAMPLES], 40), 0);
+        assert_eq!(input.capture(&[1000; FRAME_SAMPLES], next), 0);
+        assert!(sender.is_closed());
+        assert_blocked(&owner, &mut sender, next + 20);
+    }
+}
+
+#[test]
+fn early_slice_near_clock_origin_cannot_hide_a_rewind_by_saturation() {
+    let (owner, mut input, mut sender) = armed(config(0));
+    let half = [1000; FRAME_SAMPLES / 2];
+    assert_eq!(input.capture(&half, 1), 0);
+    assert_eq!(input.capture(&half, 9), 0);
+    assert!(sender.is_closed());
+    assert_blocked(&owner, &mut sender, 21);
+}
+
+#[test]
+fn every_split_preserves_the_inclusive_send_deadline() {
+    let samples = [1000; FRAME_SAMPLES * 2];
+    for split in 0..=samples.len() {
+        let (owner, mut input, mut sender) = armed(config(0));
+        input.capture(&samples[..split], 0);
+        input.capture(&samples[split..], (split / 48) as u64);
+        assert_eq!(
+            sender.transmit_next(&owner, MAX_CAPTURE_AGE_MS + 20, |_, ts| ts),
+            Some(20),
+            "split {split}"
+        );
+        assert_eq!(sender.stats().expired_frames, 1);
+    }
 }
 
 #[test]

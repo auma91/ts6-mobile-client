@@ -34,6 +34,8 @@ pub(crate) enum Decision {
 pub(crate) struct Gate {
     settings: VoiceActivation,
     frame_start_ms: u64,
+    observed_start_ms: u64,
+    last_slice_ms: Option<u64>,
     active: bool,
     remaining: u8,
 }
@@ -43,32 +45,59 @@ impl Gate {
         Self {
             settings,
             frame_start_ms: 0,
+            observed_start_ms: 0,
+            last_slice_ms: None,
             active: false,
             remaining: 0,
         }
     }
 
-    /// Compare the device timestamp once, before accepting even one sample.
-    /// Advance the frame clock by exact frame durations, never by adding an
-    /// offset to a fragment timestamp that has already been rounded down.
+    /// Validate every slice, including silence before onset. An integer
+    /// timestamp at a fractional sample offset can imply either of two
+    /// adjacent frame origins. Prefer the current origin when both fit.
     pub(crate) fn begin_slice(&mut self, timestamp: u64, pending: usize) -> bool {
-        if !self.active && pending == 0 {
+        if let Some(last) = self.last_slice_ms {
+            if timestamp < last {
+                return false;
+            }
+            let per_ms = SAMPLE_RATE_HZ / 1_000;
+            let floor_ms = (pending / per_ms) as u64;
+            let ceil_ms = pending.div_ceil(per_ms) as u64;
+            let Some(first) = self.frame_start_ms.checked_add(floor_ms) else {
+                return false;
+            };
+            let Some(latest) = self.frame_start_ms.checked_add(ceil_ms) else {
+                return false;
+            };
+            let expected = timestamp.clamp(first, latest);
+            if timestamp.abs_diff(expected) > 1 {
+                return false;
+            }
+            self.observed_start_ms = timestamp.saturating_sub(expected - self.frame_start_ms);
+        } else {
+            self.observed_start_ms = timestamp;
+        }
+        if pending == 0 {
             self.frame_start_ms = timestamp;
         }
-        let offset_ms = (pending / (SAMPLE_RATE_HZ / 1_000)) as u64;
-        self.frame_start_ms
-            .checked_add(offset_ms)
-            .is_some_and(|expected| expected.abs_diff(timestamp) <= 1)
+        self.last_slice_ms = Some(timestamp);
+        true
     }
 
-    pub(crate) fn decide(&mut self, pcm: &PcmFrame, timestamp: u64) -> Decision {
-        let Some(next) = self.frame_start_ms.checked_add(FRAME_MS) else {
+    pub(crate) fn frame_start(&self) -> u64 {
+        self.frame_start_ms
+    }
+
+    pub(crate) fn decide(&mut self, pcm: &PcmFrame) -> Decision {
+        let Some(next) = self.observed_start_ms.checked_add(FRAME_MS) else {
             return Decision::Close;
         };
-        if timestamp.checked_add(FRAME_MS).is_none() {
+        if self.frame_start_ms.checked_add(FRAME_MS).is_none() {
             return Decision::Close;
         }
+        // Correct drift only at a frame boundary, never retime buffered PCM.
         self.frame_start_ms = next;
+        self.observed_start_ms = next;
         // Compare squared RMS without division or rounding. Even i16::MIN
         // squares in i32, and the 960-sample sum is at most 960 * 2^30.
         let energy: u64 = pcm.iter().map(|&s| i32::from(s).pow(2) as u64).sum();
