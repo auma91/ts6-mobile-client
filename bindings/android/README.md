@@ -42,14 +42,12 @@ emulator for each APK so a failed install cannot leave a previous probe in use.
 ```powershell
 adb -s $env:ANDROID_SERIAL install $apk
 if ($LASTEXITCODE) { throw 'Probe install failed' }
-foreach ($run in 1..3) {
-    $lines = adb -s $env:ANDROID_SERIAL shell am instrument -w org.ts6mobile.probe/.Smoke
-    if ($LASTEXITCODE -or $lines -notcontains 'INSTRUMENTATION_RESULT: fixture=passed' -or
-        $lines -notcontains 'INSTRUMENTATION_RESULT: process64=true' -or
-        $lines -notcontains 'INSTRUMENTATION_CODE: -1') { throw 'Binding smoke test failed' }
-    $lines | Select-String 'elapsed_ms='
-}
+python -B bindings/android/smoke.py
+if ($LASTEXITCODE) { throw 'Binding smoke test failed' }
 ```
+
+Each instrumentation call has a 135-second host timeout. Discard the disposable
+emulator after a timeout because the guest may still be running.
 
 A passing invocation verifies ordered delivery of 10,000 placements, overflow
 recovery followed by a new delta, 100 cancellations, close with a pending read,
