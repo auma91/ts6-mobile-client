@@ -88,6 +88,10 @@ impl CommandsWithAcks {
         &self.pending
     }
 
+    pub(super) fn at_command_boundary(&self) -> bool {
+        !self.frames.failed && self.frames.pending.is_none()
+    }
+
     /// Each newly accepted server fragment gets one ACK. Exact retries borrow
     /// that same ACK even after the command was delivered or the cursor exhausted.
     pub fn receive(&mut self, datagram: &[u8]) -> Result<(CommandEvent, &Datagram), FrameError> {

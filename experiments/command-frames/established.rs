@@ -36,6 +36,7 @@ pub enum Error {
     Expired,
     RetryLimit,
     UnsentAck,
+    PrematureResponse,
     Io,
     Framing,
 }
@@ -158,9 +159,26 @@ impl<P: Port> Established<P> {
         })
     }
 
+    /// Sample the live owner without consuming a position. A new protocol
+    /// phase must not inherit an unfinished request, reply or inbound prefix.
+    pub fn at_boundary(&mut self, binding: Binding) -> Result<bool, Error> {
+        self.run(binding, |active| {
+            Ok(active.flight.is_empty()
+                && active.reply.is_none()
+                && active.frames.at_command_boundary())
+        })
+    }
+
+    /// For strictly ordered request/response phases only. Reject even the
+    /// first authenticated response fragment before a full initial write.
+    /// This is local ordering evidence only, never proof of peer acceptance.
+    pub fn step_request(&mut self, binding: Binding) -> Result<Step, Error> {
+        self.run(binding, |active| active.step(true))
+    }
+
     /// At most one receive and one whole-datagram send. No internal waits.
     pub fn step(&mut self, binding: Binding) -> Result<Step, Error> {
-        self.run(binding, Active::step)
+        self.run(binding, |active| active.step(false))
     }
 
     fn run<T>(
@@ -204,7 +222,7 @@ impl<P: Port> Active<P> {
         Ok(cutoff)
     }
 
-    fn step(&mut self) -> Result<Step, Error> {
+    fn step(&mut self, require_write: bool) -> Result<Step, Error> {
         if self.reply.is_some() {
             return self.send_reply();
         }
@@ -236,6 +254,14 @@ impl<P: Port> Active<P> {
             Ok(pair) => pair,
             Err(error) => return rejected(error),
         };
+        // A matched ACK retires only an already-written fragment. A
+        // retransmission of a prior command cannot advance the new phase.
+        if require_write
+            && !matches!(event, CommandEvent::Retransmission)
+            && self.flight.iter().any(|f| f.last_sent.is_none())
+        {
+            return Err(Error::PrematureResponse);
+        }
         let command = match event {
             CommandEvent::Complete(body) => Some(body),
             CommandEvent::Pending => None,

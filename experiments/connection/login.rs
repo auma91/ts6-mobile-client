@@ -23,9 +23,6 @@ pub struct Current {
     pub token: SetupToken,
     pub fingerprint: PeerFingerprint,
     pub now: Duration,
-    /// True only once this port has written the entire clientinit batch.
-    /// Established drains reads first. Progress alone cannot attest a write.
-    pub client_init_sent: bool,
 }
 
 /// The original owner, binding and absolute setup cutoff on the port's clock.
@@ -84,9 +81,6 @@ impl<A: FnMut() -> Option<Current>> Guard<A> {
         {
             return Err(Error::Stale);
         }
-        if expected.client_init_sent && !live.client_init_sent {
-            return Err(Error::Stale);
-        }
         if live.now < expected.now {
             return Err(Error::ClockReversed);
         }
@@ -94,14 +88,6 @@ impl<A: FnMut() -> Option<Current>> Guard<A> {
             return Err(Error::Expired);
         }
         *expected = live;
-        Ok(())
-    }
-
-    fn before_send(&mut self) -> Result<(), Error> {
-        self.check()?;
-        if self.expected.client_init_sent {
-            return Err(Error::Stale);
-        }
         Ok(())
     }
 }
@@ -158,12 +144,11 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
                 token: auth.token(),
                 fingerprint: setup.fingerprint(),
                 now: Duration::ZERO,
-                client_init_sent: false,
             },
             deadline,
             current,
         };
-        guard.before_send()?;
+        guard.check()?;
 
         // Both synchronous encode callbacks need the same exclusive owner.
         let owner = RefCell::new(transport);
@@ -180,16 +165,14 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
                     denied = Some(error);
                     client_init::Error::Unauthorized
                 };
-                // InvalidLength for an empty batch validates the actual owner
-                // without I/O, sealing anything or consuming a position.
-                match owner.borrow_mut().submit(binding, &[]) {
-                    Ok(Submission::InvalidLength) => {}
-                    Ok(other) => return Err(reject(Error::Submission(other))),
+                match owner.borrow_mut().at_boundary(binding) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(reject(Error::Submission(Submission::Busy))),
                     Err(error) => return Err(reject(Error::Transport(error))),
                 }
-                guard.before_send().map_err(&mut reject)?;
+                guard.check().map_err(&mut reject)?;
                 let input = provide(auth);
-                guard.before_send().map_err(reject)?;
+                guard.check().map_err(reject)?;
                 input
             },
             |command| {
@@ -204,7 +187,7 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
             Submission::Queued => {}
             other => return Err(Error::Submission(other)),
         }
-        guard.before_send()?;
+        guard.check()?;
         Ok(Self {
             guard,
             active: Some(Continuation {
@@ -230,17 +213,17 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
         }
         let step = active
             .transport
-            .step(active.binding)
-            .map_err(Error::Transport)?;
+            .step_request(active.binding)
+            .map_err(|error| match error {
+                established::Error::PrematureResponse => Error::PrematureWelcome,
+                other => Error::Transport(other),
+            })?;
         let deadline = self.guard.deadline;
         let output = match step {
             established::Step::IdleUntil(at) => Step::IdleUntil(at.min(deadline)),
             established::Step::BlockedUntil(at) => Step::BlockedUntil(at.min(deadline)),
             established::Step::Progress | established::Step::Receipt { .. } => Step::Progress,
             established::Step::Command(command) => {
-                if !self.guard.expected.client_init_sent {
-                    return Err(Error::PrematureWelcome);
-                }
                 // Never propagate a server-supplied message or interpret an
                 // error notification as an admission, even with a zero code.
                 let bytes = command.as_bytes();
