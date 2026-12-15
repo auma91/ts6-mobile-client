@@ -32,6 +32,24 @@ Chat checks the original scope and consumes the sequence before decoding an in-s
 
 The shared escape rules preserve spaces, pipes, slashes, backslashes and the standard escaped control characters. Decoded message length is bounded by the chat limit of 4,096 UTF-8 bytes. An outgoing control character without a supported escape fails before invoking the writer. A live notification carries no trusted send correlation, so it uses `echo: None` even for the local sender. Text notifications carry no command result, history or delivery evidence.
 
+## Disconnect
+
+The same setup owns the last command. In `Backend::quit` retire pending
+requests and unsent output, then consume the tracker with `begin_quit`.
+Use the original setup token and registered context. If admission occurred
+before Control registration, bind the setup context for this last write.
+Use the driver's clock and absolute quit deadline for writing and polling.
+
+The [pinned disconnect procedure](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/client.ts)
+uses reason 8 and a shutdown message. The Rust adapter emits one fixed
+`clientdisconnect` with a new return code. A write error ends the attempt.
+Keep the resulting `QuitDrain` until the backend closes. Poll in authenticated
+order with the original sequence numbers. Keep transport loss, kicks and
+bans on the existing failure path. Only a matching successful command result
+confirms acceptance. A rejection stops automatic reconnect. A timeout or
+silent close leaves the remote outcome unknown. Check remote slot removal
+separately with a consenting observer on each supported server build.
+
 ## Evidence
 
 The pinned HoneyBBQ library shows channel target mode `2` and the four-field `notifytextmessage` form. The repository retains its MIT notice. [Target mode enum](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/core/enums.ts), [client test](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/client.test.ts), [MIT notice](../third-party/HoneyBBQ/LICENSE)
