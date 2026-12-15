@@ -3,6 +3,9 @@
 //! ACK. After acknowledgement, independently approve the exact [Route] and
 //! call [Files::connect_transfer] with the receipt alone.
 //! Drive [Files::poll_transfer] and [Files::tick] on the serialized owner.
+//! The sealed route expires even while awaiting consent or connection. A
+//! verified socket has one idle interval to write its token. File data gets
+//! its own idle interval only after a timely handoff, always within the route.
 
 use super::*;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -122,6 +125,7 @@ pub struct WriteToken<'a> {
     proof: &'a Proof,
     token: &'a Token,
     route: Route,
+    deadline_ms: u64,
 }
 
 impl WriteToken<'_> {
@@ -135,6 +139,12 @@ impl WriteToken<'_> {
 
     pub fn route(&self) -> Route {
         self.route
+    }
+
+    /// Exclusive write limit on the Files clock. The approved route retains
+    /// its original absolute expiry even when the idle budget ends earlier.
+    pub fn deadline_ms(&self) -> u64 {
+        self.deadline_ms
     }
 }
 
@@ -157,8 +167,9 @@ pub trait Connection: Send {
     /// Report the proof captured at dial and the actual connected peer.
     fn poll_connected(&mut self) -> Poll<Result<(Proof, SocketAddr), IoError>>;
     /// Consume only this registration's token on this socket, once. Check
-    /// the deadline and binding again before writing. Expose only its data
-    /// stream to FileIo under the matching receipt until this handle drops.
+    /// the binding and require `now_ms < permit.deadline_ms()` at the actual
+    /// write, after any preparation. Until drop, expose only the resulting
+    /// data stream to FileIo under the matching receipt.
     fn write_token(&mut self, permit: WriteToken<'_>) -> Result<(), IoError>;
 }
 
@@ -214,7 +225,13 @@ impl Gate {
                 .is_some_and(|r| now >= r.route.deadline_ms)
     }
 
-    fn authorize_socket(&mut self, proof: Proof, peer: SocketAddr) -> Result<(), Error> {
+    fn authorize_socket(
+        &mut self,
+        proof: Proof,
+        peer: SocketAddr,
+        idle_ms: Id,
+        clock: &impl Clock,
+    ) -> Result<u64, Error> {
         let State::Connecting(mut connection) = std::mem::replace(&mut self.state, State::Spent)
         else {
             return Err(control::Error::NotReady.into());
@@ -223,15 +240,34 @@ impl Gate {
         if proof != self.proof || peer != response.route.endpoint {
             return Err(control::Error::WrongTarget.into());
         }
-        connection.write_token(WriteToken {
+        let absolute = response.route.deadline_ms;
+        let now = clock.now_ms();
+        if now >= absolute {
+            return Err(control::Error::Stale.into());
+        }
+        let idle_deadline = now.saturating_add(idle_ms.get());
+        let deadline_ms = absolute.min(idle_deadline);
+        let result = connection.write_token(WriteToken {
             proof: &self.proof,
             token: &response.token,
             route: response.route,
-        })?;
+            deadline_ms,
+        });
+        // A late return cannot unlock data or renew an expired budget, even
+        // when the port reports that the write succeeded.
+        let ready_at = clock.now_ms();
+        if ready_at >= deadline_ms {
+            return Err(if idle_deadline <= absolute {
+                Error::IdleTimeout
+            } else {
+                control::Error::Stale.into()
+            });
+        }
+        result?;
         self.state = State::Connected {
             _connection: connection,
         };
-        Ok(())
+        Ok(ready_at)
     }
 
     pub(super) fn retire(self, port: &mut dyn Port) {
@@ -253,7 +289,7 @@ impl Active {
     }
 
     fn gate(&mut self) -> Result<&mut Gate, Error> {
-        if self.progress.status != Status::Transferring {
+        if self.progress.status == Status::AwaitingAck {
             return Err(control::Error::NotReady.into());
         }
         self.gate.as_mut().ok_or(control::Error::Unsupported.into())
@@ -295,6 +331,7 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
             return Err(control::Error::WrongTarget.into());
         }
         gate.state = State::Approved;
+        active.progress.status = Status::EndpointApproved;
         Ok(())
     }
 
@@ -321,7 +358,10 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
             proof: &gate.proof,
             route,
         }) {
-            Ok(connection) => gate.state = State::Connecting(connection),
+            Ok(connection) => {
+                gate.state = State::Connecting(connection);
+                self.active[index].progress.status = Status::Connecting;
+            }
             Err(_) => return self.fail_egress(index, Error::Io),
         }
         self.revalidate(index)
@@ -345,15 +385,18 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
         };
         let result = connection.poll_connected();
         self.revalidate(index)?;
-        let authorization = match result {
+        let (proof, peer) = match result {
             Poll::Pending => return Poll::Pending,
-            Poll::Ready(Ok((proof, peer))) => {
-                self.active[index].gate()?.authorize_socket(proof, peer)
-            }
-            Poll::Ready(Err(_)) => Err(Error::Io),
+            Poll::Ready(Ok(connected)) => connected,
+            Poll::Ready(Err(_)) => return Poll::Ready(self.fail_egress(index, Error::Io)),
         };
-        if let Err(error) = authorization {
-            return Poll::Ready(self.fail_egress(index, error));
+        let active = &mut self.active[index];
+        match active
+            .gate()?
+            .authorize_socket(proof, peer, self.idle_ms, &self.clock)
+        {
+            Ok(ready_at) => active.start_data(ready_at, self.idle_ms),
+            Err(error) => return Poll::Ready(self.fail_egress(index, error)),
         }
         Poll::Ready(self.revalidate(index))
     }

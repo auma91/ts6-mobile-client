@@ -153,6 +153,12 @@ impl From<IoError> for Error {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     AwaitingAck,
+    /// The backend accepted the request. Only explicit local consent can authorize its route.
+    AwaitingEndpointApproval,
+    /// The exact route is approved but no connection has been attempted.
+    EndpointApproved,
+    /// Connection setup is pending. File data is still gated.
+    Connecting,
     Transferring,
     Complete,
     /// Local work was canceled. This makes no claim about remote rollback.
@@ -173,13 +179,18 @@ struct Active {
     progress: Progress,
     offer: Offer,
     opened: bool,
-    deadline: u64,
+    idle_deadline: Option<u64>,
     gate: Option<egress::Gate>,
 }
 
 impl Active {
+    fn start_data(&mut self, now: u64, idle_ms: Id) {
+        self.progress.status = Status::Transferring;
+        self.idle_deadline = Some(now.saturating_add(idle_ms.get()));
+    }
+
     fn expiry(&self, now: u64) -> Option<Error> {
-        if self.progress.status == Status::Transferring && now >= self.deadline {
+        if self.idle_deadline.is_some_and(|deadline| now >= deadline) {
             return Some(Error::IdleTimeout);
         }
         if self.gate.as_ref().is_some_and(|gate| gate.expired(now)) {
@@ -282,6 +293,21 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
         result
     }
 
+    // Admission requires the entire offer, including the displayed quota.
+    // Once admitted, reservations may change the available quota.
+    fn check_offer(&self, offer: Offer) -> Result<(), Error> {
+        if offer.cursor != self.control.snapshot().cursor() {
+            return Err(control::Error::Stale.into());
+        }
+        self.check_scope(offer.target)?;
+        let access = self.io.inspect(offer.target)?;
+        access.check()?;
+        if access != offer.access {
+            return Err(control::Error::Stale.into());
+        }
+        Ok(())
+    }
+
     fn admit(&mut self, offer: Offer, request: RequestId) -> Result<ReceiptId, Error> {
         let Target {
             context,
@@ -296,22 +322,14 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
         {
             return Err(control::Error::Busy.into());
         }
-        if offer.cursor != self.control.snapshot().cursor() {
-            return Err(control::Error::Stale.into());
-        }
-        self.check_scope(offer.target)?;
-        let access = self.io.inspect(offer.target)?;
-        access.check()?;
-        if access != offer.access {
-            return Err(control::Error::Stale.into());
-        }
+        self.check_offer(offer)?;
         let command = Command {
             schema: control::SCHEMA,
             context,
             id: request,
             intent: Intent::NegotiateTransfer {
                 direction: selection.direction,
-                bytes: access.bytes,
+                bytes: offer.access.bytes,
                 channel,
                 file: selection.file,
             },
@@ -328,27 +346,43 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
             command,
             negotiation,
         };
-        if let Err(error) = self.control.submit_transfer(approved) {
+        if let Err(error) = self.submit_offer(offer, approved) {
             if let (Some(gate), Some(port)) = (gate, self.port.as_deref_mut()) {
                 gate.retire(port);
             }
             self.reconcile();
-            return Err(error.into());
+            return Err(error);
         }
-        self.reconcile();
         self.active.push(Active {
             progress: Progress {
                 id,
                 bytes: 0,
-                total: access.bytes,
+                total: offer.access.bytes,
                 status: Status::AwaitingAck,
             },
             offer,
             opened: false,
-            deadline: 0,
+            idle_deadline: None,
             gate,
         });
+        // An accepted send owns a receipt even if the callback invalidated it.
+        self.reconcile();
         Ok(id)
+    }
+
+    fn submit_offer(&mut self, offer: Offer, approved: ApprovedTransfer) -> Result<(), Error> {
+        if approved.negotiation.is_some() {
+            // Registration can change the selected source or rights.
+            self.check_offer(offer)?;
+        }
+        // Inspection itself can make older requests due. Run their cancellation
+        // callbacks here so a changed cursor invalidates consent before enqueue.
+        self.control.tick();
+        if self.control.snapshot().cursor() != offer.cursor {
+            return Err(control::Error::Stale.into());
+        }
+        self.control.submit_transfer(approved)?;
+        Ok(())
     }
 
     /// Copy at most one chunk, or check EOF and publish. Use the original
@@ -369,7 +403,7 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
             return Ok(());
         };
         let active = &self.active[index];
-        if active.progress.status == Status::AwaitingAck
+        if active.progress.status != Status::Transferring
             || active.gate.as_ref().is_some_and(|gate| !gate.connected())
         {
             return Err(control::Error::NotReady.into());
@@ -443,7 +477,7 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
                 let staged = self.io.stage(id, &buffer[..count]);
                 let now = self.check_data_io(index, false)?;
                 staged?;
-                self.active[index].deadline = now.saturating_add(self.idle_ms.get());
+                self.active[index].idle_deadline = Some(now.saturating_add(self.idle_ms.get()));
                 self.active[index].progress.bytes += count as u64;
                 Ok(None)
             }
@@ -636,8 +670,11 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
                     if let Err(error) = active.check_response() {
                         return Some(Status::Failed(error));
                     }
-                    active.progress.status = Status::Transferring;
-                    active.deadline = now.saturating_add(self.idle_ms.get());
+                    if active.gate.is_some() {
+                        active.progress.status = Status::AwaitingEndpointApproval;
+                    } else {
+                        active.start_data(now, self.idle_ms);
+                    }
                 }
                 Some(Outcome::Aborted) => return Some(Status::Canceled),
                 Some(Outcome::Denied) => {
