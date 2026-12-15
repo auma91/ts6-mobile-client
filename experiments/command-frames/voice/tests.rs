@@ -95,15 +95,40 @@ fn enforces_server_bounds_codec_and_remote_slot() {
             Some(FrameError::InvalidLength)
         );
     }
+    let mut position = IN;
     for body in [[0, 0, 0, 0, 4], [0, 0, 0x56, 0x78, 4], [0, 0, 0, 1, 5]] {
+        let packet = server(position, &body);
         assert_eq!(
-            voice.open(&server(IN, &body)).err(),
+            voice.open(&packet).err(),
             Some(FrameError::UnsupportedHeader)
         );
+        assert_eq!(
+            voice.open(&packet).err(),
+            Some(FrameError::UnexpectedPacketId)
+        );
+        position = position.successor().unwrap();
     }
     let mut max = [0; 489];
     max[..5].copy_from_slice(END);
-    assert!(voice.open(&server(IN, &max)).unwrap().as_bytes() == max);
+    assert!(voice.open(&server(position, &max)).unwrap().as_bytes() == max);
+}
+
+#[test]
+fn authenticated_unsupported_payload_advances_a_sparse_window() {
+    let first = pos(0, 0);
+    let mut voice = frames(first);
+    assert!(voice.open(&server(first, END)).is_ok());
+
+    let unsupported = server(pos(0, 32767), &[0, 0, 0, 1, 5]);
+    assert_eq!(
+        voice.open(&unsupported).err(),
+        Some(FrameError::UnsupportedHeader)
+    );
+
+    // A single lost packet puts the next valid ID past the old half-range limit.
+    let opened = voice.open(&server(pos(0, 32769), END)).unwrap();
+    assert_eq!(opened.position().packet_id, 32769);
+    assert_eq!(opened.as_bytes(), END);
 }
 
 #[test]

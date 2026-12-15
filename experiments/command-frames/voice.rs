@@ -204,11 +204,13 @@ impl VoiceFrames {
         cipher
             .decrypt_in_place_detached((&*nonce).into(), header, body, tag.into())
             .map_err(|_| FrameError::AuthenticationFailed)?;
+
+        // An authenticated outer position counts even if its payload is unsupported.
+        self.inbound = next;
         let slot = u16::from_be_bytes([body[2], body[3]]);
         if slot == 0 || slot == self.client_id.get() || body[4] != OPUS_VOICE {
             return Err(FrameError::UnsupportedHeader);
         }
-        self.inbound = next;
         Ok(voice)
     }
 }

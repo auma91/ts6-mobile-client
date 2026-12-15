@@ -41,7 +41,7 @@ pub mod wire;
 
 pub use activation::VoiceActivation;
 pub use capture::{
-    capture_source, CaptureCallback, CaptureRegistrations, CaptureSender, CaptureSource,
+    capture_source, CaptureCallback, CaptureGuard, CaptureRegistrations, CaptureSender, CaptureSource,
     CaptureStats, MAX_CAPTURE_AGE_MS,
 };
 pub use jitter::{JitterStats, PacketAdmission, JITTER_DELAY_MS, JITTER_FRAMES};
