@@ -130,12 +130,8 @@ impl CaptureCallback {
     /// Copy device PCM. Timestamp the slice's first sample on the sender's
     /// monotonic clock, in milliseconds. Return complete frames published.
     pub fn capture(&mut self, mut pcm: &[i16], first_sample_ms: u64) -> usize {
-        // A single frame can span several callbacks. Validate each fragment
-        // before it can contribute energy to onset or extend the talk burst.
-        if self.activation.is_some() && self.pending_samples != 0 && !pcm.is_empty() {
-            let offset_ms = (self.pending_samples / (SAMPLE_RATE_HZ / 1_000)) as u64;
-            let expected = self.first_sample_ms.checked_add(offset_ms);
-            if !expected.is_some_and(|time| time.abs_diff(first_sample_ms) <= 1) {
+        if let Some(gate) = &mut self.activation {
+            if !pcm.is_empty() && !gate.begin_slice(first_sample_ms, self.pending_samples) {
                 self.ring.close();
                 return 0;
             }

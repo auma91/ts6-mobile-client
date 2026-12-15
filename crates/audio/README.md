@@ -34,9 +34,10 @@ This handles -32768 without clipping, rounding or allocation.
 - Below `hold`, admit at most the configured number of consecutive nonzero
   frames (20 ms each, at most 100 ms of PCM). The next quiet frame closes
   the ring. An all-zero frame after onset closes it immediately.
-- After onset, timestamp successive frame starts 20 ms apart on the sender's
-  monotonic clock. Check each partial frame against the timestamp of its first
-  sample, including before onset. Allow 1 ms for rounding. A discontinuity,
+- Timestamp each device slice on the sender's monotonic clock. Before
+  copying its first sample, check the slice against the current frame
+  start plus the number of buffered samples. Advance the frame clock by
+  exactly 20 ms per frame. Allow 1 ms for timestamp rounding. A gap,
   timestamp overflow or full-ring publication failure closes the ring.
 
 Closure invalidates queued PCM immediately. Use `CaptureSender::transmit_next`
