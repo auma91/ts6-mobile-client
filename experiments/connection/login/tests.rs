@@ -1,3 +1,5 @@
+mod established_udp;
+
 use super::*;
 use crate::channel::{self, Channel, ChannelPort, Ingress, Registration, Route};
 use aes::Aes128;
@@ -123,6 +125,7 @@ struct Wire {
     live: Cell<Option<Current>>,
     route: Cell<Option<Route>>,
     withdraw_route: Cell<bool>,
+    cancel_on_route: Cell<usize>,
     sequence: Cell<Option<NonZeroU64>>,
     reads: RefCell<VecDeque<Vec<u8>>>,
     writes: RefCell<Vec<Vec<u8>>>,
@@ -132,6 +135,13 @@ struct Wire {
 
 impl ChannelPort for &Wire {
     fn route(&mut self) -> Option<Route> {
+        let remaining = self.cancel_on_route.get();
+        if remaining != 0 {
+            self.cancel_on_route.set(remaining - 1);
+            if remaining == 1 {
+                self.live.set(None);
+            }
+        }
         if self.withdraw_route.get() {
             self.route.take()
         } else {
@@ -206,7 +216,7 @@ impl Port for &Wire {
         self.live.get().map(|live| (live.binding, live.now))
     }
 
-    fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    fn recv_from(&mut self, buf: &mut [u8], _cutoff: Duration) -> io::Result<(usize, SocketAddr)> {
         if self.cancel_on_receive.get() {
             self.live.set(None);
         }
@@ -219,7 +229,7 @@ impl Port for &Wire {
         Ok((bytes.len(), binding().peer))
     }
 
-    fn send_to(&mut self, bytes: &[u8], peer: SocketAddr) -> io::Result<usize> {
+    fn send_to(&mut self, bytes: &[u8], peer: SocketAddr, _cutoff: Duration) -> io::Result<usize> {
         assert_eq!(peer, binding().peer);
         self.writes.borrow_mut().push(bytes.to_vec());
         if self.block_write.get() == Some(self.writes.borrow().len()) {
@@ -1021,6 +1031,7 @@ fn handoff_rejects_stale_evidence_and_unsettled_login_without_io() {
         ("candidate", Stale),
         ("route", Cancelled),
         ("withdraw", Cancelled),
+        ("cancel at handoff", Cancelled),
         ("clock", ClockReversed),
         ("deadline", Expired),
         ("outstanding", Unsettled),
@@ -1166,6 +1177,9 @@ fn handoff(case: &str, rejection: Option<established::Error>, change: Option<&[u
         "candidate" => issued = context(),
         "route" => wire.route.set(None),
         "withdraw" => wire.withdraw_route.set(true),
+        // Registration accepts the first route. The final sample still
+        // returns the old route but cancels the connection before returning.
+        "cancel at handoff" => wire.cancel_on_route.set(2),
         _ => {}
     }
     wire.live.set(Some(live));
