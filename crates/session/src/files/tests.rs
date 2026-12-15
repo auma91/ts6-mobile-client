@@ -48,7 +48,8 @@ struct MemoryIo {
     transport: MockTransport,
     access: Access,
     source: Vec<u8>,
-    staged: Option<Staging>,
+    staged: Vec<Staging>,
+    revoked: Option<Id>,
     published: Option<(Target, Vec<u8>)>,
     cleanups: Vec<ReceiptId>,
     read_limit: usize,
@@ -69,7 +70,8 @@ impl MemoryIo {
                 revision: 1,
             },
             source,
-            staged: None,
+            staged: Vec::new(),
+            revoked: None,
             published: None,
             cleanups: Vec::new(),
             read_limit: 0,
@@ -105,17 +107,21 @@ impl FileIo for Port {
     fn inspect(&self, target: Target) -> Result<Access, IoError> {
         assert_eq!(target.context.server, id(10));
         assert_eq!(target.context.identity, id(20));
-        assert_eq!(target.selection.file, id(80));
-        assert_eq!(target.selection.local, id(90));
-        Ok(self.0.borrow().access)
+        assert!([id(80), id(81)].contains(&target.selection.file));
+        assert!([id(90), id(91)].contains(&target.selection.local));
+        let io = self.0.borrow();
+        if io.revoked == Some(target.selection.local) {
+            return Err(IoError);
+        }
+        Ok(io.access)
     }
 
     fn open(&mut self, id: ReceiptId, approved: Offer) -> Result<(), IoError> {
         let mut io = self.0.borrow_mut();
         assert_eq!(id.context, approved.target().context);
         assert_eq!(io.access.revision, approved.access().revision);
-        assert!(io.staged.is_none());
-        io.staged = Some(Staging {
+        assert!(io.staged.iter().all(|s| s.id != id));
+        io.staged.push(Staging {
             id,
             approved,
             cursor: 0,
@@ -130,8 +136,7 @@ impl FileIo for Port {
     fn read(&mut self, id: ReceiptId, buffer: &mut [u8]) -> Result<usize, IoError> {
         let mut io = self.0.borrow_mut();
         let io = &mut *io;
-        let staged = io.staged.as_mut().ok_or(IoError)?;
-        assert_eq!(staged.id, id);
+        let staged = io.staged.iter_mut().find(|s| s.id == id).ok_or(IoError)?;
         assert!((1..=CHUNK_BYTES).contains(&buffer.len()));
         io.read_limit = io.read_limit.max(buffer.len());
         let remaining = &io.source[staged.cursor..];
@@ -143,8 +148,7 @@ impl FileIo for Port {
 
     fn stage(&mut self, id: ReceiptId, bytes: &[u8]) -> Result<(), IoError> {
         let mut io = self.0.borrow_mut();
-        let staged = io.staged.as_mut().ok_or(IoError)?;
-        assert_eq!(staged.id, id);
+        let staged = io.staged.iter_mut().find(|s| s.id == id).ok_or(IoError)?;
         staged.bytes.extend_from_slice(bytes);
         if io.fail_stage {
             return Err(IoError);
@@ -154,7 +158,11 @@ impl FileIo for Port {
 
     fn publish(&mut self, id: ReceiptId, approved: Offer) -> Result<(), PublishError> {
         let mut io = self.0.borrow_mut();
-        let staged = io.staged.as_ref().expect("publication requires staging");
+        let staged = io
+            .staged
+            .iter()
+            .find(|s| s.id == id)
+            .expect("publication requires staging");
         assert_eq!((staged.id, staged.approved), (id, approved));
         assert_eq!(io.access.revision, approved.access().revision);
         if io.publish_error == Some(PublishError::Failed) {
@@ -166,7 +174,12 @@ impl FileIo for Port {
 
     fn cleanup(&mut self, id: ReceiptId) {
         let mut io = self.0.borrow_mut();
-        assert_eq!(io.staged.take().expect("staging allocated on open").id, id);
+        let index = io
+            .staged
+            .iter()
+            .position(|s| s.id == id)
+            .expect("staging allocated on open");
+        io.staged.remove(index);
         io.cleanups.push(id);
     }
 }
@@ -237,7 +250,7 @@ fn explicit_approval_ack_chunks_and_eof_gate_both_directions() {
         assert_ne!(target.context, candidate(1));
         assert_eq!(offer.access().quota, Some(100_000));
         assert_eq!(io.0.borrow().transport.sent, 0);
-        assert!(io.0.borrow().staged.is_none());
+        assert!(io.0.borrow().staged.is_empty());
 
         let receipt = client.approve(offer, id(1)).unwrap();
         assert_eq!(
@@ -246,15 +259,16 @@ fn explicit_approval_ack_chunks_and_eof_gate_both_directions() {
                 schema: control::SCHEMA,
                 context: target.context,
                 id: id(1),
-                intent: Intent::Transfer {
+                intent: Intent::NegotiateTransfer {
                     channel: id(30),
                     file: target.selection.file,
+                    direction,
                 },
             })
         );
         assert_eq!(client.pump(receipt, 0), Err(NOT_READY));
         assert_eq!(status(&client), Status::AwaitingAck);
-        assert!(io.0.borrow().staged.is_none());
+        assert!(io.0.borrow().staged.is_empty());
         ack(&mut client, receipt, 1, true);
         assert_eq!(control_outcome(&client, receipt), Outcome::Accepted);
         assert_eq!(status(&client), Status::Transferring);
@@ -283,7 +297,7 @@ fn explicit_approval_ack_chunks_and_eof_gate_both_directions() {
         assert_eq!(io.published, Some((target, bytes.clone())));
         assert_eq!(io.read_limit, CHUNK_BYTES);
         assert_eq!(io.cleanups, [receipt]);
-        assert!(io.staged.is_none());
+        assert!(io.staged.is_empty());
     }
 }
 
@@ -348,7 +362,7 @@ fn offer_checks_permission_quota_size_and_both_revisions() {
         .unwrap();
     assert_eq!(client.approve(second, id(1)), Err(STALE));
     assert_eq!(io.0.borrow().transport.sent, 0);
-    assert!(io.0.borrow().staged.is_none());
+    assert!(io.0.borrow().staged.is_empty());
 }
 
 #[test]
@@ -377,7 +391,7 @@ fn denial_and_pre_ack_cancel_never_open_io() {
         Err(control::Error::WrongTarget)
     );
     assert_eq!(io.0.borrow().transport.cancellations, 1);
-    assert!(io.0.borrow().staged.is_none());
+    assert!(io.0.borrow().staged.is_empty());
     assert!(io.0.borrow().cleanups.is_empty());
 }
 
@@ -391,15 +405,315 @@ fn restored_permission_and_delayed_ack_cannot_revive_a_retired_offer() {
         status(&client),
         Status::Failed(control::Error::Unverified.into())
     );
+    assert!(io.0.borrow().transport.queued.is_empty());
+    assert_eq!(io.0.borrow().transport.cancellations, 1);
+    assert_eq!(control_outcome(&client, receipt), Outcome::Aborted);
     io.0.borrow_mut().access = offer.access();
-    ack(&mut client, receipt, 1, true);
-    assert_eq!(control_outcome(&client, receipt), Outcome::Accepted);
+    assert_eq!(
+        client.update(receipt.context, 1, Update::Ack(receipt.request, true)),
+        Err(control::Error::WrongTarget)
+    );
     assert_eq!(
         status(&client),
         Status::Failed(control::Error::Unverified.into())
     );
     assert_eq!(client.pump(receipt, 0), Err(STALE));
-    assert!(io.0.borrow().staged.is_none());
+    assert!(io.0.borrow().staged.is_empty());
+    let (_, next) = approve(&mut client, Direction::Upload, 2);
+    ack(&mut client, next, 2, true);
+    assert_eq!(status(&client), Status::Transferring);
+    assert_eq!(io.0.borrow().transport.cancellations, 1);
+}
+
+#[test]
+fn transport_can_distinguish_directions_for_the_same_object() {
+    let (mut client, io, _) = client(vec![1]);
+    let (_, upload) = approve(&mut client, Direction::Upload, 1);
+    let first = io.0.borrow().transport.queued[0].intent;
+    client.cancel(upload, id(2)).unwrap();
+    approve(&mut client, Direction::Download, 3);
+    let second = io.0.borrow().transport.queued[0].intent;
+    assert_ne!(first, second);
+}
+
+#[test]
+fn legacy_transfers_remain_exclusive_and_neither_action_bypasses_approval() {
+    let (mut client, io, _) = client(vec![1]);
+    let context = client.control().snapshot().context;
+    let command = |n, intent| Command {
+        schema: control::SCHEMA,
+        context,
+        id: id(n),
+        intent,
+    };
+    let legacy = Intent::Transfer {
+        channel: id(30),
+        file: id(80),
+    };
+    let directed = Intent::NegotiateTransfer {
+        channel: id(30),
+        file: id(81),
+        direction: Direction::Upload,
+    };
+    for intent in [legacy, directed] {
+        assert_eq!(
+            client.submit(command(1, intent)),
+            Err(control::Error::WrongTarget)
+        );
+    }
+    assert_eq!(io.0.borrow().transport.sent, 0);
+
+    // Exercise the standalone Control API directly, outside the Files workflow.
+    client.control.submit(command(1, legacy)).unwrap();
+    for intent in [legacy, directed] {
+        assert_eq!(
+            client.control.submit(command(2, intent)),
+            Err(control::Error::Busy)
+        );
+    }
+    client
+        .control
+        .submit(command(2, Intent::Abort(id(1))))
+        .unwrap();
+    client.control.submit(command(3, directed)).unwrap();
+    assert_eq!(
+        client.control.submit(command(4, legacy)),
+        Err(control::Error::Busy)
+    );
+}
+
+fn other_selection() -> Selection {
+    Selection {
+        direction: Direction::Download,
+        file: id(81),
+        local: id(91),
+    }
+}
+
+fn results(client: &Client) -> &[Progress] {
+    client
+        .terminal_results(client.control().snapshot().cursor())
+        .unwrap()
+}
+
+#[test]
+fn interleaved_data_survives_reverse_acks_and_sibling_cancellation() {
+    let (mut client, io, _) = client(vec![1, 2]);
+    let (_, first) = approve(&mut client, Direction::Upload, 1);
+    let offer = client.offer(other_selection()).unwrap();
+    let second = client.approve(offer, id(2)).unwrap();
+    ack(&mut client, second, 1, true);
+    client.acknowledge_receipt(second).unwrap();
+    client.pump(second, 0).unwrap();
+    assert_eq!(client.pump(first, 0), Err(NOT_READY));
+    ack(&mut client, first, 2, true);
+    client.pump(first, 0).unwrap();
+    assert_eq!(io.0.borrow().staged.len(), 2);
+    assert_eq!(
+        client
+            .active_progress()
+            .map(|p| (p.id, p.bytes))
+            .collect::<Vec<_>>(),
+        [(first, 2), (second, 2)]
+    );
+    client.cancel(first, id(3)).unwrap();
+    assert_eq!(client.pump(first, 2), Err(STALE));
+    client.pump(second, 2).unwrap();
+    assert_eq!(io.0.borrow().published, Some((offer.target(), vec![1, 2])));
+    assert_eq!(io.0.borrow().cleanups, [first, second]);
+    assert_eq!(
+        results(&client)
+            .iter()
+            .map(|p| (p.id, p.status))
+            .collect::<Vec<_>>(),
+        [(first, Status::Canceled), (second, Status::Complete)]
+    );
+}
+
+#[test]
+fn local_failure_and_timeout_retire_only_the_due_negotiation() {
+    for revoked in [true, false] {
+        let (mut client, io, clock) = client(vec![1]);
+        let (_, first) = approve(&mut client, Direction::Download, 1);
+        clock.0.set(10);
+        let second = client
+            .approve(client.offer(other_selection()).unwrap(), id(2))
+            .unwrap();
+        let expected = if revoked {
+            io.0.borrow_mut().revoked = Some(id(90));
+            (Outcome::Aborted, Status::Failed(Error::Io))
+        } else {
+            clock.0.set(ACK_TIMEOUT_MS);
+            (Outcome::Uncertain, Status::Uncertain)
+        };
+        client.tick();
+        assert_eq!(
+            (control_outcome(&client, first), results(&client)[0].status),
+            expected
+        );
+        assert_eq!(client.active_progress().next().unwrap().id, second);
+        assert_eq!(io.0.borrow().transport.queued.len(), 1);
+        assert_eq!(io.0.borrow().transport.queued[0].id, second.request);
+        ack(&mut client, second, 1, true);
+        assert_eq!(status(&client), Status::Transferring);
+    }
+}
+
+#[test]
+fn disconnect_retires_all_pending_and_results_survive_request_reuse() {
+    let (mut client, io, _) = client(vec![1]);
+    let (_, first) = approve(&mut client, Direction::Upload, 1);
+    let second = client
+        .approve(client.offer(other_selection()).unwrap(), id(2))
+        .unwrap();
+    client.update(first.context, 1, Update::Lost).unwrap();
+    assert_eq!(io.0.borrow().transport.cancellations, 2);
+    assert_eq!(control_outcome(&client, first), Outcome::Aborted);
+    assert_eq!(control_outcome(&client, second), Outcome::Aborted);
+    client.reconnect(candidate(2), id(30), &keys()).unwrap();
+    let (_, next) = approve(&mut client, Direction::Download, 1);
+    ack(&mut client, next, 1, false);
+    client.acknowledge_result(first).unwrap();
+    client.close();
+    assert_eq!(
+        results(&client)
+            .iter()
+            .map(|p| (p.id, p.status))
+            .collect::<Vec<_>>(),
+        [
+            (second, Status::Canceled),
+            (next, Status::Failed(control::Error::Denied.into()))
+        ]
+    );
+}
+
+#[test]
+fn full_result_journal_reserves_pending_slots_and_recovers_after_resync() {
+    let (mut client, io, _) = client(Vec::new());
+    let before = client.control().snapshot().cursor();
+    let capacity = control::RECEIPT_CAPACITY as u64;
+    for n in 1..capacity {
+        let (_, receipt) = approve(&mut client, Direction::Upload, n);
+        ack(&mut client, receipt, n, true);
+        client.acknowledge_receipt(receipt).unwrap();
+        client.pump(receipt, 0).unwrap();
+    }
+    let (_, last) = approve(&mut client, Direction::Upload, capacity);
+    let extra = client.offer(other_selection()).unwrap();
+    assert_eq!(
+        client.approve(extra, id(capacity + 1)),
+        Err(control::Error::Busy.into())
+    );
+    client.cancel(last, id(capacity + 1)).unwrap();
+    assert_eq!(
+        client.control().next_batch(before, 1),
+        control::Batch::Resync
+    );
+    assert_eq!(results(&client).len(), control::RECEIPT_CAPACITY);
+    let first = results(&client)[0];
+    assert_eq!((first.id.request, first.status), (id(1), Status::Complete));
+    assert_eq!(results(&client).last().unwrap().status, Status::Canceled);
+    assert_eq!(io.0.borrow().transport.sent, capacity);
+    client.acknowledge_result(first.id).unwrap();
+    approve(&mut client, Direction::Upload, capacity + 2);
+}
+
+#[test]
+fn cancel_one_negotiation_while_another_is_pending() {
+    let (mut client, io, _) = client(vec![1]);
+    let (_, first) = approve(&mut client, Direction::Upload, 1);
+    let second = client
+        .approve(client.offer(other_selection()).unwrap(), id(2))
+        .unwrap();
+    client.cancel(first, id(3)).unwrap();
+    assert_eq!(io.0.borrow().transport.queued.len(), 1);
+    assert_eq!(io.0.borrow().transport.queued[0].id, second.request);
+    assert_eq!(
+        client.update(first.context, 1, Update::Ack(first.request, true)),
+        Err(control::Error::WrongTarget)
+    );
+    ack(&mut client, second, 2, true);
+    assert_eq!(control_outcome(&client, first), Outcome::Aborted);
+    assert_eq!(control_outcome(&client, second), Outcome::Accepted);
+}
+
+#[test]
+fn failed_publication_survives_the_next_transfer() {
+    let (mut client, io, _) = client(Vec::new());
+    let (_, first) = approve(&mut client, Direction::Upload, 1);
+    ack(&mut client, first, 1, true);
+    io.0.borrow_mut().publish_error = Some(PublishError::Failed);
+    let before = client.control().snapshot().cursor();
+    client.pump(first, 0).unwrap();
+    assert_eq!(status(&client), Status::Failed(Error::Io));
+    assert_eq!(control_outcome(&client, first), Outcome::Accepted);
+    assert!(matches!(client.control().next_batch(before, 1),
+        control::Batch::Delta { to, changes, .. } if to.revision > before.revision && changes.len() == 1));
+    let failed = client.progress().unwrap();
+    client.acknowledge_receipt(first).unwrap();
+    let (_, second) = approve(&mut client, Direction::Download, 2);
+    assert_eq!(client.terminal_results(before), Err(control::Error::Stale));
+    let now = client.control().snapshot().cursor();
+    assert_eq!(client.terminal_results(now).unwrap(), &[failed]);
+    assert_eq!(
+        client.acknowledge_result(second),
+        Err(control::Error::WrongTarget)
+    );
+    client.acknowledge_result(first).unwrap();
+    assert_eq!(client.terminal_results(now), Err(control::Error::Stale));
+    assert_eq!(
+        client.acknowledge_result(first),
+        Err(control::Error::WrongTarget)
+    );
+    assert!(client
+        .terminal_results(client.control().snapshot().cursor())
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn ordered_tree_refresh_and_immediate_interrupt_remain_available_during_transfer() {
+    let (mut client, _, clock) = client(vec![1]);
+    let (_, first) = approve(&mut client, Direction::Upload, 1);
+    let context = first.context;
+    let rooms = [control::Room {
+        id: id(30),
+        parent: None,
+        locked: false,
+        visible: Some(1),
+    }];
+    client.replace_tree(context, 1, &rooms).unwrap();
+    let snapshot = client.control().snapshot();
+    assert_eq!(client.control().tree(snapshot.cursor()).unwrap(), &rooms);
+    assert_eq!(
+        client.update(context, 1, Update::Ack(first.request, true)),
+        Err(control::Error::Duplicate)
+    );
+    client.interrupt();
+    assert_ne!(
+        client.control().snapshot().view.capture_generation,
+        snapshot.view.capture_generation
+    );
+    assert_eq!(status(&client), Status::AwaitingAck);
+    ack(&mut client, first, 2, true);
+    client.pump(first, 0).unwrap();
+    clock.0.set(IDLE_MS);
+    assert_eq!(
+        client.replace_tree(context, 3, &[rooms[0], rooms[0]]),
+        Err(control::Error::InvalidTree)
+    );
+    assert_eq!(status(&client), Status::Failed(Error::IdleTimeout));
+    assert_eq!(
+        client.replace_tree(context, 3, &[]),
+        Err(control::Error::Duplicate)
+    );
+    assert_eq!(
+        client
+            .control()
+            .tree(client.control().snapshot().cursor())
+            .unwrap(),
+        &rooms
+    );
 }
 
 #[test]
@@ -462,7 +776,7 @@ fn early_eof_extra_bytes_partial_io_and_failed_publish_discard_staging() {
         assert_eq!(status(&client), Status::Failed(expected));
         let io = io.0.borrow();
         assert_eq!(io.cleanups, [receipt]);
-        assert!(io.staged.is_none());
+        assert!(io.staged.is_empty());
         assert!(io.published.is_none());
     }
 }
@@ -572,7 +886,7 @@ fn post_ack_invalidation_cleans_once_without_publishing() {
 }
 
 #[test]
-fn admitted_instance_and_one_slot_isolate_receipts() {
+fn admitted_instance_and_conflicting_handles_isolate_receipts() {
     let (mut first, _, _) = client(vec![1]);
     let (mut other, io, _) = client(vec![1]);
     let (offer, first_id) = approve(&mut first, Direction::Upload, 1);
@@ -590,5 +904,5 @@ fn admitted_instance_and_one_slot_isolate_receipts() {
     );
     ack(&mut other, other_id, 1, true);
     assert_eq!(other.pump(first_id, 0), Err(STALE));
-    assert!(io.0.borrow().staged.is_none());
+    assert!(io.0.borrow().staged.is_empty());
 }
