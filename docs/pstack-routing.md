@@ -2,9 +2,9 @@
 
 Apply this repo’s routing to every PStack delegation, including nested spawns, challengers, and reviewers. The trusted project’s [Codex config](../.codex/config.toml) and [agent role](../.codex/agents/ts6-sol.toml) pin GPT-6.2 Sol. Codex 0.177.4 listed it with medium and high reasoning. GPT-6.3 Sol was absent from the signed-in model catalog. Use GPT-6.3 Astra in a separate, explicitly selected principal session for major architecture or planning decisions.
 
-Use the OpenAI provider and an explicit `spawn_agent` call with `agent_type: "ts6-sol"`, `model: "gpt-6.2-sol"`, and `reasoning_effort: "medium"` or `"high"`. Give the worker a scoped brief. This applies even when the parent is Astra, and each child that delegates repeats these fields. The runtime allows four concurrent workers and a maximum delegation depth of two.
+Use the OpenAI provider and an explicit `spawn_agent` call with `agent_type: "ts6-sol"`, `model: "gpt-6.2-sol"`, `reasoning_effort: "medium"` or `"high"`, and `fork_turns: "none"`. Always supply the fork mode explicitly. Give the worker a scoped brief. This applies even when the parent is Astra, and each child that delegates repeats these fields. The runtime allows four concurrent workers and a maximum delegation depth of two.
 
-Run from the checkout root with `scripts/run_pstack.py`. Check `/hooks` for **Checking Sol routing** and trust this repo’s hook after reviewing it. The launcher checks trust before enabling the filtered PStack catalogue and native subagents, and selects the OpenAI provider for the session. Codex custom agents inherit the parent’s provider. Start fan-out only when the host exposes explicit model and effort fields and the pinned Sol model is available. On a failed check, rejected model, or capacity error, stop dispatching and report the blocker.
+Run from the trusted primary checkout root with `scripts/run_pstack.py`. Check `/hooks` for **Checking Sol routing** and trust this repo’s hook after reviewing it. The launcher checks trust before enabling the filtered PStack catalogue and native subagents, and selects the OpenAI provider for the session. Codex custom agents inherit the parent’s provider. Start fan-out only when the host exposes explicit model and effort fields and the pinned Sol model is available. On a failed check, rejected model, or capacity error, stop dispatching and report the blocker.
 
 ## Upstream role overrides
 
@@ -27,7 +27,7 @@ This table overrides every row of PStack’s `plugins/pstack/models.json` for th
 
 Default reasoning effort is medium. Apply the same rule to unlisted dispatches, including architect helpers, verification, and the review that follows `show-me-your-work`. The same-family review can validate the trail. When PStack requires cross-family review, record that gate as pending and route it to the principal for a separate decision. Keep mandatory independence checks open when their requirements remain unmet.
 
-The upstream port permits `auto`, inheritance, role defaults, nearest-model retries, and sequential degradation for some skills. This repo blocks model substitution and omitted routing fields on the supported tool path. A sequential check can be recorded as such when useful, with no claim that it satisfied independent review. A rejected model or missing worker remains a blocker.
+The upstream port permits `auto`, inheritance, role defaults, nearest-model retries, and sequential degradation for some skills. The guard rejects model substitution and missing model, role or effort. Verify the fork mode in the native request as well. Omission can inherit context. A sequential check can be recorded as such when useful, with no claim that it satisfied independent review. A rejected model or missing worker remains a blocker.
 
 Use the prioritized skills explicitly. Leave the upstream **Loading pstack routing** hook untrusted or off so its project-wide routing prompt stays inactive. The repo’s own dispatch hook is separate. Tool hooks are a guard on the supported native dispatch path. Use the documented CLI and check hook state on a fresh clone before relying on it.
 

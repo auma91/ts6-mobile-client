@@ -4,11 +4,15 @@ This repository uses [PStack v0.9.188](https://github.com/michael-denyer/pstack-
 
 ## Windows bootstrap
 
-Use Git for Windows with Git Bash, PowerShell, Node 24, Python 3.11 or later, and the official GitHub CLI. Use Codex CLI 0.177.4 for the verified dispatch behavior. The older 0.163.0 client here showed a stale model catalog. From the checkout root, install the pinned runtime tools into the ignored local directory.
+Use Git for Windows with Git Bash, PowerShell, Node 24, Python 3.11 or later, and the official GitHub CLI. Use Codex CLI 0.177.4 for the verified dispatch behavior. The older 0.163.0 client here showed a stale model catalog. Run the following from the repository root in the primary checkout or a linked worktree. The launcher uses one ignored installation under the primary checkout.
 
 ```powershell
-npm install --prefix .tools/pstack --no-save --package-lock=false @openai/codex@0.177.4 bun@1.4.5
-$runtimeBin = (Resolve-Path .tools/pstack/node_modules/.bin).Path
+$common = git rev-parse --path-format=absolute --git-common-dir
+if ($LASTEXITCODE) { throw 'Run inside the Git checkout' }
+$primary = Split-Path -Parent $common
+$runtime = Join-Path $primary '.tools/pstack'
+npm install --prefix "$runtime" --no-save --package-lock=false @openai/codex@0.177.4 bun@1.4.5
+$runtimeBin = (Resolve-Path (Join-Path $runtime 'node_modules/.bin')).Path
 $env:Path = "$runtimeBin;$env:Path"
 codex --version
 bun --version
@@ -16,9 +20,11 @@ gh --version
 python scripts/check_repository.py
 ```
 
-A portable GitHub CLI can go under `.tools/bin`. Add that directory to this shell’s `PATH`. Use Git Bash for the PStack `show-me-your-work` shell helper and Node for the Codex mapping helpers. The Windows setup uses GitHub CLI 2.107.0. Restore GitHub and Codex sign-in for your own account through their official flows.
+A portable GitHub CLI can go under `.tools/bin` in the primary checkout. Add that directory to this shell’s `PATH`. Use Git Bash for the PStack `show-me-your-work` shell helper and Node for the Codex mapping helpers. The Windows setup uses GitHub CLI 2.107.0. Restore GitHub and Codex sign-in for your own account through their official flows.
 
-Open the pinned Codex CLI at the checkout root. Trust the project after reviewing its config, then review and trust **Checking Sol routing** in `/hooks`. Exit the initial chat and run `python scripts/run_pstack.py --check`. The engineering launcher refuses to start when this checkout’s hook is missing, disabled, or untrusted.
+Open the pinned Codex CLI at the primary checkout root. Trust the project after reviewing its config, then review and trust **Checking Sol routing** in `/hooks`. Exit the initial chat and run `python scripts/run_pstack.py --check`. The engineering launcher refuses to start when this checkout’s hook is missing, disabled, or untrusted.
+
+For linked worktrees, Codex can report the primary checkout as the project hook source. Run launcher preflight at that trusted root. Before creating a scoped session in a linked worktree, verify its guard, role and configuration match the reviewed versions, and confirm the session uses the trusted guard. Stop on a mismatch. Keep the writer rooted in its own checkout with network access off and approvals disabled.
 
 Start routine work with `python scripts/run_pstack.py`, complex engineering with `python scripts/run_pstack.py --high`, and a separate Astra session with `python scripts/run_pstack.py --principal`. The launcher selects OpenAI and applies the skill catalogue as a session override because Codex 0.177.4 ignores repo-layer skill selectors. The runtime caches the pinned PStack download outside the repo. Check that `/skills` includes `architect`, `swarm`, `arena`, `interrogate`, `show-me-your-work`, `tdd`, `blast-radius`, `benchmark-checklist`, and both verification helpers. Plain repo sessions keep the PStack bundle and native delegation disabled. Keep project scope and the repeatable completion check in the prompt.
 
