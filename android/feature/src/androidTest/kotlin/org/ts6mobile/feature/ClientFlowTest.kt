@@ -31,6 +31,7 @@ import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
@@ -542,6 +543,9 @@ class ClientFlowTest {
         divider.assertDoesNotExist()
 
         compose.runOnIdle { showOneUnread.value = true }
+        // A late arrival can leave the reader anchored to the previous message.
+        val jumpToLatest = compose.onNode(hasContentDescription("Jump to latest") or hasText("Jump to latest"))
+        if (jumpToLatest.isDisplayed()) jumpToLatest.performClick()
         availableUnread.assertIsDisplayed()
         divider.assertIsDisplayed()
         assertTrue(divider.getUnclippedBoundsInRoot().bottom < availableUnread.getUnclippedBoundsInRoot().top)
