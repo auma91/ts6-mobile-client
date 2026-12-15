@@ -10,7 +10,11 @@ Run from the trusted primary checkout root with `scripts/run_pstack.py`. Check `
 
 One coordinator owns the count across all worktrees. Include pending launches, active writers, independent reviewers and nested workers. A coordinator that writes counts as a writer. Recount at dispatch and completion, reserve before launching, and release only after confirming completion. No duplicate work or overlapping file ownership. Continue the current Windows session without a restart. The running CLI keeps its original per-session limit. Use existing independent worktree sessions within the shared allowance.
 
-Use the [capacity calculator](../scripts/worker_pool.py) before each wave. Replace the example counts with observations. Ready work excludes current assignments. Reviews due counts individual reviewers. Complex work is the eligible subset of ready coding. Count all running builds separately.
+Use the [capacity calculator](../scripts/worker_pool.py) on completion, blocker changes and before dispatch. Refill free slots immediately with independent work. Count only unassigned, unblocked tasks with distinct file ownership. Count one review per change, run it alongside CI and keep merging serially. Complex work is the eligible subset of ready coding. Count all running builds separately.
+
+Keep one Android-specific worker across app code, builds, reviews and devices until the shared engine demonstrates login, a populated channel list, reconnect, two-way text and voice on an authorized server with a stock peer. Record that evidence on #2. Then use available slots for independent Android tasks without another approval. Continue shared Rust work throughout. Keep emulator use serial even after the Android limit expands. Batch emulator tests and release only agent-owned emulator instances when the batch ends. Resample capacity afterwards.
+
+Avoid a standing workflow coordinator. If repeated delays are measurable, use at most one otherwise free Sol slot for a bounded improvement. Measure the same workload before and after, preserve every check and return the slot to product work. Never delay a ready feature or review to tune scheduling.
 
 ```powershell
 python scripts/worker_pool.py --writers 2 --reviewers 2 --ready 4 --reviews-due 0 --astra-writers 0 --complex-ready 1 --builds 1 --clean-batches 4 --failures 0 --verified --astra-verified
@@ -18,7 +22,7 @@ python scripts/worker_pool.py --writers 2 --reviewers 2 --ready 4 --reviews-due 
 
 Only set verification flags after confirming routing and sandbox. This reports admission limits. The coordinator dispatches the actual work. Prioritize reviews, then fill only useful independent slots. Start at four, allow six after two clean batches and eight after four. Count prior confirmed batches in the same session. On overload reset the clean count and wait for the reported backoff. Recheck routing before resuming. A failed guard or sandbox check stops new work.
 
-Windows samples CPU, available RAM and free checkout space. At 60%, 75% and 90% CPU, or under 12, 8 and 4 GiB available RAM, reduce the ceiling to six, four and zero new admissions respectively. The same limits apply below 40, 20 and 10 GiB free disk. Use the lowest limit. Without host readings cap at four. Limit heavy local builds to two across all workers, allow one active Android worker across coding, builds, emulator checks and review, and never terminate running work to shrink the pool.
+Windows samples CPU, available RAM and free checkout space. At 60%, 75% and 90% CPU, or under 12, 8 and 4 GiB available RAM, reduce the ceiling to six, four and zero new admissions respectively. The same limits apply below 40, 20 and 10 GiB free disk. Use the lowest limit. Without host readings cap at four. Limit heavy local builds to two across all workers, count Android code, builds, emulator checks and review against the current Android limit, and never terminate running work to shrink the pool.
 
 ### Direct coding sessions
 
