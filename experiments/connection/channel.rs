@@ -1,0 +1,377 @@
+//! Nonshipping channel text for one externally admitted, settled placement.
+//! This module cannot authenticate a peer or turn opening material into a session.
+
+use std::{
+    cell::{Cell, RefCell},
+    io,
+    net::SocketAddr,
+    num::{NonZeroU32, NonZeroU64},
+    rc::{Rc, Weak},
+    time::Duration,
+};
+use ts6_command_frames::{
+    acks::CommandsWithAcks,
+    established::{self, Binding, Established, Port, Submission},
+    Plaintext,
+};
+use ts6_session::{
+    chat::{
+        wire::{
+            self,
+            outcome::{AuthenticatedOutcome, ChannelTextRequest, CommandOutcomes},
+            AuthenticatedNotification, RosterChannelNotification,
+        },
+        Chat, Payloads, Scope,
+    },
+    control::{Command, Context, Control, Error, Outcome, Phase},
+    ports::{AudioSource, Clock, Transport},
+    roster::{Roster, Stamp},
+    transport::{Authentication, Frame, SetupToken},
+    ChannelId,
+};
+
+/// Keep on the original Backend connection from authenticate through bind_context.
+/// The token is a callback discriminator. Admission must be established independently.
+pub struct Registration {
+    setup: SetupToken,
+    candidate: Context,
+    binding: Binding,
+    outcomes: CommandOutcomes,
+}
+
+impl Registration {
+    pub fn new(auth: &Authentication, binding: Binding) -> Result<Self, Error> {
+        if binding.epoch != auth.context().epoch.get() {
+            return Err(Error::Stale);
+        }
+        Ok(Self {
+            setup: auth.token(),
+            candidate: auth.context(),
+            binding,
+            outcomes: CommandOutcomes::new(auth.token()),
+        })
+    }
+
+    /// Share the setup's allocator even with commands preceding chat.
+    pub fn reserve_code(&mut self) -> Result<NonZeroU32, Error> {
+        self.outcomes.reserve_code()
+    }
+
+    /// After successful admission, supply the exact bind_context registration,
+    /// fresh established framing positions and the last consumed wire sequence.
+    pub fn open<P: ChannelPort>(
+        mut self,
+        issued: Context,
+        last_sequence: NonZeroU64,
+        payloads: Payloads,
+        frames: CommandsWithAcks,
+        deadline: Duration,
+        mut port: P,
+    ) -> Result<Channel<P>, established::Error> {
+        let route = port.route().ok_or(established::Error::Cancelled)?;
+        if route.setup != self.setup
+            || route.context != issued
+            || issued == self.candidate
+            || Context::new(issued.server, issued.identity, issued.epoch) != self.candidate
+        {
+            return Err(established::Error::Stale);
+        }
+        self.outcomes
+            .bind_context(issued)
+            .map_err(|_| established::Error::Stale)?;
+        let state = Rc::new(IoState::default());
+        let checked = Checked {
+            port,
+            route,
+            state: state.clone(),
+        };
+        let wire = Established::new(frames, self.binding, deadline, checked)?;
+        Ok(Channel {
+            wire: Some(wire),
+            binding: self.binding,
+            route,
+            state,
+            last_sequence,
+            payloads,
+            outcomes: self.outcomes,
+            blocked: false,
+            flight: false,
+        })
+    }
+}
+
+/// Publish a fresh sample after every placement or membership change.
+/// Scope equality also detects leaving and returning to the same channel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    setup: SetupToken,
+    context: Context,
+    room: ChannelId,
+    scope: Scope,
+    can_send: bool,
+}
+
+impl Route {
+    pub fn capture<T: Transport, A: AudioSource, C: Clock>(
+        setup: SetupToken,
+        chat: &mut Chat,
+        control: &Control<T, A, C>,
+    ) -> Option<Self> {
+        let snapshot = control.snapshot();
+        let view = snapshot.view;
+        if view.phase != Phase::Ready
+            || view
+                .movement
+                .is_some_and(|m| m.outcome == Outcome::Pending)
+        {
+            return None;
+        }
+        let scope = chat.sync(control).ok()?;
+        Some(Self {
+            setup,
+            context: snapshot.context,
+            room: view.channel?,
+            scope,
+            can_send: chat.can_send_channel(scope),
+        })
+    }
+
+    // Losing send permission does not invalidate the incoming chat feed.
+    fn same_placement(self, other: Self) -> bool {
+        self.setup == other.setup
+            && self.context == other.context
+            && self.room == other.room
+            && self.scope == other.scope
+    }
+}
+
+/// Original metadata of a completing datagram. Chat has its own dense sequence.
+/// Only advance that feed for chat events, including rejected notifications.
+#[derive(Clone, Copy)]
+pub struct Ingress {
+    pub route: Route,
+    pub sequence: NonZeroU64,
+    pub chat_sequence: NonZeroU64,
+    pub stamp: Option<Stamp>,
+}
+
+pub trait ChannelPort: Port {
+    /// Sample independently of queued input. None retires this placement.
+    fn route(&mut self) -> Option<Route>;
+    /// Required for every successful recv_from. Never retag a queue.
+    fn ingress(&mut self) -> Option<Ingress>;
+}
+
+#[derive(Default)]
+struct IoState {
+    ingress: Cell<Option<Ingress>>,
+    remaining: Cell<usize>,
+    pending: RefCell<Weak<ChannelTextRequest>>,
+}
+
+impl IoState {
+    fn request_live(&self) -> bool {
+        self.pending.borrow().strong_count() != 0
+    }
+}
+
+struct Checked<P> {
+    port: P,
+    route: Route,
+    state: Rc<IoState>,
+}
+
+impl<P: ChannelPort> Port for Checked<P> {
+    fn sample(&mut self) -> Option<(Binding, Duration)> {
+        let sample = self.port.sample()?;
+        let live = self.port.route()?;
+        live.same_placement(self.route).then_some(sample)
+    }
+
+    fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        let result = self.port.recv_from(buf)?;
+        // Established can hold plaintext across blocked ACK writes. There is
+        // no intervening receive, so keep the original metadata beside it.
+        let origin = self.port.ingress().ok_or(io::ErrorKind::InvalidData)?;
+        if !origin.route.same_placement(self.route) {
+            // Discard obsolete queued input before it can consume a position
+            // or elicit an ACK. Interrupted yields a turn without sending.
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        self.state.ingress.set(Some(origin));
+        Ok(result)
+    }
+
+    fn send_to(&mut self, bytes: &[u8], peer: SocketAddr) -> io::Result<usize> {
+        const HEADER: usize = 13; // 8-byte tag and 5-byte client header
+        let command = match bytes.get(HEADER - 1) {
+            Some(0x22 | 0x32) => true,
+            Some(0x06) => false,
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        // Completion and cancellation both drop Request. A late receipt may
+        // drain the batch, but neither path authorizes another Command write.
+        if command {
+            let live = self.port.route().ok_or(io::ErrorKind::PermissionDenied)?;
+            if !live.same_placement(self.route) || !live.can_send || !self.state.request_live() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        let n = self.port.send_to(bytes, peer)?;
+        // Established writes every fragment in order before retrying any.
+        // A guessed return_code in queued input cannot confirm an unsent tail.
+        if command && n == bytes.len() {
+            let remaining = &self.state.remaining;
+            remaining.set(remaining.get().saturating_sub(n - HEADER));
+        }
+        Ok(n)
+    }
+}
+
+/// Retain as Backend::Request. Drop cancels correlation and prevents any
+/// outstanding unconfirmed batch from being written again.
+#[must_use]
+pub struct Request(Rc<ChannelTextRequest>);
+
+pub struct Channel<P> {
+    wire: Option<Established<Checked<P>>>,
+    binding: Binding,
+    route: Route,
+    state: Rc<IoState>,
+    last_sequence: NonZeroU64,
+    payloads: Payloads,
+    outcomes: CommandOutcomes,
+    blocked: bool,
+    flight: bool,
+}
+
+pub enum Step {
+    IdleUntil(Duration),
+    BlockedUntil(Duration),
+    Progress,
+    Outcome(Frame),
+    Notification(Notification),
+    /// A malformed, unmatched, premature or cancelled command result.
+    Ignored(NonZeroU64),
+}
+
+/// Move as one unit to the serialized projection owner after releasing the Driver borrow.
+pub struct Notification {
+    origin: Ingress,
+    body: Plaintext,
+}
+
+impl Notification {
+    pub fn sequence(&self) -> NonZeroU64 {
+        self.origin.sequence
+    }
+
+    pub fn receive<T: Transport, A: AudioSource, C: Clock>(
+        self,
+        chat: &mut Chat,
+        control: &Control<T, A, C>,
+        roster: &mut Roster,
+    ) -> Result<(), wire::Error> {
+        let notification = AuthenticatedNotification {
+            context: self.origin.route.context,
+            scope: self.origin.route.scope,
+            sequence: self.origin.chat_sequence,
+            bytes: self.body.as_bytes(),
+        };
+        let event = RosterChannelNotification::at_ingress(notification, self.origin.stamp);
+        wire::receive_roster_channel_text(chat, control, roster, event)
+    }
+}
+
+impl<P: ChannelPort> Channel<P> {
+    /// Synchronous Backend::send. Supply the live placement before taking the
+    /// draft. Established samples it again around sealing and every I/O.
+    pub fn send(&mut self, command: Command, live: Option<Route>) -> Result<Request, Error> {
+        let Some(live) = live.filter(|route| route.same_placement(self.route)) else {
+            self.wire = None;
+            return Err(Error::Closed);
+        };
+        if self.wire.is_none() {
+            return Err(Error::Closed);
+        }
+        if !live.can_send {
+            return Err(Error::Denied);
+        }
+        if self.flight || self.blocked || self.state.request_live() {
+            return Err(Error::Busy);
+        }
+        let request = self.outcomes.write_channel_text(
+            &self.payloads,
+            command,
+            Some(self.route.room),
+            |bytes| {
+                let mut wire = self.wire.take().ok_or(Error::Closed)?;
+                if wire.submit(self.binding, bytes) != Ok(Submission::Queued) {
+                    return Err(Error::Closed);
+                }
+                self.state.remaining.set(bytes.len());
+                self.wire = Some(wire);
+                Ok(())
+            },
+        )?;
+        let request = Request(Rc::new(request));
+        self.state.pending.replace(Rc::downgrade(&request.0));
+        self.flight = true;
+        Ok(request)
+    }
+
+    /// One bounded turn. Every error retires this owner. Drop on teardown.
+    pub fn step(&mut self) -> Result<Step, established::Error> {
+        use established::{Error, Step as Wire};
+        let mut wire = self.wire.take().ok_or(Error::Closed)?;
+        if self.state.remaining.get() != 0 && !self.state.request_live() {
+            // Sealed positions cannot be skipped or reused after cancellation.
+            return Err(Error::Cancelled);
+        }
+        let step = wire.step(self.binding)?;
+        self.blocked = matches!(step, Wire::BlockedUntil(_));
+        let result = match step {
+            Wire::IdleUntil(t) => Step::IdleUntil(t),
+            Wire::BlockedUntil(t) => Step::BlockedUntil(t),
+            Wire::Progress => Step::Progress,
+            Wire::Receipt { batch_complete, .. } => {
+                self.flight = !batch_complete;
+                Step::Progress
+            }
+            Wire::Command(body) => self.dispatch(body)?,
+        };
+        self.wire = Some(wire);
+        Ok(result)
+    }
+
+    fn dispatch(&mut self, body: Plaintext) -> Result<Step, established::Error> {
+        let origin = self.state.ingress.take().ok_or(established::Error::Stale)?;
+        if origin.sequence <= self.last_sequence {
+            return Err(established::Error::Stale);
+        }
+        self.last_sequence = origin.sequence;
+        let bytes = body.as_bytes();
+        match bytes.split(|&b| b == b' ').next() {
+            Some(b"notifytextmessage") => Ok(Step::Notification(Notification { origin, body })),
+            Some(b"error") => {
+                if self.state.remaining.get() == 0 {
+                    let event = AuthenticatedOutcome {
+                        setup: origin.route.setup,
+                        context: origin.route.context,
+                        sequence: origin.sequence,
+                        bytes,
+                    };
+                    if let Ok(Some(frame)) = self.outcomes.receive(event) {
+                        return Ok(Step::Outcome(frame));
+                    }
+                }
+                Ok(Step::Ignored(origin.sequence))
+            }
+            // Unknown commands could revoke placement. Never continue sending blind.
+            _ => Err(established::Error::Framing),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
