@@ -7,6 +7,7 @@ from pathlib import Path
 
 
 PLAN = Path(__file__).with_name("inventory.json")
+EVIDENCE_SCHEMA = 2
 MAX_INPUT_BYTES = 256 * 1024
 MATRIX = ("ts3-hosted", "ts3-self-hosted", "ts6-hosted", "ts6-self-hosted")
 CASES = ("positive", "negative")
@@ -31,8 +32,9 @@ DESKTOP_OS = ("windows", "macos", "linux")
 MOBILE_OS = ("android", "ios", "ipados")
 SERVER_OS = (*DESKTOP_OS, "freebsd")
 ABI = ("x86", "x86_64", "armv7", "arm64")
-CODECS = ("none", "opus-voice", "opus-music", "speex-narrowband", "speex-wideband",
-          "speex-ultrawideband", "celt-mono")
+OPUS_CODECS = ("opus-voice", "opus-music")
+ADDITIONAL_CODECS = ("speex-narrowband", "speex-wideband", "speex-ultrawideband", "celt-mono")
+CODECS = ("none", *OPUS_CODECS, *ADDITIONAL_CODECS)
 LABEL = re.compile(r"[a-z][a-z0-9_]{0,47}")
 VERSION = re.compile(r"[0-9]{1,8}(?:\.[0-9]{1,8}){2,4}"
                      r"(?:-(?:alpha|beta|rc)[.-]?[0-9]{1,5}(?:\.[0-9]{1,5}){0,2})?"
@@ -171,8 +173,20 @@ def validate_pair(pair):
         if kind == "mobile" and endpoints is None:
             continue
         fields(endpoints, {"source", "recipient"})
+        require(any(endpoint is not None for endpoint in endpoints.values()))
         for endpoint in endpoints.values():
+            if kind == "mobile" and endpoint is None:
+                continue
             validate_endpoint(endpoint, mobile=kind == "mobile")
+
+
+def lane_endpoints(pair, direction):
+    source_kind, _, recipient_kind = direction.partition("-to-")
+    source = (pair[source_kind.removesuffix("-local")] or {}).get("source")
+    if not recipient_kind:
+        return (source,)
+    recipient = (pair[recipient_kind] or {}).get("recipient")
+    return source, recipient
 
 
 def validate_observation(status, evidence, reason, roles, local):
@@ -199,9 +213,12 @@ def validate_observation(status, evidence, reason, roles, local):
                 and reason["retest"] in RETEST)
 
 
-def validate_verified_context(pair, operation, case):
+def validate_verified_context(pair, operation, case, endpoints):
     if operation["id"] == "voice_codec" and case == "positive":
-        require(pair["servers"][0]["codec"] in ("opus-voice", "opus-music"))
+        require(pair["servers"][0]["codec"] in OPUS_CODECS)
+    if operation["id"] in ("account_sync", "account_sync_sign_out"):
+        source, recipient = endpoints
+        require(source["device"] != recipient["device"])
     dependency = operation.get("requires")
     storage = pair["servers"][0]["storage"]
     if dependency == "classic":
@@ -219,7 +236,7 @@ def validate_verified_context(pair, operation, case):
 
 def validate_evidence(document, plan, operations):
     fields(document, {"schema", "pairs", "results"})
-    require(type(document["schema"]) is int and document["schema"] == 1)
+    require(type(document["schema"]) is int and document["schema"] == EVIDENCE_SCHEMA)
     require(type(document["pairs"]) is list and type(document["results"]) is list)
     pairs, signatures = {}, set()
     for pair in document["pairs"]:
@@ -229,7 +246,7 @@ def validate_evidence(document, plan, operations):
         pairs[pair["id"]] = pair
         signatures.add(signature)
 
-    results, controls = {}, []
+    results = {}
     for result in document["results"]:
         fields(result, {"pair", "operation", "case", "direction", "status", "evidence", "reason"})
         pair_id, name, case, direction = (result[key] for key in ("pair", "operation", "case", "direction"))
@@ -240,22 +257,41 @@ def validate_evidence(document, plan, operations):
         directions = DIRECTIONS[operation["path"]]
         require(case in CASES and direction in directions)
         stock_control = direction == directions[0]
-        require(stock_control or pair["mobile"] is not None)
         key = (pair_id, name, case, direction)
         require(key not in results)
-        status, reason = result["status"], result["reason"]
+        status, evidence, reason = (result[field] for field in ("status", "evidence", "reason"))
         require(not stock_control or status not in ("unimplemented", "verified_mobile_adaptation"))
         roles = plan["roles"][operation["roles"]][case]
-        validate_observation(status, result["evidence"], reason, roles, operation["path"] == "local")
-        results[key] = status
-        cites_stock = status == "unsupported_external" and reason["alternative"] == "stock_control"
-        require(not stock_control or not cites_stock)
+        validate_observation(status, evidence, reason, roles, operation["path"] == "local")
+        if stock_control and status == "blocked":
+            require(reason != "stock_control")
+        if stock_control and status == "unsupported_external":
+            require(reason["alternative"] != "stock_control")
+        endpoints = lane_endpoints(pair, direction)
+        open_without_endpoint = status == "unimplemented" or (status == "blocked" and reason == "hardware")
+        if not open_without_endpoint:
+            require(all(endpoint is not None for endpoint in endpoints))
+        if evidence is not None and name == "voice_codec_additional":
+            require(pair["servers"][0]["codec"] in ADDITIONAL_CODECS)
         if status in VERIFIED:
-            validate_verified_context(pair, operation, case)
-        if not stock_control and (status in VERIFIED or cites_stock):
-            controls.append((pair_id, name, case, directions[0]))
+            validate_verified_context(pair, operation, case, endpoints)
+        results[key] = result
 
-    require(all(results.get(control) == "verified_equivalent" for control in controls))
+    for (pair_id, name, case, direction), result in results.items():
+        stock_direction = DIRECTIONS[operations[name]["path"]][0]
+        status = result["status"]
+        if direction == stock_direction or status not in (*VERIFIED, "unsupported_external"):
+            continue
+        control = results.get((pair_id, name, case, stock_direction))
+        require(control is not None)
+        if control["status"] == "verified_equivalent":
+            continue
+        reason = result["reason"]
+        require(status == "unsupported_external" and reason["alternative"] != "stock_control")
+        require(control["status"] == "blocked" or (
+            control["status"] == "unsupported_external"
+            and control["reason"]["dependency"] == reason["dependency"]
+        ))
 
 
 def main(args):
