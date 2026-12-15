@@ -543,10 +543,97 @@ fn scoped_keys_identity_and_reconnect_never_replay_a_write() {
     assert_eq!(client.submit(cmd), Err(Error::Stale));
     client.close();
     client.close();
-    assert_eq!(client.transport.disconnects, 2);
+    assert_eq!(client.transport.disconnects, 3);
     assert_eq!(
         client.update(context(8), 1, Update::Lost),
         Err(Error::Closed)
+    );
+}
+
+#[derive(Clone, Default)]
+struct RecordingDisconnects(Rc<RefCell<Vec<Context>>>);
+
+impl Transport for RecordingDisconnects {
+    fn enqueue(&mut self, _: Command) -> Result<(), Error> {
+        unreachable!("the admission test submits no commands")
+    }
+
+    fn complete(&mut self, _: Context, _: RequestId) {
+        unreachable!("the admission test submits no commands")
+    }
+
+    fn cancel(&mut self, _: Context, _: RequestId) {
+        unreachable!("the admission test submits no commands")
+    }
+
+    fn disconnect(&mut self, context: Context) {
+        self.0.borrow_mut().push(context);
+    }
+}
+
+#[test]
+fn ready_disconnects_owned_transport_when_key_unlock_fails() {
+    let disconnects = RecordingDisconnects::default();
+    let locked = MockKey {
+        locked: true,
+        ..keys()
+    };
+    let result = Control::ready(
+        context(7),
+        id(10),
+        &locked,
+        disconnects.clone(),
+        MockAudio::default(),
+        FakeClock::default(),
+    );
+    assert_eq!(result.err(), Some(Error::KeyUnavailable));
+    assert_eq!(disconnects.0.borrow().as_slice(), &[context(7)]);
+}
+
+#[test]
+fn reconnect_disconnects_only_the_admitted_candidate_when_key_unlock_fails() {
+    let disconnects = RecordingDisconnects::default();
+    let key = keys();
+    let locked = MockKey {
+        locked: true,
+        ..keys()
+    };
+    let mut client = Control::ready(
+        context(7),
+        id(10),
+        &key,
+        disconnects.clone(),
+        MockAudio::default(),
+        FakeClock::default(),
+    )
+    .unwrap();
+    let ready = client.snapshot();
+    assert_eq!(
+        client.reconnect(context(8), id(20), &locked),
+        Err(Error::NotReady)
+    );
+    assert_eq!(client.snapshot(), ready);
+    assert!(disconnects.0.borrow().is_empty());
+
+    client.update(context(7), 1, Update::Lost).unwrap();
+    let reconnecting = client.snapshot();
+    assert_eq!(
+        client.reconnect(context(7), id(20), &locked),
+        Err(Error::Stale)
+    );
+    assert_eq!(disconnects.0.borrow().as_slice(), &[context(7)]);
+    assert_eq!(
+        client.reconnect(context(8), id(20), &locked),
+        Err(Error::KeyUnavailable)
+    );
+    assert_eq!(client.snapshot(), reconnecting);
+    assert_eq!(disconnects.0.borrow().as_slice(), &[context(7), context(8)]);
+
+    client.reconnect(context(9), id(20), &key).unwrap();
+    drop(client);
+    assert_eq!(
+        disconnects.0.borrow().as_slice(),
+        &[context(7), context(8), context(9)]
     );
 }
 
@@ -1024,6 +1111,133 @@ fn paired_move_result_with_conflicting_placement_requires_resync() {
 }
 
 #[test]
+fn late_move_confirmation_applies_placement_without_reopening_its_receipt() {
+    let mut client = open();
+    let epoch = context(7);
+    client.submit(command(1, Intent::Move(id(20)))).unwrap();
+    client.update(epoch, 1, Update::Placement(id(30))).unwrap();
+    client
+        .update(
+            epoch,
+            2,
+            Update::Permissions(
+                id(30),
+                Permissions {
+                    talk: Capability::Available,
+                    broadcast: Capability::Available,
+                },
+            ),
+        )
+        .unwrap();
+    client
+        .update(epoch, 3, Update::MicPermission(true))
+        .unwrap();
+    client.submit(command(2, press(&client))).unwrap();
+    client.submit(command(3, choose_source(&client))).unwrap();
+    client
+        .update(epoch, 4, Update::BroadcastResult(id(3), true))
+        .unwrap();
+    let send = Intent::Send {
+        target: Target::Channel(id(30)),
+        draft: id(99),
+    };
+    client.submit(command(4, send)).unwrap();
+    let capture = client.audio.registration().unwrap();
+    assert!(client.audio.capture(capture, 42));
+    let before = client.snapshot();
+    let movement = before.view.movement.unwrap();
+    assert_eq!(movement.outcome, Outcome::Uncertain);
+    let confirmation = Update::MoveConfirmed(id(1), id(20));
+    assert_eq!(
+        client.update(context(6), 5, confirmation),
+        Err(Error::Stale)
+    );
+    assert_eq!(client.update(epoch, 4, confirmation), Err(Error::Duplicate));
+    assert_eq!(
+        client.update(epoch, 5, Update::MoveConfirmed(id(1), id(30))),
+        Err(Error::WrongTarget)
+    );
+    assert_eq!(client.snapshot(), before);
+    assert_eq!(client.take_mock_sample(capture), Some(42));
+    assert!(client.audio.capture(capture, 43));
+
+    assert_eq!(
+        client.update(epoch, 6, confirmation),
+        Err(Error::WrongTarget)
+    );
+    let after = client.snapshot();
+    assert_eq!(after.view.channel, Some(id(20)));
+    assert_eq!(after.view.permissions, Permissions::default());
+    assert_eq!(after.view.share, Share::Off);
+    assert!(!after.view.microphone_open);
+    assert_ne!(
+        after.view.capture_generation,
+        before.view.capture_generation
+    );
+    assert!(!client.can_transmit_audio(capture));
+    assert_eq!(client.audio.take(capture), None);
+    assert!(!client.audio.capture(capture, 44));
+    assert_eq!(after.view.movement, Some(movement));
+    let message = after.view.message.unwrap();
+    assert_eq!(message.outcome, Outcome::Uncertain);
+    assert_eq!(
+        client.terminal_receipts(after.cursor()).unwrap(),
+        &[movement, message]
+    );
+    assert_eq!(after.revision, before.revision + 1);
+    assert_eq!(
+        client.next_batch(before.cursor(), 1),
+        Batch::Delta {
+            from: before.cursor(),
+            to: after.cursor(),
+            changes: vec![Change {
+                view: after.view,
+                tree_revision: after.tree_revision,
+            }],
+        }
+    );
+    assert!(client.transport.queued.is_empty());
+    assert_eq!(client.submit(command(5, send)), Err(Error::WrongTarget));
+    assert_eq!(client.transport.sent, 2);
+}
+
+#[test]
+fn late_move_confirmation_reconciles_a_different_pending_move_by_placement() {
+    for target in [id(20), id(40)] {
+        let mut client = open();
+        let epoch = context(7);
+        client.submit(command(1, Intent::Move(id(20)))).unwrap();
+        client.update(epoch, 1, Update::Placement(id(30))).unwrap();
+        let next = command(2, Intent::Move(target));
+        client.submit(next).unwrap();
+        assert_eq!(
+            client.update(epoch, 2, Update::MoveConfirmed(id(1), id(20))),
+            Err(Error::WrongTarget)
+        );
+        assert_eq!(client.snapshot().view.channel, Some(id(20)));
+        let outcome = if target == id(20) {
+            assert_eq!(
+                client.snapshot().view.movement.unwrap().outcome,
+                Outcome::Pending
+            );
+            assert_eq!(client.transport.queued.front(), Some(&next));
+            client.update(epoch, 3, Update::Ack(id(2), true)).unwrap();
+            Outcome::Accepted
+        } else {
+            Outcome::Uncertain
+        };
+        assert_eq!(
+            client.snapshot().view.movement,
+            Some(Receipt {
+                command: next,
+                outcome
+            })
+        );
+        assert!(client.transport.queued.is_empty());
+    }
+}
+
+#[test]
 fn transfer_times_out_alongside_send_without_retry() {
     let mut client = open();
     client
@@ -1175,6 +1389,7 @@ fn movement_and_disconnect_purge_capture_before_transport_calls() {
         Move,
         BusyMove,
         Placement,
+        LateMoveConfirmation,
         Lost,
         Close,
     }
@@ -1184,6 +1399,7 @@ fn movement_and_disconnect_purge_capture_before_transport_calls() {
         Boundary::Move,
         Boundary::BusyMove,
         Boundary::Placement,
+        Boundary::LateMoveConfirmation,
         Boundary::Lost,
         Boundary::Close,
     ] {
@@ -1267,6 +1483,13 @@ fn movement_and_disconnect_purge_capture_before_transport_calls() {
                     client
                         .update(context, 3, Update::Placement(id(20)))
                         .unwrap();
+                    &["cancel"]
+                }
+                Boundary::LateMoveConfirmation => {
+                    assert_eq!(
+                        client.update(context, 3, Update::MoveConfirmed(id(99), id(20))),
+                        Err(Error::WrongTarget)
+                    );
                     &["cancel"]
                 }
                 Boundary::Lost => {
@@ -1457,6 +1680,45 @@ fn transfer_cancellation_clears_its_own_deadline_and_slot() {
     assert!(client.transport.queued.is_empty());
     assert_eq!(client.transport.sent, 3);
     assert_eq!(client.transport.cancellations, 2);
+}
+
+#[test]
+fn lost_link_aborts_local_transfer_and_keeps_late_server_completion_unconfirmed() {
+    let mut client = open();
+    let transfer = command(
+        1,
+        Intent::Transfer {
+            channel: id(10),
+            file: id(2),
+        },
+    );
+    client.submit(transfer).unwrap();
+    client.update(context(7), 1, Update::Lost).unwrap();
+    let aborted = Receipt {
+        command: transfer,
+        outcome: Outcome::Aborted,
+    };
+    assert_eq!(client.snapshot().view.transfer, Some(aborted));
+    assert!(client.transport.queued.is_empty());
+    assert_eq!(client.transport.cancellations, 1);
+    assert_eq!(
+        client.update(context(7), 2, Update::Ack(id(1), true)),
+        Err(Error::NotReady)
+    );
+
+    client.reconnect(context(8), id(10), &keys()).unwrap();
+    let reconnected = client.snapshot();
+    assert_eq!(
+        client.update(context(7), 2, Update::Ack(id(1), true)),
+        Err(Error::Stale)
+    );
+    assert_eq!(client.snapshot(), reconnected);
+    assert_eq!(
+        client.terminal_receipts(reconnected.cursor()).unwrap(),
+        &[aborted]
+    );
+    assert!(client.transport.queued.is_empty());
+    assert_eq!(client.transport.sent, 1);
 }
 
 #[test]
