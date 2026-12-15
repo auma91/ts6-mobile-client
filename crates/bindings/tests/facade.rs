@@ -392,23 +392,10 @@ impl AudioSource for TrackedAudio {
     }
 }
 
-#[test]
-fn competing_closes_wake_once_and_release_ports_while_session_is_retained() {
-    let counts = Arc::new(PortCounts::default());
-    let context = context();
-    let room = id(4);
-    let session = Session::open(
-        Control::ready(
-            context,
-            room,
-            &keys(context),
-            TrackedTransport(counts.clone(), MockTransport::default()),
-            TrackedAudio(counts.clone(), MockAudio::default()),
-            FakeClock::default(),
-        )
-        .unwrap(),
-    );
-    assert_eq!(Arc::strong_count(&counts), 3);
+fn start_capture<T: Transport, A: AudioSource>(session: &Session<T, A, FakeClock>) {
+    let snapshot = session.snapshot();
+    let context = snapshot.context;
+    let room = snapshot.view.channel.unwrap();
     session
         .update(
             context,
@@ -430,6 +417,25 @@ fn competing_closes_wake_once_and_release_ports_while_session_is_retained() {
         .submit(command(context, 1, Intent::Press(generation)))
         .unwrap();
     assert!(session.snapshot().view.microphone_open);
+}
+
+#[test]
+fn competing_closes_wake_once_and_release_ports_while_session_is_retained() {
+    let counts = Arc::new(PortCounts::default());
+    let context = context();
+    let session = Session::open(
+        Control::ready(
+            context,
+            id(4),
+            &keys(context),
+            TrackedTransport(counts.clone(), MockTransport::default()),
+            TrackedAudio(counts.clone(), MockAudio::default()),
+            FakeClock::default(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(Arc::strong_count(&counts), 3);
+    start_capture(&session);
     let pending = send(context, 2);
     session.submit(pending).unwrap();
 
@@ -473,8 +479,7 @@ fn competing_closes_wake_once_and_release_ports_while_session_is_retained() {
     assert_eq!(recovery.terminal_receipts[0].outcome, Outcome::Uncertain);
 }
 
-#[test]
-fn close_retires_a_wait_while_the_producers_wake_is_in_flight() {
+fn pausing_waker() -> (Waker, Receiver<()>, SyncSender<()>) {
     struct PausingWake {
         started: SyncSender<()>,
         resume: Mutex<Receiver<()>>,
@@ -486,20 +491,88 @@ fn close_retires_a_wait_while_the_producers_wake_is_in_flight() {
             self.resume
                 .lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(TIMEOUT)
                 .expect("close must proceed while the executor wake is in flight");
         }
     }
 
-    let session = fixture();
-    let before = session.snapshot();
-    let mut subscriber = session.subscribe().unwrap();
     let (started, entered) = mpsc::sync_channel(1);
     let (release, resume) = mpsc::sync_channel(1);
     let waker = Waker::from(Arc::new(PausingWake {
         started,
         resume: Mutex::new(resume),
     }));
+    (waker, entered, release)
+}
+
+#[test]
+fn close_purges_capture_before_waking_the_subscriber() {
+    #[derive(Default)]
+    struct Buffer {
+        active: Option<AudioCapture>,
+        samples: Vec<i16>,
+    }
+    struct Audio(Arc<Mutex<Buffer>>);
+    impl AudioSource for Audio {
+        fn start(&mut self, capture: AudioCapture) -> Result<(), Error> {
+            self.0.lock().unwrap().active = Some(capture);
+            Ok(())
+        }
+
+        fn stop_and_purge(&mut self) {
+            let mut buffer = self.0.lock().unwrap();
+            buffer.active = None;
+            buffer.samples.clear();
+        }
+    }
+
+    bounded(|| {
+        let buffer = Arc::new(Mutex::new(Buffer::default()));
+        let session = Session::open(
+            Control::ready(
+                context(),
+                id(4),
+                &keys(context()),
+                MockTransport::default(),
+                Audio(buffer.clone()),
+                FakeClock::default(),
+            )
+            .unwrap(),
+        );
+        start_capture(&session);
+        {
+            let mut buffer = buffer.lock().unwrap();
+            assert!(buffer.active.is_some());
+            buffer.samples.push(42);
+        }
+        let mut subscriber = session.subscribe().unwrap();
+        let mut wait = subscriber.next_batch(session.snapshot().cursor(), 1);
+        let (waker, entered, release) = pausing_waker();
+        assert!(poll(&mut wait, &waker).is_pending());
+        thread::scope(|scope| {
+            let first = scope.spawn(|| ready(session.close()));
+            entered.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(poll(&mut wait, &waker), Poll::Ready(Err(Error::Closed)));
+            assert_eq!(session.interrupt(), Err(Error::Closed));
+            let (active, queued) = {
+                let buffer = buffer.lock().unwrap();
+                (buffer.active, buffer.samples.len())
+            };
+            let result = poll(&mut pin!(session.close()), Waker::noop());
+            release.send(()).unwrap();
+            let closed = first.join().unwrap();
+            assert_eq!((active, queued), (None, 0));
+            assert_eq!(result, Poll::Ready(closed));
+        });
+    });
+}
+
+#[test]
+fn close_retires_a_wait_while_the_producers_wake_is_in_flight() {
+    let session = fixture();
+    let before = session.snapshot();
+    let mut subscriber = session.subscribe().unwrap();
+    let (waker, entered, release) = pausing_waker();
     let mut wait = subscriber.next_batch(before.cursor(), 1);
     assert!(poll(&mut wait, &waker).is_pending());
 
@@ -694,6 +767,7 @@ fn disconnect_can_reenter_while_a_competing_close_waits_for_the_final_snapshot()
     bounded(|| {
         let (entered, paused) = mpsc::channel();
         let (resume, release) = mpsc::channel();
+        let (subscriber_done, subscriber_finished) = mpsc::channel();
         let competing = Arc::new(WakeCount::default());
         let session = Arc::<HostSession>::new_cyclic(|weak| {
             let weak = weak.clone();
@@ -710,8 +784,9 @@ fn disconnect_can_reenter_while_a_competing_close_waits_for_the_final_snapshot()
                 })),
                 inner: MockTransport::default(),
                 on_drop: Some(Box::new(move || {
-                    // A destructor may join the worker driving the other close.
+                    // Destructors may join workers driving either wait.
                     assert_eq!(notified.0.load(Ordering::Relaxed), 1);
+                    subscriber_finished.recv_timeout(TIMEOUT).unwrap();
                 })),
             })
         });
@@ -719,8 +794,7 @@ fn disconnect_can_reenter_while_a_competing_close_waits_for_the_final_snapshot()
         let before = session.recover();
         let mut subscriber = session.subscribe().unwrap();
         let mut wait = subscriber.next_batch(before.snapshot.cursor(), 1);
-        let wakes = Arc::new(WakeCount::default());
-        let waker = Waker::from(wakes.clone());
+        let (waker, waking, release_wake) = pausing_waker();
         assert!(poll(&mut wait, &waker).is_pending());
 
         let owner = session.clone();
@@ -728,7 +802,7 @@ fn disconnect_can_reenter_while_a_competing_close_waits_for_the_final_snapshot()
         paused.recv_timeout(TIMEOUT).unwrap();
         assert_eq!(session.recover(), before);
         assert_eq!(session.snapshot(), before.snapshot);
-        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+        assert_eq!(waking.try_recv(), Err(mpsc::TryRecvError::Empty));
         assert_eq!(session.submit(send(context(), 2)), Err(Error::Closed));
         assert!(matches!(session.subscribe(), Err(Error::Closed)));
         assert_eq!(poll(&mut wait, &waker), Poll::Ready(Err(Error::Closed)));
@@ -753,10 +827,10 @@ fn disconnect_can_reenter_while_a_competing_close_waits_for_the_final_snapshot()
         assert!(second.as_mut().poll(&mut cx).is_pending());
         assert_eq!(Arc::strong_count(&canceled), 2);
         resume.send(()).unwrap();
-        let closed = first.join().unwrap();
+        waking.recv_timeout(TIMEOUT).unwrap();
         assert_eq!(canceled.0.load(Ordering::Relaxed), 0);
         assert_eq!(competing.0.load(Ordering::Relaxed), 1);
-        assert_eq!(session.recover().snapshot, closed);
+        let closed = session.recover().snapshot;
         assert_eq!(closed.view.phase, Phase::Closed);
         assert_eq!(closed.view.message.unwrap().outcome, Outcome::Uncertain);
         subscriber
@@ -764,6 +838,8 @@ fn disconnect_can_reenter_while_a_competing_close_waits_for_the_final_snapshot()
             .unwrap();
         assert_eq!(session.snapshot().revision, closed.revision + 1);
         assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(closed));
-        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+        subscriber_done.send(()).unwrap();
+        release_wake.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), closed);
     });
 }

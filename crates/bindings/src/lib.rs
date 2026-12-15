@@ -195,10 +195,10 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
         Ok(Subscriber { session: self })
     }
 
-    /// The first poll stops admission and runs synchronous teardown. A pending
-    /// batch wait is woken immediately and can only return [Error::Closed].
-    /// Racing closes await the same final snapshot. It is published before
-    /// port destruction, so a worker joined by a destructor can finish first.
+    /// The first poll stops admission and runs synchronous teardown. Batch
+    /// polls return [Error::Closed] as soon as teardown starts. After capture
+    /// is purged, shutdown publishes the final snapshot and wakes racing closes
+    /// before notifying the subscriber and destroying the ports.
     pub async fn close(&self) -> Snapshot {
         let mut result: Option<Arc<OnceLock<Snapshot>>> = None;
         let mut registration = None;
@@ -247,14 +247,15 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
         .await
     }
 
-    fn finish_close(&self, mut control: Box<Control<T, A, C>>, waiter: Option<Waker>) -> Snapshot {
-        if let Some(waiter) = waiter {
-            waiter.wake();
-        }
+    fn finish_close(
+        &self,
+        mut control: Box<Control<T, A, C>>,
+        batch_waiter: Option<Waker>,
+    ) -> Snapshot {
         control.close();
         let recovery = Box::new(Recovery::read(&control));
         let snapshot = recovery.snapshot;
-        let waiters = {
+        let close_waiters = {
             let mut state = self.lock();
             let Owner::Closing {
                 waiters, result, ..
@@ -265,8 +266,12 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
             result.set(snapshot).unwrap();
             waiters
         };
-        for waiter in waiters.into_iter().filter_map(|w| w.upgrade()) {
+        for waiter in close_waiters.into_iter().filter_map(|w| w.upgrade()) {
             waiter.wake_by_ref();
+        }
+        // A subscriber's executor may block waiting for a competing close.
+        if let Some(waiter) = batch_waiter {
+            waiter.wake();
         }
         // A port destructor can join a host worker waiting for the final result.
         drop(control);
