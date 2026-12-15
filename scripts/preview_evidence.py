@@ -41,8 +41,14 @@ def baseline(env, now):
         return None
 
     master = command("git", "rev-parse", "refs/remotes/origin/master")
+    # The pinned subtree alone misses a second top-level spelling that
+    # aliases the same Windows directory. Check both committed trees.
+    for ref in (master, "HEAD"):
+        roots = command("git", "ls-tree", "--name-only", "-z", ref).split("\0")
+        if [p for p in roots if p.rstrip(" .").casefold() == "android"] != ["android"]:
+            return None
     command("git", "diff", "--quiet", "--no-ext-diff", "--ignore-submodules=none",
-            master, "HEAD", "--", *INPUTS)
+            master, "HEAD", "--", *(f":(icase,literal){path}" for path in INPUTS))
     url = "workflows/android-preview.yml/runs?branch=master&event=push&per_page=1"
     run = api(url)["workflow_runs"][0]
     expected = {"event": "push", "head_branch": "master", "head_sha": master,
