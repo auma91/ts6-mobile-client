@@ -3,6 +3,80 @@ use ts6_audio::{capture_source, CaptureRegistrations, CaptureSource, FRAME_SAMPL
 
 type Endpoint = Session<MockTransport, CaptureSource, FakeClock>;
 
+#[derive(Default)]
+struct Probe {
+    callback: std::cell::RefCell<Option<ts6_audio::PlaybackCallback>>,
+    rendered: std::cell::Cell<Option<(usize, i16)>>,
+}
+
+impl Probe {
+    fn observe(&self) {
+        if let Some(mut callback) = self.callback.take() {
+            let mut sample = [9];
+            self.rendered
+                .set(Some((callback.render(&mut sample), sample[0])));
+        }
+    }
+}
+
+impl Transport for &Probe {
+    fn enqueue(&mut self, _: Command) -> Result<(), Error> {
+        Ok(())
+    }
+    fn complete(&mut self, _: Context, _: NonZeroU64) {}
+    fn cancel(&mut self, _: Context, _: NonZeroU64) {
+        self.observe();
+    }
+    fn disconnect(&mut self, _: Context) {
+        self.observe();
+    }
+}
+
+#[test]
+fn playback_is_silent_inside_transport_teardown() {
+    for update in [
+        Update::Lost,
+        Update::Placement(id(5)),
+        Update::MoveConfirmed(id(9), id(5)),
+    ] {
+        let probe = Probe::default();
+        let (source, _) = capture_source();
+        let s = Session::open(
+            Control::ready(
+                candidate(),
+                id(4),
+                &keys(candidate()),
+                &probe,
+                source,
+                FakeClock::default(),
+            )
+            .unwrap(),
+        );
+        let c = s.snapshot().context;
+        if update != Update::Lost {
+            s.submit(command(
+                c,
+                1,
+                Intent::Send {
+                    target: Target::Channel(id(4)),
+                    draft: id(2),
+                },
+            ))
+            .unwrap();
+        }
+        let (mut writer, callback) = s.start_playback(s.snapshot().cursor()).unwrap();
+        assert!(writer.queue(&[52; FRAME_SAMPLES]));
+        probe.callback.replace(Some(callback));
+        let result = s.update(c, 1, update);
+        if matches!(update, Update::MoveConfirmed(..)) {
+            assert_eq!(result, Err(Error::WrongTarget));
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(probe.rendered.get(), Some((0, 0)), "{update:?}");
+    }
+}
+
 fn endpoint() -> (Endpoint, CaptureRegistrations) {
     let (source, registrations) = capture_source();
     let session = Session::open(
