@@ -12,6 +12,7 @@ path = "connection.rs"
 
 [dependencies]
 getrandom = "=0.2.17"
+sha1 = { version = "=0.10.7", default-features = false }
 sha2 = { version = "=0.10.9", default-features = false }
 ts6-session = { path = "../../crates/session" }
 ts6-peer-proof = { path = "../peer-proof" }

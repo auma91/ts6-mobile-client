@@ -8,6 +8,23 @@ The command carries the build's version and host platform with a standard padded
 
 Live login still requires external authorization for truthful host version, platform and signature metadata and an app-specific hardware identifier treatment. An authorized stock-peer test must verify server acceptance. The owner must also clear peer trust before identity disclosure, authenticated framing and transport integration. Synthetic inputs exercise the serialization boundary and carry no standing outside those tests. [Protocol and redistribution requirements](protocol-provenance.md)
 
+## Windows experiment
+
+The [password adapter](../experiments/connection/login/credential.rs)
+requests one owned password only inside the authorized login callback.
+Return no value on failure. Empty or oversized input fails closed. For
+TeamSpeak compatibility it hashes the exact UTF-8 bytes with SHA-1 and
+uses standard padded Base64. Treat the result as a credential. Never log
+the input, digest, encoded field or command. The adapter clears its owned
+input and output buffers on drop. The existing command serializer uses
+ordinary string storage, so this makes no process-wide erasure guarantee.
+A passwordless server uses the existing explicit no-password path.
+
+The [quiet exit regression](../experiments/connection/login/tests/quiet_exit.rs)
+keeps the original encrypted session through admission, observed self mute
+and acknowledged quit without requiring a complete member view or enabling
+outgoing chat. It does not establish live slot release.
+
 ## Verification and provenance
 
 `cargo test --offline --locked -j 2 -p ts6-session --lib transport::client_init::tests` checks the exact command bytes, escaping, limits, stale evidence and disclosure order with synthetic data. `cargo test --offline --locked -j 2 -p ts6-store --test identity_trust driver::client_init` checks that a pin mismatch reaches neither the backend nor the input provider and that a fresh pinned setup can serialize from the backend using the public API. `cargo clippy --offline --locked -j 2 -p ts6-session --lib -- -D warnings -D clippy::unwrap_used` checks the production library.
