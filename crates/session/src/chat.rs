@@ -5,6 +5,7 @@
 use crate::control::{self, Batch, Capability, Command, Context, Control, Cursor, Intent};
 use crate::control::{Outcome, Phase, Receipt, ReceiptId, Target, View};
 use crate::ports::{AudioSource, Clock, KeyPort, Transport};
+use crate::transport::welcome::members::{Admitted, Completed};
 use crate::transport::{Backend, Driver};
 use crate::{ChannelId, RequestId};
 use std::cell::RefCell;
@@ -13,6 +14,8 @@ use std::fmt;
 use std::num::NonZeroU64 as Id;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+pub mod wire;
 
 #[cfg(test)]
 mod tests;
@@ -184,9 +187,25 @@ impl Payloads {
     /// Called synchronously by `Transport::enqueue`. Checks the draft handle,
     /// target, request, schema, and full admitted context before taking the text.
     pub fn take(&self, command: Command) -> Option<Payload> {
+        self.take_prepared(command, |_| Ok(()))
+            .ok()
+            .map(|(payload, ())| payload)
+    }
+
+    /// Keep the payload staged unless preparation succeeds under the slot lock.
+    fn take_prepared<R>(
+        &self,
+        command: Command,
+        prepare: impl FnOnce(&Payload) -> Result<R, control::Error>,
+    ) -> Result<(Payload, R), control::Error> {
         let mut slot = self.slot.lock().expect("chat payload slot poisoned");
-        let staged = slot.as_mut().filter(|staged| staged.command == command)?;
-        staged.payload.take()
+        let staged = slot
+            .as_mut()
+            .filter(|staged| staged.command == command)
+            .ok_or(control::Error::Unverified)?;
+        let prepared = prepare(staged.payload.as_ref().ok_or(control::Error::Unverified)?)?;
+        let payload = staged.payload.take().expect("prepared a staged payload");
+        Ok((payload, prepared))
     }
 
     pub(crate) fn stage(&self, payload: Payload) -> Result<Handoff<'_>, control::Error> {
@@ -396,9 +415,23 @@ impl Chat {
         context: Context,
         keys: &impl KeyPort,
     ) -> Result<Scope, Error> {
+        self.reconnect_driver_with_members(control, driver, context, keys, None)
+            .map(|(scope, _)| scope)
+    }
+
+    /// Preserve the chat projection across driver admission. The owner must
+    /// publish any returned roster evidence separately from chat permissions.
+    pub fn reconnect_driver_with_members<B: Backend, D: Clock, A: AudioSource, C: Clock>(
+        &mut self,
+        control: &mut Control<&RefCell<Driver<B, D>>, A, C>,
+        driver: &RefCell<Driver<B, D>>,
+        context: Context,
+        keys: &impl KeyPort,
+        members: Option<Completed>,
+    ) -> Result<(Scope, Option<Admitted>), Error> {
         self.sync(control)?;
-        Driver::reconnect(driver, context, keys, control)?;
-        Ok(self.resume(control.snapshot()))
+        let admitted = Driver::reconnect_with_members(driver, context, keys, control, members)?;
+        Ok((self.resume(control.snapshot()), admitted))
     }
 
     fn resume(&mut self, state: control::Snapshot) -> Scope {
@@ -458,6 +491,17 @@ impl Chat {
         self.advance(sequence)?;
         self.access = None;
         Ok(())
+    }
+
+    /// Read channel send authority from the last synchronized placement and
+    /// membership. Call sync first and refresh after every membership change.
+    pub fn can_send_channel(&self, scope: Scope) -> bool {
+        self.scope == scope
+            && scope.channel.is_some()
+            && self
+                .access
+                .as_ref()
+                .is_some_and(|access| require_permission(access.send_channel).is_ok())
     }
 
     /// Create a single-use draft with immutable text and target. The caller can
@@ -645,11 +689,31 @@ impl Chat {
         sequence: Id,
         incoming: Incoming<'_>,
     ) -> Result<(), Error> {
+        let channel = self.begin_receive(control, scope, sequence)?;
+        self.project_incoming(scope, channel, sequence, incoming)
+    }
+
+    fn begin_receive<T: Transport, A: AudioSource, C: Clock>(
+        &mut self,
+        control: &Control<T, A, C>,
+        scope: Scope,
+        sequence: Id,
+    ) -> Result<ChannelId, Error> {
         let channel = self.check_scope(control, scope)?;
         if !self.advance(sequence)? {
             self.access = None;
             return Err(Error::Gap);
         }
+        Ok(channel)
+    }
+
+    fn project_incoming(
+        &mut self,
+        scope: Scope,
+        channel: ChannelId,
+        sequence: Id,
+        incoming: Incoming<'_>,
+    ) -> Result<(), Error> {
         let access = self.access.as_ref().ok_or(control::Error::Unverified)?;
         let local = self.local.expect("known membership has a local UID");
         let conversation = access.conversation(channel, local, &incoming)?;

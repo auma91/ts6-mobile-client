@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "ts6-connection-probe"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "Apache-2.0"
+
+[lib]
+path = "connection.rs"
+
+[dependencies]
+ts6-session = { path = "../../crates/session" }
+ts6-peer-proof = { path = "../peer-proof" }
+ts6-command-frames = { path = "../command-frames" }
+
+[dev-dependencies]
+aes = { version = "=0.8.4", features = ["zeroize"] }
+eax = { version = "=0.5.0", default-features = false }
+p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa"] }
+curve25519-dalek = { version = "=4.1.3", default-features = false, features = ["zeroize"] }
