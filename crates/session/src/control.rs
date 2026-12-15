@@ -382,7 +382,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         clock: C,
     ) -> Result<Self, Error> {
         audio.stop_and_purge();
-        keys.unlock(context.server, context.identity)
+        keys.unlock_for_attempt(context)
             .inspect_err(|_| transport.disconnect(context))?;
         let mut room = Session::default();
         room.apply(context.epoch.get(), Event::Ready(channel));
@@ -1073,7 +1073,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
             return Err(Error::Stale);
         }
         self.highest_attempted_epoch = context.epoch;
-        keys.unlock(context.server, context.identity)
+        keys.unlock_for_attempt(context)
             .inspect_err(|_| self.transport.disconnect(context))?;
         self.state.context = context;
         self.sequence = 0;
