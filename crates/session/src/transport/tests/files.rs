@@ -145,6 +145,66 @@ fn approved_directions_reach_backend_and_publish_only_after_matching_ack() {
 }
 
 #[test]
+fn reconnect_rejects_a_superseded_room_before_file_negotiation() {
+    let (driver, lab, time) = connected();
+    let io = Memory::default();
+    let mut files = file_client(&driver, &io, time);
+    let old = files.control().snapshot().context;
+    let offer = files.offer(selection(Direction::Upload, 1)).unwrap();
+    deliver(&driver, &lab, &mut files, 3, Update::Lost);
+    let before = files.control().snapshot();
+    lab.identity.take();
+    let next = Context::new(old.server, old.identity, id(4));
+    start_next(&mut driver.borrow_mut(), &lab, old, next);
+    frame(&lab, next, 3, Incoming::Update(Update::Placement(id(5))));
+    assert_eq!(
+        files.reconnect(next, id(4), &keys()),
+        Err(Error::WrongTarget)
+    );
+    assert_eq!(files.control().snapshot(), before);
+    assert_eq!(files.approve(offer, id(1)), Err(Error::Stale.into()));
+    assert_eq!(
+        files.offer(offer.target().selection),
+        Err(Error::NotReady.into())
+    );
+    assert_eq!(lab.sent.get(), None);
+    assert_eq!(driver.borrow().phase(), Phase::Closing);
+    assert_eq!(driver.borrow_mut().poll(), None);
+    lab.drained.set(Some(Ok(())));
+    assert_eq!(driver.borrow_mut().poll(), None);
+    assert!(lab.peer_released.get());
+    assert_eq!(lab.quits.get(), 1);
+    assert_eq!(lab.live.get(), 0);
+}
+
+#[test]
+fn files_reconnect_rejects_a_denial_from_the_new_registration() {
+    let (driver, lab, time) = connected();
+    let io = Memory::default();
+    let mut files = file_client(&driver, &io, time);
+    let old = files.control().snapshot().context;
+    deliver(&driver, &lab, &mut files, 3, Update::Lost);
+    lab.identity.take();
+    let candidate = Context::new(old.server, old.identity, id(4));
+    start_next(&mut driver.borrow_mut(), &lab, old, candidate);
+    lab.failure_on_bind.set(Some(Failure::Kicked));
+    assert_eq!(
+        files.reconnect(candidate, id(4), &keys()),
+        Err(Error::Closed)
+    );
+    let snapshot = files.control().snapshot();
+    assert_eq!(snapshot.context, old);
+    assert_eq!(snapshot.view.phase, ControlPhase::Closed);
+    assert_eq!(snapshot.view.channel, None);
+    assert_eq!(
+        driver.borrow_mut().poll(),
+        Some((candidate, Event::Failed(Failure::Kicked)))
+    );
+    assert_eq!(lab.live.get(), 0);
+    assert_eq!(lab.quits.get(), 0);
+}
+
+#[test]
 fn files_reconnect_binds_fresh_scope_before_chat_and_retry() {
     let (driver, lab, time) = connected();
     let io = Memory::default();

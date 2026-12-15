@@ -100,7 +100,14 @@ impl Context {
                 })?;
                 Ok(issued)
             });
-        result.inspect_err(|_| transport.disconnect(candidate))
+        result.map_err(|error| {
+            transport.disconnect(candidate);
+            if transport.terminal_failure(candidate) {
+                Error::Closed
+            } else {
+                error
+            }
+        })
     }
 }
 
@@ -413,6 +420,22 @@ pub enum Batch {
     Resync,
 }
 
+/// Initial admission failed. The caller still owns the transport, including
+/// any failure event or asynchronous disconnect it needs to drive.
+pub struct ReadyError<T> {
+    pub error: Error,
+    pub transport: T,
+}
+
+// Transport handles may contain private endpoint or identity information.
+impl<T> std::fmt::Debug for ReadyError<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadyError")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
 pub struct Control<T: Transport, A: AudioSource, C: Clock> {
     state: Snapshot,
     highest_attempted_epoch: Id,
@@ -444,6 +467,8 @@ enum Write {
 impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
     /// Take ownership of synchronized transport at a confirmed placement.
     /// Scoped transports bind callbacks before the first snapshot is available.
+    /// On rejection inspect [`ReadyError::error`] and recover [`ReadyError::transport`].
+    /// A failed preflight leaves an unrelated or mismatched attempt untouched.
     pub fn ready(
         context: Context,
         channel: ChannelId,
@@ -451,10 +476,15 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         mut transport: T,
         mut audio: A,
         clock: C,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, ReadyError<T>> {
         audio.stop_and_purge();
-        transport.check_attempt(None, context, channel)?;
-        let context = context.admit(None, channel, keys, &mut transport)?;
+        let admission = transport
+            .check_attempt(None, context, channel)
+            .and_then(|()| context.admit(None, channel, keys, &mut transport));
+        let context = match admission {
+            Ok(issued) => issued,
+            Err(error) => return Err(ReadyError { error, transport }),
+        };
         let mut room = Session::default();
         room.apply(context.epoch.get(), Event::Ready(channel));
         let view = View {
@@ -848,7 +878,6 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         self.require_receipt_space()
             .and_then(|()| enqueue(&mut self.transport))
             .inspect_err(|error| {
-                // A closed send is synchronous link loss. No later poll is required.
                 if *error == Error::Closed {
                     self.end(Phase::Reconnecting);
                 }
@@ -1189,8 +1218,18 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         self.move_acknowledged = false;
         if self.state.view.phase == Phase::Ready {
             self.transport.disconnect(self.state.context);
+        } else if phase == Phase::Closed {
+            self.transport.cancel_reconnect(self.state.context);
         }
-        self.state.view.phase = phase;
+        // Disconnect itself can uncover a denial behind the event that
+        // triggered resynchronization (for example, a move timeout).
+        self.state.view.phase = if phase == Phase::Reconnecting
+            && self.transport.terminal_failure(self.state.context)
+        {
+            Phase::Closed
+        } else {
+            phase
+        };
         self.state.view.permissions = Permissions::default();
         self.state.view.mic_allowed = false;
         self.tree.clear();
@@ -1219,9 +1258,24 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         {
             return Err(Error::Stale);
         }
-        self.transport.check_attempt(Some(old), context, channel)?;
-        self.highest_attempted_epoch = context.epoch;
-        self.state.context = context.admit(Some(old), channel, keys, &mut self.transport)?;
+        let issued = self
+            .transport
+            .check_attempt(Some(old), context, channel)
+            .and_then(|()| {
+                self.highest_attempted_epoch = context.epoch;
+                context.admit(Some(old), channel, keys, &mut self.transport)
+            })
+            .map_err(|error| {
+                // A denial belongs to the candidate, but ends the previous
+                // owner's retry loop without publishing the rejected scope.
+                if self.transport.terminal_failure(context) {
+                    self.close();
+                    Error::Closed
+                } else {
+                    error
+                }
+            })?;
+        self.state.context = issued;
         self.sequence = 0;
         self.last_id = 0;
         self.history.clear();
