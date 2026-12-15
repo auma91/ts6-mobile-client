@@ -239,7 +239,7 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
     /// on HostRequestedQuit. Supply the next original setup sequence.
     /// Advance it only on Collecting, Text or Frame. Every error retires this owner.
     /// Forward frames unchanged to Driver. After the tree, finish initial
-    /// membership and drain setup receipts. Remote departures and moves
+    /// membership and drain setup receipts. Remote entries, departures and moves
     /// during the drain revoke even a completed member view.
     pub fn step(&mut self, sequence: NonZeroU64) -> Result<Step, Error> {
         let mut active = self.active.take().ok_or(Error::Closed)?;

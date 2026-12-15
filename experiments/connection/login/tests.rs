@@ -723,13 +723,32 @@ fn through_tree(
 
 #[test]
 fn public_handoff_preserves_welcome_receipts_and_encrypted_channel_positions() {
-    handoff("send", None);
+    handoff("send", None, None);
 }
+
+const NEW_ENTRY: &[u8] =
+    b"notifycliententerview clid=9 ctid=4 client_nickname=New client_type=0 client_unique_identifier=new";
 
 #[test]
 fn remote_change_after_member_completion_preserves_login_receipt_and_chat() {
-    handoff("departure", None);
-    handoff("move", None);
+    for change in [
+        NEW_ENTRY,
+        br"notifycliententerview clid=9 ctid=4 client_nickname=New\sUser client_type=0 client_unique_identifier=new\/= client_meta_data|clid=10 ctid=0 client_nickname=Query client_type=1",
+        b"notifyclientleftview clid=8 reasonid=8",
+        b"notifyclientmoved clid=8 ctid=9",
+    ] {
+        handoff("send", None, Some(change));
+    }
+}
+
+#[test]
+fn remote_entry_cannot_override_withdrawal_or_reuse_its_sequence() {
+    handoff(
+        "withdraw",
+        Some(established::Error::Cancelled),
+        Some(NEW_ENTRY),
+    );
+    handoff("sequence", None, Some(NEW_ENTRY));
 }
 
 #[test]
@@ -747,13 +766,13 @@ fn handoff_rejects_stale_evidence_and_unsettled_login_without_io() {
         ("deadline", Expired),
         ("outstanding", Unsettled),
     ] {
-        handoff(case, Some(error));
+        handoff(case, Some(error), None);
     }
 }
 
 #[test]
 fn post_tree_member_boundary_remains_the_channel_sequence_floor() {
-    handoff("sequence", None);
+    handoff("sequence", None, None);
 }
 
 struct PendingChannel<'a> {
@@ -765,6 +784,7 @@ struct PendingChannel<'a> {
 
 fn prepare_channel<'a>(
     case: &str,
+    change: Option<&[u8]>,
     wire: &'a Wire,
     setup: SetupBinding,
     auth: &Authentication,
@@ -798,13 +818,11 @@ fn prepare_channel<'a>(
         assert!(matches!(login.step(id(7)), Ok(Step::Progress)));
         assert!(!login.settled().unwrap());
 
-        match case {
-            "departure" => wire.command(5, b"notifyclientleftview clid=8 reasonid=8"),
-            "move" => wire.command(5, b"notifyclientmoved clid=8 ctid=9"),
-            _ => {}
+        if let Some(command) = change {
+            wire.command(5, command);
         }
         wire.reads.borrow_mut().push_back(packet(32, 6, &[0, 31]));
-        if matches!(case, "departure" | "move") {
+        if change.is_some() {
             assert!(matches!(login.step(id(7)).unwrap(), Step::Collecting));
             assert!(!login.settled().unwrap());
             last = 7;
@@ -822,7 +840,7 @@ fn prepare_channel<'a>(
     }
 }
 
-fn handoff(case: &str, rejection: Option<established::Error>) {
+fn handoff(case: &str, rejection: Option<established::Error>, change: Option<&[u8]>) {
     let wire = Wire::default();
     let bridge = Bridge {
         wire: &wire,
@@ -839,6 +857,7 @@ fn handoff(case: &str, rejection: Option<established::Error>) {
         run: Some(|setup, auth: &Authentication| {
             pending.set(Some(prepare_channel(
                 case,
+                change,
                 &wire,
                 setup,
                 auth,
@@ -858,7 +877,7 @@ fn handoff(case: &str, rejection: Option<established::Error>) {
     let ready =
         Driver::ready_with_members(&driver, context(), &keys, Fixed, Fixed, Some(members)).unwrap();
     let mut control = ready.control;
-    let changed = matches!(case, "departure" | "move");
+    let changed = change.is_some();
     assert_eq!(ready.members.is_none(), changed);
     assert_eq!(control.snapshot().view.channel, Some(id(4)));
     let payloads = Payloads::default();
@@ -924,8 +943,8 @@ fn handoff(case: &str, rejection: Option<established::Error>) {
     assert_eq!(wire.writes.borrow()[setup_writes], wire.writes.borrow()[1]);
     assert!(matches!(channel.step(), Ok(channel::Step::IdleUntil(END))));
     if case == "sequence" {
-        wire.sequence.set(Some(id(6)));
-        wire.command(5, b"error id=0 msg=ok return_code=2");
+        wire.sequence.set(Some(id(sequence - 1)));
+        wire.command(offset, b"error id=0 msg=ok return_code=2");
         assert_eq!(channel.step().err(), Some(established::Error::Stale));
         assert_eq!(channel.step().err(), Some(established::Error::Closed));
         return;
@@ -1084,6 +1103,42 @@ fn explicit_revocation_while_login_owns_the_decoder_is_setup_scoped() {
 }
 
 #[test]
+fn unsafe_entries_after_member_completion_retire_login_before_the_receipt() {
+    let user = "clid=9 ctid=4 client_nickname=New client_type=0 client_unique_identifier=new";
+    let query = "clid=10 ctid=0 client_nickname=Query client_type=1";
+    for rows in [
+        user.replace("clid=9", "clid=7"),
+        format!("{user}|{}", query.replace("clid=10", "clid=07")),
+        format!("{user}|{}", query.replace("clid=10", "clid=09")),
+        format!("{user}|{}", user.replace("clid=9", "clid=10")),
+        format!("{user}|"),
+        format!("{user}|clid=10 ctid=4"),
+        format!("{user} clid=7"),
+        format!("{user} reasonid=x"),
+        format!(r"{user} ignored=\x"),
+        format!("{user}\n"),
+        user.replace("clid=9", "clid=0"),
+        user.replace("clid=9", "clid=65536"),
+        user.replace("clid=9 ", ""),
+        user.replace("ctid=4", "ctid=0"),
+        user.replace("ctid=4", "ctid=x"),
+        user.replace("client_type=0", "client_type=2"),
+        user.replace("New", r"\s"),
+        user.replace("New", r"bad\nname"),
+        user.replace("New", &"a".repeat(257)),
+        user.replace(" client_unique_identifier=new", ""),
+        user.replace("=new", "="),
+        user.replace("=new", r"=bad\suid"),
+        user.replace("=new", r"=bad\tuid"),
+        query.replace("ctid=0 ", ""),
+        query.replace("client_nickname=Query ", ""),
+    ] {
+        let command = format!("notifycliententerview {rows}");
+        assert_change_retires_login(command.as_bytes(), true);
+    }
+}
+
+#[test]
 fn post_tree_local_ambiguous_or_malformed_events_retire_login() {
     for change in [
         &b"notifyclientleftview clid=7"[..],
@@ -1106,23 +1161,26 @@ fn post_tree_local_ambiguous_or_malformed_events_retire_login() {
         QUIT,
     ] {
         for completed in [false, true] {
-            check(|setup, auth| {
-                let wire = Wire::default();
-                let mut login = wire.login(setup, auth);
-                through_tree(&wire, &mut login, &mut VecDeque::new());
-                let _members =
-                    completed.then(|| login.complete_member_view(auth.token(), id(6)).unwrap());
-                wire.command(5, change);
-                wire.reads.borrow_mut().push_back(packet(31, 6, &[0, 31]));
-                assert!(matches!(
-                    login.step(id(if completed { 7 } else { 6 })),
-                    Err(Error::Welcome(_) | Error::ServerError)
-                ));
-                assert_eq!(login.finish().err(), Some(Error::Closed));
-                assert_eq!(wire.reads.borrow().len(), 1);
-            });
+            assert_change_retires_login(change, completed);
         }
     }
+}
+
+fn assert_change_retires_login(change: &[u8], completed: bool) {
+    check(|setup, auth| {
+        let wire = Wire::default();
+        let mut login = wire.login(setup, auth);
+        through_tree(&wire, &mut login, &mut VecDeque::new());
+        let _members = completed.then(|| login.complete_member_view(auth.token(), id(6)).unwrap());
+        wire.command(5, change);
+        wire.reads.borrow_mut().push_back(packet(31, 6, &[0, 31]));
+        assert!(matches!(
+            login.step(id(if completed { 7 } else { 6 })),
+            Err(Error::Welcome(_) | Error::ServerError)
+        ));
+        assert_eq!(login.finish().err(), Some(Error::Closed));
+        assert_eq!(wire.reads.borrow().len(), 1);
+    });
 }
 
 const QUIT: &[u8] = b"initserver aclid=7 virtualserver_hostmessage_mode=3";
