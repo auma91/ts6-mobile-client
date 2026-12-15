@@ -27,11 +27,21 @@ pub struct DisposableClientEk {
     alpha: [u8; 10],
 }
 
-struct PublicOnce(Option<DisposablePublic>);
+struct GenerateOnce<F> {
+    fill: Option<F>,
+    generated: Result<(SigningKey, [u8; 10]), Error>,
+}
 
-impl DisposableProvider for PublicOnce {
+impl<F: FnMut(&mut [u8]) -> Option<()>> DisposableProvider for GenerateOnce<F> {
     fn fresh(&mut self) -> Option<DisposablePublic> {
-        self.0.take()
+        self.generated = draw(self.fill.take()?);
+        let (key, alpha) = self.generated.as_ref().ok()?;
+        let point = key.verifying_key().to_encoded_point(false);
+        let (Some(x), Some(y)) = (point.x(), point.y()) else {
+            self.generated = Err(Error::InvalidKey);
+            return None;
+        };
+        Some(DisposablePublic::new((*x).into(), (*y).into(), *alpha))
     }
 }
 
@@ -43,16 +53,28 @@ impl DisposableClientEk {
         attempt: Attempt,
         endpoint: SocketAddr,
     ) -> Result<(Response<C>, Self), Error> {
-        let (key, alpha) = draw(|out| getrandom::getrandom(out).ok())?;
-        let point = key.verifying_key().to_encoded_point(false);
-        let public = DisposablePublic::new(
-            (*point.x().ok_or(Error::InvalidKey)?).into(),
-            (*point.y().ok_or(Error::InvalidKey)?).into(),
-            alpha,
-        );
-        let response = solved
-            .into_response(attempt, endpoint, &mut PublicOnce(Some(public)))
-            .map_err(Error::Init1)?;
+        Self::prepare_with(solved, attempt, endpoint, |out| {
+            getrandom::getrandom(out).ok()
+        })
+    }
+
+    fn prepare_with<C: Clock>(
+        solved: SolvedChallenge<C>,
+        attempt: Attempt,
+        endpoint: SocketAddr,
+        fill: impl FnMut(&mut [u8]) -> Option<()>,
+    ) -> Result<(Response<C>, Self), Error> {
+        let mut provider = GenerateOnce {
+            fill: Some(fill),
+            generated: Err(Error::Init1(Failure::InvalidState)),
+        };
+        let response = solved.into_response(attempt, endpoint, &mut provider);
+        // Only InvalidState represents a provider returning None. The session's
+        // deadline check after fresh takes precedence even when entropy failed.
+        let (response, (key, alpha)) = match (response, provider.generated) {
+            (Err(Failure::InvalidState), Err(error)) => return Err(error),
+            (response, generated) => (response.map_err(Error::Init1)?, generated?),
+        };
         Ok((
             response,
             Self {
@@ -62,6 +84,16 @@ impl DisposableClientEk {
                 alpha,
             },
         ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepare_fixture<C: Clock>(
+        solved: SolvedChallenge<C>,
+        attempt: Attempt,
+        endpoint: SocketAddr,
+        fill: impl FnMut(&mut [u8]) -> Option<()>,
+    ) -> Result<(Response<C>, Self), Error> {
+        Self::prepare_with(solved, attempt, endpoint, fill)
     }
 
     /// Consume both values even on failure. Only a local self-check result
@@ -170,6 +202,25 @@ fn escaped_base64(out: &mut Vec<u8>, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_consumes_the_draw_source_on_success_or_failure() {
+        for available in [false, true] {
+            let mut calls = 0;
+            let mut provider = GenerateOnce {
+                fill: Some(|out: &mut [u8]| {
+                    calls += 1;
+                    out.fill(13);
+                    available.then_some(())
+                }),
+                generated: Err(Error::Init1(Failure::InvalidState)),
+            };
+            assert_eq!(provider.fresh().is_some(), available);
+            assert!(provider.fresh().is_none());
+            drop(provider);
+            assert_eq!(calls, if available { 2 } else { 1 });
+        }
+    }
 
     #[test]
     fn reject_invalid_keys_and_stop_on_entropy_failure() {
