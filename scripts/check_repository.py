@@ -42,8 +42,14 @@ def check_routing():
         and config["sandbox_workspace_write"]["network_access"] is False, "restricted worker sandbox",
     )
     check(agents["enabled"] is False, "plain repo sessions must not enable unguarded delegation")
-    check(1 <= agents["max_threads"] <= 8 and 1 <= agents["max_depth"] <= 2, "bounded worker fan-out")
-    check("agents.max_threads=8" in run_pstack.session_flags(config, principal=True), "scoped Windows pool")
+    check(1 <= agents["max_threads"] <= 4 and 1 <= agents["max_depth"] <= 2, "bounded worker fan-out")
+    for platform in ("win32", "linux"):
+        with patch.object(sys, "platform", platform):
+            for principal in (False, True):
+                flags = run_pstack.session_flags(config, principal=principal)
+                thread_flags = [flag for flag in flags if flag.startswith("agents.max_threads=")]
+                expected = ["agents.max_threads=8"] if platform == "win32" and principal else []
+                check(thread_flags == expected, f"{platform} thread limit with principal={principal}")
 
     manifest = json.loads((ROOT / ".agents/plugins/marketplace.json").read_text(encoding="utf-8"))
     pstack = next(entry for entry in manifest["plugins"] if entry["name"] == "pstack")
@@ -322,13 +328,17 @@ def check_launcher_preflight():
         ("disabled", {"result": {"data": [{"hooks": [{**hook, "enabled": False}]}]}}),
         ("untrusted", {"result": {"data": [{"hooks": [{**hook, "trustStatus": "untrusted"}]}]}}),
     )
+    efforts = [{"reasoningEffort": "medium", "description": "Synthetic Medium"},
+               {"reasoningEffort": "high", "description": "Synthetic High"}]
+    catalog = [{"model": "gpt-6.2-sol", "supportedReasoningEfforts": efforts},
+               {"model": "gpt-6.3-astra", "defaultReasoningEffort": "high"}]
     for status, response in cases:
         process = MagicMock()
         process.stdin = StringIO()
         process.stdout = StringIO("\n".join((
             json.dumps({"id": 1, "result": {}}),
             json.dumps({"id": 2, **response}),
-            json.dumps({"id": 3, "result": {"data": [{"model": "gpt-6.2-sol"}]}}),
+            json.dumps({"id": 3, "result": {"data": catalog}}),
         )))
         with patch.object(run_pstack.subprocess, "Popen", return_value=process):
             try:
@@ -337,7 +347,8 @@ def check_launcher_preflight():
                 check(status == "unverified" and "preflight is unverified" in str(error),
                       f"hook preflight expected {status}, got {error}")
             else:
-                check(available == {"gpt-6.2-sol"}, "preflight reads the model catalog")
+                check(available == {"gpt-6.2-sol": efforts, "gpt-6.3-astra": None},
+                      "preflight retains explicit effort options from the model catalog")
                 check(status == actual, f"hook preflight expected {status}, got {actual}")
         check(process.stdin.closed, "preflight closes its input")
     linked = ROOT / "synthetic writer"
@@ -403,16 +414,25 @@ def check_linked_launcher():
                 return f"{cwd}\n"
             raise AssertionError(command)
 
+        sol, astra = "gpt-6.2-sol", "gpt-6.3-astra"
+        medium = [{"reasoningEffort": "medium"}]
+        high = [*medium, {"reasoningEffort": "high"}]
+        sol_catalog = {sol: high}
+        full_catalog = {**sol_catalog, astra: high}
+
+        def run_writer(*flags, path=writer):
+            with patch.object(sys, "argv", ["run_pstack.py", "--worktree", str(path), *flags]):
+                run_pstack.main()
+
         with (
             patch.object(run_pstack, "ROOT", primary),
-            patch.object(run_pstack.subprocess, "check_output", side_effect=git_output),
-            patch.object(run_pstack, "launch_environment", return_value=(["synthetic-runtime"], {})),
-            patch.object(run_pstack, "preflight", return_value=("trusted", {"gpt-6.2-sol"})) as preflight,
+            patch.object(run_pstack.subprocess, "check_output", side_effect=git_output) as git,
+            patch.object(run_pstack, "launch_environment", return_value=(["synthetic-runtime"], {})) as runtime,
+            patch.object(run_pstack, "preflight", return_value=("trusted", sol_catalog)) as preflight,
             patch.object(run_pstack.subprocess, "call", return_value=0) as launch,
-            patch.object(sys, "argv", ["run_pstack.py", "--worktree", str(writer), "--high"]),
         ):
             try:
-                run_pstack.main()
+                run_writer("--high")
             except SystemExit as error:
                 check(error.code == 0, f"registered writer should launch in the mocked runtime, got {error}")
             check(preflight.call_count == 2, "linked launch verifies the hook in both checkouts")
@@ -431,19 +451,26 @@ def check_linked_launcher():
             )) <= set(command), "linked launcher confines writes and disables network access and approvals")
             launch.reset_mock()
             preflight.reset_mock()
-            with (
-                patch.object(sys, "argv", ["run_pstack.py", "--check", "--worktree", str(writer)]),
-                patch("builtins.print") as message,
-            ):
-                run_pstack.main()
+            with patch("builtins.print") as message:
+                run_writer("--check")
             check(preflight.call_count == 2 and "both checkouts" in message.call_args.args[0],
                   "linked check reports trust for both roots without a session")
             launch.assert_not_called()
 
-            with patch.object(sys, "argv", ["run_pstack.py", "--astra-code", "--worktree", str(writer)]):
-                preflight.return_value = ("trusted", {"gpt-6.2-sol", "gpt-6.3-astra"})
+            def expect_blocked(expected, *flags, path=writer):
                 try:
-                    run_pstack.main()
+                    run_writer(*flags, path=path)
+                except SystemExit as error:
+                    matched = expected in str(error) if isinstance(expected, str) else error.code == expected
+                    check(matched, f"expected {expected} for {flags}, got {error}")
+                else:
+                    check(False, f"launcher should be blocked by {expected} for {flags}")
+                launch.assert_not_called()
+
+            with patch.object(sys, "platform", "win32"):
+                preflight.return_value = ("trusted", full_catalog)
+                try:
+                    run_writer("--astra-code")
                 except SystemExit as error:
                     check(error.code == 0, "restricted Astra writer launch")
                 cmd = launch.call_args.args[0]
@@ -452,42 +479,64 @@ def check_linked_launcher():
                       and set(run_pstack.WRITER_FLAGS) <= set(cmd)
                       and launch.call_args.kwargs["cwd"] == writer, "Astra must code directly under writer restrictions")
                 launch.reset_mock()
-                preflight.side_effect = [("trusted", {"gpt-6.2-sol", "gpt-6.3-astra"}),
-                                         ("trusted", {"gpt-6.2-sol"})]
-                try:
-                    run_pstack.main()
-                except SystemExit as error:
-                    check("gpt-6.3-astra is absent" in str(error), "missing Astra blocks direct launch")
-                else:
-                    check(False, "missing Astra must not silently fall back")
-                launch.assert_not_called()
-                preflight.side_effect = None
-                preflight.return_value = ("trusted", {"gpt-6.2-sol"})
-
-            def check_blocked(path, message):
-                with patch.object(sys, "argv", ["run_pstack.py", "--worktree", str(path)]):
-                    try:
-                        run_pstack.main()
-                    except SystemExit as error:
-                        check(message in str(error), f"linked writer should be blocked by {message}, got {error}")
-                    else:
-                        check(False, f"linked writer should be blocked by {message}")
+                preflight.reset_mock()
+                with patch("builtins.print") as message:
+                    run_writer("--astra-code", "--check")
+                check(preflight.call_count == 2 and "high" in message.call_args.args[0].lower(),
+                      "Astra check verifies High in both checkouts")
                 launch.assert_not_called()
 
-            check_blocked(unrelated, "registered linked worktree")
+            with patch.object(sys, "platform", "linux"):
+                for flags in (("--astra-code",), ("--astra-code", "--check")):
+                    git.reset_mock()
+                    runtime.reset_mock()
+                    preflight.reset_mock()
+                    with patch.object(sys, "stderr", StringIO()) as stderr:
+                        expect_blocked(2, *flags)
+                    check("--astra-code is only supported on Windows" in stderr.getvalue(), "Linux rejects Astra coding")
+                    git.assert_not_called()
+                    runtime.assert_not_called()
+                    preflight.assert_not_called()
+
+            for platform, mode, model in (("win32", "--astra-code", astra),
+                                          ("win32", "--high", sol), ("linux", "--high", sol)):
+                with patch.object(sys, "platform", platform):
+                    if platform == "linux":
+                        preflight.reset_mock(side_effect=True)
+                        try:
+                            run_writer(mode)
+                        except SystemExit as error:
+                            check(error.code == 0, "Linux Sol High writer launch")
+                        check(preflight.call_count == 2 and 'model_reasoning_effort="high"' in launch.call_args.args[0],
+                              "Linux Sol High uses both preflights and launches with explicit High")
+                        launch.reset_mock()
+                    absent = {name: efforts for name, efforts in full_catalog.items() if name != model}
+                    for flags in ((mode,), (mode, "--check")):
+                        for catalog, error in ((absent, f"{model} is absent"),
+                                               ({**full_catalog, model: None}, f"{model} does not advertise high"),
+                                               ({**full_catalog, model: medium}, f"{model} does not advertise high")):
+                            for prior_checks in ([], [full_catalog]):
+                                preflight.reset_mock()
+                                preflight.side_effect = [("trusted", entry) for entry in [*prior_checks, catalog]]
+                                expect_blocked(error, *flags)
+                                check(preflight.call_count == len(prior_checks) + 1,
+                                      f"{platform} {flags} verification stops at the failed checkout")
+            preflight.side_effect = None
+
+            expect_blocked("registered linked worktree", path=unrelated)
             writer_common = unrelated / ".git"
-            check_blocked(writer, "does not resolve to the same Git checkout")
+            expect_blocked("does not resolve to the same Git checkout")
             writer_common = common
             for path in files:
                 (writer / path).write_bytes(b"synthetic mismatch")
-                check_blocked(writer, f"parity for {path}")
+                expect_blocked(f"parity for {path}")
                 (writer / path).write_bytes((primary / path).read_bytes())
-            preflight.side_effect = [("untrusted", {"gpt-6.2-sol"})]
-            check_blocked(writer, "hook is untrusted")
-            preflight.side_effect = [("trusted", {"gpt-6.2-sol"}), ("source mismatch", {"gpt-6.2-sol"})]
-            check_blocked(writer, "hook source mismatch")
-            preflight.side_effect = [("trusted", {"gpt-6.2-sol"}), ("trusted", set())]
-            check_blocked(writer, "absent from the OpenAI model catalog")
+            preflight.side_effect = [("untrusted", sol_catalog)]
+            expect_blocked("hook is untrusted")
+            preflight.side_effect = [("trusted", sol_catalog), ("source mismatch", sol_catalog)]
+            expect_blocked("hook source mismatch")
+            preflight.side_effect = [("trusted", sol_catalog), ("trusted", {})]
+            expect_blocked("absent from the OpenAI model catalog")
 
 
 def check_repository_files():
