@@ -310,6 +310,14 @@ pub struct Completed {
     commands: Arc<Vec<String>>,
 }
 
+impl Drop for Completed {
+    fn drop(&mut self) {
+        // A display lookup can temporarily keep the rows alive after their
+        // one-use owner is gone, including during a nested observation.
+        self.witness.invalidate();
+    }
+}
+
 /// Display only. These names can be a subset even when only self is visible.
 /// Discard the sample on the next input or loss of the original setup.
 pub struct ObservedOccupants {
@@ -397,14 +405,14 @@ impl Welcome {
             },
         )
         .ok()?;
-        occupants
-            .iter()
-            .any(|row| row.is_local)
-            .then_some(ObservedOccupants {
-                channel,
-                sequence,
-                occupants,
-            })
+        if !occupants.iter().any(|row| row.is_local) || !members.witness.valid() {
+            return None;
+        }
+        Some(ObservedOccupants {
+            channel,
+            sequence,
+            occupants,
+        })
     }
 
     /// Assign each command its original sequence on the setup connection.

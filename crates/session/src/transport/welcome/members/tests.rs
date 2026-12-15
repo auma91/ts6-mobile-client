@@ -89,6 +89,20 @@ fn observed_occupants_include_initial_and_later_entries_without_completing_membe
 }
 
 #[test]
+fn observed_occupants_require_the_completion_owner_through_uid_lookup() {
+    let mut welcome = finished();
+    let mut completed = Some(welcome.complete_member_view(SETUP, id(14)).unwrap());
+    assert!(sample(&welcome, 14).is_some());
+    let observed = welcome.observed_occupants(SETUP, id(14), MemberId(id(70)), |uid| {
+        drop(completed.take().unwrap());
+        lookup(uid)
+    });
+    assert!(completed.is_none());
+    assert!(observed.is_none());
+    assert!(sample(&welcome, 14).is_none());
+}
+
+#[test]
 fn entries_after_an_independent_boundary_revoke_the_sample_and_completion() {
     for (entry, error) in [(PEER, None), (LOCAL, Some(WelcomeError::Unexpected))] {
         let mut welcome = initial(LOCAL);
