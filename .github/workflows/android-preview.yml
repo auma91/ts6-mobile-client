@@ -1,0 +1,33 @@
+name: Android preview
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  android-preview:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: android
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the wrapper and install Android 37
+        run: |
+          $hash = (Get-FileHash gradle/wrapper/gradle-wrapper.jar -Algorithm SHA256).Hash
+          if ($hash -ne '621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8') { throw 'Unexpected Gradle wrapper' }
+          $env:JAVA_HOME = $env:JAVA_HOME_21_X64
+          & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" 'platforms;android-37.0' 'build-tools;36.0.0'
+          if ($LASTEXITCODE) { throw 'Android SDK setup failed' }
+      - name: Compile both debug APKs and run JVM tests and Android lint
+        run: |
+          $env:JAVA_HOME = $env:JAVA_HOME_21_X64
+          .\gradlew.bat --no-daemon --dependency-verification strict :feature:testDebugUnitTest :app:assembleDebug :feature:assembleDebugAndroidTest :app:lintDebug :feature:lintDebug
