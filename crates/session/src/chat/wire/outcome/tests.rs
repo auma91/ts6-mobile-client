@@ -29,6 +29,7 @@ struct Lab {
     input: Cell<Option<Input>>,
     writes: RefCell<Vec<Vec<u8>>>,
     quits: RefCell<Vec<Vec<u8>>>,
+    quit_received_at: Cell<Option<u64>>,
     fail_write: Cell<bool>,
     last_code: u32,
     now: Cell<u64>,
@@ -169,6 +170,9 @@ impl Backend for &Lab {
             Some(Input::Outcome(reply)) => Some(reply),
             None => None,
         };
+        if let Some(now) = self.quit_received_at.take() {
+            self.now.set(now);
+        }
         link.drain.as_mut().unwrap().poll(self, frame)
     }
 }
@@ -370,11 +374,44 @@ fn quit_never_reuses_a_code_or_extends_the_original_deadline() {
         make().begin_quit(setup, context, 1, &clock, 10, |_| unreachable!()),
         Err(Failure::Timeout)
     ));
-    assert_eq!(drain.poll(&clock, None), Poll::Ready(Err(Failure::Timeout)));
+    let late = AuthenticatedOutcome {
+        setup,
+        context,
+        sequence: id(2),
+        bytes: b"error id=0 msg=ok return_code=1",
+    };
+    assert_eq!(
+        drain.poll(&clock, Some(late)),
+        Poll::Ready(Err(Failure::Timeout))
+    );
     assert_eq!(
         drain.poll(&clock, None),
         Poll::Ready(Err(Failure::InvalidState))
     );
+}
+
+#[test]
+fn quit_rejection_seen_during_last_poll_stops_reconnect() {
+    use crate::transport::QUIT_TIMEOUT_MS;
+    let lab = Lab::default();
+    let driver = RefCell::new(Driver::new(&lab, &lab));
+    let mut client = Client::new(&driver, &lab);
+    let (setup, context) = lab.origin.get().unwrap();
+    client.control.close();
+    lab.now.set(QUIT_TIMEOUT_MS - 1);
+    lab.quit_received_at.set(Some(QUIT_TIMEOUT_MS));
+    lab.input.set(Some(Input::Outcome(AuthenticatedOutcome {
+        setup,
+        context,
+        sequence: id(3),
+        bytes: b"error id=256 msg=denied return_code=2",
+    })));
+    assert!(matches!(
+        driver.borrow_mut().poll(),
+        Some((_, Event::Failed(Failure::Protocol)))
+    ));
+    let newer = Context::new(context.server, context.identity, id(2));
+    assert!(driver.borrow_mut().start(newer, None).is_err());
 }
 
 #[test]

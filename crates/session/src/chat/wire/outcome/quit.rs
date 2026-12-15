@@ -68,33 +68,27 @@ impl QuitDrain {
         if self.finished {
             return Poll::Ready(Err(Failure::InvalidState));
         }
-        if clock.now_ms() >= self.deadline_ms {
-            self.finished = true;
-            return Poll::Ready(Err(Failure::Timeout));
-        }
-        let Some(reply) = response else {
-            return Poll::Pending;
+        // The driver starts polling before expiry. Inspect only the one
+        // already received reply, with no further I/O. A terminal denial
+        // observed during that poll survives expiry, a late success cannot.
+        let matched = response.and_then(|reply| {
+            if reply.setup != self.setup
+                || reply.context != self.context
+                || reply.sequence.get() <= self.sequence
+            {
+                return None;
+            }
+            self.sequence = reply.sequence.get();
+            let (code, accepted) = decode_outcome(reply.bytes).ok()?;
+            (code == self.code).then_some(accepted)
+        });
+        let result = match matched {
+            Some(false) => Err(Failure::Protocol),
+            _ if clock.now_ms() >= self.deadline_ms => Err(Failure::Timeout),
+            Some(true) => Ok(()),
+            None => return Poll::Pending,
         };
-        if reply.setup != self.setup
-            || reply.context != self.context
-            || reply.sequence.get() <= self.sequence
-        {
-            return Poll::Pending;
-        }
-        self.sequence = reply.sequence.get();
-        let Ok((code, accepted)) = decode_outcome(reply.bytes) else {
-            return Poll::Pending;
-        };
-        if code != self.code {
-            return Poll::Pending;
-        }
         self.finished = true;
-        Poll::Ready(if clock.now_ms() >= self.deadline_ms {
-            Err(Failure::Timeout)
-        } else if accepted {
-            Ok(())
-        } else {
-            Err(Failure::Protocol)
-        })
+        Poll::Ready(result)
     }
 }
