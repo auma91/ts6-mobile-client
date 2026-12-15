@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
@@ -55,6 +56,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
@@ -575,20 +577,51 @@ internal fun Chat(
                     maxLines = if (short) 1 else 4,
                     textStyle = fieldStyle,
                 )
-                GlyphButton(
-                    Glyph.Send, "Send demo message", {
-                        followSend = query.isBlank() && !list.canScrollBackward
-                        send()
-                        // Free enough height to read the receipt and message together.
-                        if (largeType) focus.clearFocus()
-                    },
-                    modifier = if (inlineEditor) Modifier else Modifier.padding(bottom = 2.dp),
-                    tint = p.onAccent, fill = if (canSend) p.accent else p.field,
-                    enabled = canSend,
-                )
-                if (inlineEditor) GlyphButton(searchGlyph, searchLabel, toggleSearch)
+                val sendMessage: () -> Unit = {
+                    followSend = query.isBlank() && !list.canScrollBackward
+                    send()
+                    // Free enough height to read the receipt and message together.
+                    if (largeType) focus.clearFocus()
+                }
+                if (inlineEditor) {
+                    InlineSendButton(thread.title, canSend && viewportHeight >= 48.dp, sendMessage)
+                    GlyphButton(searchGlyph, searchLabel, toggleSearch)
+                } else {
+                    GlyphButton(
+                        Glyph.Send, "Send demo message", sendMessage,
+                        modifier = Modifier.padding(bottom = 2.dp),
+                        tint = p.onAccent, fill = if (canSend) p.accent else p.field,
+                        enabled = canSend,
+                    )
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun InlineSendButton(destination: String, canSend: Boolean, send: () -> Unit) {
+    val p = LocalPalette.current
+    var destinationFits by remember(destination) { mutableStateOf(false) }
+    val enabled = canSend && destinationFits && destination.isNotBlank()
+    val tint = if (enabled) p.onAccent else p.secondary
+    Column(
+        Modifier.widthIn(max = 112.dp).defaultMinSize(48.dp, 48.dp)
+            .clip(corners).background(if (enabled) p.accent else p.field)
+            .clickable(enabled = enabled, role = Role.Button, onClickLabel = "Send to $destination", onClick = send)
+            .semantics { contentDescription = "Send demo message" }
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+    ) {
+        Symbol(Glyph.Send, Modifier.size(20.dp), tint)
+        Text(
+            destination, color = tint,
+            style = MaterialTheme.typography.labelMedium.copy(lineHeight = TextUnit.Unspecified),
+            textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis,
+            // An incomplete destination can be ambiguous in the layout without a chat header.
+            onTextLayout = { destinationFits = !it.hasVisualOverflow },
+        )
     }
 }
 

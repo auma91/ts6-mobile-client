@@ -18,6 +18,7 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.click
@@ -191,6 +192,67 @@ class ClientFlowTest {
         compose.runOnIdle { viewport.value = 640.dp }
         compose.onNodeWithText("Campfire").assertIsDisplayed()
         compose.onNodeWithText(Outcome.RoomRequired.message).assertIsDisplayed()
+    }
+
+    @Test
+    fun tinyPrivateChatKeepsTheRecipientVisibleWhileSendingDuringAShare() {
+        val adapter = RecordingSession()
+        val viewport = mutableStateOf(640.dp)
+        val fontScale = mutableStateOf(1f)
+        compose.setContent {
+            // The test viewport already excludes safe drawing and keyboard insets.
+            Box(Modifier.size(320.dp, viewport.value).consumeWindowInsets(WindowInsets.safeDrawing.union(WindowInsets.ime))) {
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale.value)) {
+                    ClientApp(adapter)
+                }
+            }
+        }
+        openCampfire()
+        openShareConsent()
+        compose.onNodeWithText("Start demo share").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Minimize demo call").performClick()
+        compose.onNodeWithContentDescription("Messages").performClick()
+        compose.onNodeWithText("Mira").performClick()
+
+        compose.runOnIdle {
+            fontScale.value = 2f
+            viewport.value = 128.dp
+        }
+        val send = compose.onNodeWithContentDescription("Send demo message")
+        val recipient = compose.onNodeWithText("Mira", useUnmergedTree = true)
+        send.assertIsNotEnabled()
+        recipient.assertIsDisplayed()
+
+        val message = "See you soon"
+        compose.onNode(composer).assertIsDisplayed().performTextInput(message)
+
+        val draft = compose.onNode(composer and hasText(message)).assertIsDisplayed()
+        val mic = compose.onNodeWithContentDescription("Mic off. Unmute demo microphone")
+        val stop = compose.onNodeWithContentDescription("Stop sharing")
+        val leave = compose.onNodeWithContentDescription("Leave demo voice")
+        for (control in listOf(send, mic, stop, leave)) {
+            control.assertIsDisplayed().assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
+            assertEquals(control.getUnclippedBoundsInRoot(), control.getBoundsInRoot())
+        }
+        assertEquals(draft.getUnclippedBoundsInRoot(), draft.getBoundsInRoot())
+        assertTrue(draft.getBoundsInRoot().top >= listOf(mic, stop, leave).maxOf { it.getBoundsInRoot().bottom })
+        send.assertIsEnabled()
+        assertEquals("Send to Mira", send.fetchSemanticsNode().config.getOrNull(SemanticsActions.OnClick)?.label)
+        val recipientBounds = recipient.assertIsDisplayed().getBoundsInRoot()
+        val sendBounds = send.getBoundsInRoot()
+        assertEquals(recipient.getUnclippedBoundsInRoot(), recipientBounds)
+        assertTrue(recipientBounds.left >= sendBounds.left && recipientBounds.right <= sendBounds.right)
+        assertTrue(recipientBounds.top >= sendBounds.top && recipientBounds.bottom <= sendBounds.bottom)
+
+        send.performTouchInput { click() }
+
+        compose.runOnIdle {
+            val state = requireNotNull(adapter.state)
+            assertEquals(setOf(DemoThreadIds.Mira), state.sent.keys)
+            assertEquals(message, state.sent.getValue(DemoThreadIds.Mira).single().body)
+            assertEquals(DemoRoomIds.Campfire, state.call?.room)
+        }
+        stop.assertIsDisplayed()
     }
 
     @Test
