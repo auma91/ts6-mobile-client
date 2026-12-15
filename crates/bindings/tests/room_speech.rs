@@ -1,18 +1,28 @@
-use super::*;
-use crate::{Command, Context, Update, SCHEMA};
+#![cfg(feature = "native-audio")]
+
 use std::{
     cell::Cell,
     future::Future,
+    num::{NonZeroU16, NonZeroU64},
     pin::pin,
     task::{Context as TaskContext, Poll, Waker},
 };
+use ts6_audio::wire::{
+    self,
+    playout::{self, Burst, Decoder},
+    LocalSlot, PacketKind, PacketOrigin, Scope,
+};
 use ts6_audio::{capture_source, CaptureRegistrations, FRAME_SAMPLES};
+use ts6_audio::{CaptureSource, PcmFrame};
+use ts6_bindings::{
+    roster::{EnterViewBatch, EnterViewCommand, MemberId, Stamp},
+    Command, Context, Error, Room, Session, Update, SCHEMA,
+};
 use ts6_session::{
-    control::{Capability, Evidence, Intent, Permissions},
-    ports::mock::{FakeClock, MockKey, MockTransport},
-    roster::{
-        decoder::{EnterViewBatch, EnterViewCommand},
-        MemberId,
+    control::{Capability, Control, Evidence, Intent, Outcome, Permissions},
+    ports::{
+        mock::{FakeClock, MockKey, MockTransport},
+        Clock,
     },
 };
 
@@ -49,7 +59,7 @@ fn init_tree(session: &Endpoint) {
         .replace_tree(
             session.snapshot().context,
             1,
-            &[crate::Room {
+            &[Room {
                 id: id(10),
                 parent: None,
                 locked: false,
@@ -77,26 +87,13 @@ fn endpoint() -> (Endpoint, CaptureRegistrations) {
     (session, registrations)
 }
 
-// Use the existing Roster decoder under the same lock as the binding. The
-// scoped checkout does not need the separate public enter-view entry point.
 fn observe(session: &Endpoint, sequence: u64, local: LocalSlot, peer: &str) -> Stamp {
-    let mut state = session.lock();
-    let State {
-        owner: Owner::Open(control),
-        roster,
-        ..
-    } = &mut *state
-    else {
-        panic!("expected an open session");
-    };
     let stamp = Stamp {
-        cursor: control.snapshot().cursor(),
+        cursor: session.snapshot().cursor(),
         sequence: id(sequence),
     };
-    roster
-        .get_or_insert_with(|| Roster::new(control))
-        .replace_from_enter_view(
-            control,
+    session
+        .replace_roster_from_enter_view(
             EnterViewBatch {
                 stamp,
                 local_slot: local.slot,
@@ -195,6 +192,102 @@ fn burst(first_sequence: u16) -> Burst {
         generation: id(1),
         first_sequence,
     }
+}
+
+#[test]
+fn pending_move_revokes_partial_playback_and_denial_allows_fresh_room_audio() {
+    let (session, mut registrations) = endpoint();
+    let local = local_slot(&session, 7);
+    press(&session);
+    let stamp = observe(&session, 1, local, PEER);
+    let old_scope = session.room_scope(local).unwrap();
+    let (mut old_input, mut old_sender) = registrations.take().unwrap();
+    assert_eq!(old_input.capture(&[24; FRAME_SAMPLES], 0), 1);
+
+    let mut playout = session.room_playout(StubDecoder);
+    let mut old_output = session
+        .start_room_playback(&mut playout, local, stamp, id(1), 0)
+        .unwrap();
+    let queue = |worker: &mut _, scope, route, now_ms, sample| {
+        session
+            .receive_room_packet(
+                worker,
+                stamp,
+                (
+                    PacketKind::Voice,
+                    &[0, 4, 0, 8, 4, sample],
+                    Some(origin(scope, 8)),
+                ),
+                (id(route), burst(4)),
+                now_ms,
+            )
+            .unwrap();
+    };
+    queue(&mut playout, old_scope, 1, 0, 24);
+    assert!(session.play_room_due(&mut playout, 40).unwrap());
+    let mut samples = [0; 8];
+    assert_eq!(old_output.render(&mut samples), 8);
+    assert_eq!(samples, [24; 8]);
+
+    submit(&session, 2, Intent::Move(id(20)));
+    assert_eq!(old_output.render(&mut samples), 0);
+    assert_eq!(samples, [0; 8]);
+    let pending = session.snapshot().view;
+    assert_eq!(pending.movement.unwrap().outcome, Outcome::Pending);
+    assert_eq!(pending.channel, Some(id(10)));
+    assert!(!pending.microphone_open);
+    assert!(old_sender.is_closed());
+    assert_eq!(old_input.capture(&[24; FRAME_SAMPLES], 40), 0);
+    assert_eq!(session.room_scope(local), Err(wire::Error::PendingMove));
+
+    session
+        .update(local.context, 4, Update::Ack(id(2), false))
+        .unwrap();
+    let denied = session.snapshot().view;
+    assert_eq!(denied.movement.unwrap().outcome, Outcome::Denied);
+    assert_eq!(denied.channel, Some(id(10)));
+    assert!(!denied.microphone_open);
+    submit(&session, 3, Intent::Press(denied.capture_generation));
+    let fresh_scope = session.room_scope(local).unwrap();
+    let clock = TestClock(Cell::new(40));
+    assert_eq!(
+        session.transmit_room_next(
+            (local, fresh_scope),
+            &mut old_sender,
+            &clock,
+            0,
+            |_, _| panic!(),
+            |_| panic!()
+        ),
+        Ok(None::<()>)
+    );
+    let (mut input, mut sender) = registrations.take().unwrap();
+    assert_eq!(input.capture(&[48; FRAME_SAMPLES], 40), 1);
+    assert_eq!(
+        session.transmit_room_next(
+            (local, fresh_scope),
+            &mut sender,
+            &clock,
+            0,
+            |pcm, opus| {
+                assert_eq!(pcm, &[48; FRAME_SAMPLES]);
+                opus[0] = 48;
+                Some(1)
+            },
+            |payload| payload[3]
+        ),
+        Ok(Some(48))
+    );
+
+    let mut output = session
+        .start_room_playback(&mut playout, local, stamp, id(2), 40)
+        .unwrap();
+    queue(&mut playout, fresh_scope, 2, 40, 48);
+    assert!(session.play_room_due(&mut playout, 80).unwrap());
+    assert_eq!(output.render(&mut samples), 8);
+    assert_eq!(samples, [48; 8]);
+    assert_eq!(old_output.render(&mut samples), 0);
+    assert_eq!(samples, [0; 8]);
 }
 
 #[test]
@@ -383,7 +476,7 @@ fn transmit_drops_aged_and_cancelled_capture_and_rejects_closed_owner() {
             |_, _| panic!(),
             |_| panic!()
         ),
-        Err(wire::Error::Roster(crate::roster::Error::Closed))
+        Err(wire::Error::Roster(ts6_bindings::roster::Error::Closed))
     );
 }
 
@@ -398,7 +491,7 @@ fn slot_reuse_and_reconnect_require_new_origin_stamp_and_route() {
         .start_room_playback(&mut playout, local, stamp, id(1), 0)
         .unwrap();
     let bytes = [0, 4, 0, 8, 4, 12];
-    let receive = |worker: &mut RoomPlayback<StubDecoder>, stamp, proof, route, now| {
+    let receive = |worker: &mut _, stamp, proof, route, now| {
         session.receive_room_packet(
             worker,
             stamp,

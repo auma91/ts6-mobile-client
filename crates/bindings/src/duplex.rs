@@ -13,9 +13,6 @@ use ts6_session::{
     roster::{Roster, Stamp},
 };
 
-#[cfg(test)]
-mod tests;
-
 /// Worker-owned decoder, reorder window and the writer for its current route.
 /// Keep this worker across route replacements to retain playout replay floors.
 pub struct RoomPlayback<D: Decoder> {

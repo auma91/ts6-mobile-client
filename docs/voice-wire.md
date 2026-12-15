@@ -175,8 +175,10 @@ On the same worker, stop playback before publishing a roster observation
 that replaces its authority. Run `Session::sync_room_playback` after Control
 or roster changes before resuming packet or mix work. Sync, receive and mix
 retire the worker and silence the device callback on loss of authority. Slot
-conflict also retires the route. Control retains its immediate device-ring
-revocation on deafen, interruption, placement change and disconnect.
+conflict also retires the route. Control revokes the device ring immediately
+when a move enters pending state, on deafen or interruption, and when placement
+changes or the session disconnects. A denied move can admit a fresh route once
+the original room is confirmed again.
 
 Synthetic tests exercise the actual room admission and mixer, including
 wrap, jitter, marker handling, revocation and slot reuse. The session tests
