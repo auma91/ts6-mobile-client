@@ -1,5 +1,6 @@
 //! Offline control boundary. All calls are serialized by one owner.
 //! The transport and device ports run outside a real-time callback.
+use crate::chat::{Payload, Payloads};
 use crate::files::ApprovedTransfer;
 use crate::ports::{Admission, AudioSource, Clock, KeyPort, Transport};
 use crate::roster::DisplayName;
@@ -775,6 +776,33 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
     /// An Ok result admits a command. Only a matching event confirms a write or startup.
     pub fn submit(&mut self, command: Command) -> Result<(), Error> {
         self.submit_with(command, |transport, _| transport.enqueue(command))
+    }
+
+    pub(crate) fn submit_chat(
+        &mut self,
+        payloads: &Payloads,
+        payload: Payload,
+    ) -> (Result<(), Error>, bool) {
+        let command = payload.command();
+        let mut taken = false;
+        let mut retire_request = false;
+        let result = self.submit_with(command, |transport, _| {
+            let handoff = payloads.stage(payload)?;
+            let result = transport.enqueue(command);
+            taken = handoff.finish();
+            retire_request = taken || result.is_ok();
+            if result.is_ok() && !taken {
+                transport.cancel(command.context, command.id);
+                return Err(Error::Unverified);
+            }
+            result
+        });
+        // An adapter that took text or reported acceptance can still emit a
+        // delayed ACK. Keep that request ID unavailable to every write kind.
+        if retire_request {
+            self.last_id = self.last_id.max(command.id.get());
+        }
+        (result, taken)
     }
 
     pub(crate) fn submit_transfer(
