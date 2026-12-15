@@ -299,11 +299,44 @@ class ClientFlowTest {
         compose.onNodeWithContentDescription("Search this conversation").performClick()
         val search = compose.onNode(hasTestTag(ChatSearchTag) and hasSetTextAction())
         search.performTextInput("hike")
+        val destination = compose.onNode(hasText("Mira") and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading))
+        compose.runOnIdle { height.value = 160.dp }
+        destination.assertIsDisplayed()
+        search.assertIsFocused().assertTextContains("hike")
+        compose.onNodeWithText("Same group for the next hike?").assertIsDisplayed()
         compose.runOnIdle { height.value = 92.dp }
+        compose.onNode(hasText("Mira") and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading), useUnmergedTree = true)
+            .assertIsDisplayed()
         search.assertIsFocused().assertTextContains("hike")
         compose.onNodeWithText("Same group for the next hike?").assertIsDisplayed()
         search.performKeyInput { pressKey(Key.Escape) }
         compose.onNode(composer).assertIsFocused()
+    }
+
+    @Test
+    fun compactSplitKeepsChannelAndChatSearchResultsReachableDuringACall() {
+        val height = mutableStateOf(580.dp)
+        compose.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(0.75f, fontScale = 1.5f)) {
+                Box(Modifier.size(800.dp, height.value).consumeWindowInsets(WindowInsets.safeDrawing.union(WindowInsets.ime))) {
+                    ClientApp()
+                }
+            }
+        }
+        openCampfire()
+        compose.onNodeWithContentDescription("Open channel chat").performClick()
+        compose.onNodeWithContentDescription("Search this conversation").performClick()
+        val search = compose.onNode(hasTestTag(ChatSearchTag) and hasSetTextAction())
+        search.performTextInput("Count")
+        compose.runOnIdle { height.value = 100.dp }
+        search.assertIsFocused().assertTextContains("Count")
+        compose.onNodeWithText("Count me in!").assertIsDisplayed()
+        val treeSearch = compose.onNode(hasContentDescription("Search server") and hasSetTextAction())
+        treeSearch.performTextInput("Camp")
+        treeSearch.assertIsFocused().assertTextContains("Camp")
+        compose.onNode(hasText("Campfire") and SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Current demo voice room"))
+            .performScrollTo().assertIsDisplayed()
+        compose.onNodeWithContentDescription("Leave demo voice").assertIsDisplayed()
     }
 
     @Test
