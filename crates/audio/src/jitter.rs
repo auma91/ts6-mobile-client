@@ -63,6 +63,7 @@ impl Jitter {
         arrival_ms: u64,
         first_deadline_ms: u64,
     ) -> PacketAdmission {
+        self.catch_up(arrival_ms);
         let playhead = self.playhead.get_or_insert(Playhead {
             sequence,
             deadline_ms: first_deadline_ms,
@@ -108,33 +109,44 @@ impl Jitter {
         PacketAdmission::Queued
     }
 
-    /// Add a single due frame in the mixer's aligned cadence.
-    pub(crate) fn mix_due(&mut self, now_ms: u64, gain: i32, sum: &mut [i32]) {
+    /// Keep the latest scheduled tick for mixing, even between ticks. Only
+    /// earlier ticks can be retired, whether a packet or the worker arrives first.
+    fn catch_up(&mut self, now_ms: u64) {
         let Some(playhead) = &mut self.playhead else {
             return;
         };
-        let Some(elapsed) = now_ms.checked_sub(playhead.deadline_ms) else {
+        let missed = now_ms.saturating_sub(playhead.deadline_ms) / FRAME_MS;
+        if missed == 0 {
+            return;
+        }
+        self.stats.missed_deadlines = self.stats.missed_deadlines.saturating_add(missed);
+        for slot in &mut self.slots {
+            if slot.as_ref().is_some_and(|packet| {
+                u64::from(packet.sequence.wrapping_sub(playhead.sequence)) < missed
+            }) {
+                *slot = None;
+            }
+        }
+        playhead.sequence = playhead.sequence.wrapping_add(missed as u16);
+        playhead.deadline_ms += missed * FRAME_MS;
+        playhead.initial_reorder = 0;
+        self.last = None;
+    }
+
+    /// Add a single due frame in the mixer's aligned cadence.
+    pub(crate) fn mix_due(&mut self, now_ms: u64, gain: i32, sum: &mut [i32]) {
+        self.catch_up(now_ms);
+        let Some(playhead) = &mut self.playhead else {
             return;
         };
-        let missed = elapsed / FRAME_MS;
-        if missed > 0 {
-            self.stats.missed_deadlines = self.stats.missed_deadlines.saturating_add(missed);
-            for slot in &mut self.slots {
-                if slot.as_ref().is_some_and(|packet| {
-                    u64::from(packet.sequence.wrapping_sub(playhead.sequence)) < missed
-                }) {
-                    *slot = None;
-                }
-            }
-            playhead.sequence = playhead.sequence.wrapping_add(missed as u16);
-            self.last = None;
+        if now_ms < playhead.deadline_ms {
+            return;
         }
         let slot = &mut self.slots[slot_for(playhead.sequence)];
         let packet = slot.take();
         playhead.sequence = playhead.sequence.wrapping_add(1);
         playhead.initial_reorder = 0;
-        let deadline_ms = (now_ms - elapsed % FRAME_MS).checked_add(FRAME_MS);
-        if let Some(deadline_ms) = deadline_ms {
+        if let Some(deadline_ms) = playhead.deadline_ms.checked_add(FRAME_MS) {
             playhead.deadline_ms = deadline_ms;
         } else {
             self.playhead = None;
