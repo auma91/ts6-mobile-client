@@ -1,0 +1,2 @@
+/fixtures/*.tsv text eol=lf
+/fixtures/*.sha256 text eol=lf
