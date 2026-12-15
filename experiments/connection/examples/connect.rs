@@ -347,7 +347,9 @@ fn main() -> ExitCode {
         }
         Some(Command::Loopback(mode)) => mode,
         None => {
-            eprintln!("usage: connect [--check-address | --cancel | --timeout | --recover | --wrong-pin]");
+            eprintln!(
+                "usage: connect [--check-address | --cancel | --timeout | --recover | --wrong-pin]"
+            );
             return ExitCode::from(2);
         }
     };
@@ -401,7 +403,12 @@ fn peer_replays_exact_retries_and_requires_evidence_of_cookie_loss() {
 fn rejects_unknown_or_combined_options() {
     assert!(parse([OsString::from("--address")].into_iter()).is_none());
     assert!(parse(["--recover", "--timeout"].map(OsString::from).into_iter()).is_none());
-    assert!(parse(["--check-address", "--cancel"].map(OsString::from).into_iter()).is_none());
+    assert!(parse(
+        ["--check-address", "--cancel"]
+            .map(OsString::from)
+            .into_iter()
+    )
+    .is_none());
     assert!(parse(
         ["--check-address", "server.example:9987"]
             .map(OsString::from)
