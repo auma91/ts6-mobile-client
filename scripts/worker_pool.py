@@ -2,9 +2,9 @@
 import argparse
 import ctypes
 import json
-import os
 from pathlib import Path
 import shutil
+import sys
 import time
 
 MAX_WORKERS = 8
@@ -87,8 +87,10 @@ def main():
     parser.add_argument("--verified", action="store_true", help="Sol route and sandbox verified")
     parser.add_argument("--astra-verified", action="store_true", help="Astra writer route verified")
     args = parser.parse_args()
+    if sys.platform != "win32":
+        parser.error("The worker pool calculator is only supported on Windows")
     try:
-        host = windows_sample() if os.name == "nt" else None
+        host = windows_sample()
     except OSError:
         host = None
     try:
