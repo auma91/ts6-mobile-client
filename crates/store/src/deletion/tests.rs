@@ -90,6 +90,10 @@ fn setup(store: &mut Store, identity: Id, keys: &Keys) -> (Scope, PeerFingerprin
 fn assert_pending(store: &mut Store, scope: Scope, peer: PeerFingerprint, keys: &Keys) {
     let previous_calls = keys.calls.get();
     assert_eq!(
+        store.checkpoint(id(7), |_| panic!()),
+        Err(crate::MetadataError::Busy)
+    );
+    assert_eq!(
         store.unlock_profile(scope, Some(peer), keys),
         Err(StoreError::DeletionPending)
     );
