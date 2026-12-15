@@ -4,13 +4,17 @@ use super::{Error as WelcomeError, Fields, Step, Welcome, MAX_COMMAND, MAX_WELCO
 use crate::control::{Context, Control, Error as ControlError, Phase, Snapshot};
 use crate::ports::{AudioSource, Clock, KeyPort};
 use crate::roster::decoder::{self, EnterViewBatch, EnterViewCommand};
-use crate::roster::{MemberId, Roster, Stamp, MAX_MEMBERS};
+use crate::roster::{DisplayName, MemberId, Roster, Stamp, MAX_MEMBERS};
 use crate::transport::{Backend, Driver, SetupToken, State};
+use crate::ChannelId;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::num::{NonZeroU16, NonZeroU64};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+
+#[cfg(test)]
+mod tests;
 
 const ENTER: &[u8] = b"notifycliententerview";
 
@@ -62,10 +66,13 @@ pub(super) struct Origin {
 pub(super) struct Collector {
     witness: Witness,
     local_slot: Option<NonZeroU16>,
-    tree_finished: bool,
+    joined: Option<ChannelId>,
+    rooms: BTreeSet<ChannelId>,
+    contiguous: bool,
     boundary_seen: bool,
     last: u64,
     rows: Option<Rows>,
+    completed: Weak<Vec<String>>,
 }
 
 struct Rows {
@@ -79,9 +86,12 @@ impl Collector {
         Self {
             witness: Witness(Arc::new(AtomicBool::new(true))),
             local_slot: None,
-            tree_finished: false,
+            joined: None,
+            rooms: BTreeSet::new(),
+            contiguous: true,
             boundary_seen: false,
             last: 0,
+            completed: Weak::new(),
             rows: Some(Rows {
                 remaining: MAX_WELCOME,
                 slots: BTreeSet::new(),
@@ -98,6 +108,10 @@ impl Collector {
     fn advance(&mut self, sequence: NonZeroU64) -> bool {
         if sequence.get() <= self.last {
             self.invalidate();
+        } else if self.last != 0 && sequence.get() != self.last + 1 {
+            // A skipped command can be unrelated. Suppress display without
+            // changing the existing independent completion rules.
+            self.contiguous = false;
         }
         self.last = sequence.get();
         self.witness.valid()
@@ -293,17 +307,104 @@ pub struct Completed {
     token: SetupToken,
     sequence: NonZeroU64,
     local_slot: NonZeroU16,
-    commands: Vec<String>,
+    commands: Arc<Vec<String>>,
+}
+
+/// Display only. These names can be a subset even when only self is visible.
+/// Discard the sample on the next input or loss of the original setup.
+pub struct ObservedOccupants {
+    pub channel: ChannelId,
+    pub sequence: NonZeroU64,
+    pub occupants: Vec<ObservedOccupant>,
+}
+
+impl std::fmt::Debug for ObservedOccupants {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ObservedOccupants(<redacted>)")
+    }
+}
+
+#[derive(Debug)]
+pub struct ObservedOccupant {
+    pub name: DisplayName,
+    pub is_local: bool,
 }
 
 impl Welcome {
-    /// Enable membership collection on a backend that can attest a complete
-    /// initial visible view. Retain this decoder through baseline publication.
+    /// Enable initial observations. Publishing a roster additionally requires
+    /// an independently attested boundary and this decoder through admission.
     pub fn with_members(token: SetupToken) -> Self {
         Self {
             members: Some(Collector::new()),
             ..Self::new(token)
         }
+    }
+
+    /// Sample only on a settled authenticated login with its original token,
+    /// latest command sequence and trusted UID lookup for this same connection.
+    /// Requires contiguous input from initserver and a confirmed local entry.
+    /// After a boundary the one-use completion must still own the rows.
+    /// No completeness, slot bindings, speaker identity or permissions follow.
+    /// Sampling neither consumes the batch nor supplies a completion boundary.
+    pub fn observed_occupants(
+        &self,
+        source: SetupToken,
+        sequence: NonZeroU64,
+        local_member: MemberId,
+        lookup: impl FnMut(&str) -> Option<MemberId>,
+    ) -> Option<ObservedOccupants> {
+        let members = self.members.as_ref()?;
+        if source != self.token
+            || sequence.get() != members.last
+            || !members.contiguous
+            || !members.witness.valid()
+        {
+            return None;
+        }
+        let channel = members.joined?;
+        let local_slot = members.local_slot?;
+        // A boundary may already have transferred the rows to Completed.
+        // Never extend their lifetime beyond the handoff just for display.
+        let completed = members.completed.upgrade();
+        let commands = members
+            .rows
+            .as_ref()
+            .map(|rows| &rows.commands)
+            .or(completed.as_deref())?;
+        let payloads: Vec<_> = commands.iter().map(String::as_bytes).collect();
+        let mut ids = BTreeSet::new();
+        let mut uids = BTreeSet::new();
+        let mut occupants = Vec::new();
+        decoder::visit_enter_view(
+            &payloads,
+            local_slot,
+            local_member,
+            lookup,
+            |slot, member, uid| {
+                if !members.rooms.contains(&member.channel)
+                    || !ids.insert(member.id)
+                    || !uids.insert(uid)
+                {
+                    return Err(decoder::Error::Malformed);
+                }
+                if member.channel == channel {
+                    occupants.push(ObservedOccupant {
+                        name: member.name,
+                        is_local: slot == local_slot,
+                    });
+                }
+                Ok(())
+            },
+        )
+        .ok()?;
+        occupants
+            .iter()
+            .any(|row| row.is_local)
+            .then_some(ObservedOccupants {
+                channel,
+                sequence,
+                occupants,
+            })
     }
 
     /// Assign each command its original sequence on the setup connection.
@@ -320,7 +421,7 @@ impl Welcome {
             return Err(WelcomeError::Stale);
         }
         if let Some(members) = &mut self.members {
-            if members.tree_finished {
+            if members.joined.is_some() {
                 let name = command_name(command);
                 if !members.boundary_seen && name == ENTER {
                     members.observe(sequence, command);
@@ -347,8 +448,9 @@ impl Welcome {
                     members.local_slot = self.pending.as_ref().and_then(|pending| pending.assigned);
                 }
                 Step::Complete(view) => {
-                    members.tree_finished = true;
+                    members.joined = Some(view.channel);
                     if members.witness.valid() {
+                        members.rooms.extend(view.names.keys().copied());
                         view.member_origin = Some(Origin {
                             witness: members.witness.clone(),
                             sequence,
@@ -377,12 +479,14 @@ impl Welcome {
         if members.advance(sequence) {
             if let (Some(local_slot), Some(rows)) = (members.local_slot, members.rows.take()) {
                 if rows.slots.contains(&local_slot) {
+                    let commands = Arc::new(rows.commands);
+                    members.completed = Arc::downgrade(&commands);
                     return Ok(Completed {
                         witness: members.witness.clone(),
                         token: source,
                         sequence,
                         local_slot,
-                        commands: rows.commands,
+                        commands,
                     });
                 }
             }
