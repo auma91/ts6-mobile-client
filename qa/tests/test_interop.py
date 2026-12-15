@@ -65,10 +65,19 @@ class InteropTests(unittest.TestCase):
         ])
         self.assertEqual(result.stderr, b"")
 
+    def test_recovery_timestamps_must_belong_to_the_observed_interval(self):
+        for restored, ready in ((499, 537), (520, 519), (500, 538), (None, 537), (500, None), (500, True)):
+            trace = self.sample()
+            recovery = next(o for o in trace["cases"][0]["observations"] if o["step"] == "recovered")
+            recovery.update(restored_ms=restored, ready_ms=ready)
+            with self.subTest(restored=restored, ready=ready):
+                self.assertEqual(self.compare(trace).returncode, 2)
+
     def test_late_recovery_and_post_close_voice_are_counted(self):
         sample = self.sample()
         recovery = next(obs for obs in sample["cases"][0]["observations"] if obs["step"] == "recovered")
         recovery["observed_ms"] += 200
+        recovery["ready_ms"] += 200
         voice = next(case for case in sample["cases"] if case["case"] == "voice")
         voice["observations"][-1]["snapshot"]["voice_frames"] += 2
         result = self.compare(sample)

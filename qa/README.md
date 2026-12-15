@@ -63,7 +63,7 @@ The producer should translate engine snapshots, mock transport counters and inde
 
 The comparator does not drive a session, infer permissions, implement faults or read raw operational data. Producers should run the scripted stimuli on an isolated mock or an expressly authorized test adapter and export only the reduced observations. The current timing windows are for deterministic control of the mock clock. Future live runs need independently reviewed live timing windows and evidence, even when they reuse this observation shape.
 
-The reader rejects duplicate JSON keys, unknown or missing fields, case or step substitutions, out-of-order timestamps, unsupported enum values and files larger than 256 KiB. Integers are bounded nonnegative counters or times through 3,600,000. Reports include restored-link-to-ready time when the recovered snapshot matches and classic file digest equality.
+The reader rejects duplicate JSON keys, unknown or missing fields, case or step substitutions, out-of-order timestamps, unsupported enum values and files larger than 256 KiB. Integers are bounded nonnegative counters or times through 3,600,000. For the session recovery checkpoint, record `restored_ms` when the link returns and `ready_ms` when that connection becomes ready. Use the case clock and null for a transition that did not occur. A ready snapshot requires both timestamps in order within the observation interval. Reports subtract the two transitions only when the recovered snapshot matches. Later events can advance `observed_ms` without increasing recovery time. Reports also include classic file digest equality.
 
 The violation metrics use observations at the scripted checkpoints.
 
