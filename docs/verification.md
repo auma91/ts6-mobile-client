@@ -35,7 +35,7 @@ Use [Android microphone service rules](https://developer.android.com/develop/bac
 
 ## Mobile comparison
 
-Use [Desktop reference](research.md#desktop-reference-and-the-ts6-protocol-library) as a desktop reference within the existing tests. Run the following journeys against an official peer. For any direct comparison use the same server build, permissions, network profile and test media. Record each device, client build, outcome and failure. Mark untested comparisons unknown. Compare desktop and mobile task completion separately from hardware performance.
+Run the following journeys against an official desktop peer. For any direct comparison use the same server build, permissions, network profile and test media. Record each device, client build, outcome and failure. Mark untested comparisons unknown. Compare desktop and mobile task completion separately from hardware performance.
 
 - **Return to a busy room.** Join muted from a bookmark, verify membership, send a private reply and a channel message, then interrupt connectivity during a move. Confirm the room and recipients with the peer after reconnect. Require zero misdirected or duplicate sends, no rejected session reused and no audio until fresh authorization. A denied action explains its cause and next step when known.
 - **Stay in control.** During a call, open chat, type a draft, change audio route, receive a file and return to the room. Verify the file digest, draft, scroll position, active speaker and mute state. Apply the voice and interaction budgets above under this load. Count taps and navigation errors. Mute and Stop must each take one tap from the minimized call while sharing.
