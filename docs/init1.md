@@ -1,13 +1,13 @@
 # Opening a connection before client identification
 
-[Issue #10](https://github.com/auma91/ts6-mobile-client/issues/10) covers the full connection. The [Rust opening exchange](../crates/session/src/transport/init1.rs) handles the first two Init1 round trips. The caller can then solve the **unauthenticated challenge** and construct the step-4 datagram locally. No answer is sent. Keep the live runtime disabled. A response, a solved puzzle, a well-formed build signature and a passing loopback run do not prove server identity or successful login.
+[Issue #10](https://github.com/auma91/ts6-mobile-client/issues/10) covers the full connection. The [Rust opening exchange](../crates/session/src/transport/init1.rs) handles the first two Init1 round trips. The caller can then solve the **unauthenticated challenge** and construct the step-4 datagram locally. The [loopback UDP driver](init-udp.md) also offers an explicit transition that sends step 4 on the original socket. Keep the live runtime disabled. A response, a solved puzzle, a well-formed build signature and a passing loopback run do not prove server identity or successful login.
 
 ## What runs
 
 - The existing resolver yields a one-use preview. Only after the session driver approves it should the backend call `Resolver::begin_init1` in `Backend::acquire`. This consumes the approved address and original deadline. Use a clock clone backed by the same monotonic source.
 - Give each connection its own exchange, socket and fresh OS-generated nonce. Send only the current datagram on that socket. Pass the original attempt and actual source of complete incoming datagrams to `receive`. Never truncate a larger packet to the expected size or retag callbacks across attempts.
 - The exchange checks direction, step, packet size, address, attempt and nonce echo. Retries reuse the current packet and expire against the original setup deadline. A complete challenge closes the datagram exchange. Cancel by dropping the current operation and closing its socket.
-- Step 4 encodes only a disposable public point and fresh alpha alongside the public puzzle fields and answer. Nothing here accesses a saved identity, computes an identity proof, submits a password, yields `AuthenticatedPeer`, or opens the microphone. The release library has no new dependencies or network side effects.
+- Step 4 encodes only a disposable public point and fresh alpha alongside the public puzzle fields and answer. Nothing here accesses a saved identity, computes an identity proof, submits a password, yields `AuthenticatedPeer`, or opens the microphone. The codec itself performs no socket I/O.
 
 ## Solving the public puzzle
 
@@ -51,7 +51,7 @@ The [socket-free puzzle tests](../crates/session/src/transport/init1/puzzle_test
 
 The [step-4 tests](../crates/session/src/transport/init1/response/tests.rs) use an invented point and alpha. They check the complete wire image from opening through solution, DER sign and length boundaries, Base64 padding, provider failure, deadline expiry, cancellation and exact replay. They exercise serialization only. They provide no evidence of point validity, entropy or peer acceptance.
 
-The [example](../crates/session/examples/init1_loopback.rs) uses only IPv4 loopback with two temporary UDP sockets, an invented mobile build and a synthetic peer. It accepts no destinations or secrets. It checks 30 exchanges, including the client headers, nonce echo, returned challenge and absence of a later send. It stops before solving the puzzle and is separate from the normal socket-free unit tests.
+The [example](../crates/session/examples/init1_loopback.rs) uses only IPv4 loopback with two temporary UDP sockets, an invented mobile build and a synthetic peer. It accepts no destinations or secrets. It checks 30 exchanges through step 4 and its exact replay, including the full response bytes and continuity of the original socket. It runs separately from the socket-free unit tests.
 
 Adapted for Rust from the public [HoneyBBQ TypeScript library](https://github.com/HoneyBBQ/teamspeak-js/tree/bbf22d8bc5323c33399cc71fb2e076588b757323) at commit `bbf22d8bc5323c33399cc71fb2e076588b757323` (1.0.0-beta.33). Reference files include [packet layout](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/transport/packet.ts#L51-L69), [transport](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/transport/handler.ts#L281-L295), [test peer](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/testing/fake-server.ts#L86-L89) and the handshake files above. Changes include explicit mobile metadata, a caller-owned clock, one approved endpoint and termination before identity use.
 
