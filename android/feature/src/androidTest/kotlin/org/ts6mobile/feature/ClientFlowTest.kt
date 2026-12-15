@@ -118,7 +118,9 @@ class ClientFlowTest {
         stop.assertIsDisplayed()
         compose.onNodeWithContentDescription("Close chat search").performClick()
         compose.onNode(composer and hasText("Bring a lantern")).assertIsDisplayed()
-        send.performClick()
+        send.assertIsEnabled()
+        assertEquals("Send to Campfire", send.fetchSemanticsNode().config.getOrNull(SemanticsActions.OnClick)?.label)
+        send.performTouchInput { click() }
         assertEquals("Bring a lantern", compose.runOnIdle { adapter.state?.sent?.values?.single()?.single()?.body })
         compose.runOnIdle { viewport.value = 256.dp }
         stop.performClick()

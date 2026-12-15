@@ -606,11 +606,11 @@ private fun InlineSendButton(destination: String, canSend: Boolean, send: () -> 
     val enabled = canSend && destinationFits && destination.isNotBlank()
     val tint = if (enabled) p.onAccent else p.secondary
     Column(
-        Modifier.widthIn(max = 112.dp).defaultMinSize(48.dp, 48.dp)
+        Modifier.widthIn(max = 136.dp).defaultMinSize(48.dp, 48.dp)
             .clip(corners).background(if (enabled) p.accent else p.field)
             .clickable(enabled = enabled, role = Role.Button, onClickLabel = "Send to $destination", onClick = send)
             .semantics { contentDescription = "Send demo message" }
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .padding(horizontal = 4.dp, vertical = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
     ) {
@@ -618,7 +618,7 @@ private fun InlineSendButton(destination: String, canSend: Boolean, send: () -> 
         Text(
             destination, color = tint,
             style = MaterialTheme.typography.labelMedium.copy(lineHeight = TextUnit.Unspecified),
-            textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis,
             // An incomplete destination can be ambiguous in the layout without a chat header.
             onTextLayout = { destinationFits = !it.hasVisualOverflow },
         )
