@@ -287,6 +287,7 @@ pub struct Chat {
     last_send: u64,
     drafts: BTreeMap<Id, Draft>,
     attempts: VecDeque<Attempt>,
+    accepted: VecDeque<Attempt>,
     history: VecDeque<Message>,
 }
 
@@ -296,6 +297,7 @@ impl fmt::Debug for Chat {
             .field("membership_known", &self.access.is_some())
             .field("drafts", &self.drafts.len())
             .field("attempts", &self.attempts.len())
+            .field("accepted_without_echo", &self.accepted.len())
             .field("history", &self.history.len())
             .finish_non_exhaustive()
     }
@@ -320,6 +322,7 @@ impl Chat {
             last_send: 0,
             drafts: BTreeMap::new(),
             attempts: VecDeque::new(),
+            accepted: VecDeque::new(),
             history: VecDeque::new(),
         }
     }
@@ -561,7 +564,14 @@ impl Chat {
         self.attempts.iter()
     }
 
-    /// Release a terminal local echo after the consumer has handled its outcome.
+    /// Local copies of accepted sends after receipt release, bounded separately
+    /// to MAX_HISTORY entries. These have no server sequence or delivery proof.
+    /// An exact echo moves the text into history. Never resend these entries.
+    pub fn accepted_without_echo(&self) -> impl Iterator<Item = &Attempt> {
+        self.accepted.iter()
+    }
+
+    /// Release a terminal receipt after the consumer has handled its outcome.
     pub fn acknowledge_attempt<T: Transport, A: AudioSource, C: Clock>(
         &mut self,
         control: &mut Control<T, A, C>,
@@ -584,7 +594,13 @@ impl Chat {
         {
             control.acknowledge_receipt(id)?;
         }
-        self.attempts.remove(index);
+        let attempt = self.attempts.remove(index).expect("retained attempt");
+        if attempt.outcome == Outcome::Accepted && attempt.echo.is_none() {
+            if self.accepted.len() == MAX_HISTORY {
+                self.accepted.pop_front();
+            }
+            self.accepted.push_back(attempt);
+        }
         Ok(())
     }
 
@@ -640,12 +656,13 @@ impl Chat {
         let Some(attempt) = self
             .attempts
             .iter_mut()
+            .chain(self.accepted.iter_mut())
             .find(|attempt| attempt.identity() == id)
         else {
             if self.history.iter().any(|message| message.echo == Some(id)) {
                 return Err(control::Error::Duplicate.into());
             }
-            // A released or unknown attempt cannot prove the target or text.
+            // An evicted or unknown attempt cannot prove the target or text.
             return Err(control::Error::Unverified.into());
         };
         let intent = attempt.payload.command.intent;
@@ -659,6 +676,7 @@ impl Chat {
             return Err(control::Error::Duplicate.into());
         }
         attempt.echo = Some(sequence);
+        self.accepted.retain(|entry| entry.identity() != id);
         Ok(Some(id))
     }
 
