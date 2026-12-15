@@ -1,0 +1,263 @@
+use super::*;
+use crate::tests::support::point;
+
+// Public P-256 and Edwards base points. Fixed SHA-256 computed independently
+// over this synthetic fixture, including its final LF.
+const PIN: &str = concat!(
+    "304b030207000201200220",
+    "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+    "0220",
+    "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+);
+const APPROVED: [u8; 32] = [
+    112, 125, 4, 59, 165, 27, 195, 46, 73, 151, 27, 172, 59, 76, 143, 98, 13, 51, 168, 171, 46, 70,
+    94, 169, 61, 5, 252, 165, 205, 233, 214, 206,
+];
+
+fn manifest() -> String {
+    format!(
+        "ts6-profile-v1\nendpoint=192.0.2.40:9987\nos=Windows\n\
+         version=Synthetic probe\nrevision=81\nsignature={}\npin={PIN}\nauthorized_root=58{}\n",
+        "2a".repeat(64),
+        "66".repeat(31),
+    )
+}
+
+#[test]
+fn windows_profile_preserves_approved_fields_and_checks_executable_target() {
+    let bytes = manifest().into_bytes();
+    let parsed = Profile::parse(&bytes, &APPROVED);
+    let profile = if cfg!(target_os = "windows") {
+        parsed.unwrap()
+    } else {
+        assert_eq!(parsed.err(), Some(Error::Platform));
+        Profile::parse_for_host(&bytes, &APPROVED, "windows").unwrap()
+    };
+    drop(bytes);
+    assert_eq!(
+        profile.endpoint(),
+        SocketAddr::from(([192, 0, 2, 40], 9987))
+    );
+    let build = profile.build().unwrap();
+    assert_eq!(build.platform(), ClientPlatform::Windows);
+    assert_eq!(build.version(), "Synthetic probe");
+    assert_eq!(build.signature(), &[42; 64]);
+    assert_eq!(profile.revision, 81);
+    assert_eq!(profile.trust().pin, hex(PIN).unwrap());
+    assert_eq!(profile.trust().authorized_root, &point(1));
+}
+
+#[test]
+fn receipt_binds_every_field_and_framing() {
+    let text = manifest();
+    assert_eq!(
+        Profile::parse(text.as_bytes(), &[0; 32]).err(),
+        Some(Error::Approval)
+    );
+    for (from, to) in [
+        ("v1", "v2"),
+        ("192.0.2.40", "192.0.2.41"),
+        ("9987", "9988"),
+        ("Windows", "Android"),
+        ("probe", "Probe"),
+        ("81\n", "82\n"),
+        ("signature=2a", "signature=2b"),
+        ("pin=30", "pin=31"),
+        ("root=58", "root=59"),
+        ("\n", "\r\n"),
+    ] {
+        let changed = text.replacen(from, to, 1);
+        assert_eq!(
+            Profile::parse(changed.as_bytes(), &APPROVED).err(),
+            Some(Error::Approval)
+        );
+    }
+}
+
+#[test]
+fn requires_both_windows_host_and_windows_manifest() {
+    for host in ["android", "linux", "ios", ""] {
+        assert_eq!(
+            Profile::parse_for_host(manifest().as_bytes(), &APPROVED, host).err(),
+            Some(Error::Platform)
+        );
+    }
+    for os in ["windows", "Android", "Windows ", ""] {
+        rejects(
+            manifest().replace("Windows", os).as_bytes(),
+            Error::Platform,
+        );
+    }
+}
+
+// Give malformed synthetic cases matching digests to exercise the inner guards.
+fn rejects(bytes: &[u8], expected: Error) {
+    let digest = Sha256::digest(bytes).into();
+    assert_eq!(
+        Profile::parse_for_host(bytes, &digest, "windows").err(),
+        Some(expected)
+    );
+}
+
+#[test]
+fn framing_is_bounded_ordered_and_exact() {
+    assert_eq!(Profile::parse(&[], &APPROVED).err(), Some(Error::Size));
+    assert_eq!(
+        Profile::parse(&[0; MAX_MANIFEST_BYTES + 1], &APPROVED).err(),
+        Some(Error::Size)
+    );
+    let text = manifest();
+    for malformed in [
+        text.replace("v1", "v2"),
+        text.replace('\n', "\r\n"),
+        text.trim_end().to_owned(),
+        format!("{text}\n"),
+        format!("{text}extra=value\n"),
+        format!("{text}approved_digest={}\n", "00".repeat(32)),
+        format!("{text}revision=81\n"),
+        text.replace("os=Windows\n", ""),
+        text.replace("revision=81", "revision=81\nrevision=81"),
+        text.replace(
+            "version=Synthetic probe\nrevision=81",
+            "revision=81\nversion=Synthetic probe",
+        ),
+        text.replace("version=", "Version="),
+        text.replace("Synthetic", "Synth\u{e9}tic"),
+    ] {
+        rejects(malformed.as_bytes(), Error::Format);
+    }
+    let mut invalid = text.into_bytes();
+    invalid[0] = 0xff;
+    rejects(&invalid, Error::Format);
+}
+
+#[test]
+fn requires_canonical_numeric_address_and_explicit_safe_port() {
+    for address in [
+        "example.invalid:9987",
+        "192.0.2.40",
+        "192.0.2.40:0",
+        "192.0.2.40:65536",
+        "192.0.2.40:09987",
+        "0.0.0.0:1",
+        "255.255.255.255:1",
+        "224.0.0.1:1",
+        "[::]:1",
+        "[ff02::1]:1",
+        "[fe80::1]:1",
+        "[::ffff:192.0.2.40]:9987",
+        "[2001:db8::1%2]:1",
+        "[2001:db8::1%0]:1",
+        "[2001:0DB8::1]:1",
+    ] {
+        rejects(
+            manifest().replace("192.0.2.40:9987", address).as_bytes(),
+            Error::Endpoint,
+        );
+    }
+}
+
+#[test]
+fn invalid_build_or_trust_never_gets_a_default() {
+    let text = manifest();
+    for version in [
+        "",
+        " probe",
+        "probe ",
+        "a=b",
+        "a\tb",
+        "a\0b",
+        "a\x7fb",
+        &"v".repeat(257),
+    ] {
+        rejects(
+            text.replace("Synthetic probe", version).as_bytes(),
+            Error::Build,
+        );
+    }
+    for revision in ["", "0", "01", "+1", "-1", "4294967296"] {
+        rejects(
+            text.replace("revision=81", &format!("revision={revision}"))
+                .as_bytes(),
+            Error::Build,
+        );
+    }
+    for signature in [
+        String::new(),
+        "00".repeat(64),
+        "ab".repeat(63),
+        "ab".repeat(65),
+    ] {
+        rejects(
+            text.replace(&"2a".repeat(64), &signature).as_bytes(),
+            Error::Build,
+        );
+    }
+    for malformed in ["2A", "2g", "+2", "a"] {
+        rejects(
+            text.replace("signature=2a", &format!("signature={malformed}"))
+                .as_bytes(),
+            Error::Format,
+        );
+    }
+    for invalid in [
+        text.replace(PIN, ""),
+        text.replace("pin=30", "pin=31"),
+        text.replace(&"66".repeat(31), ""),
+        text.replace(&format!("58{}", "66".repeat(31)), &"00".repeat(32)),
+    ] {
+        rejects(invalid.as_bytes(), Error::Trust);
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_ipv6_profile_supplies_socket_free_opening() {
+    use std::num::NonZeroU64;
+    use ts6_peer_proof::ActiveSetup;
+    use ts6_session::{ports::Clock, transport::Attempt};
+
+    #[derive(Clone)]
+    struct Fixed;
+    impl Clock for Fixed {
+        fn now_ms(&self) -> u64 {
+            0
+        }
+    }
+
+    let text = manifest()
+        .replace("192.0.2.40:9987", "[2001:db8::1]:65535")
+        .replace("Synthetic probe", &"V".repeat(256))
+        .replace("revision=81", "revision=4294967295");
+    let receipt = [
+        44, 172, 193, 25, 182, 229, 133, 59, 165, 7, 25, 108, 18, 160, 173, 19, 123, 82, 75, 134,
+        208, 248, 70, 122, 194, 176, 18, 70, 214, 61, 192, 44,
+    ];
+    let profile = Profile::parse(text.as_bytes(), &receipt).unwrap();
+    let build = profile.build().unwrap();
+    let attempt = Attempt {
+        server: NonZeroU64::MIN,
+        epoch: NonZeroU64::MIN,
+    };
+    let endpoint = "[2001:db8::1]:65535".parse().unwrap();
+    let preview = direct::Direct::preview(attempt, profile.endpoint(), Fixed, 100).unwrap();
+    let mut opening = preview
+        .begin(direct::Config {
+            build: Some(&build),
+            trust: Some(profile.trust()),
+            active: &|| {
+                Some(ActiveSetup {
+                    attempt,
+                    endpoint,
+                    unix_seconds: 1_800_000_000,
+                })
+            },
+            authorize_build: &|current| std::ptr::eq(current, &build),
+            approve: &|id, addr| id == attempt && addr == endpoint,
+            entropy: &os_nonce,
+        })
+        .unwrap();
+    let (destination, hello) = opening.outbound().unwrap().unwrap();
+    assert_eq!(destination, endpoint);
+    assert_eq!(&hello[13..17], &u32::MAX.to_be_bytes());
+}

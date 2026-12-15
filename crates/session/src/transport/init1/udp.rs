@@ -1,4 +1,4 @@
-//! Single-owner, loopback-only UDP driver for the pre-identity opening.
+//! Single-owner UDP opening on a loopback bind or a host-approved connected socket.
 
 use super::{
     Challenge, ClientBuild, Clock, Opening, Puzzle, SolvedChallenge, State, CHALLENGE_LEN,
@@ -78,7 +78,7 @@ impl<C> PuzzleHandoff<C> {
         self.exchange.bound.local_addr()
     }
 
-    /// Opt in to step 4 on this exchange's original loopback socket. Call
+    /// Opt in to step 4 on this exchange's original socket. Call
     /// before `poll_puzzle` returns Ready. The driver accepts no external solution.
     pub fn into_step4(self) -> UdpStep4<C> {
         UdpStep4::new(self.exchange)
@@ -103,7 +103,28 @@ impl<C: Clock> UdpOpening<C> {
         socket.set_nonblocking(true).map_err(|_| Failure::Lost)?;
         opening.now()?;
         Ok(Self {
-            exchange: Some(Exchange::new(opening, socket)),
+            exchange: Some(Exchange::new(opening, socket, Mode::Loopback)),
+        })
+    }
+
+    /// Adopt a fresh socket after the foreground host explicitly approves the
+    /// build and exact resolver preview for this attempt. The host must connect
+    /// it once, without prior traffic, and retain no clones or other handles.
+    /// Socket history and exclusive ownership cannot be verified by inspection.
+    ///
+    /// Requires an untouched opening from [Resolver::begin_init1]. Sets the
+    /// socket nonblocking without binding, connecting or transmitting. Poll as
+    /// for [Self::bind]. This exchange grants no trust or login authority.
+    pub fn adopt_connected(
+        opening: Opening<C>,
+        attempt: Attempt,
+        endpoint: SocketAddr,
+        socket: UdpSocket,
+    ) -> Result<Self, Failure> {
+        Ok(Self {
+            exchange: Some(Exchange::adopt_connected(
+                opening, attempt, endpoint, socket,
+            )?),
         })
     }
 
@@ -111,9 +132,8 @@ impl<C: Clock> UdpOpening<C> {
         self.exchange
             .as_ref()
             .ok_or(Failure::InvalidState)?
-            .socket
+            .bound
             .local_addr()
-            .map_err(|_| Failure::Lost)
     }
 
     /// Attempt at most one send and eight receives. Schedule another owner
@@ -154,14 +174,40 @@ fn check_scope(
     Ok(())
 }
 
-// Keep the port private so the only production path owns a real socket and
-// always uses the loopback bind above. Unit tests supply an in-memory port.
+// Only the private loopback bind can select unconnected writes. Never infer
+// the mode from peer_addr: a lost connection must not enable send_to.
+enum Mode {
+    Loopback,
+    Connected,
+}
+
+// Production owns a real socket. Unit tests supply an in-memory port.
 trait Datagram {
+    fn local_addr(&self) -> io::Result<SocketAddr>;
+    fn peer_addr(&self) -> io::Result<SocketAddr>;
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()>;
+    fn send(&mut self, payload: &[u8]) -> io::Result<usize>;
     fn send_to(&mut self, payload: &[u8], endpoint: SocketAddr) -> io::Result<usize>;
     fn recv_from(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)>;
 }
 
 impl Datagram for UdpSocket {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        UdpSocket::local_addr(self)
+    }
+
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+        UdpSocket::peer_addr(self)
+    }
+
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        UdpSocket::set_nonblocking(self, nonblocking)
+    }
+
+    fn send(&mut self, payload: &[u8]) -> io::Result<usize> {
+        UdpSocket::send(self, payload)
+    }
+
     fn send_to(&mut self, payload: &[u8], endpoint: SocketAddr) -> io::Result<usize> {
         UdpSocket::send_to(self, payload, endpoint)
     }
@@ -173,20 +219,48 @@ impl Datagram for UdpSocket {
 
 struct Exchange<C, S> {
     opening: Opening<C>,
-    socket: S,
-    buffer: Box<[u8]>,
+    bound: BoundSocket<S>,
 }
 
 struct BoundSocket<S> {
     socket: S,
+    mode: Mode,
     buffer: Box<[u8]>,
     attempt: Attempt,
     endpoint: SocketAddr,
 }
 
-impl BoundSocket<UdpSocket> {
+impl<S: Datagram> BoundSocket<S> {
     fn local_addr(&self) -> Result<SocketAddr, Failure> {
         self.socket.local_addr().map_err(|_| Failure::Lost)
+    }
+
+    fn check_peer(&self) -> Result<(), Failure> {
+        if matches!(self.mode, Mode::Connected)
+            && self.socket.peer_addr().map_err(|_| Failure::Endpoint)? != self.endpoint
+        {
+            return Err(Failure::Endpoint);
+        }
+        Ok(())
+    }
+
+    // Keep peer validation next to the syscall, after any host callbacks.
+    // A transient failure leaves retry policy to the current protocol owner.
+    fn send(&mut self, payload: &[u8]) -> Result<bool, Failure> {
+        self.check_peer()?;
+        let sent = match self.mode {
+            Mode::Loopback => self.socket.send_to(payload, self.endpoint),
+            Mode::Connected => self.socket.send(payload),
+        };
+        match sent {
+            Ok(len) if len == payload.len() => Ok(true),
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+            {
+                Ok(false)
+            }
+            _ => Err(Failure::Lost),
+        }
     }
 }
 
@@ -196,12 +270,47 @@ struct PuzzleExchange<C, S> {
 }
 
 impl<C: Clock, S: Datagram> Exchange<C, S> {
-    fn new(opening: Opening<C>, socket: S) -> Self {
+    fn new(opening: Opening<C>, socket: S, mode: Mode) -> Self {
         Self {
+            bound: BoundSocket {
+                socket,
+                mode,
+                buffer: vec![0; UDP_BUFFER_SIZE].into_boxed_slice(),
+                attempt: opening.attempt,
+                endpoint: opening.endpoint,
+            },
             opening,
-            socket,
-            buffer: vec![0; UDP_BUFFER_SIZE].into_boxed_slice(),
         }
+    }
+
+    fn adopt_connected(
+        mut opening: Opening<C>,
+        attempt: Attempt,
+        endpoint: SocketAddr,
+        socket: S,
+    ) -> Result<Self, Failure> {
+        check_scope(opening.attempt, opening.endpoint, attempt, endpoint)?;
+        if opening.state != State::Hello || opening.retry_at != 0 || opening.received.is_some() {
+            return Err(Failure::InvalidState);
+        }
+        opening.now()?;
+        let unscoped = |addr| !matches!(addr, SocketAddr::V6(v6) if v6.scope_id() != 0);
+        if endpoint.port() == 0 || !unscoped(endpoint) {
+            return Err(Failure::Endpoint);
+        }
+        let mut exchange = Self::new(opening, socket, Mode::Connected);
+        let local = exchange.bound.local_addr()?;
+        if local.is_ipv4() != endpoint.is_ipv4() || local.port() == 0 || !unscoped(local) {
+            return Err(Failure::Endpoint);
+        }
+        exchange.bound.check_peer()?;
+        exchange
+            .bound
+            .socket
+            .set_nonblocking(true)
+            .map_err(|_| Failure::Lost)?;
+        exchange.opening.now()?;
+        Ok(exchange)
     }
 
     fn poll(
@@ -219,14 +328,11 @@ impl<C: Clock, S: Datagram> Exchange<C, S> {
             endpoint,
         )?;
         if let Some(challenge) = exchange.poll_challenge()? {
-            let bound = BoundSocket {
-                socket: exchange.socket,
-                buffer: exchange.buffer,
-                attempt: exchange.opening.attempt,
-                endpoint: exchange.opening.endpoint,
-            };
             let puzzle = exchange.opening.into_puzzle(challenge)?;
-            return Poll::Ready(Ok(PuzzleExchange { bound, puzzle }));
+            return Poll::Ready(Ok(PuzzleExchange {
+                bound: exchange.bound,
+                puzzle,
+            }));
         }
         *active = Some(exchange);
         Poll::Pending
@@ -237,11 +343,14 @@ impl<C: Clock, S: Datagram> Exchange<C, S> {
         let first_send = matches!(self.opening.state, State::Hello | State::Echo);
         for _ in 0..MAX_RECEIVES_PER_POLL {
             self.opening.now()?;
-            let received = self.socket.recv_from(&mut self.buffer);
+            self.bound.check_peer()?;
+            let received = self.bound.socket.recv_from(&mut self.bound.buffer);
             self.opening.now()?;
             match received {
                 Ok((len, source)) if !first_send && len <= MAX_OPENING_DATAGRAM => {
-                    let challenge = self.opening.receive(attempt, source, &self.buffer[..len])?;
+                    let challenge =
+                        self.opening
+                            .receive(attempt, source, &self.bound.buffer[..len])?;
                     if challenge.is_some() || self.opening.state == State::Echo {
                         return Ok(challenge);
                     }
@@ -266,24 +375,17 @@ impl<C: Clock, S: Datagram> Exchange<C, S> {
     fn send(&mut self) -> Result<(), Failure> {
         let state = self.opening.state;
         let retry_at = self.opening.retry_at;
-        let Some((endpoint, payload)) = self.opening.outbound()? else {
+        let Some((_, payload)) = self.opening.outbound()? else {
             return Ok(());
         };
-        let len = payload.len();
-        let sent = self.socket.send_to(payload, endpoint);
+        let sent = self.bound.send(payload);
         self.opening.now()?;
-        match sent {
-            Ok(sent) if sent == len => Ok(()),
-            Err(error)
-                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
-            {
-                // The codec advances on offer. Restore the state and timer so
-                // an unsent first packet must drain the queue again next turn.
-                self.opening.state = state;
-                self.opening.retry_at = retry_at;
-                Ok(())
-            }
-            _ => Err(Failure::Lost),
+        if !sent? {
+            // The codec advances on offer. Restore the state and timer so
+            // an unsent first packet must drain the queue again next turn.
+            self.opening.state = state;
+            self.opening.retry_at = retry_at;
         }
+        Ok(())
     }
 }
