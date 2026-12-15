@@ -73,6 +73,7 @@ struct Active<P> {
     frames: CommandsWithAcks,
     // Metadata only, in the same order as frames.pending().
     flight: Vec<Flight>,
+    wrote_command: bool,
     reply: Option<Reply>,
     duplicates_left: usize,
 }
@@ -127,6 +128,7 @@ impl<P: Port> Established<P> {
             now: Duration::ZERO,
             frames,
             flight: Vec::new(),
+            wrote_command: false,
             reply: None,
             duplicates_left: 2 * FRAGMENT_LIMIT,
         };
@@ -174,6 +176,30 @@ impl<P: Port> Established<P> {
     /// This is local ordering evidence only, never proof of peer acceptance.
     pub fn step_request(&mut self, binding: Binding) -> Result<Step, Error> {
         self.run(binding, |active| active.step(true))
+    }
+
+    /// Consume this owner after a host-requested quit. A fully written
+    /// request may still await ACKs. Never retry, read or wait for a reply.
+    pub fn disconnect_once(mut self, binding: Binding, deadline: Duration) -> Result<(), Error> {
+        let active = self.0.as_mut().ok_or(Error::Closed)?;
+        active.deadline = active.deadline.min(deadline);
+        self.run(binding, |active| {
+            if !active.wrote_command || active.flight.iter().any(|f| f.last_sent.is_none()) {
+                return Err(Error::PrematureResponse);
+            }
+            if active.reply.is_some() || !active.frames.at_command_boundary() {
+                return Err(Error::Framing);
+            }
+            let quit = active
+                .frames
+                .seal_disconnect()
+                .map_err(|_| Error::Framing)?;
+            active.check()?;
+            if !send(&mut active.port, active.binding.peer, &quit)? {
+                return Err(Error::Io);
+            }
+            Ok(())
+        })
     }
 
     /// At most one receive and one whole-datagram send. No internal waits.
@@ -344,6 +370,7 @@ impl<P: Port> Active<P> {
         packet.writes.record(self.now, sent)?;
         if sent {
             packet.last_sent = Some(self.now);
+            self.wrote_command = true;
         }
         Ok(Step::Progress)
     }

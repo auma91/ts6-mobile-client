@@ -201,10 +201,11 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
         })
     }
 
-    /// One bounded transport turn. Supply the next original setup sequence.
+    /// One bounded transport turn, plus at most one final disconnect write
+    /// on HostRequestedQuit. Supply the next original setup sequence.
     /// Advance it only on Collecting or Frame. Every error retires this owner.
     /// Forward frames unchanged to Driver. After the tree, continue here only
-    /// for additional initial membership entries before their own boundary.
+    /// for initial membership traffic before its independent boundary.
     pub fn step(&mut self, sequence: NonZeroU64) -> Result<Step, Error> {
         let mut active = self.active.take().ok_or(Error::Closed)?;
         self.guard.check()?;
@@ -231,10 +232,21 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
                     return Err(Error::ServerError);
                 }
                 active.last_sequence = sequence.get();
-                let decoded = active
+                let decoded = match active
                     .welcome
                     .receive_ordered(active.token, sequence, bytes)
-                    .map_err(Error::Welcome)?;
+                {
+                    Ok(decoded) => decoded,
+                    Err(welcome::Error::HostRequestedQuit) => {
+                        // Preserve the terminal cause even when cleanup is
+                        // withdrawn, blocked or fails. No admission was issued.
+                        if self.guard.check().is_ok() {
+                            let _ = active.transport.disconnect_once(active.binding, deadline);
+                        }
+                        return Err(Error::Welcome(welcome::Error::HostRequestedQuit));
+                    }
+                    Err(error) => return Err(Error::Welcome(error)),
+                };
                 if matches!(decoded, welcome::Step::Complete(_)) {
                     self.tree_complete = true;
                 }
@@ -251,6 +263,14 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
         self.guard.check()?;
         self.active = Some(active);
         Ok(output)
+    }
+
+    /// Revoke optional evidence immediately on a gap or visibility change,
+    /// including after completion. Stale registrations cannot revoke it.
+    pub fn invalidate_member_view(&mut self, source: SetupToken) {
+        if let Some(active) = &mut self.active {
+            active.welcome.invalidate_member_view(source);
+        }
     }
 
     /// Only for an independently attested visibility boundary on this setup.
