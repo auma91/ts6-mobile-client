@@ -20,7 +20,19 @@ adb -s $env:ANDROID_SERIAL shell am start -W -n org.ts6mobile.preview/org.ts6mob
 adb -s $env:ANDROID_SERIAL shell am instrument -w org.ts6mobile.feature.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
-Require the runner to report all 16 tests passing (12 in `ClientFlowTest` and 4 in `ClientRecreationTest`). A successful shell exit alone can hide failed assertions. Repeat at 360 x 720 dp light, 320 x 640 dp dark with 200% font scale, and 1200 x 840 dp dark. In a focused conversation, check Ctrl+F for search, Escape to close search and Tab or Shift+Tab to leave the draft without editing it. Inspect focus order, the keyboard, minimized call controls and Stop separately. Preserve failures and compare the same APK after changes to emulator settings. [Release gates](../docs/verification.md) still apply.
+Require the runner to report all 17 tests passing (16 UI tests and the Keystore test below). A successful shell exit alone can hide failed assertions. Repeat the UI checks at 360 x 720 dp light, 320 x 640 dp dark with 200% font scale, and 1200 x 840 dp dark. In a focused conversation, check Ctrl+F for search, Escape to close search and Tab or Shift+Tab to leave the draft without editing it. Inspect focus order, the keyboard, minimized call controls and Stop separately. Preserve failures and compare the same APK after changes to emulator settings. [Release gates](../docs/verification.md) still apply.
+
+## Synthetic Keystore wrapping (issue #11)
+
+With the feature test APK installed on a disposable Android test device, run this test on its own and require the runner to report one passing test.
+
+```powershell
+adb -s $env:ANDROID_SERIAL shell am instrument -w -e class 'org.ts6mobile.feature.AndroidKeystoreWrappingTest#syntheticWrappingChecksScopeAndKeyLifetime' org.ts6mobile.feature.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+The test round-trips invented bytes with non-exportable AES-GCM keys, provider-generated IVs and profile- and server-scoped associated data. It checks authentication failure for altered ciphertext, either scope mismatch, a different key and a new key generated after deletion of the original. Fixture aliases are random and scoped to the test, and the test deletes only the keys it creates. [Android Keystore](https://developer.android.com/privacy-and-security/keystore)
+
+Evidence is limited to in-memory synthetic wrapping on the tested device and OS. Device lock, hardware backing, process restart, app backup and restore, and production security remain outside this test. [Android Auto Backup](https://developer.android.com/identity/data/autobackup)
 
 ## Tool and dependency boundaries
 
