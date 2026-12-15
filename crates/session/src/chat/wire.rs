@@ -13,8 +13,9 @@ mod tests;
 
 const SEND_PREFIX: &str = "sendtextmessage targetmode=2 msg=";
 const NOTIFY_PREFIX: &str = "notifytextmessage ";
+const MAX_UID_BYTES: usize = 256;
 const MAX_NOTIFICATION_BYTES: usize =
-    NOTIFY_PREFIX.len() + 64 + 2 * (MAX_NAME_BYTES + MAX_TEXT_BYTES);
+    NOTIFY_PREFIX.len() + 96 + 2 * (MAX_NAME_BYTES + MAX_TEXT_BYTES + MAX_UID_BYTES);
 
 const ESCAPES: &[(char, char)] = &[
     (' ', 's'),
@@ -84,6 +85,13 @@ pub struct AuthenticatedNotification<'a> {
     pub bytes: &'a [u8],
 }
 
+/// Identity established by the adapter for a slot at the original event.
+pub struct SlotIdentity<'a> {
+    pub chat_uid: NonZeroU64,
+    /// The exact server UID from the authoritative slot assignment, if known.
+    pub wire_uid: Option<&'a str>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Chat(super::Error),
@@ -98,11 +106,13 @@ pub enum Error {
 /// lookup resolves the transient slot to the stable chat UID in effect at
 /// the original scope and sequence. Return `None` for ambiguous or missing
 /// evidence, including a slot reused since the notification was received.
-pub fn receive_channel_text<T: Transport, A: AudioSource, C: Clock>(
+/// If the notification claims an invoker UID, it must exactly match the
+/// authoritative `wire_uid` returned for that slot.
+pub fn receive_channel_text<'slots, T: Transport, A: AudioSource, C: Clock>(
     chat: &mut Chat,
     control: &Control<T, A, C>,
     notification: AuthenticatedNotification<'_>,
-    resolve: impl FnOnce(Scope, NonZeroU64, NonZeroU16) -> Option<NonZeroU64>,
+    resolve: impl FnOnce(Scope, NonZeroU64, NonZeroU16) -> Option<SlotIdentity<'slots>>,
 ) -> Result<(), Error> {
     let AuthenticatedNotification {
         context,
@@ -114,23 +124,36 @@ pub fn receive_channel_text<T: Transport, A: AudioSource, C: Clock>(
         return Err(Error::Chat(control::Error::Stale.into()));
     }
     let channel = chat.check_scope(control, scope).map_err(Error::Chat)?;
-    let (slot, message) = decode_notification(bytes)?;
-    let sender = resolve(scope, sequence, slot).ok_or(Error::UnmappedSender)?;
+    let decoded = decode_notification(bytes)?;
+    let sender = resolve(scope, sequence, decoded.slot).ok_or(Error::UnmappedSender)?;
+    if decoded
+        .claimed_uid
+        .as_deref()
+        .is_some_and(|claim| sender.wire_uid != Some(claim))
+    {
+        return Err(Error::UnmappedSender);
+    }
     chat.receive(
         control,
         scope,
         sequence,
         Incoming {
-            sender,
+            sender: sender.chat_uid,
             recipient: Target::Channel(channel),
-            text: &message,
+            text: &decoded.message,
             echo: None,
         },
     )
     .map_err(Error::Chat)
 }
 
-fn decode_notification(bytes: &[u8]) -> Result<(NonZeroU16, Cow<'_, str>), Error> {
+struct DecodedNotification<'a> {
+    slot: NonZeroU16,
+    message: Cow<'a, str>,
+    claimed_uid: Option<Cow<'a, str>>,
+}
+
+fn decode_notification(bytes: &[u8]) -> Result<DecodedNotification<'_>, Error> {
     if bytes.len() > MAX_NOTIFICATION_BYTES {
         return Err(Error::Limit);
     }
@@ -143,6 +166,8 @@ fn decode_notification(bytes: &[u8]) -> Result<(NonZeroU16, Cow<'_, str>), Error
     }
 
     let (mut mode, mut message, mut invoker, mut name) = (None, None, None, None);
+    let mut uid = None;
+    let mut timestamp = None;
     for field in fields.split(' ') {
         let (key, value) = field.split_once('=').ok_or(Error::Malformed)?;
         let entry = match key {
@@ -150,6 +175,8 @@ fn decode_notification(bytes: &[u8]) -> Result<(NonZeroU16, Cow<'_, str>), Error
             "msg" => &mut message,
             "invokerid" => &mut invoker,
             "invokername" => &mut name,
+            "invokeruid" => &mut uid,
+            "timestamp" => &mut timestamp,
             _ => return Err(Error::Malformed),
         };
         if entry.replace(value).is_some() {
@@ -172,9 +199,29 @@ fn decode_notification(bytes: &[u8]) -> Result<(NonZeroU16, Cow<'_, str>), Error
     let slot = invoker
         .parse::<NonZeroU16>()
         .map_err(|_| Error::Malformed)?;
+    if timestamp.is_some_and(|value| {
+        !value.bytes().all(|b| b.is_ascii_digit()) || value.parse::<u64>().is_err()
+    }) {
+        return Err(Error::Malformed);
+    }
     decode_field(name, MAX_NAME_BYTES)?;
     let message = decode_field(message, MAX_TEXT_BYTES)?;
-    Ok((slot, message))
+    let claimed_uid = uid
+        .map(|value| decode_field(value, MAX_UID_BYTES))
+        .transpose()?;
+    if claimed_uid.as_deref().is_some_and(|value| {
+        value.is_empty()
+            || value
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+    }) {
+        return Err(Error::Malformed);
+    }
+    Ok(DecodedNotification {
+        slot,
+        message,
+        claimed_uid,
+    })
 }
 
 fn decode_field(value: &str, limit: usize) -> Result<Cow<'_, str>, Error> {

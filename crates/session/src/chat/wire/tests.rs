@@ -17,6 +17,13 @@ fn id(value: u64) -> NonZeroU64 {
     NonZeroU64::new(value).unwrap()
 }
 
+fn mapped(chat_uid: NonZeroU64) -> Option<SlotIdentity<'static>> {
+    Some(SlotIdentity {
+        chat_uid,
+        wire_uid: None,
+    })
+}
+
 #[derive(Default)]
 struct Adapter {
     payloads: Payloads,
@@ -136,12 +143,12 @@ impl Fixture {
         scope
     }
 
-    fn notify(
+    fn notify<'slots>(
         &mut self,
         scope: Scope,
         sequence: u64,
         bytes: &[u8],
-        resolve: impl FnOnce(Scope, NonZeroU64, NonZeroU16) -> Option<NonZeroU64>,
+        resolve: impl FnOnce(Scope, NonZeroU64, NonZeroU16) -> Option<SlotIdentity<'slots>>,
     ) -> Result<(), Error> {
         receive_channel_text(
             &mut self.chat,
@@ -214,7 +221,7 @@ fn maps_the_original_slot_and_keeps_uncorrelated_local_text_unconfirmed() {
             assert_eq!(original, scope);
             assert_eq!(sequence, id(2));
             assert_eq!(slot.get(), 9);
-            Some(PEER)
+            mapped(PEER)
         })
         .unwrap();
     let draft = fixture
@@ -226,10 +233,10 @@ fn maps_the_original_slot_and_keeps_uncorrelated_local_text_unconfirmed() {
         .send(&mut fixture.control, draft, id(1))
         .unwrap();
     fixture
-        .notify(scope, 3, NOTICE, |_, _, _| Some(LOCAL))
+        .notify(scope, 3, NOTICE, |_, _, _| mapped(LOCAL))
         .unwrap();
     assert_eq!(
-        fixture.notify(scope, 3, NOTICE, |_, _, _| Some(LOCAL)),
+        fixture.notify(scope, 3, NOTICE, |_, _, _| mapped(LOCAL)),
         Err(Error::Chat(control::Error::Duplicate.into()))
     );
 
@@ -257,9 +264,72 @@ fn rejects_unmapped_and_out_of_room_slot_mappings() {
     );
     fixture.membership(2, ALLOWED);
     assert_eq!(
-        fixture.notify(scope, 3, NOTICE, |_, _, _| Some(REMOTE)),
+        fixture.notify(scope, 3, NOTICE, |_, _, _| mapped(REMOTE)),
         Err(Error::Chat(control::Error::WrongTarget.into()))
     );
+    assert_eq!(fixture.chat.history().count(), 0);
+}
+
+#[test]
+fn optional_metadata_requires_a_matching_scoped_uid_and_keeps_chat_order() {
+    let mut fixture = Fixture::new();
+    let scope = fixture.membership(1, ALLOWED);
+    let authoritative_uid = String::from("fixture/peer+token=");
+    let prefix = std::str::from_utf8(NOTICE).unwrap();
+
+    for (sequence, fields) in [
+        (2, r"invokeruid=fixture\/peer+token="),
+        (3, "timestamp=18446744073709551615"),
+        (4, r"timestamp=0 invokeruid=fixture\/peer+token="),
+    ] {
+        let bytes = format!("{prefix} {fields}");
+        fixture
+            .notify(
+                scope,
+                sequence,
+                bytes.as_bytes(),
+                |original, ordered, slot| {
+                    assert_eq!(original, scope);
+                    assert_eq!(ordered, id(sequence));
+                    assert_eq!(slot.get(), 9);
+                    Some(SlotIdentity {
+                        chat_uid: PEER,
+                        wire_uid: (sequence != 3).then_some(authoritative_uid.as_str()),
+                    })
+                },
+            )
+            .unwrap();
+    }
+
+    let messages: Vec<_> = fixture.chat.history().collect();
+    assert_eq!(messages.len(), 3);
+    for (message, sequence) in messages.into_iter().zip(2..=4) {
+        assert_eq!(message.sequence(), id(sequence));
+        assert_eq!(message.sender(), PEER);
+        assert_eq!(message.conversation(), Target::Channel(ROOM));
+        assert_eq!(message.echo(), None);
+        assert!(!format!("{message:?}").contains(&authoritative_uid));
+    }
+}
+
+#[test]
+fn a_known_slot_cannot_authorize_a_missing_or_different_uid() {
+    let mut fixture = Fixture::new();
+    let scope = fixture.membership(1, ALLOWED);
+    let notice = br"notifytextmessage targetmode=2 msg=hello invokerid=9 invokeruid=fixture\/peer+token= invokername=Riley";
+    for wire_uid in [
+        None,
+        Some("fixture/Peer+token="),
+        Some("fixture/other+token="),
+    ] {
+        assert_eq!(
+            fixture.notify(scope, 2, notice, |_, _, _| Some(SlotIdentity {
+                chat_uid: PEER,
+                wire_uid
+            })),
+            Err(Error::UnmappedSender)
+        );
+    }
     assert_eq!(fixture.chat.history().count(), 0);
 }
 
@@ -318,7 +388,21 @@ fn rejects_ambiguous_fields_before_identity_lookup() {
         "target=21",
         "targetid=21",
         "cid=21",
-        "invokeruid=external",
+        "invokeruid=fixture invokeruid=fixture",
+        "invokeruid=fixture invokeruid=other",
+        "timestamp=0 timestamp=0",
+        "timestamp=1 timestamp=2",
+        "invokeruid=fixture timestamp=7 target=21",
+        "invokeruid=",
+        r"invokeruid=fixture\speer",
+        r"invokeruid=fixture\tpeer",
+        r"invokeruid=fixture\qpeer",
+        "timestamp=",
+        "timestamp=-1",
+        "timestamp=+1",
+        "timestamp=1.5",
+        "timestamp=18446744073709551616",
+        r"timestamp=1\s2",
         "",
         "bare",
     ] {
@@ -343,24 +427,31 @@ fn rejects_ambiguous_fields_before_identity_lookup() {
         let raw = format!(
             "notifytextmessage targetmode={mode} msg={text} invokerid={slot} invokername={name}"
         );
-        assert_eq!(decode_notification(raw.as_bytes()), Err(Error::Malformed));
+        assert_eq!(
+            decode_notification(raw.as_bytes()).err(),
+            Some(Error::Malformed)
+        );
     }
     for mode in ["1", "3", "02", "+2"] {
         let raw =
             format!("notifytextmessage targetmode={mode} msg=hi invokerid=9 invokername=Riley");
-        assert_eq!(decode_notification(raw.as_bytes()), Err(Error::WrongMode));
+        assert_eq!(
+            decode_notification(raw.as_bytes()).err(),
+            Some(Error::WrongMode)
+        );
     }
     assert_eq!(
-        decode_notification(b"notifytextmessage targetmode=2 msg=\xff invokerid=9 invokername=A"),
-        Err(Error::Malformed)
+        decode_notification(b"notifytextmessage targetmode=2 msg=\xff invokerid=9 invokername=A")
+            .err(),
+        Some(Error::Malformed)
     );
     assert_eq!(
-        decode_notification(b"sendtextmessage targetmode=2 msg=hi"),
-        Err(Error::UnexpectedCommand)
+        decode_notification(b"sendtextmessage targetmode=2 msg=hi").err(),
+        Some(Error::UnexpectedCommand)
     );
     assert_eq!(
-        decode_notification(b"notifytextmessage targetmode=2 msg=hi invokerid=9"),
-        Err(Error::Malformed)
+        decode_notification(b"notifytextmessage targetmode=2 msg=hi invokerid=9").err(),
+        Some(Error::Malformed)
     );
     assert_eq!(fixture.chat.history().count(), 0);
 }
@@ -373,7 +464,7 @@ fn preserves_utf8_and_checks_decoded_and_encoded_bounds() {
     let raw =
         format!("notifytextmessage invokername=Synthetic invokerid=9 msg={escaped} targetmode=2");
     fixture
-        .notify(scope, 2, raw.as_bytes(), |_, _, _| Some(PEER))
+        .notify(scope, 2, raw.as_bytes(), |_, _, _| mapped(PEER))
         .unwrap();
     let message = fixture.chat.history().next().unwrap();
     assert_eq!(message.text(), " café|\\s/=\u{7}\u{8}\u{c}\n\r\t\u{b}🦀 ");
@@ -388,16 +479,28 @@ fn preserves_utf8_and_checks_decoded_and_encoded_bounds() {
         };
         let accepted = raw(expected_len);
         assert_eq!(
-            decode_notification(accepted.as_bytes()).unwrap().1.len(),
+            decode_notification(accepted.as_bytes())
+                .unwrap()
+                .message
+                .len(),
             MAX_TEXT_BYTES
         );
         assert_eq!(
-            decode_notification(raw(expected_len + 1).as_bytes()),
-            Err(Error::Limit)
+            decode_notification(raw(expected_len + 1).as_bytes()).err(),
+            Some(Error::Limit)
         );
     }
+    let oversized_uid = format!(
+        "{} invokeruid={}",
+        std::str::from_utf8(NOTICE).unwrap(),
+        "a".repeat(MAX_UID_BYTES + 1)
+    );
     assert_eq!(
-        decode_notification(&vec![b'x'; MAX_NOTIFICATION_BYTES + 1]),
-        Err(Error::Limit)
+        decode_notification(oversized_uid.as_bytes()).err(),
+        Some(Error::Limit)
+    );
+    assert_eq!(
+        decode_notification(&vec![b'x'; MAX_NOTIFICATION_BYTES + 1]).err(),
+        Some(Error::Limit)
     );
 }
