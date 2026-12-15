@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "ack_tests.rs"]
+mod ack_tests;
+
 const START: Position = Position {
     generation: 0x0102_0304,
     packet_id: 0x1234,
@@ -217,4 +220,290 @@ fn enforces_nonempty_payloads_and_total_wire_limit_before_use() {
     let received = [tag.as_slice(), &header, &payload].concat();
     assert_eq!(received.len(), 500);
     assert!(frames.open(&received).unwrap().as_bytes() == [42; 489]);
+}
+
+fn server_packet(pos: Position, flagged: u8, plaintext: &[u8]) -> Vec<u8> {
+    let (cipher, nonce) = session(pos).derive(Direction::FromServer, pos);
+    let [hi, lo] = pos.packet_id.to_be_bytes();
+    let header = [hi, lo, flagged];
+    let mut body = Zeroizing::new(plaintext.to_vec());
+    let tag = cipher
+        .encrypt_in_place_detached((&*nonce).into(), &header, &mut body)
+        .unwrap();
+    [tag.as_slice(), &header, &body].concat()
+}
+
+fn check_client_packet(packet: &Datagram, pos: Position, flagged: u8, expected: &[u8]) {
+    let (tag, rest) = packet.as_bytes().split_first_chunk::<8>().unwrap();
+    let (header, encrypted) = rest.split_at(5);
+    let [hi, lo] = pos.packet_id.to_be_bytes();
+    assert!(header == [hi, lo, 0x56, 0x78, flagged]);
+    assert!(packet.as_bytes().len() <= 500);
+    let (cipher, nonce) = session(pos).derive(Direction::FromClient, pos);
+    let mut body = Zeroizing::new(encrypted.to_vec());
+    cipher
+        .decrypt_in_place_detached((&*nonce).into(), header, &mut body, tag.into())
+        .unwrap();
+    assert!(body.as_slice() == expected);
+}
+
+#[test]
+fn both_directions_cross_rollover_in_one_4096_byte_command() {
+    let position = |i: u16| Position {
+        generation: 7 + u32::from(i >= 3),
+        packet_id: 65533_u16.wrapping_add(i),
+    };
+    let mut frames = session(position(0));
+    let command: Vec<_> = (0..4096).map(|i| (i % 251) as u8).collect();
+    let sent = frames.seal_command(&command).unwrap();
+    assert_eq!(sent.len(), 9);
+    let chunks = command.chunks(487).zip(command.chunks(489));
+    for (i, (packet, (outbound, inbound))) in sent.iter().zip(chunks).enumerate() {
+        let pos = position(i as u16);
+        let flagged = if i == 0 || i == 8 { 0x32 } else { 0x22 };
+        check_client_packet(packet, pos, flagged, outbound);
+        if i == 3 {
+            let stale = server_packet(
+                Position {
+                    generation: 7,
+                    packet_id: 0,
+                },
+                flagged,
+                inbound,
+            );
+            assert_eq!(
+                frames.receive(&stale).err(),
+                Some(FrameError::AuthenticationFailed)
+            );
+        }
+        let server = server_packet(pos, flagged, inbound);
+        let result = frames.receive(&server).unwrap();
+        if i < 8 {
+            assert!(result.is_none());
+        } else {
+            assert!(result.unwrap().as_bytes() == command);
+            assert_eq!(
+                frames.receive(&server).err(),
+                Some(FrameError::UnexpectedPacketId)
+            );
+        }
+    }
+    check_client_packet(&frames.seal(b"next").unwrap(), position(9), 0x22, b"next");
+    let next = server_packet(position(9), 0x22, b"next");
+    assert!(frames.open(&next).unwrap().as_bytes() == b"next");
+    frames.finish().unwrap();
+}
+
+#[test]
+fn single_packet_and_exact_multiple_have_no_extra_boundary() {
+    for (len, flags) in [
+        (487, &[0x22][..]),
+        (488, &[0x32, 0x32]),
+        (974, &[0x32, 0x32]),
+    ] {
+        let mut frames = session(START);
+        let command = vec![17; len];
+        let packets = frames.seal_command(&command).unwrap();
+        assert_eq!(packets.len(), flags.len());
+        let mut pos = START;
+        for ((packet, &flag), chunk) in packets.iter().zip(flags).zip(command.chunks(487)) {
+            check_client_packet(packet, pos, flag, chunk);
+            pos = pos.successor().unwrap();
+        }
+    }
+    let mut frames = session(START);
+    let received = frames.receive(&bytes(FIRST_IN)).unwrap().unwrap();
+    assert!(received.as_bytes() == b"synthetic command");
+    check_open(&mut frames, SECOND_IN, b"second");
+}
+
+#[test]
+fn missing_middle_requires_exact_retry_and_cannot_escape_through_open() {
+    let mut frames = session(START);
+    let second = START.successor().unwrap();
+    let first = server_packet(START, 0x32, b"one");
+    let middle = server_packet(second, 0x22, b"two");
+    let last = server_packet(second.successor().unwrap(), 0x32, b"three");
+    assert_eq!(
+        frames.open(&first).err(),
+        Some(FrameError::UnsupportedHeader)
+    );
+    assert!(frames.receive(&first).unwrap().is_none());
+    for unexpected in [&first, &last] {
+        assert_eq!(
+            frames.receive(unexpected).err(),
+            Some(FrameError::UnexpectedPacketId)
+        );
+    }
+    assert_eq!(
+        frames.open(&middle).err(),
+        Some(FrameError::AssemblyPending)
+    );
+    for i in [0, 10, 11] {
+        let mut forged = middle.clone();
+        forged[i] ^= 0x10;
+        assert_eq!(
+            frames.receive(&forged).err(),
+            Some(FrameError::AuthenticationFailed)
+        );
+    }
+    let mut forged = middle.clone();
+    forged[10] |= 0x40;
+    assert_eq!(
+        frames.receive(&forged).err(),
+        Some(FrameError::UnsupportedHeader)
+    );
+    assert!(frames.receive(&middle).unwrap().is_none());
+    assert_eq!(frames.open(&last).err(), Some(FrameError::AssemblyPending));
+    assert_eq!(
+        frames.receive(&middle).err(),
+        Some(FrameError::UnexpectedPacketId)
+    );
+    assert!(frames.receive(&last).unwrap().unwrap().as_bytes() == b"onetwothree");
+    frames.finish().unwrap();
+}
+
+#[test]
+fn end_of_input_discards_unfinished_command() {
+    let mut frames = session(START);
+    let first = server_packet(START, 0x32, b"prefix");
+    assert!(frames.receive(&first).unwrap().is_none());
+    let last = server_packet(START.successor().unwrap(), 0x32, b"suffix");
+    assert_eq!(
+        frames.receive(&last[..11]).err(),
+        Some(FrameError::InvalidLength)
+    );
+    assert_eq!(frames.finish(), Err(FrameError::IncompleteCommand));
+}
+
+fn assert_failed(mut frames: CommandFrames) {
+    assert!(frames.pending.is_none());
+    assert_eq!(
+        frames.open(&bytes(FIRST_IN)).err(),
+        Some(FrameError::SessionFailed)
+    );
+    assert_eq!(
+        frames.receive(&bytes(FIRST_IN)).err(),
+        Some(FrameError::SessionFailed)
+    );
+    assert_eq!(frames.seal(b"x").err(), Some(FrameError::SessionFailed));
+    assert_eq!(
+        frames.seal_command(&[1; 488]).err(),
+        Some(FrameError::SessionFailed)
+    );
+    assert_eq!(frames.finish(), Err(FrameError::SessionFailed));
+}
+
+#[test]
+fn authenticated_unsupported_or_empty_packets_close_both_directions() {
+    let mut frames = session(START);
+    let compressed = server_packet(START, 0x72, b"unsupported");
+    assert_eq!(
+        frames.open(&compressed).err(),
+        Some(FrameError::SessionFailed)
+    );
+    assert_failed(frames);
+
+    for (flag, payload) in [
+        (0x62, &b"z"[..]),
+        (0x72, b"z"),
+        (0xa2, b"z"),
+        (0x02, b"z"),
+        (0x32, b""),
+    ] {
+        let mut frames = session(START);
+        let first = server_packet(START, 0x32, b"prefix");
+        assert!(frames.receive(&first).unwrap().is_none());
+        let invalid = server_packet(START.successor().unwrap(), flag, payload);
+        assert_eq!(
+            frames.receive(&invalid).err(),
+            Some(FrameError::SessionFailed)
+        );
+        assert_failed(frames);
+    }
+}
+
+#[test]
+fn oversize_and_insufficient_positions_do_not_consume_a_nonce() {
+    let mut frames = session(START);
+    for invalid in [&[][..], &vec![0; 65537]] {
+        assert_eq!(
+            frames.seal_command(invalid).err(),
+            Some(FrameError::InvalidLength)
+        );
+    }
+    check_seal(&mut frames, b"synthetic command", FIRST_OUT);
+
+    let penultimate = Position {
+        generation: u32::MAX,
+        packet_id: 65534,
+    };
+    let last = penultimate.successor().unwrap();
+    let mut frames = session(penultimate);
+    assert_eq!(
+        frames.seal_command(&[1; 975]).err(),
+        Some(FrameError::Exhausted)
+    );
+    let pair = frames.seal_command(&[1; 488]).unwrap();
+    check_client_packet(&pair[0], penultimate, 0x32, &[1; 487]);
+    check_client_packet(&pair[1], last, 0x32, &[1]);
+    assert_eq!(frames.seal(b"x").err(), Some(FrameError::Exhausted));
+
+    let first = server_packet(penultimate, 0x32, b"a");
+    let end = server_packet(last, 0x32, b"b");
+    assert!(frames.receive(&first).unwrap().is_none());
+    assert!(frames.receive(&end).unwrap().unwrap().as_bytes() == b"ab");
+    assert_eq!(frames.receive(&end).err(), Some(FrameError::Exhausted));
+    frames.finish().unwrap();
+
+    for start in [penultimate, last] {
+        let mut frames = session(start);
+        let flag = if start.packet_id == 65534 {
+            assert!(frames.receive(&first).unwrap().is_none());
+            0x22
+        } else {
+            0x32
+        };
+        let unfinished = server_packet(last, flag, b"x");
+        assert_eq!(
+            frames.receive(&unfinished).err(),
+            Some(FrameError::SessionFailed)
+        );
+        assert_failed(frames);
+    }
+}
+
+#[test]
+fn accepts_64_kib_but_closes_on_byte_or_fragment_overflow() {
+    let command = vec![3; 65536];
+    let mut frames = session(START);
+    let packets = frames.seal_command(&command).unwrap();
+    assert_eq!(packets.len(), 135);
+    let mut pos = START;
+    for (i, (packet, chunk)) in packets.iter().zip(command.chunks(487)).enumerate() {
+        let flag = if i == 0 || i == 134 { 0x32 } else { 0x22 };
+        check_client_packet(packet, pos, flag, chunk);
+        pos = pos.successor().unwrap();
+    }
+
+    // After 134 full server packets, ten bytes and one fragment slot remain.
+    for (size, flag, tail) in [(489, 0x32, 10), (489, 0x32, 11), (1, 0x22, 1)] {
+        let mut frames = session(START);
+        let mut pos = START;
+        for i in 0..134 {
+            let header = if i == 0 { 0x32 } else { 0x22 };
+            let packet = server_packet(pos, header, &command[..size]);
+            assert!(frames.receive(&packet).unwrap().is_none());
+            pos = pos.successor().unwrap();
+        }
+        let end = server_packet(pos, flag, &command[..tail]);
+        let result = frames.receive(&end);
+        if tail == 10 {
+            assert!(result.unwrap().unwrap().as_bytes() == command);
+            frames.finish().unwrap();
+        } else {
+            assert_eq!(result.err(), Some(FrameError::SessionFailed));
+            assert_failed(frames);
+        }
+    }
 }

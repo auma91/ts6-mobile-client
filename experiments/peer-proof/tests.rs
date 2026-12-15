@@ -1,6 +1,9 @@
 use super::*;
 use p256::ecdsa::{signature::Signer, SigningKey};
 
+#[path = "agreement_tests.rs"]
+mod agreement;
+
 #[test]
 fn os_provider_and_independent_draws() {
     let mut provider = OsDisposable;

@@ -100,6 +100,15 @@ fn main() -> audiopus::Result<()> {
 mod duplex;
 
 #[cfg(test)]
+mod room;
+
+#[cfg(test)]
+mod room_codec;
+
+#[cfg(test)]
+mod session_room;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

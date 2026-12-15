@@ -1,0 +1,267 @@
+# Connection probe for issue #10
+
+The nonshipping loopback probe runs a numeric resolver preview, explicit
+approval, Init1, opening command ACKs, unconfirmed key agreement and
+local disposable proof inspection on one client socket. Anyone
+can forge the opening EAX frames. A replayed license signature can pass the
+pin check without binding beta or proving current possession of a key.
+**Never release an identity or password, log in or send application traffic
+on the strength of this result.**
+
+## Direct server address check
+
+Run the socket-free check from the repository root with a synthetic address.
+
+```powershell
+'192.0.2.40:9987' | cargo run --example connect --offline --locked -j2 --manifest-path experiments/connection/Cargo.toml -- --check-address
+```
+
+`--check-address` must be the only option. Supply one UTF-8 `host:port` or
+`[IPv6]:port` on stdin, followed by EOF. The address is limited to 260 bytes,
+with an optional final LF or CRLF. The port must be explicit and between 1
+and 65535. The check accepts only the address and rejects URLs, userinfo and
+extra lines. Loopback modes never read stdin. The check reads no configuration
+from files or environment variables and emits only fixed messages.
+
+| Exit | Address check result |
+| --- | --- |
+| 0 | Valid numeric address with a local resolver preview |
+| 6 | Valid server name requiring platform DNS |
+| 2 | Invalid input, including a missing or invalid explicit port, or CLI usage error |
+| 7 | Unsafe numeric address, including unspecified, broadcast and multicast literals |
+| 1 | Input, output or local preview failure |
+
+The check makes no DNS queries and opens no sockets. It establishes no trust,
+does not log in and leaves the connection gated pending approval.
+
+## Windows direct name preview
+
+[resolve-address.ps1](resolve-address.ps1) is the foreground owner of a
+standalone, synchronous DNS preflight. **It can send a real DNS query.**
+Use it only on an approved Windows DNS path. Cargo offline mode applies
+only to the build. The Rust example no longer accepts `--resolve-address`.
+
+Build the matching validator from this directory in a trusted checkout on a
+fixed local drive. The path from `target` to the executable must have no
+junctions or symbolic links.
+
+```powershell
+cargo build --offline --locked -j2 --release --example connect --target-dir target
+```
+
+The operator must run the system's 64-bit Windows PowerShell 5.1 as the
+top-level foreground process with these exact arguments in order,
+`-NoLogo -NoProfile -NonInteractive -File <absolute-path-to-resolve-address.ps1>`.
+Use FullLanguage only where already permitted. No execution policy override,
+background job, wrapper that outlives its caller, or script arguments.
+Supply a private stdin pipe with one ASCII name of at least two labels,
+an explicit port and EOF, within the offline check's byte and newline limits.
+The final root dot is optional. Never put the endpoint on a command line,
+in history, files or logs. Do not supply credentials or identity data.
+
+1. The owner uses only `target\release\examples\connect.exe` relative to
+   this script. It sends the address to `--check-address` over stdin. It
+   requires exit 6, the exact name report and empty stderr. A stopped
+   pipeline, failed check or unexpected response cannot authorize DNS.
+2. The same PowerShell process imports the system DnsClient module and
+   calls `Resolve-DnsName -Type A_AAAA -DnsOnly -NoHostsFile` for the exact
+   rooted name. It rejects other owners, aliases and non-answer records.
+   It starts no DNS child and performs no SRV, nickname or fallback lookup.
+3. The offline `--preview-answers` mode reads the original port, 1 to 16
+   records (`1 <IPv4>` or `28 <IPv6>`) and a final dot, each on its own
+   LF-terminated line. A malformed, truncated, oversized or unsafe record
+   invalidates the entire batch.
+   The local resolver previews the first IP with that port and discards it.
+   Neither Rust invocation can send to the server, establish trust or log in.
+
+The owner is silent. Normal completion exits 0 for a valid preview or 1
+for failure. Discard interrupted runs regardless of the host exit code.
+Each offline child has a five-second exit wait. Reading stdin, module loading
+and foreground DNS can block. Ctrl+C can interrupt the pipeline but cannot
+recall a query already submitted to Windows. No detached DNS helper can
+survive owner termination. OS caching, logging and upstream recursion are
+outside this probe's control.
+
+**Live Windows verification is pending.** Socket-free tests cover the CLI
+parser, exact check report and synthetic answer batches. Verify cancellation
+during validation, module loading, privacy and actual DNS egress separately
+on an authorized host. No server traffic is approved by this preflight.
+
+## Coordinator example
+
+Only the coordinator with explicit IPv4 loopback consent should run the
+loopback modes of [`connect`](examples/connect.rs). From the repository root,
+use cached dependencies and the standalone manifest. Cargo's offline flag
+controls dependency access. Each loopback run opens two real ephemeral UDP
+sockets on `127.0.0.1`.
+
+```powershell
+cargo run --example connect --offline --locked -j2 --manifest-path experiments/connection/Cargo.toml
+cargo run --example connect --offline --locked -j2 --manifest-path experiments/connection/Cargo.toml -- --recover
+```
+
+Supply at most one option after Cargo's `--`.
+
+| Option | Expected result | Exit |
+| --- | --- | --- |
+| None | Both ACKs checked and disposable proof inspected locally | 0 |
+| `--cancel` | Cancel immediately after client bind, before the first send | 3 |
+| `--timeout` | Withhold the cookie until the 250 ms opening deadline | 4 |
+| `--recover` | Withhold the first cookie, then approve one fresh epoch and finish inspection | 0 |
+| `--wrong-pin` | Check both ACKs and reject the mismatched pin during agreement | 5 |
+| Unknown or extra arguments | Print usage without echoing arguments or opening sockets | 2 |
+
+Other flow or fixture failures exit 1. Each ordinary attempt gets five
+seconds. An independent 5.5 second limit per attempt covers the synthetic
+peer and final ACK wait. The peer checks the preselected client port,
+hello, cookie echo, challenge echo and ACKs across packet-ID rollover.
+It sends the second signed-command fragment only after checking the first ACK.
+
+The loopback fixture accepts no address, credential, identity, key or payload.
+It uses a synthetic build, fixed license time, public per-epoch hello
+bytes and [local fixtures](tests/support/mod.rs). Step 4 generates a fresh
+disposable key. Only the opening packets and ACKs leave the client socket.
+Diagnostics contain fixed categories without addresses, packets or key
+material. **Trust remains unconfirmed. No client proof is sent and no
+login occurs.** This cannot establish live interoperability.
+
+## Serialized flow
+
+[`flow::Flow`](flow.rs) owns the full exchange independently of the example.
+Supply an unused `Attempt`, a shared monotonic `Clock`, a millisecond budget
+and `Config` with independently selected build, pin, root and framing inputs.
+Only `127.0.0.1` with a nonzero port is accepted. The resolver has no DNS
+provider capable of issuing a query. The `active` callback samples the current
+attempt, endpoint and Unix seconds on demand. Return `None` on uncertainty
+or withdrawal. The separate `approve` callback must check the exact preview
+and consent for this build, step 4, challenge replays and ACKs before
+returning a fresh four-byte nonce. Use OS randomness outside synthetic tests.
+
+Poll on one serialized owner. Each turn advances at most one stage.
+`UdpOpening` hands its socket to `UdpClientEk` with eight puzzle rounds
+per turn. `Probe::with_acks` consumes the issued response and keeps the
+matching key beside it until `Handoff::inspect_proof` consumes both.
+The UDP drivers bound a turn to eight receives and one send. Schedule the
+next turn after `Pending` using `poll_after()` (up to 2 ms, capped by the
+remaining budget). A single absolute deadline covers preview through
+inspection, capped at the session's 30 seconds. Keep callbacks bounded.
+Synchronous work can be checked for expiry but cannot be interrupted.
+
+Call `cancel()` between turns or drop the flow to release the socket and
+any key immediately. Every `Ready` ends the attempt. Only socket loss
+and timeout allow explicit `retry(timeout_ms)`. It increments the epoch
+without wrapping and restarts at preview with a new budget. Activate the
+returned attempt before polling again. No previous approval, socket, key
+or response carries forward. Pin, protocol, scope and consent failures
+cannot restart this flow.
+
+## Lower-level probe contract
+
+1. Obtain consent for the exact build, destination and exchange before
+   starting Init1. The session driver can replay the cached step 4 for an
+   exact duplicate challenge. Use `Probe::new` for passive command receive.
+   Use `Probe::with_acks` only with permission to acknowledge opening
+   fragments. Supply the first outbound ACK ID and client ID separately.
+   The receiver acknowledges an accepted fragment before checking the pin.
+   ACKs establish neither peer identity nor admission. A repeated fragment
+   before handoff receives the same ACK bytes. The receiver retires at
+   handoff, so it cannot recover loss of the final ACK after that point.
+2. Pass the original loopback `UdpIssuedResponse` to [`Probe::new`](connection.rs)
+   with the known initial packet ID, both explicit public placeholders,
+   an independent canonical P-256 pin and an independently authorized Edwards
+   root. There are no defaults, embedded certificates or enrollment path.
+3. On the serialized owner, supply one live sampler for the entire exchange.
+   Read the active attempt, full endpoint and current Unix seconds each time.
+   Return `None` on cancellation, withdrawn consent or uncertainty. Never
+   reuse an attempt or cache the initial activation. Drop the probe or
+   handoff immediately when cancelled, including between turns.
+4. Only poll again after `Pending`. The [UDP receiver](../../crates/session/src/transport/init1/udp/step4/command.rs)
+   checks the original binding and monotonic deadline around bounded work.
+   One [opening receiver](../command-frames/opening.rs) keeps the fragment
+   prefix across turns. Exact repeats do not deliver twice. Any framing
+   error, including a gap or invalid tag, terminates this exchange.
+   [Agreement](../peer-proof/handshake.rs) consumes the actual response,
+   attempt, datagram source and complete command. Every ready result is
+   terminal. Never retry ambiguous setup or switch framing modes.
+5. Consume `Handoff::with_material` immediately. It checks the held socket,
+   live activation and both clocks before and after inspection. The callback
+   receives a synchronous borrow for bounded local inspection only. Never
+   copy, retain or log the material. A timeout cannot interrupt the callback
+   or undo side effects. The socket and candidate cannot be recovered after
+   failure. Success also closes the socket at the end of the call.
+
+## Disposable proof inspection
+
+When checking local proof generation, give the original step-4 owner to
+`ts6_peer_proof::UdpClientEk::new` before starting the solver. Poll it on
+the same owner with the live attempt, destination and bounded puzzle budget.
+Keep its one-use key with the issued response across all ACK and receive
+turns. Drop both on cancellation or failure. At handoff, consume the key
+with `Handoff::inspect_proof` instead of inspecting material. This signs
+and checks the candidate public key and beta locally. It never transmits
+the proof, authorizes a saved identity or establishes server trust.
+
+The coordinator test checks this path after ACK rollover, cancellation
+before proof inspection, and a mismatched key from a different socket
+deliberately assigned identical attempt and endpoint labels. Each step 4
+also carries a unique local response identity. The proof lab rejects even
+a second issuance with identical point and alpha. The final socket deadline
+check takes precedence when proof inspection reports an error at expiry.
+
+## Evidence and limits
+
+The [lock](Cargo.lock) resolves 46 registry packages offline. Their checksums
+match the union of the [command](../command-frames/Cargo.lock) and
+[proof](../peer-proof/Cargo.lock) lab locks. The synthetic wire builders
+follow the local [session example](../../crates/session/examples/init1_loopback.rs)
+and [synthetic agreement fixtures](../peer-proof/agreement_tests.rs).
+See the [framing](../command-frames/README.md) and [proof](../peer-proof/README.md)
+labs for source notes and limitations.
+
+Run from this directory with cached dependencies in PowerShell.
+
+```powershell
+New-Item -ItemType Directory -Force -Path target/tmp | Out-Null
+$env:TEMP = (Resolve-Path -LiteralPath target/tmp).Path
+$env:TMP = $env:TEMP
+$env:TMPDIR = $env:TEMP
+$env:CARGO_TARGET_DIR = (Resolve-Path -LiteralPath target).Path
+$env:CARGO_NET_OFFLINE = 'true'
+cargo fmt --all -- --check
+cargo clippy --offline --locked -j2 --all-targets -- -D warnings
+cargo build --offline --locked -j2 --example connect
+cargo test --offline --locked -j2 --all-targets --no-run
+cargo test --offline --locked -j2 --lib
+cargo test --offline --locked -j2 --example connect -- --skip connection_modes
+```
+
+The [socket-free owner tests](flow_tests.rs) stop before socket acquisition
+and cover preview approval, withdrawal, cancellation, deadline accounting,
+route restrictions, retry eligibility, stale activation and epoch exhaustion.
+The [other library tests](tests.rs) verify ACK tags and counters, check
+scope changes and missing activation, reject bad tags, gaps and conflicting
+copies, and drive a signed two-block fixture through duplicate handling,
+packet-ID rollover and in-memory agreement.
+
+Only the coordinator should run the ignored socket tests with explicit
+loopback consent. The example test checks all five modes. The
+[UDP tests](tests/loopback.rs) include port release after cancellation,
+drop and timeout.
+
+```powershell
+cargo test --offline --locked -j2 --example connect -- --ignored --exact connection_modes
+cargo test --offline --locked -j2 --test loopback -- --ignored
+```
+
+The lower-level probe test uses an IPv4 literal with DNS disabled, ephemeral
+loopback ports, the real resolver and UDP opening, a synthetic cookie and
+challenge, and `OsDisposable` or `UdpClientEk` for step 4.
+It sends the signed fixture in two initial EAX
+frames and checks one-shot handoff, wrong pin, cancellation, changed epoch,
+socket and license expiry, including changes during inspection.
+The ACK case decrypts both acknowledgements at the synthetic peer.
+It verifies the original source
+port, both packet counters at rollover and an exact retry after simulated
+loss of the first ACK. The passive cases check for unexpected sends.
+These tests cannot establish server interoperability, key confirmation
+or peer trust.

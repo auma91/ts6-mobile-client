@@ -19,6 +19,7 @@ pub struct UntrustedExpansion<C> {
     attempt: Attempt,
     endpoint: SocketAddr,
     deadline_ms: u64,
+    client_point: ([u8; 32], [u8; 32]),
     inputs: UntrustedInputs,
 }
 
@@ -64,19 +65,26 @@ impl<C: Clock> Response<C> {
             return Err(Failure::InvalidState);
         }
         check_scope(self.attempt, self.endpoint, active, source)?;
-        let inputs = parse(command, self.alpha);
+        let inputs = parse(command, self.public.alpha);
         self.check_time()?;
         Ok(UntrustedExpansion {
             clock: self.clock,
             attempt: self.attempt,
             endpoint: self.endpoint,
             deadline_ms: self.deadline_ms,
+            client_point: (self.public.x, self.public.y),
             inputs: inputs.ok_or(Failure::Protocol)?,
         })
     }
 }
 
 impl<C: Clock> UntrustedExpansion<C> {
+    /// Exact local step-4 affine coordinates (x, y), unsigned big-endian.
+    /// The provider remains responsible for validation and freshness.
+    pub fn client_point(&self) -> &([u8; 32], [u8; 32]) {
+        &self.client_point
+    }
+
     /// Borrow for immediate use on the same live connection. The owner must
     /// discard the borrow on cancellation and enforce the deadline during work.
     pub fn inputs(
