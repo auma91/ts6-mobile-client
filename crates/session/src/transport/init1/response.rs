@@ -6,6 +6,8 @@ use super::{
     SERVER_HEADER,
 };
 
+mod expansion;
+
 /// The provider must securely generate a disposable P-256 point per connection,
 /// validate it, and draw ten independent fresh random bytes. Never supply a
 /// saved identity or reuse either value. Return None on any failure.
@@ -40,6 +42,7 @@ pub struct Response<C> {
     endpoint: SocketAddr,
     deadline_ms: u64,
     state: State,
+    alpha: [u8; 10],
     packet: Vec<u8>,
 }
 
@@ -101,6 +104,7 @@ impl<C: Clock> SolvedChallenge<C> {
             endpoint: c.endpoint,
             deadline_ms: c.deadline_ms,
             state: State::Ready,
+            alpha: public.alpha,
             packet,
         })
     }
