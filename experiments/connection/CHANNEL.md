@@ -31,9 +31,13 @@ to retire the unpublished witness. Never reuse a revoked view.
 Supply Chat's membership and permissions separately from the roster.
 Even a receive-only member needs this feed. After enabling Chat, use the
 current chat scope and next dense sequence with
-`Session::replace_chat_membership` before routing text. On loss of this
-evidence, withdraw the route and call `Session::invalidate_chat_membership`.
-An observed name or roster stamp cannot grant permission.
+`Session::replace_chat_membership` before routing text. For a Chat feed gap
+alone, call `Session::invalidate_chat_membership`. If placement is still
+confirmed, republish its current route with `can_send == false` so packet
+ACKs can continue while Chat waits for fresh membership. Never retry a
+pending write under lost authority. Publishing `None` retires the channel.
+Use it when placement or connection authority is lost. An observed name or
+roster stamp cannot grant permission.
 
 For native callers, publish `Session::channel_text_route` through
 `Route::from_projection` between session operations. Transport callbacks
