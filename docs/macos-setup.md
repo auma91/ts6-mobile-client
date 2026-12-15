@@ -6,14 +6,33 @@ Use a trusted clone of the same GitHub repository. Restore Git, Node 24, Python 
 
 ## Restore PStack
 
-From the clone root, install the same pinned local Codex and Bun versions and check the repository.
+From the clone root, run the full block in your current shell. It checks the pinned local Codex and Bun shims and adds their directory to `PATH` after the repository check passes.
 
 ```sh
-npm install --prefix .tools/pstack --no-save --package-lock=false @openai/codex@0.177.4 bun@1.4.5
-export PATH="$PWD/.tools/pstack/node_modules/.bin:$PATH"
-codex --version
-bun --version
-python3 scripts/check_repository.py
+if (
+  npm install --prefix .tools/pstack --no-save --package-lock=false @openai/codex@0.177.4 bun@1.4.5 || {
+    printf '%s\n' 'Local npm install failed' >&2
+    exit 1
+  }
+  runtime_bin="$PWD/.tools/pstack/node_modules/.bin"
+  if ! codex_version=$("$runtime_bin/codex" --version) || [ "$codex_version" != 'codex-cli 0.177.4' ]; then
+    printf '%s\n' 'The local Codex 0.177.4 shim is missing or its version check failed' >&2
+    exit 1
+  fi
+  if ! bun_version=$("$runtime_bin/bun" --version) || [ "$bun_version" != '1.4.5' ]; then
+    printf '%s\n' 'The local Bun 1.4.5 shim is missing or its version check failed' >&2
+    exit 1
+  fi
+  printf '%s\n' "$codex_version" "$bun_version"
+  python3 scripts/check_repository.py || {
+    printf '%s\n' 'scripts/check_repository.py failed' >&2
+    exit 1
+  }
+); then
+  export PATH="$PWD/.tools/pstack/node_modules/.bin:$PATH"
+else
+  false
+fi
 ```
 
 Open the pinned Codex CLI from the repository root. Trust the project and review **Checking Sol routing** in `/hooks`. Run `python3 scripts/run_pstack.py --check`, then start PStack with `python3 scripts/run_pstack.py --high`. Wait for the pinned plugin to load, confirm the expected skills, and repeat routing verification on the new host. Use [model routing](pstack-routing.md) for worker and principal sessions. Resume from the board and remote branches, then recreate worktrees locally as needed.
