@@ -288,6 +288,8 @@ pub struct Chat {
     drafts: BTreeMap<Id, Draft>,
     attempts: VecDeque<Attempt>,
     accepted: VecDeque<Attempt>,
+    // Current-context attempts kept only to verify a late echo after release.
+    uncertain: VecDeque<Attempt>,
     history: VecDeque<Message>,
 }
 
@@ -323,6 +325,7 @@ impl Chat {
             drafts: BTreeMap::new(),
             attempts: VecDeque::new(),
             accepted: VecDeque::new(),
+            uncertain: VecDeque::new(),
             history: VecDeque::new(),
         }
     }
@@ -387,6 +390,7 @@ impl Chat {
         self.access = None;
         self.sequence = 0;
         self.last_send = 0;
+        self.uncertain.clear();
         Ok(self.scope)
     }
 
@@ -595,12 +599,18 @@ impl Chat {
             control.acknowledge_receipt(id)?;
         }
         let attempt = self.attempts.remove(index).expect("retained attempt");
-        if attempt.outcome == Outcome::Accepted && attempt.echo.is_none() {
-            if self.accepted.len() == MAX_HISTORY {
-                self.accepted.pop_front();
-            }
-            self.accepted.push_back(attempt);
+        if attempt.echo.is_some() {
+            return Ok(());
         }
+        let retained = match attempt.outcome {
+            Outcome::Accepted => &mut self.accepted,
+            Outcome::Uncertain if id.context == self.cursor.context => &mut self.uncertain,
+            _ => return Ok(()),
+        };
+        if retained.len() == MAX_HISTORY {
+            retained.pop_front();
+        }
+        retained.push_back(attempt);
         Ok(())
     }
 
@@ -657,6 +667,7 @@ impl Chat {
             .attempts
             .iter_mut()
             .chain(self.accepted.iter_mut())
+            .chain(self.uncertain.iter_mut())
             .find(|attempt| attempt.identity() == id)
         else {
             if self.history.iter().any(|message| message.echo == Some(id)) {
@@ -677,6 +688,7 @@ impl Chat {
         }
         attempt.echo = Some(sequence);
         self.accepted.retain(|entry| entry.identity() != id);
+        self.uncertain.retain(|entry| entry.identity() != id);
         Ok(Some(id))
     }
 
