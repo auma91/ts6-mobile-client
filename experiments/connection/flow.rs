@@ -229,9 +229,11 @@ impl<'a, C: Clock + Clone + 'a> Flow<'a, C> {
     }
 
     fn check_live(&self) -> Result<u64, Cause> {
-        let expired = self.clock.now_ms() >= self.deadline_ms;
         let unix = self.check_scope()?;
-        if expired {
+        if self.clock.now_ms() >= self.deadline_ms {
+            // Sample the clock after activation, even on the final success
+            // path. A simultaneous withdrawal still outranks a timeout.
+            self.check_scope()?;
             return Err(Failure::Timeout.into());
         }
         Ok(unix)
