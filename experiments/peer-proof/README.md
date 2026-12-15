@@ -56,6 +56,23 @@ checks both the original monotonic deadline and the license window. Use
 the material immediately on that setup and drop any pending candidate on
 cancellation. The material remains unconfirmed even when every check passes.
 
+## Disposable identity offset
+
+After issuing step 4, call `begin_identity_level` once on the same key.
+Supply the approved target (0 through 8). Poll with the issued response's
+origin, attempt and destination, checking the original deadline and owner
+around every turn. Dropping the work cancels it. Exhaustion of the 2048
+offset budget ends this attempt. A randomly generated identity can exhaust
+the budget. Never silently lower the level or start another search.
+
+The [offset calculation](handshake/clientek/level.rs) follows the
+[public identity format](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/crypto/identity.ts#L159-L163).
+Hash the unescaped, padded Base64 of the issued public point's canonical
+TS3 encoding followed by the unsigned decimal offset. Count zero bits
+starting at the low bit of byte zero. The result stays on this key and
+is discarded with local proof inspection. It establishes no trust and
+cannot authorize a login.
+
 ## Disposable clientek self-check
 
 For a synthetic exchange only, use [`DisposableClientEk::prepare`](handshake/clientek.rs)
@@ -189,7 +206,9 @@ unchanged. The [manifest](Cargo.toml) uses the local Apache-2.0 session crate,
 [p256 0.13.2](https://crates.io/crates/p256/0.13.2) for ECDSA,
 [curve25519-dalek 4.1.3](https://crates.io/crates/curve25519-dalek/4.1.3)
 for Edwards arithmetic, [sha2 0.10.9](https://crates.io/crates/sha2/0.10.9)
-for SHA-512 and [zeroize 1.9.2](https://crates.io/crates/zeroize/1.9.2)
+for SHA-512, [sha1 0.10.7](https://crates.io/crates/sha1/0.10.7)
+(MIT or Apache-2.0) only for protocol identity work and
+[zeroize 1.9.2](https://crates.io/crates/zeroize/1.9.2)
 for buffer guards. The original P-256 experiment checked its registry
 versions and checksums against the [inventory](../../docs/protocol-dependencies.csv)
 and the Windows-unused WASI entry against the [research lock](../../docs/protocol-research.lock).

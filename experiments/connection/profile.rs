@@ -26,6 +26,7 @@ pub struct Profile {
     endpoint: SocketAddr,
     version: String,
     revision: u32,
+    identity_level: u8,
     signature: [u8; 64],
     pin: Vec<u8>,
     authorized_root: [u8; 32],
@@ -39,6 +40,8 @@ impl Profile {
     ///
     /// Ordered ASCII lines, each terminated by one LF including the last.
     /// Binary fields use lowercase hex. Numbers use canonical decimal.
+    /// Version 2 uses ts6-profile-v2 and requires a final identity_level
+    /// line with one digit 0 through 8. Version 1 requests no work.
     ///
     /// ```text
     /// ts6-profile-v1
@@ -66,9 +69,11 @@ impl Profile {
         }
         let text = std::str::from_utf8(bytes).map_err(|_| Error::Format)?;
         let mut lines = text.strip_suffix('\n').ok_or(Error::Format)?.split('\n');
-        if lines.next() != Some("ts6-profile-v1") {
-            return Err(Error::Format);
-        }
+        let level_requested = match lines.next() {
+            Some("ts6-profile-v1") => false,
+            Some("ts6-profile-v2") => true,
+            _ => return Err(Error::Format),
+        };
         let mut field = |prefix: &str| {
             lines
                 .next()
@@ -84,6 +89,14 @@ impl Profile {
         let signature = field("signature=")?;
         let pin = field("pin=")?;
         let root = field("authorized_root=")?;
+        let identity_level = if level_requested {
+            match field("identity_level=")?.as_bytes() {
+                [digit @ b'0'..=b'8'] => digit - b'0',
+                _ => return Err(Error::Format),
+            }
+        } else {
+            0
+        };
         if lines.next().is_some() {
             return Err(Error::Format);
         }
@@ -110,6 +123,7 @@ impl Profile {
             endpoint,
             version: version.to_owned(),
             revision: number,
+            identity_level,
             signature: hex(signature)?.try_into().map_err(|_| Error::Build)?,
             pin: hex(pin)?,
             authorized_root: hex(root)?.try_into().map_err(|_| Error::Trust)?,
@@ -117,6 +131,10 @@ impl Profile {
         profile.build()?;
         validate_trust_inputs(&profile.pin, &profile.authorized_root).map_err(|_| Error::Trust)?;
         Ok(profile)
+    }
+
+    pub(crate) fn identity_level(&self) -> u8 {
+        self.identity_level
     }
 
     pub fn endpoint(&self) -> SocketAddr {
