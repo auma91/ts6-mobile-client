@@ -1,11 +1,16 @@
 use super::*;
 use crate::transport::welcome::{Error as WelcomeError, Step, Welcome};
 
-#[test]
-fn welcome_uses_own_id_and_complete_tree_before_muted_handoff() {
+fn authenticating() -> (TestDriver, Rc<Lab>, Time) {
     let (mut driver, lab, time) = start();
     verify(&mut driver, &lab);
     driver.authenticate(context(), &keys()).unwrap();
+    (driver, lab, time)
+}
+
+#[test]
+fn welcome_uses_own_id_and_complete_tree_before_muted_handoff() {
+    let (mut driver, lab, time) = authenticating();
     let token = lab.setup.get().unwrap();
     let mut welcome = Welcome::new(token);
     let init = welcome
@@ -79,9 +84,13 @@ fn welcome_uses_own_id_and_complete_tree_before_muted_handoff() {
     assert!(lab.sent.get().is_none());
 }
 
-fn complete(token: SetupToken, name: &str) -> Incoming {
+fn decode(token: SetupToken, name: &str) -> (Incoming, Incoming) {
     let mut welcome = Welcome::new(token);
-    welcome.receive(token, b"initserver aclid=7").unwrap();
+    let admission = welcome
+        .receive(token, b"initserver aclid=7")
+        .unwrap()
+        .incoming()
+        .unwrap();
     let room = format!(
         "channellist cid=4 cpid=0 channel_order=0 channel_name={name} channel_flag_password=0"
     );
@@ -89,11 +98,46 @@ fn complete(token: SetupToken, name: &str) -> Incoming {
     welcome
         .receive(token, b"notifycliententerview clid=7 ctid=4")
         .unwrap();
-    welcome
+    let view = welcome
         .receive(token, b"channellistfinished")
         .unwrap()
         .incoming()
-        .unwrap()
+        .unwrap();
+    (admission, view)
+}
+
+fn complete(token: SetupToken, name: &str) -> Incoming {
+    decode(token, name).1
+}
+
+#[test]
+fn welcome_foreign_admission_cannot_consume_the_local_sequence() {
+    let (_a, lab_a, _) = authenticating();
+    let (mut b, lab_b, _) = authenticating();
+    let (foreign, _) = decode(lab_a.setup.get().unwrap(), "Foreign");
+    let (local, view) = decode(lab_b.setup.get().unwrap(), "Local");
+
+    frame(&lab_b, context(), 99, foreign);
+    assert_eq!(b.poll(), None);
+    assert_eq!(b.phase(), Phase::Authenticating);
+    frame(&lab_b, context(), 1, local);
+    assert_eq!(b.poll(), Some((context(), Event::Admitted)));
+    frame(&lab_b, context(), 2, view);
+    assert_eq!(b.poll(), Some((context(), Event::Ready(id(4)))));
+}
+
+#[test]
+fn welcome_only_local_queued_admission_requires_quit_on_cancel() {
+    let (_a, lab_a, _) = authenticating();
+    for local in [false, true] {
+        let (mut b, lab_b, _) = authenticating();
+        let source = if local { &lab_b } else { &lab_a };
+        let (admission, _) = decode(source.setup.get().unwrap(), "Lobby");
+        frame(&lab_b, context(), 1, admission);
+        let phase = b.cancel_setup(context()).unwrap();
+        assert_eq!(lab_b.quits.get(), usize::from(local));
+        assert_eq!(phase, if local { Phase::Closing } else { Phase::Closed });
+    }
 }
 
 fn synchronize_named(driver: &mut TestDriver, lab: &Lab, candidate: Context, name: &str) {
@@ -105,13 +149,13 @@ fn synchronize_named(driver: &mut TestDriver, lab: &Lab, candidate: Context, nam
 fn welcome_cannot_publish_on_another_driver_with_identical_ids() {
     let (mut a, lab_a, time_a) = start();
     admit(&mut a, &lab_a);
-    let foreign = complete(lab_a.setup.get().unwrap(), "Foreign");
+    let (foreign_admission, foreign) = decode(lab_a.setup.get().unwrap(), "Foreign");
     let (mut b, lab_b, time) = start();
     admit(&mut b, &lab_b);
     frame(&lab_b, context(), 99, foreign);
     assert_eq!(b.poll(), None);
     assert_eq!(b.phase(), Phase::Synchronizing);
-    let own = complete(lab_b.setup.get().unwrap(), "Local");
+    let (own_admission, own) = decode(lab_b.setup.get().unwrap(), "Local");
     frame(&lab_b, context(), 7, own);
     assert_eq!(b.poll(), Some((context(), Event::Ready(id(4)))));
     let driver = RefCell::new(b);
@@ -134,15 +178,16 @@ fn welcome_cannot_publish_on_another_driver_with_identical_ids() {
         session.replace_tree(snapshot.context, 7, &[]),
         Err(Error::Duplicate)
     );
-    // Even a second completion with the original token cannot be relabeled
-    // as bound work or consume a later update's sequence.
-    frame(
-        &lab_b,
-        snapshot.context,
-        99,
+    // Relabeling setup work with the issued context cannot consume a bound
+    // sequence, even when the original setup token matches.
+    for late in [
+        foreign_admission,
+        own_admission,
         complete(lab_b.setup.get().unwrap(), "Late"),
-    );
-    assert_eq!(driver.borrow_mut().poll(), None);
+    ] {
+        frame(&lab_b, snapshot.context, 99, late);
+        assert_eq!(driver.borrow_mut().poll(), None);
+    }
     dispatch(&driver, &lab_b, &mut session, 8, Update::Placement(id(4)));
     assert_eq!(
         session.room_name(session.snapshot().cursor(), id(4)),
@@ -168,6 +213,7 @@ fn welcome_reconnect_discards_rejected_views_and_preserves_bound_order() {
     let rejected = Context::new(id(1), id(2), id(4));
     admit_next(&mut driver.borrow_mut(), &lab, old.context, rejected);
     let expired = lab.setup.get().unwrap();
+    let (late_admission, late_view) = decode(expired, "Expired");
     synchronize_named(&mut driver.borrow_mut(), &lab, rejected, "Rejected");
     lab.updates_on_bind
         .borrow_mut()
@@ -183,10 +229,20 @@ fn welcome_reconnect_discards_rejected_views_and_preserves_bound_order() {
     assert_eq!(driver.borrow_mut().poll(), None);
 
     let next = Context::new(id(1), id(2), id(5));
-    admit_next(&mut driver.borrow_mut(), &lab, rejected, next);
-    frame(&lab, next, 88, complete(expired, "Expired"));
+    authenticate_next(&mut driver.borrow_mut(), &lab, rejected, next);
+    frame(&lab, next, 99, late_admission);
     assert_eq!(driver.borrow_mut().poll(), None);
-    synchronize_named(&mut driver.borrow_mut(), &lab, next, "Current");
+    assert_eq!(driver.borrow().phase(), Phase::Authenticating);
+    let (admission, view) = decode(lab.setup.get().unwrap(), "Current");
+    frame(&lab, next, 1, admission);
+    assert_eq!(driver.borrow_mut().poll(), Some((next, Event::Admitted)));
+    frame(&lab, next, 88, late_view);
+    assert_eq!(driver.borrow_mut().poll(), None);
+    frame(&lab, next, 2, view);
+    assert_eq!(
+        driver.borrow_mut().poll(),
+        Some((next, Event::Ready(id(4))))
+    );
     let updates = [
         Update::Permissions(id(4), Permissions::default()),
         Update::Placement(id(4)),
@@ -267,7 +323,7 @@ fn welcome_ignores_other_connections_even_with_the_same_candidate() {
     );
     assert!(matches!(
         current.receive(tokens[1], b"initserver aclid=3"),
-        Ok(Step::Admitted)
+        Ok(Step::Admitted(_))
     ));
     assert_eq!(
         current

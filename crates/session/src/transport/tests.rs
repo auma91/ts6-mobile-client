@@ -1651,7 +1651,7 @@ fn backpressure_is_recoverable_but_a_closed_send_drops_the_connection_and_siblin
     assert_eq!(driver.phase(), Phase::Closed);
 }
 
-fn admit_next(driver: &mut TestDriver, lab: &Lab, previous: Context, current: Context) {
+fn authenticate_next(driver: &mut TestDriver, lab: &Lab, previous: Context, current: Context) {
     driver.start(current, None).unwrap();
     let tag = Attempt::from(current);
     lab.resolved.set(Some(Ok((tag, address()))));
@@ -1663,6 +1663,10 @@ fn admit_next(driver: &mut TestDriver, lab: &Lab, previous: Context, current: Co
     assert_eq!(driver.authenticate(previous, &keys()), Err(Failure::Stale));
     driver.authenticate(current, &keys()).unwrap();
     assert_eq!(lab.identity.take(), Some(current));
+}
+
+fn admit_next(driver: &mut TestDriver, lab: &Lab, previous: Context, current: Context) {
+    authenticate_next(driver, lab, previous, current);
     frame(lab, current, 1, Incoming::Admitted);
     assert_eq!(driver.poll(), Some((current, Event::Admitted)));
 }
