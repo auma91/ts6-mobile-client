@@ -11,7 +11,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::task::Poll;
 
 mod step4;
-pub use step4::{UdpIssuedResponse, UdpStep4};
+pub use step4::{
+    InitialCommandDeframer, UdpCommandHandoff, UdpCommandReceive, UdpIssuedResponse, UdpStep4,
+};
 
 const MAX_RECEIVES_PER_POLL: usize = 8;
 const MAX_OPENING_DATAGRAM: usize = SERVER_HEADER.len() + 1 + CHALLENGE_LEN;
