@@ -64,11 +64,11 @@ class ClientRecreationTest {
         compose.onNodeWithContentDescription("Back").performClick()
 
         compose.onNodeWithContentDescription("Northstar server, demo online").performClick()
-        compose.onNodeWithText("Campfire").performClick()
-        compose.onNodeWithText("Join muted").performClick()
+        compose.onNodeWithText("Campfire").performScrollTo().performClick()
+        compose.onNodeWithText("Join muted").performScrollTo().performClick()
         compose.onNodeWithContentDescription("Minimize demo call").performClick()
         compose.onNodeWithContentDescription("Messages").performClick()
-        compose.onNodeWithText("Mira").performClick()
+        compose.onNodeWithText("Mira").performScrollTo().performClick()
         val draft = compose.onNode(composer and hasText("Keep the lantern ready"))
         compose.onNode(composer).assertIsDisplayed().performTextInput("Keep the lantern ready")
         draft.assertIsDisplayed()
@@ -237,8 +237,8 @@ class ClientRecreationTest {
 
     private fun joinCampfireWithMic() {
         compose.onNodeWithContentDescription("Northstar server, demo online").performClick()
-        compose.onNodeWithText("Campfire").performClick()
-        compose.onNodeWithText("Join muted").performClick()
+        compose.onNodeWithText("Campfire").performScrollTo().performClick()
+        compose.onNodeWithText("Join muted").performScrollTo().performClick()
         compose.onNodeWithText("Unmute").performClick()
         compose.onNodeWithText("Allow demo microphone").performClick()
         compose.onNodeWithText("Done").performScrollTo().performClick()
