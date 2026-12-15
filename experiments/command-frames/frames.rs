@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod acks;
+pub mod clientek;
 pub mod established;
 pub mod opening;
 pub mod voice;

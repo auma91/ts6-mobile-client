@@ -253,13 +253,20 @@ fn issued_socket_to_scoped_candidate() {
                 unix_seconds: unix.get(),
             })
         };
-        let acknowledge = case == Acknowledged || signing;
+        let acknowledge =
+            matches!(case, Acknowledged | WrongPin | CancelPending | ExpireSocket) || signing;
+        // Exercise rollover both between fragments and on the final ACK.
+        let (first_ack, next_ack) = if signing {
+            (u16::MAX, 1)
+        } else {
+            (u16::MAX - 1, 0)
+        };
         let mut probe = if acknowledge {
             Probe::with_acks(
                 issued,
                 inputs,
                 AckConfig {
-                    first_ack_id: u16::MAX,
+                    first_ack_id: first_ack,
                     client_id: 0x231,
                 },
                 sample,
@@ -279,7 +286,7 @@ fn issued_socket_to_scoped_candidate() {
                 })
             };
             let ack = receive_ack();
-            assert!(valid_ack(&ack, u16::MAX, FIRST_ID));
+            assert!(valid_ack(&ack, first_ack, FIRST_ID));
             // Simulate loss of the first ACK. A retry must not use another ID.
             send(&server, peer, &first);
             assert_eq!(receive_ack(), ack);
@@ -291,9 +298,9 @@ fn issued_socket_to_scoped_candidate() {
         }
         send(&server, peer, &last);
         let result = drive(|| probe.poll());
-        if acknowledge {
+        if acknowledge && case != CancelPending {
             let ack = drive(|| packet(&server, peer));
-            assert!(valid_ack(&ack, 0, FIRST_ID.wrapping_add(1)));
+            assert!(valid_ack(&ack, first_ack.wrapping_add(1), 0));
         } else {
             assert!(packet(&server, peer).is_pending());
         }
@@ -310,6 +317,15 @@ fn issued_socket_to_scoped_candidate() {
             continue;
         }
         let handoff = result.expect("candidate");
+        if acknowledge {
+            let next = handoff.opening_positions().expect("acknowledged opening");
+            let command = next.inbound_command;
+            let ack = next.outbound_ack;
+            assert_eq!((command.generation, command.packet_id), (1, 1));
+            assert_eq!((ack.generation, ack.packet_id), (1, next_ack));
+        } else {
+            assert!(handoff.opening_positions().is_none());
+        }
         if let Some(key) = key {
             let expected = match case {
                 ExpireDuringProof => {

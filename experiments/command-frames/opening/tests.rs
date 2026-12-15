@@ -14,6 +14,13 @@ fn with_acks(first_id: u16, first_ack_id: u16) -> OpeningWithAcks {
     OpeningWithAcks::new(first_id, first_ack_id, 0x5678, KEY, NONCE)
 }
 
+fn assert_positions(rx: &OpeningWithAcks, command: (u32, u16), ack: (u32, u16)) {
+    let next = rx.completed_positions().expect("completed opening");
+    let position = |p: Position| (p.generation, p.packet_id);
+    assert_eq!(position(next.inbound_command), command);
+    assert_eq!(position(next.outbound_ack), ack);
+}
+
 fn packet(id: u16, flags: u8, payload: &[u8]) -> Vec<u8> {
     let [hi, lo] = id.to_be_bytes();
     let header = [hi, lo, flags];
@@ -350,6 +357,7 @@ fn single_ack_matches_independent_vector_and_survives_loss() {
     assert!(matches!(event, OpeningEvent::Retransmission));
     assert_eq!(ack.as_bytes(), expected);
     assert_eq!(rx.acks.len(), 1);
+    assert_positions(&rx, (0, 0x1235), (0, 0xabce));
     rx.finish().unwrap();
 
     // Changing only the client ID changes the associated data and tag.
@@ -357,6 +365,22 @@ fn single_ack_matches_independent_vector_and_survives_loss() {
     let (_, other_ack) = other.receive(&wire).unwrap();
     assert_eq!(&other_ack.as_bytes()[10..12], &[0, 0]);
     assert_ne!(&other_ack.as_bytes()[..TAG_LEN], &expected[..TAG_LEN]);
+}
+
+#[test]
+fn final_fragment_can_roll_either_stream_into_the_next_generation() {
+    for (first, ack, command_next, ack_next) in
+        [(65534, 7, (1, 0), (0, 9)), (7, 65534, (0, 9), (1, 0))]
+    {
+        let mut rx = with_acks(first, ack);
+        assert!(rx.completed_positions().is_none());
+        let prefix = packet(first, 0x32, b"initivexpand2 l=");
+        rx.receive(&prefix).unwrap();
+        rx.receive(&prefix).unwrap();
+        assert!(rx.completed_positions().is_none());
+        rx.receive(&packet(first + 1, 0x32, b"AQ==")).unwrap();
+        assert_positions(&rx, command_next, ack_next);
+    }
 }
 
 #[test]
@@ -384,6 +408,7 @@ fn ack_and_command_ids_wrap_independently_without_advancing_on_errors_or_retries
     let (event, ack) = rx.receive(&first).unwrap();
     assert!(matches!(event, OpeningEvent::Retransmission));
     assert_eq!(ack.as_bytes(), first_ack);
+    assert!(rx.completed_positions().is_none());
     let (event, ack) = rx.receive(&middle).unwrap();
     assert!(matches!(event, OpeningEvent::Pending));
     assert_eq!(ack.as_bytes(), middle_ack);
@@ -392,6 +417,7 @@ fn ack_and_command_ids_wrap_independently_without_advancing_on_errors_or_retries
     };
     assert!(command.as_bytes() == COMMAND);
     assert_eq!(ack.as_bytes(), last_ack);
+    assert_positions(&rx, (1, 1), (1, 2));
     for (wire, expected) in [
         (&last, last_ack),
         (&first, first_ack),
@@ -402,6 +428,7 @@ fn ack_and_command_ids_wrap_independently_without_advancing_on_errors_or_retries
         assert_eq!(ack.as_bytes(), expected);
     }
     assert_eq!(rx.acks.len(), 3);
+    assert_positions(&rx, (1, 1), (1, 2));
     rx.finish().unwrap();
 }
 
@@ -451,6 +478,7 @@ fn malformed_or_conflicting_input_closes_the_ack_path() {
         rx.receive(&first).unwrap();
         assert_eq!(rx.receive(&wire).err(), Some(error));
         assert!(rx.acks.is_empty());
+        assert!(rx.completed_positions().is_none());
         assert_eq!(rx.receive(&first).err(), Some(OpeningError::Failed));
         assert_eq!(rx.finish(), Err(OpeningError::Failed));
     }
@@ -465,6 +493,7 @@ fn malformed_or_conflicting_input_closes_the_ack_path() {
         Some(OpeningError::ConflictingReplay)
     );
     assert_eq!(rx.receive(&single).err(), Some(OpeningError::Failed));
+    assert!(rx.completed_positions().is_none());
 }
 
 #[test]

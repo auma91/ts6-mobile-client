@@ -389,3 +389,64 @@ fn authenticated_command_failure_cannot_return_an_ack_or_revive_a_cache() {
         Err(BatchError::Frame(FrameError::IncompleteCommand))
     );
 }
+
+#[test]
+fn proof_receipt_preserves_all_four_sequences() {
+    let opening = crate::opening::OpeningPositions {
+        inbound_command: position(3, 12),
+        outbound_ack: position(1, 4),
+    };
+    let first = position(0, 0);
+    let receipt = server_ack(first, 1);
+    let mut owner = CommandsWithAcks::after_clientek(iv(), opening, &receipt).unwrap();
+    assert_eq!(
+        owner.receive_ack(&receipt),
+        Err(FrameError::UnexpectedPacketId)
+    );
+    let command = owner.seal_command(b"synthetic").unwrap();
+    assert_eq!(&command[0].as_bytes()[8..13], &[0, 2, 0, 0, 0x22]);
+    assert_eq!(
+        owner.receive_ack(&server_ack(position(0, 1), 2)),
+        Ok(AckEvent::Matched(2))
+    );
+    let packet = server_packet(opening.inbound_command, 0x22, b"reply");
+    let (_, reply) = owner.receive(&packet).unwrap();
+    let mut expected = CommandsWithAcks::new(
+        iv(),
+        0,
+        opening.inbound_command,
+        START,
+        START,
+        opening.outbound_ack,
+    );
+    assert!(reply.as_bytes() == expected.receive(&packet).unwrap().1.as_bytes());
+    owner.finish().unwrap();
+}
+
+#[test]
+fn proof_receipt_rejects_public_opening_ack_wrong_target_and_stale_key() {
+    let opening = crate::opening::OpeningPositions {
+        inbound_command: START,
+        outbound_ack: START,
+    };
+    let first = position(0, 0);
+    let header = [0, 0, 6];
+    let mut body = 1u16.to_be_bytes();
+    let tag = CommandCipher::new((&[7; 16]).into())
+        .encrypt_in_place_detached((&[9; 16]).into(), &header, &mut body)
+        .unwrap();
+    let public = [tag.as_slice(), &header, &body].concat();
+    for packet in [
+        public,
+        server_ack(first, 2),
+        server_ack(position(0, 1), 1),
+        server_ack(position(1, 0), 1),
+        ack(first, 1, true),
+        vec![0; 14],
+    ] {
+        assert!(CommandsWithAcks::after_clientek(iv(), opening, &packet).is_err());
+    }
+    let mut changed = iv();
+    changed[63] ^= 1;
+    assert!(CommandsWithAcks::after_clientek(changed, opening, &server_ack(first, 1)).is_err());
+}
