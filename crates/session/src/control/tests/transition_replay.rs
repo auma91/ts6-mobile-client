@@ -3,11 +3,17 @@ use std::collections::BTreeMap;
 
 const V3: &str = include_str!("../../../../../fixtures/session-v3.tsv");
 const V4: &str = include_str!("../../../../../fixtures/session-v4.tsv");
+const V5: &str = include_str!("../../../../../fixtures/session-v5.tsv");
+const V6: &str = include_str!("../../../../../fixtures/session-v6.tsv");
 
 fn drain(client: &Client, mut cursor: Cursor, projection: PermissionProjection) -> String {
     let final_state = client.snapshot();
-    if cursor.context != final_state.context {
-        assert_eq!(client.next_batch(cursor, 1), Batch::Resync);
+    if client.next_batch(cursor, 1) == Batch::Resync {
+        assert!(
+            cursor.context != final_state.context
+                || (projection.includes_outcomes()
+                    && final_state.revision - cursor.revision > HISTORY as u64)
+        );
         return "resync".into();
     }
 
@@ -88,6 +94,54 @@ impl Replay {
     fn apply(&mut self, epoch: u64, action: &str, a: u64, b: u64) -> Result<String, Error> {
         let client = &mut self.client;
         match action {
+            "deny_move" | "duplicate_denial" => {
+                let reason = match b {
+                    1 => MoveDenial::Full,
+                    2 => MoveDenial::PasswordRequired,
+                    3 => MoveDenial::PasswordRejected,
+                    4 => MoveDenial::PermissionMissing,
+                    5 => MoveDenial::Unspecified,
+                    _ => panic!("unknown move denial {b}"),
+                };
+                let sequence = if action == "duplicate_denial" {
+                    client.sequence
+                } else {
+                    client.sequence + 1
+                };
+                client.update(context(epoch), sequence, Update::MoveDenied(id(a), reason))
+            }
+            "broadcast_complete" => {
+                let outcome = match b {
+                    1 => BroadcastOutcome::Started,
+                    2 => BroadcastOutcome::Canceled,
+                    3 => BroadcastOutcome::Failed,
+                    _ => panic!("unknown broadcast outcome {b}"),
+                };
+                client.update(
+                    context(epoch),
+                    client.sequence + 1,
+                    Update::BroadcastCompleted(id(a), outcome),
+                )
+            }
+            "stop" => client.submit(Command {
+                context: context(epoch),
+                ..command(a, Intent::StopShare)
+            }),
+            "old_schema" => client.submit(Command {
+                schema: b.try_into().unwrap(),
+                context: context(epoch),
+                ..command(a, choose_source(client))
+            }),
+            "overflow" => {
+                for _ in 0..a {
+                    client.interrupt();
+                }
+                Ok(())
+            }
+            "ack_receipt" => client.acknowledge_receipt(ReceiptId {
+                context: context(epoch),
+                request: id(a),
+            }),
             "elapse" => {
                 client.clock.advance(a);
                 Ok(())
@@ -138,12 +192,12 @@ impl Replay {
     }
 }
 
-fn replay(version: u8, vectors: &str, projection: PermissionProjection) -> Vec<String> {
+fn replay(version: u8, vectors: &str, mut projection: PermissionProjection) -> Vec<String> {
     let mut replay = Replay::new();
     let mut trace = Vec::new();
     for (index, row) in vectors.lines().skip(1).enumerate() {
         let f: Vec<_> = row.split('\t').collect();
-        assert_eq!(f.len(), 19);
+        assert_eq!(f.len(), if version >= 5 { 21 } else { 19 });
         let number = |column: usize| f[column].parse::<u64>().unwrap();
         let (epoch, action, a, b) = (number(0), f[1], number(2), number(3));
         let cursor = replay.client.snapshot().cursor();
@@ -157,6 +211,11 @@ fn replay(version: u8, vectors: &str, projection: PermissionProjection) -> Vec<S
             result.map_or_else(|error| (error as u16, "-".into()), |probe| (0, probe));
         let snapshot = encode(&replay.client, error, projection);
         let deltas = drain(&replay.client, cursor, projection);
+        if let PermissionProjection::ReportedOutcomes(_) = projection {
+            projection = PermissionProjection::ReportedOutcomes(
+                projection.broadcast_result(replay.client.snapshot().view),
+            );
+        }
         let actual = format!("{snapshot}\t{probe}\t{deltas}");
         assert_eq!(actual, f[4..].join("\t"), "line {} {action}", index + 2);
         println!("TS6\t{version}\t{actual}");
@@ -178,6 +237,26 @@ fn replay_v4_checks_capability_reasons_and_evidence() {
     let first = replay(4, V4, PermissionProjection::WithEvidence);
     assert_eq!(first.len(), 24);
     assert_eq!(first, replay(4, V4, PermissionProjection::WithEvidence));
+}
+
+#[test]
+fn replay_v5_checks_request_outcomes_through_resync() {
+    let first = replay(5, V5, PermissionProjection::ReportedOutcomes(None));
+    assert_eq!(first.len(), 52);
+    assert_eq!(
+        first,
+        replay(5, V5, PermissionProjection::ReportedOutcomes(None))
+    );
+}
+
+#[test]
+fn replay_v6_recovers_broadcast_receipts_through_resync_and_reconnect() {
+    let first = replay(6, V6, PermissionProjection::RecoverableOutcomes);
+    assert_eq!(first.len(), 41);
+    assert_eq!(
+        first,
+        replay(6, V6, PermissionProjection::RecoverableOutcomes)
+    );
 }
 
 #[test]
