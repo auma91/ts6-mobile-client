@@ -22,6 +22,10 @@ use ts6_session::ports::{AudioSource, Transport};
 #[path = "facade/driver.rs"]
 mod driver;
 
+#[cfg(feature = "native-audio")]
+#[path = "facade/duplex.rs"]
+mod duplex;
+
 fn id(value: u64) -> NonZeroU64 {
     NonZeroU64::new(value).unwrap()
 }
