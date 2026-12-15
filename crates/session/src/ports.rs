@@ -54,8 +54,9 @@ pub trait Transport {
     /// Stop a replacement attempt when its previous Control is closed.
     /// A delayed disconnect alone never authorizes this.
     fn cancel_reconnect(&mut self, _owner: Context) {}
-    /// A closed send normally means link loss. A known terminal denial
-    /// instead requires explicit user action and a new Control.
+    /// Check the bound scope after a closed send or the candidate after
+    /// failed admission. A terminal denial requires explicit user action
+    /// and a new Control. Reading this flag must preserve the failure event.
     fn terminal_failure(&self, _context: Context) -> bool {
         false
     }
