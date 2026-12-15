@@ -60,8 +60,8 @@ pub trait Transport {
     fn cancel(&mut self, context: Context, id: RequestId);
     /// Tear down only the connection associated with this context.
     fn disconnect(&mut self, context: Context);
-    /// Stop a replacement attempt when its previous Control is closed.
-    /// A delayed disconnect alone never authorizes this.
+    /// Relinquish this Control's ownership on final close, cancelling any
+    /// replacement attempt. A delayed disconnect alone never authorizes this.
     fn cancel_reconnect(&mut self, _owner: Context) {}
     /// Check the bound scope after a closed send or the candidate after
     /// failed admission. A terminal denial requires explicit user action
@@ -102,6 +102,17 @@ pub trait AudioSource {
     fn start(&mut self, capture: AudioCapture) -> Result<(), Error>;
     /// Invalidate the device gate before stopping callbacks and purging samples.
     fn stop_and_purge(&mut self);
+
+    /// Revoke any receive route synchronously, before calling transport.
+    /// Capture-only ports have no playback to stop.
+    fn stop_playback(&mut self) {}
+}
+
+/// Optional native playout paired with the session's audio port.
+pub trait DuplexAudio: AudioSource {
+    type Route;
+    /// Replace any prior route. Retire all issued endpoints on stop_playback.
+    fn start_playback(&mut self) -> Self::Route;
 }
 
 /// Synthetic ports for replay and native conformance tests only.

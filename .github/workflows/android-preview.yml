@@ -3,7 +3,7 @@ name: Android preview
 on:
   pull_request:
   push:
-    branches: [master]
+    branches: [master, codex/windows-integration]
 
 permissions:
   contents: read

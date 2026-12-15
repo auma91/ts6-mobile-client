@@ -10,6 +10,8 @@ The mobile app is a client. It must work without installing anything on the serv
 4. Synchronize channels, visible participants, permissions and the user's actual location. Start muted, including when the server places users into a default channel. Wait for confirmed moves. Compare a two-way text exchange and a short Opus call with a stock peer. Close and reconnect with the same test identity and verify group continuity.
 5. Test files, media, account services and advanced capabilities separately. Never conclude that a successful login proves any one of them. A permission denial only establishes what this identity can do in this context.
 
+**Connection regressions.** Use the [interoperability checks](research.md#protocol-library-and-interoperability-checks) at the Rust boundary. Treat a socket opening, authentication and a synchronized room list as separate steps. Cancel once in each step and during reconnect backoff. A late response must never revive the old attempt. Confirm the server releases the slot. If subscriptions are restricted, keep the confirmed current room usable and label the rest unknown. Test a forced move while sending a private reply, a room message and a file. The [offline regressions](../crates/session/tests/connection.rs) check scope and repeated loss. Repeat with a real receiver before claiming delivery or audio privacy.
+
 **Private lab.** Use local runtime input for the endpoint, port and server password. Keep all three out of examples, logs, fixtures, issue bodies and CI. A local ignored file can supply them once a test runner supports it. Default tests must be offline. Do not experiment on unrelated members. For destructive moderation and permission cases use disposable participants and an isolated lab.
 
 ## Keeping up with desktop
@@ -42,3 +44,9 @@ The [Foundation III update](https://community.teamspeak.com/t/teamspeak-6-0-0-be
 ## Screen sharing path
 
 Compare two stock peers in a private room and observe stream announcement, permissions, viewer join and departure, supported formats, network requirements and termination. Identify the actual signaling and transport before selecting a media stack. A WebRTC notice or working local capture alone is insufficient. Receive a controlled pattern and validate orientation, motion and audio first. Then send the same pattern through the negotiated path. Finally substitute native capture and verify foreground, background, revoke and stop on real devices. Measure loss, resource use and voice quality under contention. If a connection needs a service that is unavailable, explain the limitation and continue voice independently.
+
+### Silent video check
+
+The [SDK's experimental notes](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/docs/streams.md#L12-L23) describe a peer-to-peer stream capability and WebRTC signaling. Treat this as a hypothesis for the exact builds under test. Verify the capability against a stock pair and a TS3 negative control. Do not offer sharing on unsupported connections.
+
+In the authorized lab, start with microphone permission denied and device audio off. Compare a video-only offer with one containing an inactive audio section and no audio track. [One desktop beta reportedly needed an audio section](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/docs/streams.md#L181-L192). Record the response, first decoded moving frame, continued motion and clean viewer departure for each variant. Require zero microphone or device audio capture and zero outgoing audio media on the share. Never enable audio to make video work. A timeout must release the viewer slot and allow a fresh attempt.
