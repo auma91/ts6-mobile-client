@@ -50,15 +50,24 @@ pub(super) fn run(input: impl Read, mut output: impl Write) -> u8 {
     }
 }
 
-fn check(input: impl Read) -> Check {
-    let mut bytes = Vec::with_capacity(MAX_INPUT_BYTES + 1);
-    if input
-        .take((MAX_INPUT_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return Check::InputFailed;
+// Windows PowerShell can preface a redirected UTF-8 pipe with a BOM.
+// Allow exactly one at byte zero without relaxing the payload ceiling.
+fn read_pipe(mut input: impl Read, limit: usize) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(limit + 1);
+    input.by_ref().take(3).read_to_end(&mut bytes)?;
+    if bytes == b"\xef\xbb\xbf" {
+        bytes.clear();
     }
+    input
+        .take((limit + 1 - bytes.len()) as u64)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn check(input: impl Read) -> Check {
+    let Ok(bytes) = read_pipe(input, MAX_INPUT_BYTES) else {
+        return Check::InputFailed;
+    };
     if bytes.len() > MAX_INPUT_BYTES {
         return Check::InvalidAddress;
     }
@@ -126,11 +135,8 @@ fn unsafe_ip(ip: IpAddr) -> bool {
 const MAX_REPLY: usize = 6 + MAX_ANSWERS * (3 + 45 + 1) + 2;
 
 pub(super) fn preview_answers(input: impl Read) -> Option<SocketAddr> {
-    let mut reply = String::new();
-    input
-        .take(MAX_REPLY as u64 + 1)
-        .read_to_string(&mut reply)
-        .ok()?;
+    let bytes = read_pipe(input, MAX_REPLY).ok()?;
+    let reply = std::str::from_utf8(&bytes).ok()?;
     if reply.len() > MAX_REPLY {
         return None;
     }
@@ -206,6 +212,30 @@ mod tests {
             output,
             format!("{expected_message} No DNS or sockets used. No trust established. No login. Connection gated pending approval.\n").as_bytes()
         );
+    }
+
+    #[test]
+    fn both_offline_child_pipes_accept_one_leading_utf8_preamble() {
+        assert_report(
+            "\u{feff}voice.example:9987".as_bytes(),
+            6,
+            "Valid server name. Platform DNS required.",
+        );
+        let batch = "\u{feff}9987\n1 192.0.2.1\n.\n";
+        assert_eq!(
+            preview_answers(batch.as_bytes()),
+            Some("192.0.2.1:9987".parse().unwrap())
+        );
+        for prefix in ["\u{feff}\u{feff}", " \u{feff}"] {
+            assert!(
+                preview_answers(format!("{prefix}9987\n1 192.0.2.1\n.\n").as_bytes()).is_none()
+            );
+            assert_report(
+                format!("{prefix}voice.example:9987").as_bytes(),
+                2,
+                "Invalid address. Enter one host with an explicit port.",
+            );
+        }
     }
 
     #[test]
