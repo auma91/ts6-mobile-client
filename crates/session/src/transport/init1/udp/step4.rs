@@ -5,6 +5,9 @@ use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::task::Poll;
 
+mod command;
+pub use command::{InitialCommandDeframer, UdpCommandHandoff, UdpCommandReceive};
+
 /// Owns the original loopback socket while solving and sending step 4.
 /// Drop to cancel. All work runs on the serialized owner loop.
 pub struct UdpStep4<C> {
@@ -73,11 +76,15 @@ struct LiveResponse<C> {
 
 impl<C: Clock> LiveResponse<C> {
     fn check_time(&self) -> Result<(), Failure> {
-        if self.clock.now_ms() >= self.deadline_ms {
-            return Err(Failure::Timeout);
-        }
-        Ok(())
+        check_time(&self.clock, self.deadline_ms)
     }
+}
+
+fn check_time(clock: &impl Clock, deadline_ms: u64) -> Result<(), Failure> {
+    if clock.now_ms() >= deadline_ms {
+        return Err(Failure::Timeout);
+    }
+    Ok(())
 }
 
 enum Progress<C> {
@@ -186,6 +193,13 @@ pub(super) struct Issued<C, S> {
     live: LiveResponse<C>,
 }
 
+enum Received<'a> {
+    Interrupted,
+    Empty,
+    Replay(bool),
+    Datagram(SocketAddr, &'a [u8]),
+}
+
 impl<C: Clock, S: Datagram> Issued<C, S> {
     pub(super) fn poll_replay(
         active: &mut Option<Self>,
@@ -199,38 +213,45 @@ impl<C: Clock, S: Datagram> Issued<C, S> {
             attempt,
             endpoint,
         )?;
-        let sent = issued.replay()?;
+        let mut sent = false;
+        for _ in 0..MAX_RECEIVES_PER_POLL {
+            match issued.bound.receive(&mut issued.live)? {
+                Received::Replay(replayed) => {
+                    sent = replayed;
+                    break;
+                }
+                Received::Empty => break,
+                Received::Interrupted | Received::Datagram(..) => {}
+            }
+        }
         *active = Some(issued);
         Ok(sent)
     }
+}
 
-    fn replay(&mut self) -> Result<bool, Failure> {
-        for _ in 0..MAX_RECEIVES_PER_POLL {
-            self.live.check_time()?;
-            let received = self.bound.socket.recv_from(&mut self.bound.buffer);
-            self.live.check_time()?;
-            let (len, source) = match received {
-                Ok(packet) => packet,
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(false),
-                Err(_) => return Err(Failure::Lost),
-            };
-            if let Some((endpoint, packet)) =
-                self.live
-                    .response
-                    .replay(self.bound.attempt, source, &self.bound.buffer[..len])?
-            {
-                let len = packet.len();
-                // Matching a duplicate may cross the setup deadline.
-                if self.live.clock.now_ms() >= self.live.deadline_ms {
-                    return Err(Failure::Timeout);
-                }
-                let sent = self.bound.socket.send_to(packet, endpoint);
-                self.live.check_time()?;
-                return complete_send(sent, len);
+impl<S: Datagram> BoundSocket<S> {
+    fn receive<C: Clock>(&mut self, live: &mut LiveResponse<C>) -> Result<Received<'_>, Failure> {
+        live.check_time()?;
+        let received = self.socket.recv_from(&mut self.buffer);
+        live.check_time()?;
+        let (len, source) = match received {
+            Ok(packet) => packet,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {
+                return Ok(Received::Interrupted);
             }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(Received::Empty),
+            Err(_) => return Err(Failure::Lost),
+        };
+        let datagram = self.buffer.get(..len).ok_or(Failure::Lost)?;
+        if let Some((endpoint, packet)) = live.response.replay(self.attempt, source, datagram)? {
+            let len = packet.len();
+            // Matching a duplicate may cross the setup deadline.
+            check_time(&live.clock, live.deadline_ms)?;
+            let sent = self.socket.send_to(packet, endpoint);
+            live.check_time()?;
+            return complete_send(sent, len).map(Received::Replay);
         }
-        Ok(false)
+        Ok(Received::Datagram(source, datagram))
     }
 }
 
