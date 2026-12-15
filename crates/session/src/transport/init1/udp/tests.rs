@@ -120,7 +120,9 @@ impl Fixture {
         let io = Rc::new(RefCell::new(Io::default()));
         let mut resolver = resolver(&time);
         resolve(&mut resolver);
-        let build = ClientBuild::new(MobileOs::Android, "Fixture", &[3; 64], 0x06050403).unwrap();
+        let build =
+            ClientBuild::loopback_fixture(MobileOs::Android, "Fixture", &[3; 64], 0x06050403)
+                .unwrap();
         let approved = LoopbackAuthorization::for_build(&build)
             .begin(&mut resolver, ATTEMPT, ENDPOINT, 120, NONCE)
             .unwrap();
@@ -174,7 +176,8 @@ pub(super) fn challenge() -> Vec<u8> {
 #[test]
 fn authorization_uses_exact_build_and_one_use_approved_route() {
     let mut resolver = resolver(&Time::default());
-    let build = ClientBuild::new(MobileOs::Ios, "Fixture", &[9; 64], 0x01020304).unwrap();
+    let build =
+        ClientBuild::loopback_fixture(MobileOs::Ios, "Fixture", &[9; 64], 0x01020304).unwrap();
     assert!(matches!(
         LoopbackAuthorization::for_build(&build).begin(
             &mut resolver,
@@ -228,7 +231,7 @@ fn authorization_uses_exact_build_and_one_use_approved_route() {
 fn wrong_server_same_epoch_leaves_the_preview_available() {
     let mut resolver = resolver(&Time::default());
     resolve(&mut resolver);
-    let build = ClientBuild::new(MobileOs::Ios, "Fixture", &[9; 64], 1).unwrap();
+    let build = ClientBuild::loopback_fixture(MobileOs::Ios, "Fixture", &[9; 64], 1).unwrap();
     let wrong_server = Attempt {
         server: NonZeroU64::new(2).unwrap(),
         ..ATTEMPT

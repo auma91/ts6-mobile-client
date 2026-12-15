@@ -85,7 +85,8 @@ fn main() {
     server.set_nonblocking(true).unwrap();
     let target = server.local_addr().unwrap();
     assert!(target.ip().is_loopback());
-    let build = ClientBuild::new(MobileOs::Android, "Fixture", &[3; 64], 0x06050403).unwrap();
+    let build =
+        ClientBuild::loopback_fixture(MobileOs::Android, "Fixture", &[3; 64], 0x06050403).unwrap();
     let mut resolver = Resolver::new(
         NonZeroU64::MIN,
         &target.to_string(),
