@@ -1,7 +1,9 @@
 //! Single-owner transport for the serialized session loop. No live backend.
 //!
 //! Start an epoch, poll for the destination preview, approve it, then explicitly
-//! authenticate only after verification. On [`Event::Ready`], pass the candidate
+//! take [`Driver::take_verified_peer`] after [`Event::Verified`]. Bind that
+//! evidence to the owner's trust policy and use the same key port for
+//! authentication and admission. On [`Event::Ready`], pass the candidate
 //! to [`Driver::ready`] or [`Driver::reconnect`]. When Files owns Control, pass
 //! the candidate and synchronized channel to [`crate::files::Files::reconnect`].
 //! All paths bind new backend callbacks before enabling sends and updates.
@@ -70,6 +72,61 @@ pub struct AuthenticatedPeer {
     pub epoch: NonZeroU64,
     pub server: NonZeroU64,
     pub endpoint: SocketAddr,
+    pub fingerprint: PeerFingerprint,
+}
+
+/// Fingerprint of the key whose possession was proven on this connection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PeerFingerprint([u8; 32]);
+
+impl PeerFingerprint {
+    pub fn new(verified_fingerprint: [u8; 32]) -> Self {
+        Self(verified_fingerprint)
+    }
+}
+
+/// Issued once per verified handshake. Numeric candidates can repeat across drivers.
+pub struct VerifiedPeer {
+    context: Context,
+    fingerprint: PeerFingerprint,
+    token: SetupToken,
+}
+
+impl VerifiedPeer {
+    pub fn context(&self) -> Context {
+        self.context
+    }
+
+    pub fn fingerprint(&self) -> PeerFingerprint {
+        self.fingerprint
+    }
+
+    pub fn matches(&self, token: SetupToken) -> bool {
+        self.token == token
+    }
+}
+
+/// Control creates the request. Only a synchronized driver can bind it.
+pub struct KeyRequest {
+    pub(crate) context: Context,
+    pub(crate) token: Option<SetupToken>,
+}
+
+impl KeyRequest {
+    pub(crate) fn new(context: Context) -> Self {
+        Self {
+            context,
+            token: None,
+        }
+    }
+
+    pub fn context(&self) -> Context {
+        self.context
+    }
+
+    pub fn matches(&self, peer: &VerifiedPeer) -> bool {
+        self.context == peer.context && self.token == Some(peer.token)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,7 +320,7 @@ enum State<B: Backend> {
     Resolving(B::Resolution, Option<NonZeroU16>),
     AwaitingApproval(SocketAddr),
     Verifying(B::Connection, SocketAddr),
-    Verified(B::Connection),
+    Verified(B::Connection, Option<VerifiedPeer>),
     Authenticating(B::Connection),
     Synchronizing(B::Connection),
     AwaitingControl(ChannelId, Option<welcome::InitialView>, B::Connection),
@@ -490,7 +547,7 @@ impl<B: Backend, C: Clock> Driver<B, C> {
             State::Resolving(..) => Phase::Resolving,
             State::AwaitingApproval(_) => Phase::AwaitingApproval,
             State::Verifying(..) => Phase::Verifying,
-            State::Verified(_) => Phase::Verified,
+            State::Verified(..) => Phase::Verified,
             State::Authenticating(_) => Phase::Authenticating,
             State::Synchronizing(_) => Phase::Synchronizing,
             State::AwaitingControl(..) => Phase::AwaitingControl,
@@ -526,14 +583,29 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         Ok(())
     }
 
-    /// Explicit owner action after trust verification. No automatic key work.
-    pub fn authenticate(&mut self, context: Context) -> Result<(), Failure> {
+    /// Transfer this connection's evidence once. Dropping it requires a new setup.
+    pub fn take_verified_peer(&mut self, context: Context) -> Result<VerifiedPeer, Failure> {
         self.check_setup(context, Phase::Verified)?;
-        let State::Verified(mut connection) = self.take_state() else {
+        let State::Verified(_, peer) = &mut self.state else {
             unreachable!()
         };
-        let token = SetupToken::allocate()?;
-        self.setup_token = Some(token);
+        peer.take().ok_or(Failure::Stale)
+    }
+
+    /// Explicit owner action. Check the pin before disclosing the local identity.
+    pub fn authenticate(&mut self, context: Context, keys: &impl KeyPort) -> Result<(), Failure> {
+        self.check_setup(context, Phase::Verified)?;
+        let token = self.setup_token.ok_or(Failure::InvalidState)?;
+        let decision = keys.verify_peer(token);
+        if let Err(reason) = self.setup_result(decision) {
+            if reason.is_terminal() || reason == Failure::Timeout {
+                self.state = State::Closed;
+            }
+            return Err(reason);
+        }
+        let State::Verified(mut connection, _) = self.take_state() else {
+            unreachable!()
+        };
         let result = self.backend.authenticate(&mut connection, context, token);
         if let Err(reason) = result {
             let reason = self.dead_cause(&mut connection, None, reason);
@@ -603,7 +675,14 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         // Recheck ownership, placement and budget after synchronous key work.
         let issued = admission.issued;
         let candidate = Context::new(issued.server, issued.identity, issued.epoch);
-        self.check_attempt(admission.previous, candidate, admission.channel)?;
+        if admission.token != self.setup_token {
+            return Err(Error::Stale);
+        }
+        self.check_attempt(
+            admission.previous,
+            &mut KeyRequest::new(candidate),
+            admission.channel,
+        )?;
         let State::AwaitingControl(channel, view, mut connection) = self.take_state() else {
             unreachable!()
         };
@@ -849,7 +928,17 @@ impl<B: Backend, C: Clock> Driver<B, C> {
                         if peer.server != context.server || peer.endpoint != endpoint {
                             return Err(Failure::TrustChanged);
                         }
-                        return Ok((State::Verified(connection), Some(Event::Verified)));
+                        let token = SetupToken::allocate()?;
+                        self.setup_token = Some(token);
+                        let evidence = VerifiedPeer {
+                            context,
+                            fingerprint: peer.fingerprint,
+                            token,
+                        };
+                        return Ok((
+                            State::Verified(connection, Some(evidence)),
+                            Some(Event::Verified),
+                        ));
                     }
                 }
                 return Ok((State::Verifying(connection, endpoint), None));
@@ -1044,15 +1133,16 @@ impl<B: Backend, C: Clock> Transport for Driver<B, C> {
     fn check_attempt(
         &mut self,
         previous: Option<Context>,
-        candidate: Context,
+        request: &mut KeyRequest,
         channel: ChannelId,
     ) -> Result<(), Error> {
         if previous.is_some() && previous != self.owner {
             return Err(Error::Stale);
         }
-        if self.placement(candidate)? != channel {
+        if self.placement(request.context)? != channel {
             return Err(Error::WrongTarget);
         }
+        request.token = Some(self.setup_token.ok_or(Error::Unverified)?);
         Ok(())
     }
 
@@ -1125,11 +1215,10 @@ impl<B: Backend, C: Clock> Transport for &RefCell<Driver<B, C>> {
     fn check_attempt(
         &mut self,
         previous: Option<Context>,
-        candidate: Context,
+        request: &mut KeyRequest,
         channel: ChannelId,
     ) -> Result<(), Error> {
-        self.borrow_mut()
-            .check_attempt(previous, candidate, channel)
+        self.borrow_mut().check_attempt(previous, request, channel)
     }
     fn bind_scope(&mut self, admission: Admission) -> Result<(), Error> {
         self.borrow_mut().bind_scope(admission)

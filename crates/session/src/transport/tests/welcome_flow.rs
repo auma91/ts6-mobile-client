@@ -5,7 +5,7 @@ use crate::transport::welcome::{Error as WelcomeError, Step, Welcome};
 fn welcome_uses_own_id_and_complete_tree_before_muted_handoff() {
     let (mut driver, lab, time) = start();
     verify(&mut driver, &lab);
-    driver.authenticate(context()).unwrap();
+    driver.authenticate(context(), &keys()).unwrap();
     let token = lab.setup.get().unwrap();
     let mut welcome = Welcome::new(token);
     let init = welcome
@@ -255,7 +255,7 @@ fn welcome_ignores_other_connections_even_with_the_same_candidate() {
     for _ in 0..2 {
         let (mut driver, lab, _) = start();
         verify(&mut driver, &lab);
-        driver.authenticate(context()).unwrap();
+        driver.authenticate(context(), &keys()).unwrap();
         tokens.push(lab.setup.get().unwrap());
     }
     let mut current = Welcome::new(tokens[1]);
