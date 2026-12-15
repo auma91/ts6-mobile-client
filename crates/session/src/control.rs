@@ -100,7 +100,14 @@ impl Context {
                 })?;
                 Ok(issued)
             });
-        result.inspect_err(|_| transport.disconnect(candidate))
+        result.map_err(|error| {
+            transport.disconnect(candidate);
+            if transport.terminal_failure(candidate) {
+                Error::Closed
+            } else {
+                error
+            }
+        })
     }
 }
 
@@ -872,12 +879,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
             .and_then(|()| enqueue(&mut self.transport))
             .inspect_err(|error| {
                 if *error == Error::Closed {
-                    let phase = if self.transport.terminal_failure(self.state.context) {
-                        Phase::Closed
-                    } else {
-                        Phase::Reconnecting
-                    };
-                    self.end(phase);
+                    self.end(Phase::Reconnecting);
                 }
                 // A rejected move may already have interrupted capture.
                 self.publish_view(before);
@@ -1219,7 +1221,15 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         } else if phase == Phase::Closed {
             self.transport.cancel_reconnect(self.state.context);
         }
-        self.state.view.phase = phase;
+        // Disconnect itself can uncover a denial behind the event that
+        // triggered resynchronization (for example, a move timeout).
+        self.state.view.phase = if phase == Phase::Reconnecting
+            && self.transport.terminal_failure(self.state.context)
+        {
+            Phase::Closed
+        } else {
+            phase
+        };
         self.state.view.permissions = Permissions::default();
         self.state.view.mic_allowed = false;
         self.tree.clear();
@@ -1248,15 +1258,21 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         {
             return Err(Error::Stale);
         }
-        self.transport.check_attempt(Some(old), context, channel)?;
-        self.highest_attempted_epoch = context.epoch;
-        let issued = context
-            .admit(Some(old), channel, keys, &mut self.transport)
-            .inspect_err(|_| {
+        let issued = self
+            .transport
+            .check_attempt(Some(old), context, channel)
+            .and_then(|()| {
+                self.highest_attempted_epoch = context.epoch;
+                context.admit(Some(old), channel, keys, &mut self.transport)
+            })
+            .map_err(|error| {
                 // A denial belongs to the candidate, but ends the previous
                 // owner's retry loop without publishing the rejected scope.
                 if self.transport.terminal_failure(context) {
                     self.close();
+                    Error::Closed
+                } else {
+                    error
                 }
             })?;
         self.state.context = issued;

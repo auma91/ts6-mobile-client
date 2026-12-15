@@ -1,6 +1,6 @@
 use super::*;
 
-fn retry(
+pub(super) fn retry(
     driver: &RefCell<TestDriver>,
     lab: &Lab,
     control: &mut Control<&RefCell<TestDriver>, MockAudio, Time>,
@@ -151,6 +151,11 @@ fn setup_queue_exhaustion_stops_inspection_and_drives_only_quit() {
     ));
     assert_eq!(driver.borrow().phase(), Phase::Closing);
     assert_eq!(lab.deadline.get(), QUIT_TIMEOUT_MS);
+    assert_eq!(
+        driver.borrow_mut().poll(),
+        Some((context(), Event::Failed(Failure::Protocol)))
+    );
+    assert!(driver.borrow().terminal_failure(context()));
     lab.drained.set(Some(Ok(())));
     assert_eq!(driver.borrow_mut().poll(), None);
     assert_eq!(lab.frame_polls.get() - polls, MAX_QUEUE_POLLS);
@@ -207,7 +212,7 @@ fn retry_link_loss_never_publishes_ready_and_allows_a_fresh_epoch() {
         let candidate = retry(&driver, &lab, &mut control);
         let before = control.snapshot();
         if bound {
-            lab.update_on_bind.set(Some(Update::Lost));
+            lab.updates_on_bind.borrow_mut().push(Update::Lost);
         } else {
             queue_failure(&lab, Failure::Lost);
         }
