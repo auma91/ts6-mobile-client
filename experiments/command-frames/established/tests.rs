@@ -111,6 +111,45 @@ fn progress(owner: &mut Established<&RefCell<Wire>>) {
 }
 
 #[test]
+fn strict_phase_rejects_prefix_until_all_fragments_have_been_written() {
+    let wire = RefCell::new(Wire::default());
+    let mut driver = owner(&wire);
+    assert_eq!(driver.at_boundary(BINDING), Ok(true));
+    let command = [7; CLIENT_PAYLOAD + 1];
+    assert_eq!(driver.submit(BINDING, &command), Ok(Submission::Queued));
+    assert!(matches!(driver.step_request(BINDING), Ok(Step::Progress)));
+    assert_eq!(driver.at_boundary(BINDING), Ok(false));
+    wire.borrow_mut().push(&ack(START, START.packet_id));
+    assert!(matches!(
+        driver.step_request(BINDING),
+        Ok(Step::Receipt {
+            batch_complete: false,
+            ..
+        })
+    ));
+    wire.borrow_mut().push(&server(START, BOUNDARY, b"initser"));
+    assert!(matches!(
+        driver.step_request(BINDING),
+        Err(Error::PrematureResponse)
+    ));
+    assert_eq!(wire.borrow().writes.len(), 1);
+    assert_eq!(driver.at_boundary(BINDING), Err(Error::Closed));
+}
+
+#[test]
+fn unfinished_input_prevents_a_new_phase_even_after_the_ack_write() {
+    let wire = RefCell::new(Wire::default());
+    let mut driver = owner(&wire);
+    wire.borrow_mut().push(&server(START, BOUNDARY, b"initser"));
+    progress(&mut driver);
+    assert_eq!(driver.at_boundary(BINDING), Ok(false));
+    wire.borrow_mut()
+        .push(&server(START.successor().unwrap(), BOUNDARY, b"ver"));
+    assert!(matches!(driver.step(BINDING), Ok(Step::Command(_))));
+    assert_eq!(driver.at_boundary(BINDING), Ok(true));
+}
+
+#[test]
 fn retires_only_authenticated_sent_fragments_and_retries_exact_survivors() {
     let wire = RefCell::new(Wire::default());
     let mut driver = owner(&wire);
