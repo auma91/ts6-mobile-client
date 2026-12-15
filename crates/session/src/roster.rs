@@ -6,7 +6,7 @@ use crate::ports::{AudioSource, Clock, Transport};
 use crate::ChannelId;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU16, NonZeroU64};
 pub mod actions;
 pub mod decoder;
 
@@ -125,11 +125,35 @@ pub struct Snapshot<'a> {
     pub membership: Option<Membership<'a>>,
 }
 
+/// One authenticated slot binding from the current completed enter view.
+pub struct SlotIdentity<'a> {
+    pub member: &'a Member,
+    server_uid: &'a str,
+}
+
+impl<'a> SlotIdentity<'a> {
+    /// The original server UID, with wire escapes decoded once.
+    pub fn server_uid(&self) -> &'a str {
+        self.server_uid
+    }
+}
+
+struct SlotBinding {
+    member: MemberId,
+    server_uid: Box<str>,
+}
+
+struct SlotBindings {
+    stamp: Stamp,
+    by_slot: BTreeMap<NonZeroU16, SlotBinding>,
+}
+
 struct Members {
     cursor: Cursor,
     tree_revision: u64,
     local: MemberId,
     rows: BTreeMap<MemberId, Member>,
+    slots: Option<SlotBindings>,
 }
 
 struct Current<'a> {
@@ -183,6 +207,32 @@ impl Roster {
         })
     }
 
+    /// Resolve a slot using the exact stamp of the completed enter view that
+    /// accompanied the incoming event. Preserve that stamp through any delay.
+    /// The result borrows only the roster, so the caller can still use Control.
+    /// A subsequent roster observation must establish its own slot evidence.
+    pub fn resolve_slot<T: Transport, A: AudioSource, C: Clock>(
+        &self,
+        control: &Control<T, A, C>,
+        stamp: Stamp,
+        slot: NonZeroU16,
+    ) -> Option<SlotIdentity<'_>> {
+        let members = self.members.as_ref()?;
+        let slots = members
+            .slots
+            .as_ref()
+            .filter(|slots| slots.stamp == stamp)?;
+        let binding = slots.by_slot.get(&slot)?;
+        let current = self.current(control).ok()?;
+        if members.placements_since(control, &current) != Ok(0) {
+            return None;
+        }
+        Some(SlotIdentity {
+            member: members.rows.get(&binding.member)?,
+            server_uid: &binding.server_uid,
+        })
+    }
+
     /// Install a complete baseline of the server observations visible to the
     /// adapter, including the local member at Control's confirmed placement.
     /// A malformed newer observation makes membership unknown until resync.
@@ -194,7 +244,7 @@ impl Roster {
         members: &[Member],
     ) -> Result<(), Error> {
         let current = self.begin_replace(control, stamp)?;
-        self.install(current, stamp, local, members)
+        self.install(current, stamp, local, members, None)
     }
 
     fn begin_replace<'a, T: Transport, A: AudioSource, C: Clock>(
@@ -213,6 +263,7 @@ impl Roster {
         stamp: Stamp,
         local: MemberId,
         members: &[Member],
+        slots: Option<SlotBindings>,
     ) -> Result<(), Error> {
         if members.len() > MAX_MEMBERS {
             return Err(Error::Capacity);
@@ -243,6 +294,7 @@ impl Roster {
             tree_revision: current.control.tree_revision,
             local,
             rows,
+            slots,
         });
         Ok(())
     }
@@ -274,6 +326,8 @@ impl Roster {
             return Err(Error::Resync);
         }
         members.apply(current.rooms.ok_or(Error::Resync)?, update)?;
+        // Deltas carry no authenticated slot assignments for the new view.
+        members.slots = None;
         members.cursor = stamp.cursor;
         self.members = Some(members);
         Ok(())
