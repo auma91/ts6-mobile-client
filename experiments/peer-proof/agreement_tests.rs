@@ -5,6 +5,9 @@ use curve25519_dalek::{
 };
 use sha2::{Digest, Sha512};
 
+#[path = "handshake/tests.rs"]
+mod handshake;
+
 const EPOCH: u64 = 0x50e2_2700;
 const NOW: u64 = EPOCH + 0x2_0000;
 const START: u32 = 0x1_0203;
@@ -24,13 +27,20 @@ fn block(key: u64, kind: u8, payload: &[u8]) -> Vec<u8> {
     bytes
 }
 
+fn chain_blocks() -> [(u64, Vec<u8>); 4] {
+    [
+        (3, 0, &b"\x01\x02\x03\x04A\0"[..]),
+        (5, 2, b"\x05\x06\x07\x08\x09B\0"),
+        (7, 8, &[3, 2, 2, 0, 255, 1, 42]),
+        (11, 32, &[]),
+    ]
+    .map(|(key, kind, payload)| (key, block(key, kind, payload)))
+}
+
 fn chain() -> Vec<u8> {
-    let mut bytes = vec![1];
-    bytes.extend(block(3, 0, b"\x01\x02\x03\x04A\0"));
-    bytes.extend(block(5, 2, b"\x05\x06\x07\x08\x09B\0"));
-    bytes.extend(block(7, 8, &[3, 2, 2, 0, 255, 1, 42]));
-    bytes.extend(block(11, 32, &[]));
-    bytes
+    std::iter::once(1)
+        .chain(chain_blocks().into_iter().flat_map(|(_, block)| block))
+        .collect()
 }
 
 struct Fixture {
