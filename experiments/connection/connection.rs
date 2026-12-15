@@ -6,8 +6,14 @@ pub mod direct;
 pub mod flow;
 pub mod profile;
 
-use std::{net::SocketAddr, task::Poll};
-use ts6_command_frames::opening::{OpeningEvent, OpeningReceiver, OpeningWithAcks};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, OnceLock},
+    task::Poll,
+};
+use ts6_command_frames::opening::{
+    OpeningEvent, OpeningPositions, OpeningReceiver, OpeningWithAcks,
+};
 use ts6_peer_proof::{derive_candidate, ActiveSetup, CandidateSession, Error, SessionMaterial};
 use ts6_session::{
     ports::Clock,
@@ -43,6 +49,7 @@ enum Deframer {
     Acknowledging {
         receiver: OpeningWithAcks,
         pending: Option<[u8; 15]>,
+        completed: Arc<OnceLock<OpeningPositions>>,
     },
 }
 
@@ -51,17 +58,28 @@ impl InitialCommandDeframer for Deframer {
         // Even gaps and tag failures end this probe. Never restart or fall back.
         let event = match self {
             Self::Passive(receiver) => receiver.receive(datagram).map_err(|_| Failure::Protocol)?,
-            Self::Acknowledging { receiver, pending } => {
+            Self::Acknowledging {
+                receiver,
+                pending,
+                completed,
+            } => {
                 if pending.is_some() {
                     return Err(Failure::InvalidState);
                 }
                 let (event, packet) = receiver.receive(datagram).map_err(|_| Failure::Protocol)?;
-                *pending = Some(
-                    packet
-                        .as_bytes()
-                        .try_into()
-                        .map_err(|_| Failure::Protocol)?,
-                );
+                let ack = packet
+                    .as_bytes()
+                    .try_into()
+                    .map_err(|_| Failure::Protocol)?;
+                if matches!(event, OpeningEvent::Complete(_)) {
+                    let positions = receiver
+                        .completed_positions()
+                        .ok_or(Failure::InvalidState)?;
+                    completed
+                        .set(positions)
+                        .map_err(|_| Failure::InvalidState)?;
+                }
+                *pending = Some(ack);
                 event
             }
         };
@@ -109,6 +127,7 @@ impl Scope {
 /// One serialized owner. Drop immediately on cancellation, including between polls.
 pub struct Probe<'a, C, A> {
     active: Option<(UdpCommandReceive<C, Deframer>, A)>,
+    completed: Option<Arc<OnceLock<OpeningPositions>>>,
     scope: Scope,
     pin: &'a [u8],
     root: &'a [u8; 32],
@@ -164,11 +183,19 @@ impl<'a, C: Clock + 'a, A: FnMut() -> Option<ActiveSetup> + 'a> Probe<'a, C, A> 
                     inputs.placeholder_nonce,
                 ),
                 pending: None,
+                completed: Arc::default(),
             },
+        };
+        // UDP can defer the final write across polls and drops the deframer
+        // before calling agreement. Share only this attempt's completion.
+        let completed = match &opening {
+            Deframer::Passive(_) => None,
+            Deframer::Acknowledging { completed, .. } => Some(Arc::clone(completed)),
         };
         let receive = issued.into_command_receive(opening).map_err(Error::Init1)?;
         Ok(Self {
             active: Some((receive, activation)),
+            completed,
             scope: Scope {
                 attempt: live.attempt,
                 endpoint: live.endpoint,
@@ -185,6 +212,7 @@ impl<'a, C: Clock + 'a, A: FnMut() -> Option<ActiveSetup> + 'a> Probe<'a, C, A> 
             .active
             .take()
             .ok_or(Error::Init1(Failure::InvalidState))?;
+        let completed = self.completed.take();
         self.scope.check(activation())?;
         // Move the same sampler into the candidate only on a complete command.
         let mut sampler = Some(activation);
@@ -210,15 +238,21 @@ impl<'a, C: Clock + 'a, A: FnMut() -> Option<ActiveSetup> + 'a> Probe<'a, C, A> 
             Poll::Pending => {
                 let activation = sampler.ok_or(Error::Init1(Failure::InvalidState))?;
                 self.active = Some((receive, activation));
+                self.completed = completed;
                 Poll::Pending
             }
             Poll::Ready(result) => {
                 let (mut socket, candidate) = result.map_err(Error::Init1)?;
                 let candidate = candidate?;
                 self.scope.check_socket(&mut socket)?;
+                let positions = match completed {
+                    Some(slot) => Some(*slot.get().ok_or(Error::Init1(Failure::InvalidState))?),
+                    None => None,
+                };
                 Poll::Ready(Ok(Handoff {
                     socket,
                     candidate,
+                    positions,
                     scope: self.scope,
                 }))
             }
@@ -231,10 +265,18 @@ impl<'a, C: Clock + 'a, A: FnMut() -> Option<ActiveSetup> + 'a> Probe<'a, C, A> 
 pub struct Handoff<'a, C> {
     socket: UdpCommandHandoff<C>,
     candidate: CandidateSession<'a>,
+    positions: Option<OpeningPositions>,
     scope: Scope,
 }
 
 impl<C: Clock> Handoff<'_, C> {
+    /// First unused server Command and client ACK positions after the final
+    /// ACK write and agreement. Passive probes return None. This metadata
+    /// grants neither trust nor permission to send or receive traffic.
+    pub fn opening_positions(&self) -> Option<OpeningPositions> {
+        self.positions
+    }
+
     /// Check a one-use local proof with the key that supplied the issued
     /// step 4. Nothing is sent and success does not establish peer trust.
     pub fn inspect_proof(mut self, key: ts6_peer_proof::DisposableClientEk) -> Result<(), Error> {

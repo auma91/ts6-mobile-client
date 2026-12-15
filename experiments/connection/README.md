@@ -135,7 +135,7 @@ separately with synthetic setup evidence. Compare welcome, own placement,
 visible occupants, mute at entry and acknowledged disconnect individually.
 An update after welcome cannot demonstrate muted entry or slot removal.
 
-## Foreground Windows opening
+## Foreground Windows opening and optional disposable exchange
 
 Build the separate [connect-live executable](src/bin/connect-live.rs) in
 a controlled checkout. This experimental binary **can send real UDP**.
@@ -188,15 +188,41 @@ invocation or framing failed, 8 and 9 mean missing approval or rejected
 profile, 10 through 13 mean route, configuration, socket or setup failure.
 Exit 14 closes after local proof inspection with **possession unconfirmed**.
 There is no authenticated success exit. A matching signature covers a
-replayable license. No client proof, login or application data follows.
+replayable license. In opening mode the staged packet is discarded.
+
+### Separate approval for one proof
+
+Only with explicit operator consent for the additional disposable proof,
+use the sole switch `--approved-exchange`. Keep the exact profile, receipt
+and route checks above. The trusted launcher must also independently supply
+`TS6_APPROVED_EXCHANGE_SHA256` as 64 lowercase hex digits. This second
+receipt covers the ASCII bytes `ts6-disposable-exchange-v1`, one LF and
+the 32 **binary** bytes of the approved profile digest, hashed with SHA-256.
+It separates authorized operations. Neither digest can authenticate the
+issuer, and neither may be self-approved from an incoming stream.
+
+[ProofWait](flow/proof.rs) retains the first unused Command and ACK
+positions, original candidate, offset, deadline and UDP socket. ConfirmKey
+checks current approval, expiry and scope on each I/O turn. One public
+pre-key packet can leave this owner. It contains an ephemeral public key
+and a proof from the same disposable step-4 identity. No password, saved
+identity, login, chat or voice follows. WouldBlock can defer a write.
+Uncertain delivery, ambiguity or withdrawal ends the attempt.
+
+Exit 15 requires a matching first server ACK under the fresh session key.
+A public opening tag is insufficient. This checks a protocol hypothesis.
+A server that only sends a public ACK or waits for clientinit will fail
+closed. This receipt alone establishes neither current possession of the
+pinned P-256 signing key nor independent identity approval. The binary
+drops the connection before Driver verification or password access.
 
 The public [pre-key framing values](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/crypto/crypt.ts#L42-L44)
 and [initial counters](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/transport/handler.ts#L856)
 are protocol parameters observed in the [MIT-licensed reference](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/LICENSE).
 They provide no authentication. The coordinator can run the Windows-only
-synthetic check with `cargo test --locked --offline --lib same_port_through_ack_and_local_proof_only -- --ignored`.
-It exercises the profile through both fragment ACKs and socket closure
-on IPv4 loopback. It cannot demonstrate a real login.
+synthetic check with `cargo test --locked --offline --lib same_port_through_opening_and_separately_approved_receipt -- --ignored`.
+It exercises both fragment ACKs, separate consent, an independently derived
+synthetic server receipt, tampering and socket closure on IPv4 loopback. It cannot demonstrate a real login.
 
 ## Coordinator example
 
