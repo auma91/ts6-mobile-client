@@ -52,8 +52,10 @@ cargo build --offline --locked -j2 --release --example connect --target-dir targ
 The operator must run the system's 64-bit Windows PowerShell 5.1 as the
 top-level foreground process with these exact arguments in order,
 `-NoLogo -NoProfile -NonInteractive -File <absolute-path-to-resolve-address.ps1>`.
-Use FullLanguage only where already permitted. No execution policy override,
-background job, wrapper that outlives its caller, or script arguments.
+For the direct opening check only, append the exact switch
+`-PrepareOpening` after the script path. Use FullLanguage only where
+already permitted. No execution policy override, background job, wrapper
+that outlives its caller, or other script arguments.
 Supply a private stdin pipe with one ASCII name of at least two labels,
 an explicit port and EOF, within the offline check's byte and newline limits.
 The final root dot is optional. Never put the endpoint on a command line,
@@ -75,7 +77,10 @@ in history, files or logs. Do not supply credentials or identity data.
    Neither Rust invocation can send to the server, establish trust or log in.
 
 The owner is silent. Normal completion exits 0 for a valid preview or 1
-for failure. Discard interrupted runs regardless of the host exit code.
+for failure. With `-PrepareOpening` it runs the same DNS and record
+checks, then uses `--prepare-opening` in place of `--preview-answers`.
+Only an exact blocked-build report, child exit 8 and empty stderr make
+the owner return 8. Discard interrupted runs regardless of the host exit code.
 Each offline child has a five-second exit wait. Reading stdin, module loading
 and foreground DNS can block. Ctrl+C can interrupt the pipeline but cannot
 recall a query already submitted to Windows. No detached DNS helper can
@@ -86,6 +91,48 @@ outside this probe's control.
 parser, exact check report and synthetic answer batches. Verify cancellation
 during validation, module loading, privacy and actual DNS egress separately
 on an authorized host. No server traffic is approved by this preflight.
+
+## Direct opening and the first missing input
+
+The existing synthetic `Flow` rejects a remote IP at resolution. The
+[direct entry](direct.rs) takes the selected IP and explicit port from a
+completed direct lookup. It has no DNS, socket, identity or microphone
+access. To reproduce the executable boundary offline with a documentation
+address, run from the repository root in PowerShell.
+
+```powershell
+cargo build --locked --offline -j2 --release --manifest-path experiments/connection/Cargo.toml --example connect
+@'
+import subprocess
+exe = 'experiments/connection/target/release/examples/connect.exe'
+result = subprocess.run([exe, '--prepare-opening'], input=b'9987\n1 192.0.2.40\n.\n')
+print(result.returncode)
+'@ | python -IB -
+```
+
+For the answer pipe use LF only, including the final newline. Exit 8
+means that Rust selected a numeric route but lacks an authorized host
+build. The executable has no provider for a signed application build or
+independent trust material. It requests neither on stdin. Do not substitute
+a stock or mobile fixture tuple on Windows. No hello is transmitted.
+
+The library consumes the preview once. The setup owner must independently
+authorize the exact build and the canonical numeric endpoint for this
+attempt. Supply the trusted server public key and authorized license root
+from independent configuration. Return no activation on withdrawal,
+uncertainty or a configuration change. Use fresh OS randomness and the
+original monotonic budget. A successful `Direct::begin` produces only the
+socket-free Init1 codec. It checks input encodings and host platform.
+It cannot prove server possession or validate the source of either key.
+
+The [SDK observation](https://github.com/auma91/ts6-mobile-client/issues/10#issuecomment-7749862413)
+establishes a separate TS6 session. Rust still needs a supported build,
+independent verification of the current exchange, key confirmation and
+authorized identity exchange on the original transport before
+[`Login::start`](login.rs). The [connected UDP lab](CHANNEL.md) starts
+separately with synthetic setup evidence. Compare welcome, own placement,
+visible occupants, mute at entry and acknowledged disconnect individually.
+An update after welcome cannot demonstrate muted entry or slot removal.
 
 ## Coordinator example
 
