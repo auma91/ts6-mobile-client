@@ -255,5 +255,7 @@ impl<C: Clock> Handoff<'_, C> {
     }
 }
 
+pub mod login;
+
 #[cfg(test)]
 mod tests;
