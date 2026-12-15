@@ -94,6 +94,13 @@ impl Fixture {
         }
     }
 
+    fn identity(&self, stamp: Stamp, slot: u16) -> Option<(MemberId, &str)> {
+        let binding =
+            self.roster
+                .resolve_slot(&self.control, stamp, NonZeroU16::new(slot).unwrap())?;
+        Some((binding.member.id, binding.server_uid()))
+    }
+
     fn receive(&mut self, sequence: u64, payload: impl AsRef<[u8]>) -> Result<(), Error> {
         self.receive_batch(sequence, [payload.as_ref()])
     }
@@ -119,9 +126,15 @@ impl Fixture {
 #[test]
 fn installs_full_commands_and_keeps_identity_when_slots_change() {
     let mut f = Fixture::new();
+    let first = f.batch(1).stamp;
     let occupants = entry(&format!("{PEER}|{QUERY} client_unique_identifier=ignored="));
     f.receive_batch(1, [occupants.as_bytes(), LOCAL.as_bytes()])
         .unwrap();
+    assert_eq!(f.identity(first, 7), Some((MemberId(id(101)), "local=")));
+    assert_eq!(f.identity(first, 8), Some((MemberId(id(102)), "peer/=")));
+    assert!(f.identity(first, 9).is_none());
+    assert!(f.identity(first, 10).is_none());
+
     let view = f.roster.snapshot(&f.control).unwrap().membership.unwrap();
     assert_eq!(view.sequence, 1);
     assert_eq!(view.local, MemberId(id(101)));
@@ -136,14 +149,193 @@ fn installs_full_commands_and_keeps_identity_when_slots_change() {
     }
 
     let peer_new_slot = PEER.replace("clid=8", "clid=5");
+    let second = f.batch(2).stamp;
     f.receive(2, format!("{LOCAL}|{peer_new_slot}")).unwrap();
+    assert!(f.identity(first, 5).is_none());
+    assert!(f.identity(first, 8).is_none());
+    assert!(f.identity(second, 8).is_none());
+    assert_eq!(f.identity(second, 5), Some((MemberId(id(102)), "peer/=")));
     let view = f.roster.snapshot(&f.control).unwrap().membership.unwrap();
     assert!(view.members.contains_key(&MemberId(id(102))));
     let reused_slot = peer_new_slot.replace(r"peer\/=", "other=");
     f.receive(3, format!("{LOCAL}|{reused_slot}")).unwrap();
+    assert!(f.identity(second, 5).is_none());
+    assert_eq!(
+        f.identity(f.batch(3).stamp, 5),
+        Some((MemberId(id(103)), "other="))
+    );
     let view = f.roster.snapshot(&f.control).unwrap().membership.unwrap();
     assert!(view.members.contains_key(&MemberId(id(103))));
     assert!(!view.members.contains_key(&MemberId(id(102))));
+}
+
+#[test]
+fn resolves_only_the_original_stamp_without_borrowing_control() {
+    let mut f = Fixture::new();
+    let first = f.batch(1).stamp;
+    f.receive(1, LOCAL).unwrap();
+    let binding = f
+        .roster
+        .resolve_slot(&f.control, first, NonZeroU16::new(7).unwrap())
+        .unwrap();
+    f.control
+        .update(first.cursor.context, 2, Update::MicPermission(true))
+        .unwrap();
+    assert_eq!(binding.server_uid(), "local=");
+    let later = f.batch(1).stamp;
+    assert_ne!(later.cursor, first.cursor);
+    assert!(f.roster.snapshot(&f.control).unwrap().membership.is_some());
+    assert!(f.identity(later, 7).is_none());
+    assert!(f
+        .identity(
+            Stamp {
+                sequence: id(2),
+                ..first
+            },
+            7
+        )
+        .is_none());
+    assert!(f.identity(Fixture::new().batch(1).stamp, 7).is_none());
+    assert_eq!(f.identity(first, 7), Some((MemberId(id(101)), "local=")));
+}
+
+#[test]
+fn deltas_and_manual_replace_cannot_rebind_an_old_slot() {
+    let mut f = Fixture::new();
+    let first = f.batch(1).stamp;
+    f.receive(1, format!("{LOCAL}|{PEER}")).unwrap();
+    let view = f.roster.snapshot(&f.control).unwrap().membership.unwrap();
+    let local = view.members[&view.local].clone();
+    let peer = view.members[&MemberId(id(102))].clone();
+
+    f.roster
+        .apply(
+            &f.control,
+            f.batch(2).stamp,
+            roster::Update::Left {
+                member: peer.id,
+                channel: peer.channel,
+            },
+        )
+        .unwrap();
+    assert!(f.identity(first, 8).is_none());
+    f.roster
+        .apply(
+            &f.control,
+            f.batch(3).stamp,
+            roster::Update::Joined(peer.clone()),
+        )
+        .unwrap();
+    assert!(f.identity(first, 8).is_none());
+    assert!(f.identity(f.batch(3).stamp, 8).is_none());
+
+    f.receive(4, format!("{LOCAL}|{PEER}")).unwrap();
+    let decoded = f.batch(4).stamp;
+    assert!(f.identity(decoded, 8).is_some());
+    let manual = f.batch(5).stamp;
+    f.roster
+        .replace(&f.control, manual, local.id, &[local, peer])
+        .unwrap();
+    assert!(f.roster.snapshot(&f.control).unwrap().membership.is_some());
+    assert!(f.identity(decoded, 8).is_none());
+    assert!(f.identity(manual, 8).is_none());
+}
+
+#[test]
+fn control_room_round_trip_tree_change_and_history_gap_retire_slot_evidence() {
+    let mut f = Fixture::new();
+    let first = f.batch(1).stamp;
+    f.receive(1, format!("{LOCAL}|{PEER}")).unwrap();
+    let context = first.cursor.context;
+    f.control
+        .update(context, 2, Update::Placement(id(20)))
+        .unwrap();
+    assert!(f.identity(first, 8).is_none());
+    f.control
+        .update(context, 3, Update::Placement(id(10)))
+        .unwrap();
+    assert!(f.identity(first, 8).is_none());
+
+    f.receive(2, LOCAL).unwrap();
+    let second = f.batch(2).stamp;
+    assert!(f.identity(second, 7).is_some());
+    let rooms = f.control.tree(second.cursor).unwrap().to_vec();
+    f.control.replace_tree(context, 4, &[]).unwrap();
+    f.control.replace_tree(context, 5, &rooms).unwrap();
+    assert!(f.identity(second, 7).is_none());
+
+    f.receive(3, LOCAL).unwrap();
+    let third = f.batch(3).stamp;
+    for i in 0..=crate::control::HISTORY as u64 {
+        f.control
+            .update(context, i + 6, Update::MicPermission(i % 2 == 0))
+            .unwrap();
+    }
+    assert!(f.identity(third, 7).is_none());
+    assert!(f.roster.snapshot(&f.control).unwrap().membership.is_none());
+}
+
+#[test]
+fn old_slot_evidence_cannot_cross_reconnect_admission() {
+    let mut f = Fixture::new();
+    let old = f.batch(1).stamp;
+    f.receive(1, LOCAL).unwrap();
+    let rooms = f.control.tree(old.cursor).unwrap().to_vec();
+    let context = old.cursor.context;
+    f.control.update(context, 2, Update::Lost).unwrap();
+    assert!(f.identity(old, 7).is_none());
+
+    let next = Context::new(context.server, context.identity, id(4));
+    let key = MockKey {
+        server: next.server,
+        identity: next.identity,
+        locked: false,
+    };
+    f.control.reconnect(next, id(10), &key).unwrap();
+    f.control
+        .replace_tree(f.control.snapshot().context, 1, &rooms)
+        .unwrap();
+    assert!(f.identity(old, 7).is_none());
+    f.roster = Roster::new(&f.control);
+    f.receive(1, LOCAL).unwrap();
+    assert!(f.identity(old, 7).is_none());
+    assert_eq!(
+        f.identity(f.batch(1).stamp, 7),
+        Some((MemberId(id(101)), "local="))
+    );
+}
+
+#[test]
+fn a_failed_install_or_delta_leaves_no_slot_evidence() {
+    let mut f = Fixture::new();
+    let first = f.batch(1).stamp;
+    f.receive(1, format!("{LOCAL}|{PEER}")).unwrap();
+    let rejected = f.batch(2).stamp;
+    assert_eq!(
+        f.receive(2, format!("{LOCAL}|{}", PEER.replace("ctid=20", "ctid=10"))),
+        Err(Error::Roster(roster::Error::InvalidMember))
+    );
+    assert!(f.identity(first, 8).is_none());
+    assert!(f.identity(rejected, 7).is_none());
+    assert!(f.identity(rejected, 8).is_none());
+
+    f.receive(3, format!("{LOCAL}|{PEER}")).unwrap();
+    let third = f.batch(3).stamp;
+    let delta = f.batch(4).stamp;
+    assert_eq!(
+        f.roster.apply(
+            &f.control,
+            delta,
+            roster::Update::Left {
+                member: MemberId(id(102)),
+                channel: id(10),
+            }
+        ),
+        Err(roster::Error::InvalidMember)
+    );
+    assert!(f.identity(third, 8).is_none());
+    assert!(f.identity(delta, 8).is_none());
+    assert!(f.roster.snapshot(&f.control).unwrap().membership.is_none());
 }
 
 #[test]
@@ -369,6 +561,8 @@ fn mixed_batch_consumes_sequence_and_invalidates_membership_before_lookup() {
         Err(Error::Roster(roster::Error::Stale))
     );
     assert!(f.roster.snapshot(&f.control).unwrap().membership.is_none());
+    assert!(f.identity(first_stamp, 8).is_none());
+    assert!(f.identity(stamp, 7).is_none());
     assert_eq!(
         f.receive_batch(2, [LOCAL.as_bytes(), peer.as_bytes()]),
         Err(Error::Roster(roster::Error::Duplicate))
@@ -382,6 +576,7 @@ fn rejects_foreign_duplicate_and_stale_batches_before_reading_commands() {
     let mut f = Fixture::new();
     let other = Fixture::new();
     let delayed = f.batch(2);
+    let delayed_stamp = delayed.stamp;
     let no_commands = || std::iter::from_fn(|| panic!("rejected batch must not read a command"));
     let no_lookup = |_: &str| panic!("rejected batch must not resolve a UID");
     f.receive(1, LOCAL).unwrap();
@@ -397,6 +592,7 @@ fn rejects_foreign_duplicate_and_stale_batches_before_reading_commands() {
         Err(Error::Roster(roster::Error::Duplicate))
     );
     assert!(f.roster.snapshot(&f.control).unwrap().membership.is_some());
+    assert!(f.identity(f.batch(1).stamp, 7).is_some());
     f.control
         .update(f.control.snapshot().context, 2, Update::Placement(id(20)))
         .unwrap();
@@ -405,12 +601,19 @@ fn rejects_foreign_duplicate_and_stale_batches_before_reading_commands() {
             .replace_from_enter_view(&f.control, delayed, no_commands(), no_lookup),
         Err(Error::Roster(roster::Error::Stale))
     );
+    assert!(f.identity(delayed_stamp, 7).is_none());
+    assert!(f.identity(f.batch(1).stamp, 7).is_none());
     let local_after_move = LOCAL.replace("ctid=10", "ctid=20");
     assert_eq!(
         f.receive(2, &local_after_move),
         Err(Error::Roster(roster::Error::Duplicate))
     );
     f.receive(3, &local_after_move).unwrap();
+    assert!(f.identity(delayed_stamp, 7).is_none());
+    assert_eq!(
+        f.identity(f.batch(3).stamp, 7),
+        Some((MemberId(id(101)), "local="))
+    );
 }
 
 #[test]
