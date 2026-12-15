@@ -16,7 +16,31 @@ use std::sync::Arc;
 pub const MAX_METADATA_BYTES: usize = 1024 * 1024;
 const FORMAT: &[u8; 5] = b"TS6M\x01";
 // Two IDs, three counts and the recents flag, even in an empty profile.
-const MIN_PROFILE_BYTES: usize = 29;
+pub(super) const MIN_PROFILE_BYTES: usize = 29;
+pub(super) const ID_BYTES: usize = 8;
+pub(super) const PIN_BYTES: usize = ID_BYTES + 32;
+pub(super) const BOOKMARK_BYTES: usize = 2 * ID_BYTES + 4;
+
+// Check before mutation or native publication, including backup restore.
+// Aggregate endpoint lengths so saving a bookmark never scans every address.
+pub(super) fn reserve(
+    profiles: &super::Profiles,
+    growth: usize,
+) -> std::result::Result<(), super::StoreError> {
+    let header = FORMAT.len() + ID_BYTES + 4;
+    let used = profiles.values().fold(header, |total, p| {
+        total
+            + MIN_PROFILE_BYTES
+            + PIN_BYTES * p.peers.len()
+            + BOOKMARK_BYTES * p.bookmarks.len()
+            + p.endpoint_bytes
+            + ID_BYTES * p.recents.len()
+    });
+    if used.saturating_add(growth) > MAX_METADATA_BYTES {
+        return Err(super::StoreError::MetadataFull);
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetadataError {
@@ -178,7 +202,7 @@ impl Store {
                     std::str::from_utf8(input.take(length)?).map_err(|_| MetadataError::Format)?;
                 // Preserve legacy text for repair. Opening still requires Bookmark::address.
                 let row = Bookmark::new(key, text.to_owned());
-                if profile.bookmarks.insert((server, key), row).is_some() {
+                if profile.insert_bookmark(server, row).is_some() {
                     return Err(MetadataError::Format);
                 }
             }
@@ -248,6 +272,8 @@ impl Store {
         for (identity, _) in removed {
             profiles.remove(identity);
         }
+        reserve(profiles, added.len().saturating_mul(MIN_PROFILE_BYTES))
+            .map_err(|_| MetadataError::TooLarge)?;
         for &(identity, handle) in added {
             let instance = ProfileInstance::new(Arc::clone(&owner), identity, handle);
             profiles.insert(identity, Profile::locked(instance));

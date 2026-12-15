@@ -106,6 +106,7 @@ impl PeerConfirmation {
 /// Reason codes contain no identity references or peer data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreError {
+    MetadataFull,
     MigrationRequired,
     MissingProfile,
     DuplicateProfile,
@@ -158,6 +159,7 @@ struct Profile {
     state: ProfileState,
     peers: BTreeMap<Id, Arc<PeerFingerprint>>,
     bookmarks: BTreeMap<(Id, Id), Bookmark>,
+    endpoint_bytes: usize,
     recents_enabled: bool,
     recents: Vec<Id>,
 }
@@ -177,9 +179,19 @@ impl Profile {
             state: ProfileState::Locked,
             peers: BTreeMap::new(),
             bookmarks: BTreeMap::new(),
+            endpoint_bytes: 0,
             recents_enabled: false,
             recents: Vec::new(),
         }
+    }
+
+    fn insert_bookmark(&mut self, server: Id, row: Bookmark) -> Option<Bookmark> {
+        self.endpoint_bytes += row.endpoint.len();
+        let old = self.bookmarks.insert((server, row.id), row);
+        if let Some(previous) = &old {
+            self.endpoint_bytes -= previous.endpoint.len();
+        }
+        old
     }
 
     fn check_available(&self) -> Result<(), StoreError> {
@@ -233,6 +245,17 @@ impl Default for Store {
 }
 
 impl Store {
+    /// Check the local slot and snapshot budget before staging a native key.
+    /// This does not reserve space. Serialize registration with store updates
+    /// and roll back staged material if registration or publication fails.
+    pub fn check_profile_capacity(&self, identity: Id) -> Result<(), StoreError> {
+        let profiles = self.profiles()?;
+        if profiles.contains_key(&identity) {
+            return Err(StoreError::DuplicateProfile);
+        }
+        metadata::reserve(profiles, metadata::MIN_PROFILE_BYTES)
+    }
+
     /// Register an identity and its reference from the platform key inventory.
     pub fn register_profile(&mut self, identity: Id, handle: Id) -> Result<(), StoreError> {
         self.backup.check_registration(identity, handle)?;
@@ -255,7 +278,7 @@ impl Store {
         {
             return Err(StoreError::DuplicateHandle);
         }
-        Ok(())
+        metadata::reserve(profiles, metadata::MIN_PROFILE_BYTES)
     }
 
     fn profiles(&self) -> Result<&Profiles, StoreError> {
@@ -307,7 +330,7 @@ impl Store {
 
     /// Reject a replaced profile or an intervening decision, even A -> B -> A.
     pub fn confirm_peer(&mut self, review: PeerConfirmation) -> Result<(), StoreError> {
-        let profile = self.profile_mut(review.instance.identity())?;
+        let profile = self.profile(review.instance.identity())?;
         let unchanged = match (profile.peers.get(&review.server), review.previous) {
             (None, None) => true,
             (Some(current), Some(previous)) => Arc::ptr_eq(current, &previous),
@@ -316,6 +339,10 @@ impl Store {
         if profile.instance != review.instance || !unchanged {
             return Err(StoreError::TrustConflict);
         }
+        if !profile.peers.contains_key(&review.server) {
+            metadata::reserve(self.profiles()?, metadata::PIN_BYTES)?;
+        }
+        let profile = self.profile_mut(review.instance.identity())?;
         profile
             .peers
             .insert(review.server, Arc::new(review.verified));
@@ -371,11 +398,16 @@ impl Store {
         scope: Scope,
         bookmark: Bookmark,
     ) -> Result<Option<Bookmark>, StoreError> {
-        let profile = self.profile_mut(scope.identity)?;
+        let profile = self.profile(scope.identity)?;
         bookmark.address()?;
-        Ok(profile
-            .bookmarks
-            .insert((scope.server, bookmark.id), bookmark))
+        let growth = match profile.bookmarks.get(&(scope.server, bookmark.id)) {
+            Some(old) => bookmark.endpoint.len().saturating_sub(old.endpoint.len()),
+            None => metadata::BOOKMARK_BYTES + bookmark.endpoint.len(),
+        };
+        metadata::reserve(self.profiles()?, growth)?;
+        Ok(self
+            .profile_mut(scope.identity)?
+            .insert_bookmark(scope.server, bookmark))
     }
 
     pub fn bookmark(&self, scope: Scope, bookmark: Id) -> Result<Option<&Bookmark>, StoreError> {
@@ -389,7 +421,11 @@ impl Store {
         bookmark: Id,
     ) -> Result<Option<Bookmark>, StoreError> {
         let profile = self.profile_mut(scope.identity)?;
-        Ok(profile.bookmarks.remove(&(scope.server, bookmark)))
+        let old = profile.bookmarks.remove(&(scope.server, bookmark));
+        if let Some(row) = &old {
+            profile.endpoint_bytes -= row.endpoint.len();
+        }
+        Ok(old)
     }
 
     /// Recents start disabled. Disabling them clears the profile's list.
@@ -408,12 +444,16 @@ impl Store {
         scope: Scope,
         peer: Option<PeerFingerprint>,
     ) -> Result<(), StoreError> {
-        let profile = self.profile_mut(scope.identity)?;
+        let profile = self.profile(scope.identity)?;
         profile.check_peer(scope.server, peer)?;
         if !matches!(profile.state, ProfileState::Unlocked) {
             return Err(StoreError::ProfileLocked);
         }
         if profile.recents_enabled {
+            if profile.recents.len() < RECENTS_LIMIT && !profile.recents.contains(&scope.server) {
+                metadata::reserve(self.profiles()?, metadata::ID_BYTES)?;
+            }
+            let profile = self.profile_mut(scope.identity)?;
             profile.recents.retain(|server| *server != scope.server);
             profile.recents.truncate(RECENTS_LIMIT - 1);
             profile.recents.insert(0, scope.server);
