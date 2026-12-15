@@ -1,6 +1,6 @@
 # Offline TeamSpeak interoperability checks
 
-The harness compares sanitized, ordered checkpoints with the versioned [scenario oracle](fixtures/scenarios.json). TS3 and TS6 use separate profiles with shared core cases. The checked-in [sample observations](fixtures/sample-observations.json) are authored synthetic examples independent of the expected snapshots. A sample pass exercises the comparator and report format. A candidate pass means its supplied checkpoints match that profile. Live interoperability remains **unverified** in every report.
+The harness runs versioned [synthetic scenarios](fixtures/scenarios.json) against a deterministic mock session and compares the resulting checkpoints with the scenario expectations. TS3 and TS6 use separate profiles with shared core cases. CI also compares the checked-in [sample observations](fixtures/sample-observations.json), which exercise the same comparator and report format. The comparator can read a candidate trace in that format. Live interoperability remains **unverified** in every report.
 
 ## Run on Windows or in CI
 
@@ -8,6 +8,8 @@ Use Python 3.11 or later from the repository root. The runner uses the standard 
 
 ```powershell
 python -B -m unittest discover -s qa/tests -v
+python -B qa/interop.py replay ts3 | python -B qa/interop.py compare
+python -B qa/interop.py replay ts6 | python -B qa/interop.py compare
 python -B qa/interop.py sample ts3 | python -B qa/interop.py compare
 python -B qa/interop.py sample ts6 | python -B qa/interop.py compare
 ```
@@ -30,7 +32,9 @@ For both profiles, reset the mock lab per case. Use one disposable candidate ide
 | `ts3` | Model the legacy direct client path with an Opus voice room and classic file transfer. Configure the mock legacy profile without a negotiated share capability | Core cases and the unsupported media control |
 | `ts6` | Repeat the core cases using direct control, voice and classic file paths. Configure a mock announcement and a consent-gated frame source and sink | Repeat each core check. Watch and publish are distinct mock cases. Community storage, other media paths and account services remain unverified |
 
-The scenario file lists each stimulus and its inclusive checkpoint window. Time is relative to the case and advances by the declared mock clock schedule. Inject link loss at the session's `link_lost` step, a late old-epoch move at `stale_move_ignored` and link restore at `recovered`. Hold connection setup until cancellation in `cancel`. In `chat`, withhold the second acknowledgement, let the scripted deadline elapse and duplicate a normalized event after reconnect while watching for a replayed write. In `voice`, label the 12 attempted markers `0` through `11`. Drop indices 3 and 10 before the peer, delay 4 by 30 ms and 7 by 10 ms, and deliver 5 before 4. Count the delivered markers after the scheduled delay. Interrupt PTT before offering the four stale markers. In `files` use bytes `0` through `255` in order, abort after 64 bytes and restart at byte zero. The TS6 mock schedules picker cancel and later revocation separately from viewer teardown. All delays, counts and fault choices here are fixture inputs or expectations.
+Each `stimulus` is a list of events in the form `[offset_ms, command, ...arguments]`, with offsets relative to the checkpoint's `at_ms`. The fake clock dispatches queued events through `at_ms + settle_ms`, in scheduling order when times tie. The replay records the time of the last dispatched event and projects the fields listed in `observe` from mock state. The comparator independently checks that snapshot and timestamp against `expect` and the inclusive checkpoint window.
+
+The session mock injects link loss, an old move reply and link restoration. Cancellation releases the reserved slot before the queued setup reply arrives. The chat mock withholds the second acknowledgement, expires the request and injects a duplicate receipt after reconnect. The voice transport applies the required `network_faults` schedule to emitted markers before recording their arrivals at the peer. PTT interruption and capture revocation close their gates before stale input arrives. The classic transfer mock aborts after 64 bytes, retries from byte zero and compares digests of the actual synthetic buffers. TS6 viewing and publishing exercise separate marker paths. The mocks use no sockets, codecs or devices.
 
 | Server generation | Deployment | Synthetic profile | Server build / stock peer / device | Live status |
 | --- | --- | --- | --- | --- |
@@ -59,7 +63,7 @@ The producer should translate engine snapshots, mock transport counters and inde
 
 The comparator does not drive a session, infer permissions, implement faults or read raw operational data. Producers should run the scripted stimuli on an isolated mock or an expressly authorized test adapter and export only the reduced observations. The current timing windows are for deterministic control of the mock clock. Future live runs need independently reviewed live timing windows and evidence, even when they reuse this observation shape.
 
-The reader rejects duplicate JSON keys, unknown or missing fields, case or step substitutions, out-of-order timestamps, unsupported enum values and files larger than 256 KiB. Integers are bounded nonnegative counters or times through 3,600,000. Reports include restored-link-to-ready time when the recovered snapshot matches and classic file digest equality.
+The reader rejects duplicate JSON keys, unknown or missing fields, case or step substitutions, out-of-order timestamps, unsupported enum values and files larger than 256 KiB. Integers are bounded nonnegative counters or times through 3,600,000. For the session recovery checkpoint, record `restored_ms` when the link returns and `ready_ms` when that connection becomes ready. Use the case clock and null for a transition that did not occur. A ready snapshot requires both timestamps in order within the observation interval. Reports subtract the two transitions only when the recovered snapshot matches. Later events can advance `observed_ms` without increasing recovery time. Reports also include classic file digest equality.
 
 The violation metrics use observations at the scripted checkpoints.
 
@@ -68,4 +72,4 @@ The violation metrics use observations at the scripted checkpoints.
 - `out_of_scope_chat_receipts` counts receipts from the start of the chat case through its final checkpoint.
 - `slots_after_cancel` is the highest occupancy observed at `cancelled` or `late_setup_ignored`. Occupancy is measured at each checkpoint and can decrease.
 
-Voice frames, share frames, chat attempts and out-of-scope receipts are cumulative from zero within their respective cases. A decrease at any checkpoint makes the corresponding metric `null` because its total is unknown. Snapshot and timing mismatches are still reported by checkpoint. A zero metric describes the supplied samples. Resets or occupancy changes entirely between checkpoints may go unseen.
+Voice frames, share frames, chat attempts and out-of-scope receipts are cumulative from zero within their respective cases. A decrease at any checkpoint makes the corresponding metric `null` because its total is unknown. Snapshot and timing mismatches are still reported by checkpoint. Metrics describe the supplied trace. Resets or occupancy changes entirely between checkpoints may go unseen.
