@@ -317,6 +317,14 @@ impl<D: PlatformDns, C: Clock> Resolver<D, C> {
         epoch: NonZeroU64,
         endpoint: SocketAddr,
     ) -> Result<SocketAddr, Failure> {
+        self.take_route(epoch, endpoint).map(|(addr, _)| addr)
+    }
+
+    fn take_route(
+        &mut self,
+        epoch: NonZeroU64,
+        endpoint: SocketAddr,
+    ) -> Result<(SocketAddr, u64), Failure> {
         if self.last != Some(epoch) {
             return Err(Failure::Stale);
         }
@@ -326,7 +334,36 @@ impl<D: PlatformDns, C: Clock> Resolver<D, C> {
         }
         self.preview = None;
         self.check_time(setup_deadline_ms)?;
-        Ok(preview)
+        Ok((preview, setup_deadline_ms))
+    }
+
+    /// Begin an Init1 exchange inside Backend::acquire after driver approval.
+    /// Consumes the same one-use preview as take_preview. The clock clone must
+    /// share the monotonic time source used by the resolver and driver.
+    pub fn begin_init1(
+        &mut self,
+        epoch: NonZeroU64,
+        endpoint: SocketAddr,
+        build: &super::init1::ClientBuild<'_>,
+        unix_seconds: u32,
+        nonce: [u8; 4],
+    ) -> Result<super::init1::Opening<C>, Failure>
+    where
+        C: Clone,
+    {
+        let (approved, deadline) = self.take_route(epoch, endpoint)?;
+        Ok(super::init1::Opening::new(
+            self.clock.clone(),
+            Attempt {
+                server: self.server,
+                epoch,
+            },
+            approved,
+            deadline,
+            build,
+            unix_seconds,
+            nonce,
+        ))
     }
 }
 
