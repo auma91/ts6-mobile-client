@@ -44,7 +44,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          git show refs/remotes/origin/master:scripts/preview_evidence.py | python -IB -
+          Set-Location -LiteralPath $env:RUNNER_TEMP
+          & 'C:\Program Files\Git\cmd\git.exe' -C $env:GITHUB_WORKSPACE show refs/remotes/origin/master:scripts/preview_evidence.py | python -IB -
           if ($LASTEXITCODE) { throw 'Preview evidence unavailable' }
       - name: Verify the wrapper and install Android 37
         if: steps.preview.outcome != 'success' || steps.preview.outputs.reuse != 'true'

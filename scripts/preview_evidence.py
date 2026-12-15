@@ -16,7 +16,14 @@ INPUTS = ("android", WORKFLOW, "scripts/preview_evidence.py", ".gitattributes", 
 
 
 def command(*args):
-    return subprocess.check_output(args, text=True, stderr=subprocess.PIPE, timeout=15).strip()
+    # Never resolve an executable or load its libraries from the checkout.
+    tools = {
+        "git": (r"C:\Program Files\Git\cmd\git.exe", "-C", os.environ["GITHUB_WORKSPACE"]),
+        "gh": (r"C:\Program Files\GitHub CLI\gh.exe",),
+    }
+    command_line = (*tools[args[0]], *args[1:])
+    return subprocess.check_output(command_line, cwd=os.environ["RUNNER_TEMP"],
+                                   text=True, stderr=subprocess.PIPE, timeout=15).strip()
 
 
 def api(path):

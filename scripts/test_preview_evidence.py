@@ -88,10 +88,24 @@ class PreviewEvidenceTests(unittest.TestCase):
         tests, build = workflow.split("\n  android-preview:\n")
         self.assertIn("test_preview_evidence.py", tests)
         self.assertNotIn("test_preview_evidence.py", build)
-        self.assertIn("git show refs/remotes/origin/master:scripts/preview_evidence.py | python -IB -", build)
+        self.assertIn("Set-Location -LiteralPath $env:RUNNER_TEMP", build)
+        self.assertIn(r"& 'C:\Program Files\Git\cmd\git.exe' -C $env:GITHUB_WORKSPACE "
+                      "show refs/remotes/origin/master:scripts/preview_evidence.py | python -IB -", build)
         self.assertIn("continue-on-error: true", build.split("id: preview")[1].split("- name:")[0])
         gate = "if: steps.preview.outcome != 'success' || steps.preview.outputs.reuse != 'true'"
         self.assertEqual(build.count(gate), 2)
+
+    def test_tools_use_installed_paths_outside_the_checkout(self):
+        env = {"GITHUB_WORKSPACE": r"D:\checkout", "RUNNER_TEMP": r"D:\temp"}
+        with patch.dict(os.environ, env, clear=True), patch.object(subprocess, "check_output") as run:
+            preview.command("git", "rev-parse", "HEAD")
+            self.assertEqual(run.call_args.args[0], (r"C:\Program Files\Git\cmd\git.exe", "-C",
+                                                      env["GITHUB_WORKSPACE"], "rev-parse", "HEAD"))
+            self.assertEqual(run.call_args.kwargs["cwd"], env["RUNNER_TEMP"])
+            preview.command("gh", "api", "repos/example")
+            self.assertEqual(run.call_args.args[0], (r"C:\Program Files\GitHub CLI\gh.exe",
+                                                      "api", "repos/example"))
+            self.assertEqual(run.call_args.kwargs["cwd"], env["RUNNER_TEMP"])
 
     def test_changed_inputs_and_incomplete_evidence_default_to_full_build(self):
         self.changed = True
