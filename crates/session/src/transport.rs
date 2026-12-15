@@ -695,7 +695,7 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         audio: A,
         clock: K,
     ) -> Result<Control<&'a RefCell<Self>, A, K>, Error> {
-        let channel = driver.borrow_mut().placement(candidate)?;
+        let channel = driver.borrow_mut().placement(None, candidate)?;
         Control::ready(candidate, channel, keys, driver, audio, clock)
             .map_err(|rejected| rejected.error)
     }
@@ -707,10 +707,11 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         keys: &impl KeyPort,
         control: &mut Control<&RefCell<Self>, A, K>,
     ) -> Result<(), Error> {
-        if driver.borrow().owner != Some(control.snapshot().context) {
+        let previous = Some(control.snapshot().context);
+        if driver.borrow().owner != previous {
             return Err(Error::Stale);
         }
-        let placement = driver.borrow_mut().placement(candidate);
+        let placement = driver.borrow_mut().placement(previous, candidate);
         if placement.is_err() && driver.borrow().terminal_failure(candidate) {
             control.close();
             return Err(Error::Closed);
@@ -718,8 +719,14 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         control.reconnect(candidate, placement?, keys)
     }
 
-    fn placement(&mut self, candidate: Context) -> Result<ChannelId, Error> {
-        if self.last != Some(candidate) {
+    fn placement(
+        &mut self,
+        previous: Option<Context>,
+        candidate: Context,
+    ) -> Result<ChannelId, Error> {
+        // A reconnect belongs to the prior Control even before the key lookup.
+        // Reject a second initial admission before it can expire that attempt.
+        if previous != self.owner || self.last != Some(candidate) {
             return Err(Error::Stale);
         }
         let State::AwaitingControl(channel, ..) = self.state else {
@@ -1216,10 +1223,7 @@ impl<B: Backend, C: Clock> Transport for Driver<B, C> {
         request: &mut KeyRequest,
         channel: ChannelId,
     ) -> Result<(), Error> {
-        if previous.is_some() && previous != self.owner {
-            return Err(Error::Stale);
-        }
-        if self.placement(request.context)? != channel {
+        if self.placement(previous, request.context)? != channel {
             return Err(Error::WrongTarget);
         }
         request.token = Some(self.setup_token.ok_or(Error::Unverified)?);
@@ -1268,9 +1272,14 @@ impl<B: Backend, C: Clock> Transport for Driver<B, C> {
     }
 
     fn cancel_reconnect(&mut self, owner: Context) {
-        if self.owner == Some(owner) {
+        if self.owner == Some(owner) && !matches!(self.state, State::Ready(..)) {
             if let Some(candidate) = self.last.filter(|last| *last != owner) {
                 self.disconnect(candidate);
+            }
+            // A terminal denial permanently retires the driver. Keep the
+            // original owner for attribution through the last failure poll.
+            if self.terminal.is_none() {
+                self.owner = None;
             }
         }
     }

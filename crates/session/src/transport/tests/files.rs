@@ -286,6 +286,60 @@ impl KeyPort for AttemptKey {
 }
 
 #[test]
+fn initial_admission_cannot_unlock_or_retire_an_owned_reconnect() {
+    for result in [Err(Error::KeyUnavailable), Ok(context().identity)] {
+        let (driver, lab, time) = connected();
+        let mut owner = client(&driver, time.clone());
+        let candidate = handoff::retry(&driver, &lab, &mut owner);
+        let before = owner.snapshot();
+        let key = AttemptKey {
+            expected: candidate,
+            used: Cell::new(false),
+            result,
+        };
+        assert!(matches!(
+            Driver::ready(&driver, candidate, &key, MockAudio::default(), time.clone()),
+            Err(Error::Stale)
+        ));
+        let rejected = Control::ready(candidate, id(4), &key, &driver, MockAudio::default(), time);
+        assert!(matches!(rejected, Err(error) if error.error == Error::Stale));
+        assert!(!key.used.get());
+        assert_eq!(owner.snapshot(), before);
+        assert_eq!(driver.borrow().phase(), Phase::AwaitingControl);
+        assert_eq!(lab.quits.get(), 0);
+        assert_eq!(lab.live.get(), 1);
+        Driver::reconnect(&driver, candidate, &keys(), &mut owner).unwrap();
+        assert_eq!(lab.registration.get(), Some(owner.snapshot().context));
+    }
+}
+
+#[test]
+fn only_the_owner_can_expire_a_candidate_before_key_lookup() {
+    let (driver, lab, time) = connected();
+    let mut owner = client(&driver, time.clone());
+    let candidate = handoff::retry(&driver, &lab, &mut owner);
+    let key = AttemptKey {
+        expected: candidate,
+        used: Cell::new(false),
+        result: Err(Error::KeyUnavailable),
+    };
+    time.0.set(SETUP_TIMEOUT_MS);
+    assert!(matches!(
+        Driver::ready(&driver, candidate, &key, MockAudio::default(), time),
+        Err(Error::Stale)
+    ));
+    assert_eq!(driver.borrow().phase(), Phase::AwaitingControl);
+    assert_eq!(lab.quits.get(), 0);
+    assert_eq!(
+        Driver::reconnect(&driver, candidate, &key, &mut owner),
+        Err(Error::Closed)
+    );
+    assert!(!key.used.get());
+    assert_eq!(lab.quits.get(), 1);
+    assert_eq!(lab.live.get(), 0);
+}
+
+#[test]
 fn rejected_handoff_keeps_snapshot_and_only_a_fresh_attempt_can_retry_unlock() {
     let (driver, lab, time) = connected();
     let io = Memory::default();
