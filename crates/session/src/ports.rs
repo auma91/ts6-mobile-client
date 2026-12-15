@@ -60,8 +60,8 @@ pub trait Transport {
     fn cancel(&mut self, context: Context, id: RequestId);
     /// Tear down only the connection associated with this context.
     fn disconnect(&mut self, context: Context);
-    /// Stop a replacement attempt when its previous Control is closed.
-    /// A delayed disconnect alone never authorizes this.
+    /// Relinquish this Control's ownership on final close, cancelling any
+    /// replacement attempt. A delayed disconnect alone never authorizes this.
     fn cancel_reconnect(&mut self, _owner: Context) {}
     /// Check the bound scope after a closed send or the candidate after
     /// failed admission. A terminal denial requires explicit user action

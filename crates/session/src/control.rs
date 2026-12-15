@@ -1257,8 +1257,6 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         self.move_acknowledged = false;
         if self.state.view.phase == Phase::Ready {
             self.transport.disconnect(self.state.context);
-        } else if phase == Phase::Closed {
-            self.transport.cancel_reconnect(self.state.context);
         }
         // Disconnect itself can uncover a denial behind the event that
         // triggered resynchronization (for example, a move timeout).
@@ -1269,6 +1267,9 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         } else {
             phase
         };
+        if self.state.view.phase == Phase::Closed {
+            self.transport.cancel_reconnect(self.state.context);
+        }
         self.state.view.permissions = Permissions::default();
         self.state.view.mic_allowed = false;
         self.tree.clear();

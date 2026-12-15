@@ -709,7 +709,10 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         audio: A,
         clock: K,
     ) -> Result<Control<&'a RefCell<Self>, A, K>, Error> {
-        let channel = driver.borrow_mut().placement(candidate)?;
+        let channel = driver
+            .try_borrow_mut()
+            .map_err(|_| Error::Busy)?
+            .placement(None, candidate)?;
         Control::ready(candidate, channel, keys, driver, audio, clock)
             .map_err(|rejected| rejected.error)
     }
@@ -721,10 +724,14 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         keys: &impl KeyPort,
         control: &mut Control<&RefCell<Self>, A, K>,
     ) -> Result<(), Error> {
-        if driver.borrow().owner != Some(control.snapshot().context) {
-            return Err(Error::Stale);
-        }
-        let placement = driver.borrow_mut().placement(candidate);
+        let previous = Some(control.snapshot().context);
+        let placement = {
+            let mut port = driver.try_borrow_mut().map_err(|_| Error::Busy)?;
+            if port.owner != previous {
+                return Err(Error::Stale);
+            }
+            port.placement(previous, candidate)
+        };
         if placement.is_err() && driver.borrow().terminal_failure(candidate) {
             control.close();
             return Err(Error::Closed);
@@ -732,8 +739,14 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         control.reconnect(candidate, placement?, keys)
     }
 
-    fn placement(&mut self, candidate: Context) -> Result<ChannelId, Error> {
-        if self.last != Some(candidate) {
+    fn placement(
+        &mut self,
+        previous: Option<Context>,
+        candidate: Context,
+    ) -> Result<ChannelId, Error> {
+        // A reconnect belongs to the prior Control even before the key lookup.
+        // Reject a second initial admission before it can expire that attempt.
+        if previous != self.owner || self.last != Some(candidate) {
             return Err(Error::Stale);
         }
         let State::AwaitingControl(channel, ..) = self.state else {
@@ -1103,6 +1116,20 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         queue.failure()
     }
 
+    /// Cancel only an unbound setup attempt. A late UI cancellation cannot
+    /// disconnect a published session, even when passed its issued context.
+    /// Poll through Closing and once after cancellation for a retained denial.
+    /// Repeated calls never restart quit or extend the teardown deadline.
+    pub fn cancel_setup(&mut self, candidate: Context) -> Result<Phase, Failure> {
+        if self.last != Some(candidate)
+            || candidate != Context::new(candidate.server, candidate.identity, candidate.epoch)
+        {
+            return Err(Failure::Stale);
+        }
+        self.disconnect(candidate);
+        Ok(self.phase())
+    }
+
     /// Abandon an in-progress quit immediately. Use the candidate for a
     /// rejected handoff or the issued context for an established connection.
     /// This releases local resources without waiting for peer confirmation.
@@ -1230,10 +1257,7 @@ impl<B: Backend, C: Clock> Transport for Driver<B, C> {
         request: &mut KeyRequest,
         channel: ChannelId,
     ) -> Result<(), Error> {
-        if previous.is_some() && previous != self.owner {
-            return Err(Error::Stale);
-        }
-        if self.placement(request.context)? != channel {
+        if self.placement(previous, request.context)? != channel {
             return Err(Error::WrongTarget);
         }
         request.token = Some(self.setup_token.ok_or(Error::Unverified)?);
@@ -1282,9 +1306,14 @@ impl<B: Backend, C: Clock> Transport for Driver<B, C> {
     }
 
     fn cancel_reconnect(&mut self, owner: Context) {
-        if self.owner == Some(owner) {
+        if self.owner == Some(owner) && !matches!(self.state, State::Ready(..)) {
             if let Some(candidate) = self.last.filter(|last| *last != owner) {
                 self.disconnect(candidate);
+            }
+            // A terminal denial permanently retires the driver. Keep the
+            // original owner for attribution through the last failure poll.
+            if self.terminal.is_none() {
+                self.owner = None;
             }
         }
     }
