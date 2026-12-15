@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "ts6-peer-proof"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "Apache-2.0"
+
+[lib]
+path = "proof.rs"
+
+[dependencies]
+getrandom = "=0.2.17"
+p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa"] }
+ts6-session = { path = "../../crates/session" }

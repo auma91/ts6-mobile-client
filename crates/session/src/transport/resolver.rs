@@ -196,6 +196,10 @@ impl<D: PlatformDns, C: Clock> Resolver<D, C> {
         self.explicit
     }
 
+    pub(super) fn matches_server(&self, server: NonZeroU64) -> bool {
+        self.server == server
+    }
+
     /// The local DNS timeout may shorten the driver's budget, never extend it.
     pub fn resolve(
         &mut self,

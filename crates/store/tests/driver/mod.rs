@@ -6,11 +6,14 @@ use ts6_session::transport::{
     Frame, Incoming,
 };
 
+mod client_init;
+
 #[derive(Default)]
 struct Lab {
     authentications: Cell<usize>,
     handle: Cell<Option<NonZeroU64>>,
     fingerprint: Cell<u8>,
+    client_init: Option<client_init::Probe>,
 }
 
 fn endpoint() -> SocketAddr {
@@ -56,6 +59,9 @@ impl Backend for &Lab {
     ) -> Result<(), Failure> {
         let context = authentication.context();
         assert_eq!(connection.0, context.epoch);
+        if let Some(probe) = &self.client_init {
+            probe.encode(authentication)?;
+        }
         self.handle.set(Some(authentication.handle()));
         self.authentications.set(self.authentications.get() + 1);
         connection.1 = Some(context);
