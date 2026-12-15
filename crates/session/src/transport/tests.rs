@@ -6,10 +6,12 @@ use crate::control::{
 use crate::ports::mock::{MockAudio, MockKey};
 use crate::ports::AudioSource;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 mod files;
 mod handoff;
+mod terminal;
 
 fn id(n: u64) -> NonZeroU64 {
     NonZeroU64::new(n).unwrap()
@@ -50,19 +52,23 @@ impl Clock for Time {
 struct Lab {
     live: Rc<Cell<usize>>,
     resolutions: Cell<usize>,
+    setup_error: Cell<Option<Failure>>,
+    failure_on_auth: Cell<Option<Failure>>,
     resolved: Cell<Option<Result<(Attempt, SocketAddr), Failure>>>,
     dialed: Cell<Option<SocketAddr>>,
     peer: Cell<Option<Result<AuthenticatedPeer, Failure>>>,
     identity: Cell<Option<Context>>,
     setup: Cell<Option<SetupToken>>,
     registration: Cell<Option<Context>>,
-    update_on_bind: Cell<Option<Update>>,
+    updates_on_bind: RefCell<Vec<Update>>,
     failure_on_bind: Cell<Option<Failure>>,
     repeat_frame: Cell<bool>,
     frame_polls: Cell<usize>,
     expire_on_bind: Cell<Option<Time>>,
+    expire_on_quit: Cell<Option<Time>>,
     expire_on_callback: Cell<Option<Time>>,
     frame: Cell<Option<Result<Frame, (FailureOrigin, Failure)>>>,
+    queued: RefCell<VecDeque<Result<Frame, (FailureOrigin, Failure)>>>,
     sent: Cell<Option<Command>>,
     reject: Cell<Option<Error>>,
     quit_error: Cell<Option<Failure>>,
@@ -101,17 +107,25 @@ impl Backend for Rc<Lab> {
     type Connection = Lease;
     type Request = Lease;
 
-    fn resolve(&mut self, _: Attempt, _: u64) -> Result<Lease, Failure> {
+    fn resolve(&mut self, _: Attempt, deadline: u64) -> Result<Lease, Failure> {
         self.resolutions.set(self.resolutions.get() + 1);
-        Ok(self.lease())
+        if let Some(time) = self.expire_on_callback.take() {
+            time.0.set(deadline);
+        }
+        self.setup_error
+            .take()
+            .map_or_else(|| Ok(self.lease()), Err)
     }
     fn poll_resolution(&mut self, _: &mut Lease) -> Poll<Result<(Attempt, SocketAddr), Failure>> {
+        self.advance_clock();
         next(&self.resolved)
     }
     fn acquire(&mut self, _: NonZeroU64, endpoint: SocketAddr) -> Result<Lease, Failure> {
         self.advance_clock();
         self.dialed.set(Some(endpoint));
-        Ok(self.lease())
+        self.setup_error
+            .take()
+            .map_or_else(|| Ok(self.lease()), Err)
     }
     fn poll_peer(&mut self, _: &mut Lease) -> Poll<Result<AuthenticatedPeer, Failure>> {
         self.advance_clock();
@@ -125,17 +139,27 @@ impl Backend for Rc<Lab> {
     ) -> Result<(), Failure> {
         assert!(self.identity.replace(Some(context)).is_none());
         self.setup.set(Some(token));
+        if let Some(reason) = self.failure_on_auth.take() {
+            self.queued
+                .borrow_mut()
+                .push_back(Err((FailureOrigin::Setup(token), reason)));
+        }
         self.advance_clock();
-        Ok(())
+        self.setup_error.take().map_or(Ok(()), Err)
     }
     fn bind_context(&mut self, _: &mut Lease, issued: Context) {
         self.registration.set(Some(issued));
-        if let Some(update) = self.update_on_bind.take() {
-            frame(self, issued, 3, Incoming::Update(update));
+        for (index, update) in self.updates_on_bind.take().into_iter().enumerate() {
+            self.queued.borrow_mut().push_back(Ok(Frame {
+                context: issued,
+                sequence: 3 + index as u64,
+                incoming: Incoming::Update(update),
+            }));
         }
         if let Some(reason) = self.failure_on_bind.take() {
-            self.frame
-                .set(Some(Err((FailureOrigin::Bound(issued), reason))));
+            self.queued
+                .borrow_mut()
+                .push_back(Err((FailureOrigin::Bound(issued), reason)));
         }
         if let Some(time) = self.expire_on_bind.take() {
             assert_eq!(time.0.replace(SETUP_TIMEOUT_MS), SETUP_TIMEOUT_MS - 1);
@@ -147,7 +171,10 @@ impl Backend for Rc<Lab> {
         if self.repeat_frame.get() {
             return Poll::Ready(self.frame.get().unwrap());
         }
-        next(&self.frame)
+        self.frame
+            .take()
+            .or_else(|| self.queued.borrow_mut().pop_front())
+            .map_or(Poll::Pending, Poll::Ready)
     }
     fn send(&mut self, _: &mut Lease, command: Command) -> Result<Lease, Error> {
         if let Some(error) = self.reject.take() {
@@ -157,11 +184,15 @@ impl Backend for Rc<Lab> {
         Ok(self.lease())
     }
     fn quit(&mut self, _: &mut Lease, deadline_ms: u64) -> Result<(), Failure> {
+        if let Some(time) = self.expire_on_quit.take() {
+            time.0.set(deadline_ms);
+        }
         self.quits.set(self.quits.get() + 1);
         self.deadline.set(deadline_ms);
         self.quit_error.take().map_or(Ok(()), Err)
     }
     fn poll_quit(&mut self, _: &mut Lease) -> Poll<Result<(), Failure>> {
+        self.advance_clock();
         self.quit_polls.set(self.quit_polls.get() + 1);
         let result = next(&self.drained);
         if result == Poll::Ready(Ok(())) {
@@ -757,7 +788,7 @@ fn handoff_rejects_superseded_placement_before_control_can_send() {
 fn handoff_preserves_the_first_bound_update_with_its_original_sequence() {
     let (driver, lab, time) = connected();
     let update = Update::Permissions(id(4), Permissions::default());
-    lab.update_on_bind.set(Some(update));
+    lab.updates_on_bind.borrow_mut().push(update);
     let mut control = client(&driver, time);
     let scope = control.snapshot().context;
     assert_eq!(control.submit(send(scope, 1)), Err(Error::NotReady));
