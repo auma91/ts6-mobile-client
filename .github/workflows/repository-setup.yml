@@ -50,6 +50,8 @@ jobs:
         with:
           python-version: '3.12'
       - run: python scripts/check_repository.py
+      - run: python -B -m unittest discover -s scripts -p "test_worker_pool.py"
+      - run: python -m unittest discover -s scripts -p "test_delivery*.py"
       - run: git show --format= --check HEAD
   repository-setup-windows:
     runs-on: windows-latest
@@ -62,3 +64,4 @@ jobs:
         with:
           python-version: '3.12'
       - run: python scripts/check_repository.py
+      - run: python -B -m unittest discover -s scripts -p "test_worker_pool.py"

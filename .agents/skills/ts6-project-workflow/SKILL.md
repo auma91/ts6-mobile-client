@@ -12,4 +12,4 @@ Read [BACKLOG.md](../../../BACKLOG.md) for the GitHub Project and issue tracker 
 - For parallel implementation, pick independent, unblocked issues with clear outcomes. Give each writing worker a separate worktree and a clear file boundary. Keep interface changes and integration with the coordinating agent. Use pstack's `architect` for cross-boundary design and `swarm` for independent work when parallel execution is requested and available.
 - Link the PR or verification result and record the checks that ran. Move to **Done** once the acceptance criteria are verified and any required PR is merged. Use `Closes #N` for a PR that completes the linked issue.
 
-Checking or planning work can stay local. Make live issue and board changes within the scope the user requested.
+Follow [verified delivery](../../../docs/delivery.md) for adaptive capacity, independent review, automatic routine integration and board reconciliation. Checking or planning work can stay local. Make live issue and board changes within the scope the user requested.
