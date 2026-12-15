@@ -5,6 +5,9 @@
 
 use std::num::NonZeroU64;
 
+pub mod control;
+pub mod ports;
+
 pub const SCHEMA: u32 = 1;
 pub type ChannelId = NonZeroU64;
 pub type RequestId = NonZeroU64;
@@ -104,7 +107,7 @@ impl Session {
                         }
                     }
                 }
-                ServerMoved(channel) => next.enter(channel),
+                ServerMoved(channel) if before.channel != Some(channel) => next.enter(channel),
                 OpenMicrophone if before.pending_move.is_none() => next.microphone_open = true,
                 Mute => next.microphone_open = false,
                 ShareAvailable(allowed) => {

@@ -16,8 +16,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: cargo test --workspace --locked --offline
-      - run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+      - run: cargo fmt --all -- --check
+      - run: cargo build --workspace --locked --offline --release
+      - run: python3 scripts/check_contract.py
+      - run: cargo test --locked --offline -p ts6-session --features fixtures --test ports
+      - run: cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
 
   repository-setup:
     runs-on: ubuntu-latest

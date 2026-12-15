@@ -10,4 +10,4 @@ See the [project backlog](BACKLOG.md) for milestones and tasks.
 
 See [engineering setup](docs/engineering-setup.md) for Codex, PStack, and the development workflow.
 
-Run `cargo test --workspace --locked` with stable Rust to exercise the first [offline session scenarios](fixtures/README.md).
+Run `python scripts/check_contract.py` with stable Rust and Python 3.11+ to verify the [offline session scenarios](fixtures/README.md), fixture hashes and snapshot traces.

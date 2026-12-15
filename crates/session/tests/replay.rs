@@ -59,6 +59,22 @@ fn replay() -> Vec<Snapshot> {
         let actual = session.apply(epoch, event);
         assert_eq!(actual, expected, "row {}: {event:?}", snapshots.len() + 2);
         assert_eq!(session.snapshot(), actual);
+        let (request, target) = actual
+            .pending_move
+            .map_or((0, 0), |(a, b)| (a.get(), b.get()));
+        let share = match actual.share {
+            Share::Off => "off".into(),
+            Share::Live => "live".into(),
+            Share::Choosing(id) => id.to_string(),
+        };
+        println!(
+            "TS6\t1\t{}\t{}\t{}\t{request}\t{target}\t{}\t{}\t{share}",
+            actual.epoch,
+            actual.revision,
+            actual.channel.map_or(0, |id| id.get()),
+            u8::from(actual.microphone_open),
+            u8::from(actual.can_share)
+        );
         snapshots.push(actual);
     }
     snapshots
@@ -68,6 +84,21 @@ fn replay() -> Vec<Snapshot> {
 fn session_v1_replays_identically() {
     assert_eq!(SCHEMA, 1);
     let first = replay();
-    assert!(!first.is_empty());
+    assert_eq!(first.len(), 35);
     assert_eq!(first, replay());
+}
+
+#[test]
+fn duplicate_placement_does_not_cancel_a_pending_move() {
+    let mut session = Session::default();
+    let room = 10.try_into().unwrap();
+    let request = 1.try_into().unwrap();
+    let target = 20.try_into().unwrap();
+    session.apply(7, Event::Ready(room));
+    let pending = session.apply(7, Event::RequestMove(request, target));
+    let duplicate = session.apply(7, Event::ServerMoved(room));
+    assert_eq!(duplicate.pending_move, Some((request, target)));
+    assert_eq!(duplicate, pending);
+    let moved = session.apply(7, Event::MoveResult(request, true));
+    assert_eq!(moved.channel, Some(target));
 }
