@@ -1,0 +1,322 @@
+//! Coordinator-only synthetic exchange. No address or credential arguments.
+#![forbid(unsafe_code)]
+
+#[path = "../tests/support/mod.rs"]
+mod support;
+
+use std::{
+    cell::Cell,
+    ffi::OsString,
+    io::ErrorKind,
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    num::NonZeroU64,
+    process::ExitCode,
+    task::Poll,
+    thread,
+    time::{Duration, Instant},
+};
+use support::*;
+use ts6_connection_probe::{
+    flow::{Cause, Config, Flow, FlowError, Stage},
+    AckConfig, Inputs,
+};
+use ts6_peer_proof::{ActiveSetup, Error};
+use ts6_session::{
+    ports::Clock,
+    transport::{Attempt, Failure},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Normal,
+    Cancel,
+    Timeout,
+    Recover,
+    WrongPin,
+}
+
+fn parse(mut args: impl Iterator<Item = OsString>) -> Option<Mode> {
+    let Some(flag) = args.next() else {
+        return Some(Mode::Normal);
+    };
+    if args.next().is_some() {
+        return None;
+    }
+    match flag.to_str()? {
+        "--cancel" => Some(Mode::Cancel),
+        "--timeout" => Some(Mode::Timeout),
+        "--recover" => Some(Mode::Recover),
+        "--wrong-pin" => Some(Mode::WrongPin),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Monotonic(Instant);
+
+impl Clock for Monotonic {
+    fn now_ms(&self) -> u64 {
+        self.0.elapsed().as_millis().try_into().unwrap_or(u64::MAX)
+    }
+}
+
+// Public synthetic hello data only. Recovery runs exactly one new attempt.
+fn nonce(attempt: Attempt) -> [u8; 4] {
+    let mut bytes = RANDOM;
+    bytes[0] ^= attempt.epoch.get() as u8;
+    bytes
+}
+
+#[derive(PartialEq, Eq)]
+enum Request {
+    Hello,
+    Echo,
+    Step4,
+    FirstAck,
+    LastAck,
+    Done,
+}
+
+struct Peer {
+    client: SocketAddr,
+    request: Request,
+    nonce: [u8; 4],
+    frames: [Vec<u8>; 2],
+}
+
+impl Peer {
+    // Inspect at most one packet per turn. Reply only to the preselected
+    // client port, never to an address learned from an incoming packet.
+    fn poll(&mut self, server: &UdpSocket, silent: bool) -> Result<(), &'static str> {
+        let mut buffer = [0; 1024];
+        let packet = match server.recv_from(&mut buffer) {
+            Ok((len, source)) if source == self.client => &buffer[..len],
+            Ok(_) => return Ok(()),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                return Ok(())
+            }
+            Err(_) => return Err("peer receive failed"),
+        };
+        let header = packet.starts_with(b"TS3INIT1\0\x65\0\0\x08");
+        let (next, reply) = match self.request {
+            Request::Hello
+                if header
+                    && packet.len() == 34
+                    && packet[17] == 0
+                    && packet[22..26] == self.nonce =>
+            {
+                if silent {
+                    return Ok(());
+                }
+                (Request::Echo, cookie(self.nonce))
+            }
+            Request::Echo
+                if header
+                    && packet.get(17) == Some(&2)
+                    && packet[18..] == cookie(self.nonce)[12..] =>
+            {
+                (Request::Step4, challenge())
+            }
+            Request::Step4
+                if header
+                    && packet.len() > 314
+                    && packet[17] == 4
+                    && packet[18..250] == challenge()[12..]
+                    && packet[314..].starts_with(b"clientinitiv alpha=") =>
+            {
+                (Request::FirstAck, std::mem::take(&mut self.frames[0]))
+            }
+            Request::FirstAck if valid_ack(packet, u16::MAX, FIRST_ID) => {
+                (Request::LastAck, std::mem::take(&mut self.frames[1]))
+            }
+            Request::LastAck if valid_ack(packet, 0, FIRST_ID.wrapping_add(1)) => {
+                self.request = Request::Done;
+                return Ok(());
+            }
+            _ => return Err("unexpected opening packet or invalid ACK"),
+        };
+        if server.send_to(&reply, self.client).ok() != Some(reply.len()) {
+            return Err("peer send failed");
+        }
+        self.request = next;
+        Ok(())
+    }
+}
+
+fn drive(
+    flow: &mut Flow<'_, Monotonic>,
+    server: &UdpSocket,
+    attempt: Attempt,
+    mode: Mode,
+) -> Result<Result<(), FlowError>, &'static str> {
+    let silent = matches!(mode, Mode::Timeout | Mode::Recover);
+    let mut peer = None;
+    let start = Instant::now();
+    // Independent upper bound also covers a delayed final ACK.
+    while start.elapsed() < Duration::from_millis(DEADLINE + 500) {
+        let before = flow.stage();
+        let result = flow.poll();
+        if result.is_pending() && before == Stage::Bind {
+            if mode == Mode::Cancel {
+                flow.cancel();
+                return match flow.poll() {
+                    Poll::Ready(outcome) => Ok(outcome),
+                    Poll::Pending => Err("cancellation failed"),
+                };
+            }
+            let client = flow.opening_addr().map_err(|_| "client bind failed")?;
+            if client.ip() != Ipv4Addr::LOCALHOST || client.port() == 0 {
+                return Err("unexpected client binding");
+            }
+            peer = Some(Peer {
+                client,
+                request: Request::Hello,
+                nonce: nonce(attempt),
+                frames: frames(),
+            });
+        }
+        if let Some(peer) = &mut peer {
+            if result.is_pending() {
+                peer.poll(server, silent)?;
+            }
+        }
+        if let Poll::Ready(outcome) = result {
+            if outcome.is_ok()
+                || matches!(
+                    &outcome,
+                    Err(FlowError {
+                        cause: Cause::Proof(Error::PinMismatch),
+                        ..
+                    })
+                )
+            {
+                let peer = peer.as_mut().ok_or("missing peer")?;
+                if peer.request != Request::LastAck && peer.request != Request::Done {
+                    return Err("missing opening ACK");
+                }
+                while peer.request != Request::Done {
+                    if start.elapsed() >= Duration::from_millis(DEADLINE + 500) {
+                        return Err("missing final ACK");
+                    }
+                    peer.poll(server, false)?;
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            return Ok(outcome);
+        }
+        thread::sleep(flow.poll_after());
+    }
+    Err("fixture deadline exceeded")
+}
+
+fn run(mode: Mode) -> Result<u8, &'static str> {
+    let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| "peer bind failed")?;
+    server
+        .set_nonblocking(true)
+        .map_err(|_| "peer setup failed")?;
+    let endpoint = server
+        .local_addr()
+        .map_err(|_| "peer address unavailable")?;
+    let attempt = Attempt {
+        server: NonZeroU64::MIN,
+        epoch: NonZeroU64::MIN,
+    };
+    let current = Cell::new(attempt);
+    let pin = omega(PIN_SEED + u8::from(mode == Mode::WrongPin));
+    let root = point(7);
+    let build = build();
+    let config = Config {
+        endpoint,
+        build: &build,
+        inputs: Inputs {
+            first_id: FIRST_ID,
+            placeholder_key: KEY,
+            placeholder_nonce: NONCE,
+            pin: &pin,
+            authorized_root: &root,
+        },
+        acks: AckConfig {
+            first_ack_id: u16::MAX,
+            client_id: 0x231,
+        },
+        approve: &|id, dest| (id == current.get() && dest == endpoint).then(|| nonce(id)),
+        active: &|| {
+            Some(ActiveSetup {
+                attempt: current.get(),
+                endpoint,
+                unix_seconds: NOW,
+            })
+        },
+    };
+    let budget = if matches!(mode, Mode::Timeout | Mode::Recover) {
+        250
+    } else {
+        DEADLINE
+    };
+    let mut flow = Flow::new(config, attempt, Monotonic(Instant::now()), budget);
+    let mut outcome = drive(&mut flow, &server, attempt, mode)?;
+    if mode == Mode::Recover
+        && matches!(
+            &outcome,
+            Err(FlowError {
+                stage: Stage::Opening,
+                cause: Cause::Transport(Failure::Timeout),
+            })
+        )
+    {
+        let fresh = flow.retry(DEADLINE).ok_or("retry refused")?;
+        current.set(fresh);
+        println!("Opening timed out. Retrying once with a fresh epoch.");
+        outcome = drive(&mut flow, &server, fresh, Mode::Normal)?;
+    }
+    match outcome {
+        Ok(()) => {
+            println!("Both ACKs checked. Disposable proof inspected locally.");
+            Ok(0)
+        }
+        Err(error) => {
+            eprintln!("{:?} failed ({:?})", error.stage, error.cause);
+            Ok(match error.cause {
+                Cause::Cancelled => 3,
+                Cause::Transport(Failure::Timeout) => 4,
+                Cause::Proof(Error::PinMismatch) => 5,
+                _ => 1,
+            })
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let Some(mode) = parse(std::env::args_os().skip(1)) else {
+        eprintln!("usage: connect [--cancel | --timeout | --recover | --wrong-pin]");
+        return ExitCode::from(2);
+    };
+    println!("Synthetic IPv4 loopback only. Trust unconfirmed. No login. No proof sent.");
+    match run(mode) {
+        Ok(code) => ExitCode::from(code),
+        Err(message) => {
+            eprintln!("Fixture failed ({message})");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[test]
+fn rejects_unknown_or_combined_options() {
+    assert!(parse([OsString::from("--address")].into_iter()).is_none());
+    assert!(parse(["--recover", "--timeout"].map(OsString::from).into_iter()).is_none());
+}
+
+#[test]
+#[ignore = "coordinator only: opens IPv4 loopback sockets"]
+fn connection_modes() {
+    for (mode, code) in [
+        (Mode::Normal, 0),
+        (Mode::Cancel, 3),
+        (Mode::Timeout, 4),
+        (Mode::Recover, 0),
+        (Mode::WrongPin, 5),
+    ] {
+        assert_eq!(run(mode), Ok(code));
+    }
+}
