@@ -1,0 +1,331 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="838" viewBox="0 0 1200 838"><title>Inbox, profile and preferences</title><defs><linearGradient id="sky" x2="0" y2="1"><stop stop-color="#514586"/><stop offset=".44" stop-color="#F89589"/><stop offset=".72" stop-color="#FFD6A1"/></linearGradient><clipPath id="crop"><rect width="184" height="184" rx="54"/></clipPath><clipPath id="wide"><rect width="328" height="184" rx="18"/></clipPath><g id="scene">
+<rect x="0" y="0" width="328" height="184" rx="0" fill="url(#sky)"/>
+<circle cx="213" cy="88" r="39" fill="#FFE4AD"/>
+<circle cx="9" cy="6" r="1.2" fill="#FFF0CE"/>
+<circle cx="88" cy="47" r="0.7" fill="#FFF0CE"/>
+<circle cx="167" cy="40" r="0.7" fill="#FFF0CE"/>
+<circle cx="246" cy="33" r="1.2" fill="#FFF0CE"/>
+<circle cx="12" cy="26" r="0.7" fill="#FFF0CE"/>
+<circle cx="91" cy="19" r="0.7" fill="#FFF0CE"/>
+<circle cx="170" cy="12" r="1.2" fill="#FFF0CE"/>
+<circle cx="249" cy="53" r="0.7" fill="#FFF0CE"/>
+<circle cx="15" cy="46" r="0.7" fill="#FFF0CE"/>
+<circle cx="94" cy="39" r="1.2" fill="#FFF0CE"/>
+<circle cx="173" cy="32" r="0.7" fill="#FFF0CE"/>
+<circle cx="252" cy="25" r="0.7" fill="#FFF0CE"/>
+<circle cx="18" cy="18" r="1.2" fill="#FFF0CE"/>
+<circle cx="97" cy="11" r="0.7" fill="#FFF0CE"/>
+<circle cx="176" cy="52" r="0.7" fill="#FFF0CE"/>
+<circle cx="255" cy="45" r="1.2" fill="#FFF0CE"/>
+<circle cx="21" cy="38" r="0.7" fill="#FFF0CE"/>
+<circle cx="100" cy="31" r="0.7" fill="#FFF0CE"/>
+<circle cx="179" cy="24" r="1.2" fill="#FFF0CE"/>
+<circle cx="258" cy="17" r="0.7" fill="#FFF0CE"/>
+<circle cx="24" cy="10" r="0.7" fill="#FFF0CE"/>
+<path d="M0 75L41 91 80 65 136 99 157 88 201 117 245 80 257 86 300 56 328 68V184H0" fill="#935981"/><path d="M0 77L56 100 85 90 151 117 190 132 231 117 281 70 328 95V184H0" fill="#554378"/><path d="M0 124H328V184H0" fill="#C67D95"/><path d="M0 84Q90 135 159 145L0 166ZM328 87L250 135 200 146 328 178Z" fill="#302D55"/>
+<path stroke="#FFD397" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.5" fill="none" d="M198 128h8"/>
+<path stroke="#FFD397" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.5" fill="none" d="M199.97568011283815 132h10"/>
+<path stroke="#FFD397" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.5" fill="none" d="M194.08818302521505 136h12"/>
+<path stroke="#FFD397" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.5" fill="none" d="M203.7696587933846 140h14"/>
+<path stroke="#FFD397" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.5" fill="none" d="M190.4879791479939 144h16"/>
+<path stroke="#FFD397" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.5" fill="none" d="M207.10402976219964 148h18"/>
+<path stroke="#FFD397" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.5" fill="none" d="M187.48617854519654 152h20"/>
+<path stroke="#FFD397" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.5" fill="none" d="M209.7131789395048 156h22"/>
+<path stroke="#FFD397" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.5" fill="none" d="M185.32190293190726 160h24"/>
+<path stroke="#FFD397" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.5" fill="none" d="M211.38926299766305 164h26"/>
+<path stroke="#FFD397" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.5" fill="none" d="M184.16755726269994 168h28"/>
+<path stroke="#FFD397" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.5" fill="none" d="M211.99876604150174 172h30"/>
+<path stroke="#FFD397" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.5" fill="none" d="M184.11509605179637 176h32"/>
+<path d="M0 145L72 152 131 178 171 184H0M328 122L289 150 251 166 221 184H328" fill="#1C203E"/>
+<path d="M5 143.1l-6 13h12Z" fill="#1C203E"/>
+<path d="M10 127.19999999999999l-6 30h12Z" fill="#1C203E"/>
+<path d="M15 111.30000000000001l-6 47h12Z" fill="#1C203E"/>
+<path d="M20 133.4l-6 26h12Z" fill="#1C203E"/>
+<path d="M25 117.5l-6 43h12Z" fill="#1C203E"/>
+<path d="M30 139.6l-6 22h12Z" fill="#1C203E"/>
+<path d="M35 123.69999999999999l-6 39h12Z" fill="#1C203E"/>
+<path d="M40 145.8l-6 18h12Z" fill="#1C203E"/>
+<path d="M45 129.9l-6 35h12Z" fill="#1C203E"/>
+<path d="M50 152l-6 14h12Z" fill="#1C203E"/>
+<path d="M55 136.1l-6 31h12Z" fill="#1C203E"/>
+<path d="M60 120.19999999999999l-6 48h12Z" fill="#1C203E"/>
+<path d="M65 142.3l-6 27h12Z" fill="#1C203E"/>
+<path d="M70 126.4l-6 44h12Z" fill="#1C203E"/>
+<path d="M75 148.5l-6 23h12Z" fill="#1C203E"/>
+<path d="M80 132.6l-6 40h12Z" fill="#1C203E"/>
+<path d="M298 135l-6 19h12Z" fill="#1C203E"/>
+<path d="M301 118l-6 36h12Z" fill="#1C203E"/>
+<path d="M304 139l-6 15h12Z" fill="#1C203E"/>
+<path d="M307 122l-6 32h12Z" fill="#1C203E"/>
+<path d="M310 105l-6 49h12Z" fill="#1C203E"/>
+<path d="M313 126l-6 28h12Z" fill="#1C203E"/>
+<path d="M316 109l-6 45h12Z" fill="#1C203E"/>
+<path d="M319 130l-6 24h12Z" fill="#1C203E"/>
+<path d="M322 113l-6 41h12Z" fill="#1C203E"/>
+</g><g id="land" clip-path="url(#crop)"><use xlink:href="#scene" x="-112"/></g><g id="banner" clip-path="url(#wide)"><use xlink:href="#scene"/></g>
+<g id="a0">
+<circle cx="0" cy="0" r="24" fill="#FFC598"/>
+<g transform="rotate(-10)">
+<path d="M-16 -12L-5 -6H5L16 -12 14 6Q12 15 0 15T-14 6Z" fill="#713E33"/>
+<rect x="-7.7" y="-1" width="3.4" height="5" rx="1.7" fill="#FFC598"/>
+<rect x="4.3" y="-1" width="3.4" height="5" rx="1.7" fill="#FFC598"/>
+<path stroke="#FFC598" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.4" fill="none" d="M-2 8q2 2 4 0"/>
+</g></g>
+<g id="a1">
+<circle cx="0" cy="0" r="24" fill="#A3DAD0"/>
+<g transform="rotate(10)">
+<rect x="-15" y="-11" width="30" height="25" rx="9" fill="#154A50"/>
+<path stroke="#154A50" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M0 -11v-6"/>
+<circle cx="0" cy="-17" r="2" fill="#154A50"/>
+<rect x="-7.7" y="-1" width="3.4" height="5" rx="1.7" fill="#A3DAD0"/>
+<rect x="4.3" y="-1" width="3.4" height="5" rx="1.7" fill="#A3DAD0"/>
+<path stroke="#A3DAD0" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.4" fill="none" d="M-2 8q2 2 4 0"/>
+</g></g>
+<g id="a2">
+<circle cx="0" cy="0" r="24" fill="#C9B4F7"/>
+<g transform="rotate(-10)">
+<circle cx="0" cy="1" r="15" fill="#443663"/>
+<path stroke="#443663" stroke-linejoin="round" stroke-linecap="round" stroke-width="3" fill="none" d="M-18 1q0-18 18-18T18 1M-18 1v5M18 1v5"/>
+<rect x="-7.7" y="-1" width="3.4" height="5" rx="1.7" fill="#C9B4F7"/>
+<rect x="4.3" y="-1" width="3.4" height="5" rx="1.7" fill="#C9B4F7"/>
+<path stroke="#C9B4F7" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.4" fill="none" d="M-2 8q2 2 4 0"/>
+</g></g>
+<g id="a3">
+<circle cx="0" cy="0" r="24" fill="#F1999C"/>
+<g transform="rotate(10)">
+<path d="M-16 -12L-5 -6H5L16 -12 14 6Q12 15 0 15T-14 6Z" fill="#7C3541"/>
+<rect x="-7.7" y="-1" width="3.4" height="5" rx="1.7" fill="#F1999C"/>
+<rect x="4.3" y="-1" width="3.4" height="5" rx="1.7" fill="#F1999C"/>
+<path stroke="#F1999C" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.4" fill="none" d="M-2 8q2 2 4 0"/>
+</g></g>
+<g id="a4">
+<circle cx="0" cy="0" r="24" fill="#A5C6F6"/>
+<g transform="rotate(-10)">
+<rect x="-15" y="-11" width="30" height="25" rx="9" fill="#294873"/>
+<path stroke="#294873" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M0 -11v-6"/>
+<circle cx="0" cy="-17" r="2" fill="#294873"/>
+<rect x="-7.7" y="-1" width="3.4" height="5" rx="1.7" fill="#A5C6F6"/>
+<rect x="4.3" y="-1" width="3.4" height="5" rx="1.7" fill="#A5C6F6"/>
+<path stroke="#A5C6F6" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.4" fill="none" d="M-2 8q2 2 4 0"/>
+</g></g>
+<g id="a5">
+<circle cx="0" cy="0" r="24" fill="#D5D895"/>
+<g transform="rotate(10)">
+<circle cx="0" cy="1" r="15" fill="#51562A"/>
+<path stroke="#51562A" stroke-linejoin="round" stroke-linecap="round" stroke-width="3" fill="none" d="M-18 1q0-18 18-18T18 1M-18 1v5M18 1v5"/>
+<rect x="-7.7" y="-1" width="3.4" height="5" rx="1.7" fill="#D5D895"/>
+<rect x="4.3" y="-1" width="3.4" height="5" rx="1.7" fill="#D5D895"/>
+<path stroke="#D5D895" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.4" fill="none" d="M-2 8q2 2 4 0"/>
+</g></g>
+</defs>
+<rect x="0" y="0" width="1200" height="838" rx="0" fill="#090C12"/>
+<text x="36" y="39" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="600" fill="#AAB2C4">01    Recent conversations</text>
+<g transform="translate(36 59)">
+<rect x="0" y="0" width="360" height="748" rx="30" fill="#151821"/>
+<text x="23" y="28" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="14" font-weight="700" fill="#F6F6FA">9:41</text>
+<rect x="285" y="23" width="2.5" height="4" rx="1" fill="#F6F6FA"/>
+<rect x="289" y="20" width="2.5" height="7" rx="1" fill="#F6F6FA"/>
+<rect x="293" y="17" width="2.5" height="10" rx="1" fill="#F6F6FA"/>
+<rect x="297" y="14" width="2.5" height="13" rx="1" fill="#F6F6FA"/>
+<rect x="311" y="16" width="22" height="11" rx="3" fill="#F6F6FA"/>
+<rect x="335" y="19" width="2" height="5" rx="1" fill="#AAB2C4"/>
+<rect x="0" y="46" width="64" height="666" rx="24" fill="#0F1119"/>
+<rect x="1" y="60" width="4" height="27" rx="2" fill="#FFB590"/>
+<rect x="10" y="52" width="44" height="44" rx="14" fill="#533932"/>
+<g transform="translate(22 64) scale(0.8333333333333334)">
+<path stroke="#FFB590" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M3 6Q3 3 6 3h12q3 0 3 3v9q0 3-3 3h-7l-6 4v-4q-2 0-2-3ZM8 9h8M8 13h5"/>
+</g>
+<rect x="14" y="104" width="36" height="1" rx="0" fill="#353A48"/>
+<use xlink:href="#land" transform="translate(10 116) scale(0.24)"/>
+<rect x="10" y="172" width="44" height="44" rx="14" fill="#664B6E"/>
+<text x="32" y="200" text-anchor="middle" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="650" fill="#F6F6FA">AM</text>
+<rect x="10" y="228" width="44" height="44" rx="14" fill="#295763"/>
+<text x="32" y="256" text-anchor="middle" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="650" fill="#F6F6FA">K</text>
+<rect x="10" y="284" width="44" height="44" rx="14" fill="#576083"/>
+<text x="32" y="312" text-anchor="middle" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="650" fill="#F6F6FA">FT</text>
+<rect x="10" y="340" width="44" height="44" rx="14" fill="#425846"/>
+<text x="32" y="368" text-anchor="middle" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="650" fill="#F6F6FA">N</text>
+<rect x="10" y="396" width="44" height="44" rx="14" fill="#222732"/>
+<text x="32" y="424" text-anchor="middle" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="650" fill="#F6F6FA">W</text>
+<circle cx="50" cy="210" r="10" fill="#FFB590"/>
+<text x="50" y="214" text-anchor="middle" font-family="Segoe UI,Arial,sans-serif" font-size="12" font-weight="700" fill="#0F1119">2</text>
+<g transform="translate(22 468) scale(0.8333333333333334)">
+<path stroke="#AAB2C4" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M4 12h16M12 4v16"/>
+</g>
+<text x="80" y="79" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="22" font-weight="700" fill="#F6F6FA">Messages</text>
+<g transform="translate(315 62) scale(0.8333333333333334)">
+<path stroke="#F6F6FA" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M4 12h16M12 4v16"/>
+</g>
+<rect x="80" y="99" width="264" height="40" rx="13" fill="#222732"/>
+<g transform="translate(92 110) scale(0.75)">
+<path stroke="#AAB2C4" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M17 10a7 7 0 11-14 0 7 7 0 0114 0ZM15 15l6 6"/>
+</g>
+<text x="119" y="124" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="14" font-weight="400" fill="#AAB2C4">Search on this device</text>
+<rect x="80" y="155" width="264" height="75" rx="17" fill="#233736"/>
+<g transform="translate(93 182) scale(0.8333333333333334)">
+<path stroke="#75E6C2" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M3 9h4l5-5v16l-5-5H3ZM16 8q4 4 0 8M19 5q7 7 0 14"/>
+</g>
+<text x="126" y="186" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="650" fill="#F6F6FA">Campfire</text>
+<text x="126" y="207" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="14" font-weight="400" fill="#75E6C2">In voice  ·  Mic off</text>
+<g transform="translate(314.5 183.5) scale(0.7083333333333334)">
+<path stroke="#AAB2C4" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M9 5l7 7-7 7"/>
+</g>
+<use xlink:href="#a1" transform="translate(100 278) scale(0.75)"/>
+<text x="129" y="273" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="15" font-weight="600" fill="#F6F6FA">Mira</text>
+<text x="129" y="294" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="14" font-weight="400" fill="#AAB2C4">Count me in!</text>
+<text x="338" y="273" text-anchor="end" font-family="Segoe UI,Arial,sans-serif" font-size="13" font-weight="400" fill="#AAB2C4">1m</text>
+<circle cx="333" cy="290" r="4" fill="#FFB590"/>
+<use xlink:href="#a2" transform="translate(100 340) scale(0.75)"/>
+<text x="129" y="335" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="15" font-weight="600" fill="#F6F6FA">Jonah</text>
+<text x="129" y="356" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="14" font-weight="400" fill="#AAB2C4">West ridge?</text>
+<text x="338" y="335" text-anchor="end" font-family="Segoe UI,Arial,sans-serif" font-size="13" font-weight="400" fill="#AAB2C4">3m</text>
+<use xlink:href="#a3" transform="translate(100 402) scale(0.75)"/>
+<text x="129" y="397" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="15" font-weight="600" fill="#F6F6FA">Sage</text>
+<text x="129" y="418" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="14" font-weight="400" fill="#AAB2C4">I found the map.</text>
+<text x="338" y="397" text-anchor="end" font-family="Segoe UI,Arial,sans-serif" font-size="13" font-weight="400" fill="#AAB2C4">16m</text>
+<use xlink:href="#a4" transform="translate(100 464) scale(0.75)"/>
+<text x="129" y="459" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="15" font-weight="600" fill="#F6F6FA">Finley</text>
+<text x="129" y="480" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="14" font-weight="400" fill="#AAB2C4">You: Nice shot!</text>
+<text x="338" y="459" text-anchor="end" font-family="Segoe UI,Arial,sans-serif" font-size="13" font-weight="400" fill="#AAB2C4">1h</text>
+<use xlink:href="#a5" transform="translate(100 526) scale(0.75)"/>
+<text x="129" y="521" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="15" font-weight="600" fill="#F6F6FA">River</text>
+<text x="129" y="542" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="14" font-weight="400" fill="#AAB2C4">New time works.</text>
+<text x="338" y="521" text-anchor="end" font-family="Segoe UI,Arial,sans-serif" font-size="13" font-weight="400" fill="#AAB2C4">4h</text>
+<use xlink:href="#a0" transform="translate(100 588) scale(0.75)"/>
+<text x="129" y="583" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="15" font-weight="600" fill="#F6F6FA">Luca</text>
+<text x="129" y="604" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="14" font-weight="400" fill="#AAB2C4">See you there.</text>
+<text x="338" y="583" text-anchor="end" font-family="Segoe UI,Arial,sans-serif" font-size="13" font-weight="400" fill="#AAB2C4">6h</text>
+<rect x="16" y="654" width="328" height="63" rx="21" fill="#222732"/>
+<use xlink:href="#a0" transform="translate(51 685) scale(0.9166666666666666)"/>
+<text x="86" y="682" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="700" fill="#F6F6FA">Kai</text>
+<text x="86" y="702" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="13" font-weight="400" fill="#AAB2C4">Northstar</text>
+<g transform="translate(260 675) scale(0.8333333333333334)">
+<path stroke="#FF9099" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M9 5a3 3 0 016 0v6a3 3 0 01-6 0ZM5 10v1a7 7 0 0014 0v-1M12 18v4M9 22h6M2 2l20 20"/>
+</g>
+<g transform="translate(308 675) scale(0.8333333333333334)">
+<path stroke="#F6F6FA" stroke-linejoin="round" stroke-linecap="round" stroke-width="4" fill="none" d="M5 12h.1M12 12h.1M19 12h.1"/>
+</g>
+<rect x="123" y="733" width="114" height="4" rx="2" fill="#AAB2C4"/>
+</g>
+<text x="420" y="39" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="600" fill="#AAB2C4">02    Your identity</text>
+<g transform="translate(420 59)">
+<rect x="0" y="0" width="360" height="748" rx="30" fill="#151821"/>
+<text x="23" y="28" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="14" font-weight="700" fill="#F6F6FA">9:41</text>
+<rect x="285" y="23" width="2.5" height="4" rx="1" fill="#F6F6FA"/>
+<rect x="289" y="20" width="2.5" height="7" rx="1" fill="#F6F6FA"/>
+<rect x="293" y="17" width="2.5" height="10" rx="1" fill="#F6F6FA"/>
+<rect x="297" y="14" width="2.5" height="13" rx="1" fill="#F6F6FA"/>
+<rect x="311" y="16" width="22" height="11" rx="3" fill="#F6F6FA"/>
+<rect x="335" y="19" width="2" height="5" rx="1" fill="#AAB2C4"/>
+<use xlink:href="#banner" transform="translate(16 48) scale(1)"/>
+<rect x="28" y="60" width="36" height="36" rx="12" fill="#0F1119"/>
+<g transform="translate(36 68) scale(0.8333333333333334)">
+<path stroke="#F6F6FA" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M5 5l14 14M5 19L19 5"/>
+</g>
+<circle cx="72" cy="228" r="48" fill="#151821"/>
+<use xlink:href="#a0" transform="translate(72 228) scale(1.7916666666666667)"/>
+<text x="20" y="311" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="26" font-weight="700" fill="#F6F6FA">Kai</text>
+<text x="20" y="337" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="15" font-weight="400" fill="#75E6C2">Northstar   /   In voice</text>
+<rect x="16" y="359" width="328" height="50" rx="16" fill="#FFB590"/>
+<text x="180" y="390" text-anchor="middle" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="700" fill="#0F1119">Edit profile</text>
+<text x="20" y="456" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="650" fill="#FFB590">Profile</text>
+<text x="122" y="456" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="600" fill="#AAB2C4">Identities</text>
+<text x="262" y="456" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="600" fill="#AAB2C4">Settings</text>
+<rect x="17" y="471" width="326" height="1" rx="0" fill="#353A48"/>
+<rect x="17" y="470" width="56" height="3" rx="1" fill="#FFB590"/>
+<text x="20" y="515" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="12" font-weight="650" fill="#AAB2C4">VISIBLE ON NORTHSTAR</text>
+<text x="20" y="548" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="400" fill="#F6F6FA">Kai   ·   Channel operator</text>
+<text x="20" y="602" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="12" font-weight="650" fill="#AAB2C4">ONLY ON THIS DEVICE</text>
+<text x="20" y="635" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="400" fill="#F6F6FA">Sunset banner</text>
+<text x="20" y="671" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="400" fill="#F6F6FA">Apricot accent</text>
+<circle cx="320" cy="665" r="10" fill="#FFB590"/>
+<rect x="123" y="733" width="114" height="4" rx="2" fill="#AAB2C4"/>
+</g>
+<text x="804" y="39" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="600" fill="#AAB2C4">03    Settings</text>
+<g transform="translate(804 59)">
+<rect x="0" y="0" width="360" height="748" rx="30" fill="#151821"/>
+<text x="23" y="28" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="14" font-weight="700" fill="#F6F6FA">9:41</text>
+<rect x="285" y="23" width="2.5" height="4" rx="1" fill="#F6F6FA"/>
+<rect x="289" y="20" width="2.5" height="7" rx="1" fill="#F6F6FA"/>
+<rect x="293" y="17" width="2.5" height="10" rx="1" fill="#F6F6FA"/>
+<rect x="297" y="14" width="2.5" height="13" rx="1" fill="#F6F6FA"/>
+<rect x="311" y="16" width="22" height="11" rx="3" fill="#F6F6FA"/>
+<rect x="335" y="19" width="2" height="5" rx="1" fill="#AAB2C4"/>
+<g transform="translate(19 63) scale(0.8333333333333334)">
+<path stroke="#F6F6FA" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M5 5l14 14M5 19L19 5"/>
+</g>
+<text x="60" y="80" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="22" font-weight="700" fill="#F6F6FA">Settings</text>
+<rect x="16" y="108" width="328" height="40" rx="13" fill="#222732"/>
+<g transform="translate(28 119) scale(0.75)">
+<path stroke="#AAB2C4" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M17 10a7 7 0 11-14 0 7 7 0 0114 0ZM15 15l6 6"/>
+</g>
+<text x="55" y="133" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="14" font-weight="400" fill="#AAB2C4">Find a setting</text>
+<text x="20" y="190" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="12" font-weight="700" fill="#AAB2C4">VOICE</text>
+<rect x="16" y="205" width="328" height="216" rx="17" fill="#222732"/>
+<g transform="translate(32 222) scale(0.8333333333333334)">
+<path stroke="#AAB2C4" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M9 5a3 3 0 016 0v6a3 3 0 01-6 0ZM5 10v1a7 7 0 0014 0v-1M12 18v4M9 22h6M2 2l20 20"/>
+</g>
+<text x="67" y="238" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="400" fill="#F6F6FA">Microphone</text>
+<g transform="translate(309 224) scale(0.6666666666666666)">
+<path stroke="#AAB2C4" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M9 5l7 7-7 7"/>
+</g>
+<rect x="66" y="259" width="262" height="1" rx="0" fill="#353A48"/>
+<g transform="translate(32 276) scale(0.8333333333333334)">
+<path stroke="#AAB2C4" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M3 16v-4a9 9 0 0118 0v4M3 14h4v7H3ZM21 14h-4v7h4Z"/>
+</g>
+<text x="67" y="292" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="400" fill="#F6F6FA">Output and routing</text>
+<g transform="translate(309 278) scale(0.6666666666666666)">
+<path stroke="#AAB2C4" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M9 5l7 7-7 7"/>
+</g>
+<rect x="66" y="313" width="262" height="1" rx="0" fill="#353A48"/>
+<g transform="translate(32 330) scale(0.8333333333333334)">
+<path stroke="#AAB2C4" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M3 10v4M8 5v14M13 2v20M18 7v10M23 11v2"/>
+</g>
+<text x="67" y="346" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="400" fill="#F6F6FA">Push to talk</text>
+<g transform="translate(309 332) scale(0.6666666666666666)">
+<path stroke="#AAB2C4" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M9 5l7 7-7 7"/>
+</g>
+<rect x="66" y="367" width="262" height="1" rx="0" fill="#353A48"/>
+<g transform="translate(32 384) scale(0.8333333333333334)">
+<path stroke="#AAB2C4" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M6 16H3V4h18v12h-3M8 13l4-4 4 4M12 9v12"/>
+</g>
+<text x="67" y="400" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="400" fill="#F6F6FA">Screen sharing</text>
+<g transform="translate(309 386) scale(0.6666666666666666)">
+<path stroke="#AAB2C4" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M9 5l7 7-7 7"/>
+</g>
+<text x="20" y="467" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="12" font-weight="700" fill="#AAB2C4">PERSONAL</text>
+<rect x="16" y="482" width="328" height="216" rx="17" fill="#222732"/>
+<g transform="translate(32 499) scale(0.8333333333333334)">
+<path stroke="#AAB2C4" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M4 21a8 7 0 0116 0M16 7a4 4 0 11-8 0 4 4 0 018 0"/>
+</g>
+<text x="67" y="515" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="400" fill="#F6F6FA">Identities</text>
+<g transform="translate(309 501) scale(0.6666666666666666)">
+<path stroke="#AAB2C4" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M9 5l7 7-7 7"/>
+</g>
+<rect x="66" y="536" width="262" height="1" rx="0" fill="#353A48"/>
+<g transform="translate(32 553) scale(0.8333333333333334)">
+<path stroke="#AAB2C4" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M12 2l3 7 7 1-5 5 1 7-6-4-6 4 1-7-5-5 7-1Z"/>
+</g>
+<text x="67" y="569" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="400" fill="#F6F6FA">Appearance</text>
+<g transform="translate(309 555) scale(0.6666666666666666)">
+<path stroke="#AAB2C4" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M9 5l7 7-7 7"/>
+</g>
+<rect x="66" y="590" width="262" height="1" rx="0" fill="#353A48"/>
+<g transform="translate(32 607) scale(0.8333333333333334)">
+<path stroke="#AAB2C4" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M3 6Q3 3 6 3h12q3 0 3 3v9q0 3-3 3h-7l-6 4v-4q-2 0-2-3ZM8 9h8M8 13h5"/>
+</g>
+<text x="67" y="623" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="400" fill="#F6F6FA">Notifications</text>
+<g transform="translate(309 609) scale(0.6666666666666666)">
+<path stroke="#AAB2C4" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M9 5l7 7-7 7"/>
+</g>
+<rect x="66" y="644" width="262" height="1" rx="0" fill="#353A48"/>
+<g transform="translate(32 661) scale(0.8333333333333334)">
+<path stroke="#AAB2C4" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M5 10h14v11H5ZM8 10V6a4 4 0 018 0v4"/>
+</g>
+<text x="67" y="677" text-anchor="start" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="400" fill="#F6F6FA">Privacy and storage</text>
+<g transform="translate(309 663) scale(0.6666666666666666)">
+<path stroke="#AAB2C4" stroke-linejoin="round" stroke-linecap="round" stroke-width="2" fill="none" d="M9 5l7 7-7 7"/>
+</g>
+<rect x="123" y="733" width="114" height="4" rx="2" fill="#AAB2C4"/>
+</g>
+</svg>

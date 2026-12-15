@@ -1,0 +1,18 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^Agent$|spawn_agent$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 .codex/hooks/require_sol.py",
+            "commandWindows": "python .codex/hooks/require_sol.py",
+            "statusMessage": "Checking Sol routing",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

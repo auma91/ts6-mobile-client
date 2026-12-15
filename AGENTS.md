@@ -1,7 +1,15 @@
 # TeamSpeak Mobile Client
 
-We’re building a replacement mobile app for TeamSpeak 6. Start with iOS and plan for Android support.
+Build a free, open-source native TeamSpeak 3/6 client. iPhone and iPad lead product design. Prove the shared Rust core on Windows and Android first. Defer all Apple implementation and validation to the Mac.
+
+Read [product scope](docs/product.md), [design](DESIGN.md), [architecture](docs/architecture.md) and [release gates](docs/verification.md). The owner approved the full client baseline. Start with contracts, synthetic fixtures and mocks. Deliver all feasible [desktop and Discord-style workflows](docs/compatibility.md) on existing servers. Prove each TS6 feature separately. No new backend, ads, paywalls, mandatory relay, WebViews or shared UI runtime.
+
+Keep [research](docs/research.md) separate. Never publish private references, captures, identities, credentials or proprietary code. Check provenance and redistribution rights before adopting dependencies or generated data.
 
 Use Conventional Commits (`type: subject` or `type(scope): subject`) and the `$conventional-commit-message` skill when available. Keep the full header to 72 characters or fewer. Start the subject with an imperative verb, skip the trailing period, and add a body only when it explains something the header cannot.
 
 Use `$ts6-project-workflow` for planning and tracking project work. [BACKLOG.md](BACKLOG.md) links to the GitHub Project and issue tracker.
+
+Use PStack selectively. Follow [model routing](docs/pstack-routing.md) for every delegation. Use a separate GPT-6.3 Astra principal for planning and major decisions. Only pinned Sol workers may research, compete, implement or review. Stop dispatch if verification fails.
+
+Give each writing agent its own worktree and branch. Review its diff, verify the issue’s acceptance criteria, and link the evidence in the PR. [Engineering setup](docs/engineering-setup.md) covers bootstrap, integration, and recovery.
