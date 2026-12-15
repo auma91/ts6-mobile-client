@@ -42,7 +42,8 @@ def check_routing():
         and config["sandbox_workspace_write"]["network_access"] is False, "restricted worker sandbox",
     )
     check(agents["enabled"] is False, "plain repo sessions must not enable unguarded delegation")
-    check(1 <= agents["max_threads"] <= 4 and 1 <= agents["max_depth"] <= 2, "bounded worker fan-out")
+    check(1 <= agents["max_threads"] <= 8 and 1 <= agents["max_depth"] <= 2, "bounded worker fan-out")
+    check("agents.max_threads=8" in run_pstack.session_flags(config, principal=True), "scoped Windows pool")
 
     manifest = json.loads((ROOT / ".agents/plugins/marketplace.json").read_text(encoding="utf-8"))
     pstack = next(entry for entry in manifest["plugins"] if entry["name"] == "pstack")
@@ -438,6 +439,30 @@ def check_linked_launcher():
             check(preflight.call_count == 2 and "both checkouts" in message.call_args.args[0],
                   "linked check reports trust for both roots without a session")
             launch.assert_not_called()
+
+            with patch.object(sys, "argv", ["run_pstack.py", "--astra-code", "--worktree", str(writer)]):
+                preflight.return_value = ("trusted", {"gpt-6.2-sol", "gpt-6.3-astra"})
+                try:
+                    run_pstack.main()
+                except SystemExit as error:
+                    check(error.code == 0, "restricted Astra writer launch")
+                cmd = launch.call_args.args[0]
+                check("gpt-6.3-astra" in cmd and 'model="gpt-6.3-astra"' in cmd and 'model_reasoning_effort="high"' in cmd
+                      and "agents.enabled=false" in cmd and "agents.enabled=true" not in cmd
+                      and set(run_pstack.WRITER_FLAGS) <= set(cmd)
+                      and launch.call_args.kwargs["cwd"] == writer, "Astra must code directly under writer restrictions")
+                launch.reset_mock()
+                preflight.side_effect = [("trusted", {"gpt-6.2-sol", "gpt-6.3-astra"}),
+                                         ("trusted", {"gpt-6.2-sol"})]
+                try:
+                    run_pstack.main()
+                except SystemExit as error:
+                    check("gpt-6.3-astra is absent" in str(error), "missing Astra blocks direct launch")
+                else:
+                    check(False, "missing Astra must not silently fall back")
+                launch.assert_not_called()
+                preflight.side_effect = None
+                preflight.return_value = ("trusted", {"gpt-6.2-sol"})
 
             def check_blocked(path, message):
                 with patch.object(sys, "argv", ["run_pstack.py", "--worktree", str(path)]):

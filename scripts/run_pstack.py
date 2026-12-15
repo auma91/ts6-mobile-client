@@ -103,7 +103,7 @@ def matching_worktree_files(writer):
     return reviewed
 
 
-def session_flags(config):
+def session_flags(config, *, principal=False, astra_code=False):
     marketplace = json.loads((ROOT / ".agents/plugins/marketplace.json").read_text(encoding="utf-8"))
     plugin = f"pstack@{marketplace['name']}"
     entries = [
@@ -112,7 +112,9 @@ def session_flags(config):
     ]
     return [
         "--config", 'model_provider="openai"',
-        "--config", "agents.enabled=true",
+        "--config", "agents.enabled=false" if astra_code else "agents.enabled=true",
+        # The default checkout stays compatible with already running worktrees.
+        *(["--config", "agents.max_threads=8"] if principal else []),
         "--config", f"plugins.{plugin}.enabled=true",
         "--config", "skills.config=[" + ",".join(entries) + "]",
     ]
@@ -241,11 +243,15 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--high", action="store_true", help="Start a high-effort Sol engineering session")
     mode.add_argument("--principal", action="store_true", help="Start a separate GPT-6.3 Astra principal session")
+    mode.add_argument("--astra-code", action="store_true",
+                      help="Explicit Astra High coding slot. Requires --worktree and disables delegation.")
     parser.add_argument("--check", action="store_true", help="Check hook trust without starting a model session")
-    parser.add_argument("--worktree", type=Path, help="Use a registered linked checkout for a restricted Sol session")
+    parser.add_argument("--worktree", type=Path, help="Use a registered linked checkout for a restricted writer")
     args = parser.parse_args()
     if args.worktree and args.principal:
-        parser.error("--worktree is for Sol sessions")
+        parser.error("--worktree is for restricted writers")
+    if args.astra_code and not args.worktree:
+        parser.error("--astra-code requires a registered --worktree")
     writer = linked_worktree(args.worktree) if args.worktree else None
     reviewed = matching_worktree_files(writer) if writer else None
     runtime, env = launch_environment()
@@ -257,24 +263,27 @@ def main():
         or role["name"] != "ts6-sol" or "model_reasoning_effort" in role
     ):
         raise SystemExit("The project configuration and worker role must pin the same supported Sol model.")
-    scoped = runtime + session_flags(config)
-    model = "gpt-6.3-astra" if args.principal else sol
+    scoped = runtime + session_flags(config, principal=args.principal, astra_code=args.astra_code)
+    model = "gpt-6.3-astra" if args.principal or args.astra_code else sol
     preflight_command = runtime + ["--config", 'model_provider="openai"']
     require_preflight(preflight_command, env, ROOT, dict.fromkeys((sol, model)))
     if writer:
         require_preflight(
-            preflight_command + WRITER_FLAGS, env, writer, (sol,), trusted_sources={ROOT / HOOKS, writer / HOOKS},
+            preflight_command + WRITER_FLAGS, env, writer, dict.fromkeys((sol, model)),
+            trusted_sources={ROOT / HOOKS, writer / HOOKS},
         )
         if matching_worktree_files(writer) != reviewed:
             raise SystemExit("Reviewed worktree files changed during preflight. Retry from the primary checkout.")
     if args.check:
         checkout = "both checkouts" if writer else "this checkout"
-        print(f"Sol dispatch hook is trusted for {checkout} and {sol} is available.")
+        print(f"Sol dispatch hook is trusted for {checkout} and {model} is available.")
         return
     if writer is None and git_path(ROOT, "--git-common-dir") != ROOT / ".git":
         raise SystemExit("Start the linked writer with --worktree from the primary checkout.")
-    effort = "high" if args.high or args.principal else "medium"
-    command = scoped + ["--model", model, "--config", f'model_reasoning_effort="{effort}"']
+    effort = "high" if args.high or args.principal or args.astra_code else "medium"
+    # Keep the CLI selection and the app-server's effective config aligned.
+    command = scoped + ["--model", model, "--config", f'model="{model}"',
+                        "--config", f'model_reasoning_effort="{effort}"']
     if writer:
         command += WRITER_FLAGS
     raise SystemExit(subprocess.call(command, cwd=writer or ROOT, env=env))
