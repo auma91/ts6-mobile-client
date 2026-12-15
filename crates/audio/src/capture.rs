@@ -61,6 +61,10 @@ pub fn capture_source() -> (CaptureSource, CaptureRegistrations) {
 }
 
 impl AudioSource for CaptureSource {
+    fn capture_is_live(&self) -> bool {
+        self.active.as_deref().is_some_and(Ring::is_open)
+    }
+
     fn stop_playback(&mut self) {
         self.playback = None;
     }
