@@ -21,11 +21,11 @@ fun main() = runBlocking {
                 val target = cursor + size.toULong()
                 while (cursor < target) {
                     val page = probe.read(cursor)
-                    check(!page.closed && !page.resync && page.permissions.isNotEmpty())
-                    check(page.revision == cursor + page.permissions.size.toULong())
-                    for (item in page.permissions) {
+                    check(!page.closed && !page.resync && page.channels.isNotEmpty())
+                    check(page.revision == cursor + page.channels.size.toULong())
+                    for (item in page.channels) {
                         n++
-                        check(item == (n % 2 == 1))
+                        check(item == n.toULong())
                     }
                     cursor = page.revision
                     batches++
@@ -36,31 +36,37 @@ fun main() = runBlocking {
             println("ordered=$n batches=$batches elapsed_ms=" + (System.nanoTime() - began) / 1_000_000L)
             check(probe.publish(10001uL, 100u))
             val overflow = probe.read(cursor)
-            check(overflow.resync && overflow.permissions.isEmpty() && overflow.revision == probe.revision())
+            check(overflow.resync && overflow.channels.isEmpty() && overflow.revision == probe.revision())
             check(overflow.revision == start + 10100uL)
-            println("resync=true revision=" + overflow.revision)
+            check(!overflow.closed && overflow.recoveredChannel == 10100uL)
+            check(probe.publish(10101uL, 1u))
+            val fresh = probe.read(overflow.revision)
+            check(!fresh.resync && !fresh.closed && fresh.recoveredChannel == null)
+            check(fresh.revision == overflow.revision + 1uL && fresh.channels == listOf(10101uL))
+            println("resync=true revision=" + overflow.revision + " next=" + fresh.revision)
             var resumed = 0
             repeat(100) {
                 val job = launch(start = CoroutineStart.UNDISPATCHED) {
-                    probe.read(overflow.revision)
+                    probe.read(fresh.revision)
                     resumed++
                 }
                 withTimeout(5000L) { while (waiting() != 1uL) yield() }
                 job.cancelAndJoin()
                 // Cancellation retires the wait and invalidates its cursor.
-                val recover = probe.read(overflow.revision)
-                check(recover.resync && recover.revision == overflow.revision && !recover.closed)
+                val recover = probe.read(fresh.revision)
+                check(recover.resync && recover.revision == fresh.revision && !recover.closed)
+                check(recover.recoveredChannel == 10101uL && recover.channels.isEmpty())
                 check(waiting() == 0uL)
                 check(uniffiContinuationHandleMap.size == startHandles)
             }
             check(resumed == 0)
             println("cancelled=100 resumed=$resumed active=" + waiting())
-            val pending = async(start = CoroutineStart.UNDISPATCHED) { probe.read(overflow.revision) }
+            val pending = async(start = CoroutineStart.UNDISPATCHED) { probe.read(fresh.revision) }
             withTimeout(5000L) { while (waiting() != 1uL) yield() }
             val closed = probe.shutdown()
             check(pending.await().closed)
             check(probe.shutdown() == closed && probe.revision() == closed)
-            check(!probe.publish(10101uL, 1u))
+            check(!probe.publish(10102uL, 1u))
             check(probe.read(closed).closed)
         } finally {
             probe.close()

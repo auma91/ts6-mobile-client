@@ -32,12 +32,14 @@ runs agree.
 ## Interpretation
 
 A Windows debug run produced Kotlin SHA-256
-`29c3f966e0b7cd8e3fe32f139ad7ee65eff9c20c73f8339eee31e5a71fbb7fd0`.
-10,000 ordered permission changes in 625 batches took 408 ms in one local sample.
+`7b603a240593415aba486a2d8cefea468e581abb5298e36b1e256173dc8317ea`.
+10,000 distinct channel placements in 625 batches took 301 ms in one local sample.
 The timer includes publishing, reading and validating batches. It excludes startup
 and compilation. Do not infer mobile latency or memory budgets from that sample.
 
-Overflow must request resynchronization at revision 10101. Each of 100 cancelled
+Each delta carries its actual channel ID, checked in strict ascending order.
+Overflow must recover channel 10100 at revision 10101. The next delta must
+deliver channel 10101 at revision 10102. Each of 100 cancelled
 waits must retire the native subscription and restore the Kotlin continuation count
 after resync. No cancelled read may resume normally. Closing during a wait must
 wake it, make subsequent writes fail and tolerate repeated shutdown and handle
