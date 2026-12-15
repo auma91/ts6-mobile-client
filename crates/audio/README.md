@@ -11,8 +11,48 @@ $env:TMP = $env:TEMP
 cargo fmt -p ts6-audio -- --check
 cargo clippy --locked --offline -p ts6-audio --all-targets --all-features -- -D warnings
 cargo test --locked --offline -p ts6-audio
+cargo test --locked --offline -p ts6-audio --release --test activation
 cargo test --locked --offline -p ts6-audio --release --test duplex -- --nocapture
 ```
+
+## Opt-in voice activation
+
+Start muted. After an explicit user action and a successful session
+`Intent::Press` with the current capture generation, claim the registration
+once. `CaptureRegistrations::take()` keeps the existing PTT behavior.
+`take_voice_activation(settings)` arms one talk burst. The callback discards
+quiet frames until onset. No settings persist across registrations.
+
+`VoiceActivation::new(open, hold, tail_frames)` requires
+`1 <= hold < open <= 32768` and a tail of 0 through 5 frames. The thresholds
+are linear RMS amplitudes in signed 16-bit PCM units. Each decision compares
+the sum of 960 squared samples to `960 * threshold²` using 64-bit sums.
+This handles -32768 without clipping, rounding or allocation.
+
+- A frame at or above `open` starts transmission. Hysteresis keeps it open
+  at or above `hold` and refreshes the tail.
+- Below `hold`, admit at most the configured number of consecutive nonzero
+  frames (20 ms each, at most 100 ms of PCM). The next quiet frame closes
+  the ring. An all-zero frame after onset closes it immediately.
+- After onset, timestamp successive frame starts 20 ms apart on the sender's
+  monotonic clock. Check each partial frame against the timestamp of its first
+  sample, including before onset. Allow 1 ms for rounding. A discontinuity,
+  timestamp overflow or full-ring publication failure closes the ring.
+
+Closure invalidates queued PCM immediately. Use `CaptureSender::transmit_next`
+for the synchronous send. It checks the original session token, frame age
+and ring before handing off PCM. A send already admitted cannot be recalled.
+The callback cannot mutate the session. When `CaptureSender::is_closed()`
+becomes true, release the registration through `Control` if its token is
+still current. For a mode or settings change, release **before** applying
+the change. Quiesce the device and discard old PCM. After any closure,
+including mute or interruption, require a fresh explicit press and claim.
+
+[Activation tests](tests/activation.rs) exercise the real capture and send
+path with synthetic PCM, including a full queue at silence, signed extremes,
+threshold edges, timing gaps, mode changes and concurrent revocation.
+
+## Duplex replay
 
 [The replay](tests/duplex.rs) runs fake capture and playback devices on
 separate threads. The session owner sends from the capture ring and queues
