@@ -32,7 +32,16 @@ do
 done
 ```
 
-Use JDK 21 and Kotlin 2.4.0 for the additional JVM check with `python3 -B scripts/check_contract.py --kotlinc "$(command -v kotlinc)"`. Compare the [fixture inputs](../fixtures/session.sha256) and the digests below. Follow the [fixture recipe](../fixtures/README.md) for bytecode validation. Synthetic replay does not establish server compatibility.
+Use JDK 21 and Kotlin 2.4.0 for the additional JVM check. Confirm the compiler version with `kotlinc -version` before running this block. Run it as a shell script so a missing compiler stops the check.
+
+```sh
+set -eu
+kotlinc_path=$(command -v kotlinc)
+test -x "$kotlinc_path"
+python3 -B scripts/check_contract.py --kotlinc "$kotlinc_path"
+```
+
+Verify that the Kotlin reader runs and rejects all 21 corrupted traces. Compare the [fixture inputs](../fixtures/session.sha256) and the digests below. Follow the [fixture recipe](../fixtures/README.md) for bytecode validation. Synthetic replay does not establish server compatibility.
 
 ## Windows evidence
 
