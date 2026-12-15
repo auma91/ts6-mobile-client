@@ -10,6 +10,10 @@ RUNNER = Path(__file__).resolve().parents[1] / "interop.py"
 CANARY = "PRIVATE-INTEROP-CANARY-4F302"
 
 
+def recovery_observation(trace):
+    return next(obs for obs in trace["cases"][0]["observations"] if obs["step"] == "recovered")
+
+
 class InteropTests(unittest.TestCase):
     def cli(self, *args, input=None):
         return subprocess.run(
@@ -52,6 +56,75 @@ class InteropTests(unittest.TestCase):
                 self.assertEqual(report["metrics"]["extra_chat_attempts"], 0)
                 self.assertEqual(report["metrics"]["voice_frames_after_close"], 0)
 
+    def test_legacy_recovery_without_timestamps_compares_for_both_profiles(self):
+        for profile in ("ts3", "ts6"):
+            with self.subTest(profile=profile):
+                trace = self.sample(profile)
+                measured = self.compare(trace)
+                self.assertEqual(measured.returncode, 0, measured.stderr.decode())
+                expected = json.loads(measured.stdout)
+                recovery = recovery_observation(trace)
+                self.assertEqual(recovery.pop("restored_ms"), 500)
+                self.assertEqual(recovery.pop("ready_ms"), 537)
+                expected["metrics"]["recovery_ms"] = None
+
+                result = self.compare(trace)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+                self.assertEqual(result.stderr, b"")
+                self.assertEqual(json.loads(result.stdout), expected)
+
+    def test_recovery_snapshot_mismatch_leaves_duration_unknown(self):
+        for profile in ("ts3", "ts6"):
+            for legacy in (False, True):
+                with self.subTest(profile=profile, legacy=legacy):
+                    trace = self.sample(profile)
+                    recovery = recovery_observation(trace)
+                    if legacy:
+                        del recovery["restored_ms"], recovery["ready_ms"]
+                    recovery["snapshot"]["group_preserved"] = False
+                    recovery["observed_ms"] = 601
+
+                    result = self.compare(trace)
+                    self.assertEqual(result.returncode, 1, result.stderr.decode())
+                    self.assertEqual(result.stderr, b"")
+                    report = json.loads(result.stdout)
+                    self.assertEqual(report["status"], "mismatch")
+                    self.assertEqual(report["mismatches"], [
+                        {"case": "session", "step": "recovered", "field": "timing"},
+                        {"case": "session", "step": "recovered", "field": "group_preserved"},
+                    ])
+                    self.assertIsNone(report["metrics"]["recovery_ms"])
+
+    def test_recovery_accepts_only_exact_observation_shapes(self):
+        for profile in ("ts3", "ts6"):
+            trace = self.sample(profile)
+            recovery = recovery_observation(trace)
+            measured = recovery.copy()
+            legacy = {field: recovery[field] for field in ("step", "observed_ms", "snapshot")}
+            invalid_observations = (
+                ("missing restored_ms", {**legacy, "ready_ms": measured["ready_ms"]}),
+                ("missing ready_ms", {**legacy, "restored_ms": measured["restored_ms"]}),
+                ("missing observed_ms", {"step": "recovered", "snapshot": legacy["snapshot"]}),
+                ("ill-typed legacy observed_ms", {**legacy, "observed_ms": CANARY}),
+                ("out-of-order legacy observed_ms", {**legacy, "observed_ms": 0}),
+                ("extra legacy key", {**legacy, CANARY: CANARY}),
+                ("extra measured key", {**measured, CANARY: CANARY}),
+            )
+            for reason, invalid in invalid_observations:
+                with self.subTest(profile=profile, reason=reason):
+                    recovery.clear()
+                    recovery.update(invalid)
+                    self.assert_rejected(self.compare(trace))
+
+            recovery.clear()
+            recovery.update(measured)
+            for field in ("restored_ms", "ready_ms"):
+                with self.subTest(profile=profile, duplicate=field):
+                    key = json.dumps(field) + ":"
+                    duplicate = key + json.dumps(CANARY) + ", " + key
+                    payload = json.dumps(trace).replace(key, duplicate, 1).encode()
+                    self.assert_rejected(self.cli("compare", input=payload))
+
     def test_valid_but_wrong_snapshot_reports_regression(self):
         sample = self.sample()
         observations = sample["cases"][0]["observations"]
@@ -66,16 +139,21 @@ class InteropTests(unittest.TestCase):
         self.assertEqual(result.stderr, b"")
 
     def test_recovery_timestamps_must_belong_to_the_observed_interval(self):
-        for restored, ready in ((499, 537), (520, 519), (500, 538), (None, 537), (500, None), (500, True)):
-            trace = self.sample()
-            recovery = next(o for o in trace["cases"][0]["observations"] if o["step"] == "recovered")
-            recovery.update(restored_ms=restored, ready_ms=ready)
-            with self.subTest(restored=restored, ready=ready):
-                self.assertEqual(self.compare(trace).returncode, 2)
+        invalid_pairs = (
+            (499, 537), (520, 519), (500, 538), (None, 537), (500, None), (500, True),
+            (True, 537), (CANARY, 537), (500, CANARY), (500, 537.0), (None, None),
+        )
+        for profile in ("ts3", "ts6"):
+            trace = self.sample(profile)
+            recovery = recovery_observation(trace)
+            for restored, ready in invalid_pairs:
+                with self.subTest(profile=profile, restored=restored, ready=ready):
+                    recovery.update(restored_ms=restored, ready_ms=ready)
+                    self.assert_rejected(self.compare(trace))
 
     def test_late_recovery_and_post_close_voice_are_counted(self):
         sample = self.sample()
-        recovery = next(obs for obs in sample["cases"][0]["observations"] if obs["step"] == "recovered")
+        recovery = recovery_observation(sample)
         recovery["observed_ms"] += 200
         recovery["ready_ms"] += 200
         voice = next(case for case in sample["cases"] if case["case"] == "voice")
