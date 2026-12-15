@@ -2,8 +2,10 @@
 //!
 //! The session owner runs control and transmission. Packet processing and
 //! mixing stay off the device callback thread. Create and drop ring endpoints
-//! outside callbacks. After a successful PTT press, claim its endpoints with
-//! [`CaptureRegistrations::take`] and give the input endpoint to the device.
+//! outside callbacks. After an authorized press, claim its endpoints with
+//! [`CaptureRegistrations::take`] for PTT or explicitly opt into
+//! [`CaptureRegistrations::take_voice_activation`] for one registration.
+//! Give the input endpoint to the device.
 //! Pass the same session to [`CaptureSender::transmit_next`] at the send boundary.
 //!
 //! Deafen closes mic capture through the session. The host also stops its
@@ -29,12 +31,14 @@
 
 #![forbid(unsafe_code)]
 
+mod activation;
 mod capture;
 mod jitter;
 mod mixer;
 mod playback;
 mod ring;
 
+pub use activation::VoiceActivation;
 pub use capture::{
     capture_source, CaptureCallback, CaptureRegistrations, CaptureSender, CaptureSource,
     CaptureStats, MAX_CAPTURE_AGE_MS,
