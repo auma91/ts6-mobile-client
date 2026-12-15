@@ -7,7 +7,8 @@ use ts6_bindings::{Command, Context, Error, Session, Update};
 use ts6_session::control::Outcome;
 use ts6_session::ports::mock::{FakeClock, MockAudio};
 use ts6_session::transport::{
-    Attempt, AuthenticatedPeer, Backend, Driver, Event, Failure, Frame, Incoming, Phase,
+    Attempt, AuthenticatedPeer, Backend, Driver, Event, Failure, FailureOrigin, Frame, Incoming,
+    Phase, SetupToken,
 };
 
 #[derive(Default)]
@@ -50,7 +51,12 @@ impl Backend for &Wire {
         }))
     }
 
-    fn authenticate(&mut self, epoch: &mut NonZeroU64, context: Context) -> Result<(), Failure> {
+    fn authenticate(
+        &mut self,
+        epoch: &mut NonZeroU64,
+        context: Context,
+        _: SetupToken,
+    ) -> Result<(), Failure> {
         assert_eq!(*epoch, context.epoch);
         self.registration.set(None);
         Ok(())
@@ -61,7 +67,7 @@ impl Backend for &Wire {
         assert_eq!(self.registration.replace(Some(issued)), None);
     }
 
-    fn poll_frame(&mut self, _: &mut NonZeroU64) -> Poll<Result<Frame, (Context, Failure)>> {
+    fn poll_frame(&mut self, _: &mut NonZeroU64) -> Poll<Result<Frame, (FailureOrigin, Failure)>> {
         self.queued
             .take()
             .map_or(Poll::Pending, |frame| Poll::Ready(Ok(frame)))

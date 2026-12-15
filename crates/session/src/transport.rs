@@ -17,6 +17,7 @@ use crate::{ChannelId, RequestId};
 use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::num::{NonZeroU16, NonZeroU64};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 
 pub mod resolver;
@@ -56,6 +57,29 @@ pub enum Failure {
     Protocol,
     InvalidState,
     Stale,
+}
+
+/// Identifies one authenticated connection even when drivers share a candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetupToken(u64);
+
+impl SetupToken {
+    fn allocate() -> Result<Self, Failure> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            next.checked_add(1)
+        })
+        .map(Self)
+        .map_err(|_| Failure::InvalidState)
+    }
+}
+
+/// Capture this at registration. A setup callback can report the death of
+/// its connection after binding, but cannot deliver updates in the new scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureOrigin {
+    Setup(SetupToken),
+    Bound(Context),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,10 +163,12 @@ pub trait Backend {
         connection: &mut Self::Connection,
     ) -> Poll<Result<AuthenticatedPeer, Failure>>;
     /// First permitted access to the local identity for this attempt.
+    /// Register setup errors with the connection's unique token.
     fn authenticate(
         &mut self,
         connection: &mut Self::Connection,
         context: Context,
+        token: SetupToken,
     ) -> Result<(), Failure>;
     /// Install the issued scope for new callback registrations on this handle.
     /// Already queued work (including errors) must retain its original scope.
@@ -150,12 +176,13 @@ pub trait Backend {
     /// Supply strictly increasing positive sequence numbers within the epoch.
     /// Report admission immediately, then confirm synchronized placement.
     /// Report independent authoritative placement even if a request expired.
-    /// A terminal result means the link is already unusable. Errors must carry
-    /// the same registration context as frames, captured at their origin.
+    /// A terminal result means the link is already unusable. Report connection
+    /// failures with their original token or issued context. Frames, including
+    /// delayed updates, always require their exact registration context.
     fn poll_frame(
         &mut self,
         connection: &mut Self::Connection,
-    ) -> Poll<Result<Frame, (Context, Failure)>>;
+    ) -> Poll<Result<Frame, (FailureOrigin, Failure)>>;
     /// Admit once or reject without side effects. Closed means link loss.
     fn send(
         &mut self,
@@ -271,8 +298,9 @@ pub struct Driver<B: Backend, C: Clock> {
     state: State<B>,
     // Retain the high-water mark even when a setup operation fails.
     last: Option<Context>,
-    // Only the previously bound Control may reconnect this driver.
+    // Follow the owning Control even if its newly admitted link expires at bind.
     owner: Option<Context>,
+    setup_token: Option<SetupToken>,
     deadline: u64,
     sequence: u64,
 }
@@ -286,6 +314,29 @@ impl From<Context> for Attempt {
     }
 }
 
+// Control commits an epoch as soon as unlock succeeds. Reject a late result
+// here so a reconnect keeps its previous snapshot. The later bind still
+// needs its own checks on both sides of the backend call.
+struct HandoffKeys<'a, B: Backend, C: Clock> {
+    driver: &'a RefCell<Driver<B, C>>,
+    keys: &'a dyn KeyPort,
+}
+
+impl<B: Backend, C: Clock> KeyPort for HandoffKeys<'_, B, C> {
+    fn unlock(&self, _: NonZeroU64, _: NonZeroU64) -> Result<NonZeroU64, Error> {
+        // The handoff requires an exact attempt.
+        Err(Error::KeyUnavailable)
+    }
+
+    fn unlock_for_attempt(&self, candidate: Context) -> Result<NonZeroU64, Error> {
+        // Device shutdown during initial admission can consume the budget.
+        self.driver.borrow_mut().placement(candidate)?;
+        let key = self.keys.unlock_for_attempt(candidate)?;
+        self.driver.borrow_mut().placement(candidate)?;
+        Ok(key)
+    }
+}
+
 impl<B: Backend, C: Clock> Driver<B, C> {
     pub fn new(backend: B, clock: C) -> Self {
         Self {
@@ -294,6 +345,7 @@ impl<B: Backend, C: Clock> Driver<B, C> {
             state: State::Closed,
             last: None,
             owner: None,
+            setup_token: None,
             deadline: 0,
             sequence: 0,
         }
@@ -319,6 +371,7 @@ impl<B: Backend, C: Clock> Driver<B, C> {
             return Err(Failure::Stale);
         }
         self.last = Some(context);
+        self.setup_token = None;
         self.sequence = 0;
         let now = self.clock.now_ms();
         self.deadline = now.saturating_add(SETUP_TIMEOUT_MS);
@@ -379,7 +432,9 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         let State::Verified(mut connection) = self.take_state() else {
             unreachable!()
         };
-        self.backend.authenticate(&mut connection, context)?;
+        let token = SetupToken::allocate()?;
+        self.backend.authenticate(&mut connection, context, token)?;
+        self.setup_token = Some(token);
         self.state = State::Authenticating(connection);
         Ok(())
     }
@@ -394,7 +449,8 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         clock: K,
     ) -> Result<Control<&'a RefCell<Self>, A, K>, Error> {
         let channel = driver.borrow_mut().placement(candidate)?;
-        let control = Control::ready(candidate, channel, keys, driver, audio, clock)?;
+        let keys = HandoffKeys { driver, keys };
+        let control = Control::ready(candidate, channel, &keys, driver, audio, clock)?;
         driver
             .borrow_mut()
             .bind(candidate, control.snapshot().context)?;
@@ -412,14 +468,19 @@ impl<B: Backend, C: Clock> Driver<B, C> {
             return Err(Error::Stale);
         }
         let channel = driver.borrow_mut().placement(candidate)?;
-        control.reconnect(candidate, channel, keys)?;
-        let result = driver
-            .borrow_mut()
-            .bind(candidate, control.snapshot().context);
-        if result.is_err() {
-            control.close();
+        control.reconnect(candidate, channel, &HandoffKeys { driver, keys })?;
+        let issued = control.snapshot().context;
+        let mut port = driver.borrow_mut();
+        if let Err(error) = port.bind(candidate, issued) {
+            // Control has already advanced to this epoch. Report the lost link
+            // after releasing the borrow so it can disconnect and retry.
+            port.owner = Some(issued);
+            let sequence = port.sequence.saturating_add(1);
+            drop(port);
+            control.update(issued, sequence, Update::Lost)?;
+            return Err(error);
         }
-        result
+        Ok(())
     }
 
     fn placement(&mut self, candidate: Context) -> Result<ChannelId, Error> {
@@ -444,6 +505,10 @@ impl<B: Backend, C: Clock> Driver<B, C> {
             unreachable!()
         };
         self.backend.bind_context(&mut connection, issued);
+        if self.clock.now_ms() >= self.deadline {
+            let _ = self.backend.quit(&mut connection, self.deadline);
+            return Err(Error::Closed);
+        }
         self.last = Some(issued);
         self.owner = Some(issued);
         self.state = State::Ready(Writes::new(channel), connection);
@@ -481,6 +546,13 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         }
     }
 
+    fn owns_failure(&self, context: Context, origin: FailureOrigin) -> bool {
+        match origin {
+            FailureOrigin::Setup(token) => self.setup_token == Some(token),
+            FailureOrigin::Bound(scope) => scope == context && self.owner == Some(scope),
+        }
+    }
+
     // An error drops the moved operation and leaves the driver closed.
     fn advance(
         &mut self,
@@ -488,7 +560,9 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         mut state: State<B>,
     ) -> Result<(State<B>, Option<Event>), Failure> {
         if let State::Closing(connection) = &mut state {
-            if self.clock.now_ms() >= self.deadline || self.backend.poll_quit(connection).is_ready()
+            if self.clock.now_ms() >= self.deadline
+                || self.backend.poll_quit(connection).is_ready()
+                || self.clock.now_ms() >= self.deadline
             {
                 return Ok((State::Closed, None));
             }
@@ -542,7 +616,9 @@ impl<B: Backend, C: Clock> Driver<B, C> {
                 if let Poll::Ready(result) = self.backend.poll_frame(connection) {
                     let frame = match result {
                         Ok(frame) => frame,
-                        Err((scope, reason)) if scope == context => return Err(reason),
+                        Err((origin, reason)) if self.owns_failure(context, origin) => {
+                            return Err(reason)
+                        }
                         Err(_) => return Ok((state, None)),
                     };
                     if frame.context != context || frame.sequence <= self.sequence {
@@ -651,14 +727,21 @@ impl<B: Backend, C: Clock> Transport for Driver<B, C> {
         if self.last != Some(context) || matches!(self.state, State::Closing(_)) {
             return;
         }
-        let mut connection = match self.take_state() {
-            State::Synchronizing(connection)
-            | State::AwaitingControl(_, connection)
-            | State::Ready(_, connection) => connection,
+        let (mut connection, limit) = match self.take_state() {
+            State::Synchronizing(connection) | State::AwaitingControl(_, connection) => {
+                (connection, self.deadline)
+            }
+            State::Ready(_, connection) => (connection, u64::MAX),
             _ => return,
         };
-        self.deadline = self.clock.now_ms().saturating_add(QUIT_TIMEOUT_MS);
-        if self.backend.quit(&mut connection, self.deadline).is_ok() {
+        self.deadline = self
+            .clock
+            .now_ms()
+            .saturating_add(QUIT_TIMEOUT_MS)
+            .min(limit);
+        if self.backend.quit(&mut connection, self.deadline).is_ok()
+            && self.clock.now_ms() < self.deadline
+        {
             self.state = State::Closing(connection);
         }
     }

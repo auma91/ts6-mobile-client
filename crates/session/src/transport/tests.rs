@@ -51,8 +51,10 @@ struct Lab {
     dialed: Cell<Option<SocketAddr>>,
     peer: Cell<Option<Result<AuthenticatedPeer, Failure>>>,
     identity: Cell<Option<Context>>,
+    setup: Cell<Option<SetupToken>>,
     registration: Cell<Option<Context>>,
-    frame: Cell<Option<Result<Frame, (Context, Failure)>>>,
+    expire_on_bind: Cell<Option<Time>>,
+    frame: Cell<Option<Result<Frame, (FailureOrigin, Failure)>>>,
     sent: Cell<Option<Command>>,
     reject: Cell<Option<Error>>,
     quit_error: Cell<Option<Failure>>,
@@ -97,14 +99,23 @@ impl Backend for Rc<Lab> {
     fn poll_peer(&mut self, _: &mut Lease) -> Poll<Result<AuthenticatedPeer, Failure>> {
         next(&self.peer)
     }
-    fn authenticate(&mut self, _: &mut Lease, context: Context) -> Result<(), Failure> {
+    fn authenticate(
+        &mut self,
+        _: &mut Lease,
+        context: Context,
+        token: SetupToken,
+    ) -> Result<(), Failure> {
         assert!(self.identity.replace(Some(context)).is_none());
+        self.setup.set(Some(token));
         Ok(())
     }
     fn bind_context(&mut self, _: &mut Lease, issued: Context) {
         self.registration.set(Some(issued));
+        if let Some(time) = self.expire_on_bind.take() {
+            assert_eq!(time.0.replace(SETUP_TIMEOUT_MS), SETUP_TIMEOUT_MS - 1);
+        }
     }
-    fn poll_frame(&mut self, _: &mut Lease) -> Poll<Result<Frame, (Context, Failure)>> {
+    fn poll_frame(&mut self, _: &mut Lease) -> Poll<Result<Frame, (FailureOrigin, Failure)>> {
         next(&self.frame)
     }
     fn send(&mut self, _: &mut Lease, command: Command) -> Result<Lease, Error> {
@@ -268,6 +279,35 @@ fn close_during_sync_or_handoff_drives_only_one_quit_to_a_fixed_deadline() {
         drop(driver);
         assert_eq!(lab.quits.get(), 1);
     }
+}
+
+#[test]
+fn setup_quit_uses_only_the_remaining_budget_until_bound() {
+    for synced in [false, true] {
+        let (mut driver, lab, time) = start();
+        if synced {
+            synchronize(&mut driver, &lab);
+        } else {
+            admit(&mut driver, &lab);
+        }
+        time.0.set(SETUP_TIMEOUT_MS - 1);
+        driver.disconnect(context());
+        assert_eq!(driver.phase(), Phase::Closing);
+        assert_eq!(lab.deadline.get(), SETUP_TIMEOUT_MS);
+        time.0.set(SETUP_TIMEOUT_MS);
+        assert_eq!(driver.poll(), None);
+        assert_eq!(driver.phase(), Phase::Closed);
+        assert_eq!(lab.live.get(), 0);
+        assert_eq!(lab.quits.get(), 1);
+    }
+
+    let (driver, lab, time) = connected();
+    time.0.set(SETUP_TIMEOUT_MS - 1);
+    let mut control = client(&driver, time.clone());
+    time.0.set(SETUP_TIMEOUT_MS);
+    control.close();
+    assert_eq!(driver.borrow().phase(), Phase::Closing);
+    assert_eq!(lab.deadline.get(), SETUP_TIMEOUT_MS + QUIT_TIMEOUT_MS);
 }
 
 #[test]
@@ -466,7 +506,8 @@ fn transport_failure_releases_all_requests_and_sockets_without_replay() {
         .enqueue(command(scope, 2, Intent::Move(id(6))))
         .unwrap();
     assert_eq!(lab.live.get(), 3);
-    lab.frame.set(Some(Err((scope, Failure::Lost))));
+    lab.frame
+        .set(Some(Err((FailureOrigin::Bound(scope), Failure::Lost))));
     assert_eq!(driver.poll(), Some((scope, Event::Failed(Failure::Lost))));
     assert_eq!(lab.live.get(), 0);
     assert_eq!(driver.enqueue(send(scope, 3)), Err(Error::Closed));
@@ -516,7 +557,7 @@ fn dispatch(
 
 #[test]
 fn equal_epoch_drivers_reject_foreign_and_setup_work() {
-    let (other, _, time) = connected();
+    let (other, other_lab, time) = connected();
     let first = client(&other, time);
     let foreign = first.snapshot().context;
     let mut unopened = TestDriver::new(Rc::new(Lab::default()), Time::default());
@@ -547,13 +588,18 @@ fn equal_epoch_drivers_reject_foreign_and_setup_work() {
     assert!(lab.frame.get().is_none());
     assert_eq!(scope.epoch, foreign.epoch);
     assert_ne!(scope, foreign);
+    assert_eq!(lab.identity.get(), other_lab.identity.get());
+    let foreign_setup = FailureOrigin::Setup(other_lab.setup.get().unwrap());
+    lab.frame.set(Some(Err((foreign_setup, Failure::Kicked))));
+    assert_eq!(driver.borrow_mut().poll(), None);
     let message = send(scope, 1);
     control.submit(message).unwrap();
     assert_eq!(lab.sent.take(), Some(message));
     for stale in [context(), foreign] {
         let mut port = driver.borrow_mut();
         assert_eq!(port.enqueue(send(stale, 2)), Err(Error::Stale));
-        lab.frame.set(Some(Err((stale, Failure::Lost))));
+        lab.frame
+            .set(Some(Err((FailureOrigin::Bound(stale), Failure::Lost))));
         assert_eq!(port.poll(), None);
         port.cancel(stale, message.id);
         port.disconnect(stale);
@@ -578,25 +624,51 @@ fn equal_epoch_drivers_reject_foreign_and_setup_work() {
 }
 
 #[test]
-fn handoff_cannot_extend_the_setup_deadline_or_bind_an_expired_connection() {
-    struct SlowKey<'a>(&'a Cell<u64>);
-    impl KeyPort for SlowKey<'_> {
-        fn unlock(&self, _: NonZeroU64, _: NonZeroU64) -> Result<NonZeroU64, Error> {
-            panic!("must use the attempt-aware lookup")
-        }
+fn handoff_keeps_a_queued_terminal_error_from_the_same_connection() {
+    let (driver, lab, time) = connected();
+    let origin = FailureOrigin::Setup(lab.setup.get().unwrap());
+    lab.frame.set(Some(Err((origin, Failure::Kicked))));
+    let control = client(&driver, time);
+    let scope = control.snapshot().context;
+    assert_eq!(
+        driver.borrow_mut().poll(),
+        Some((scope, Event::Failed(Failure::Kicked)))
+    );
+    assert_eq!(driver.borrow().phase(), Phase::Closed);
+    assert_eq!(lab.live.get(), 0);
+    assert_eq!(lab.quits.get(), 0);
+}
 
-        fn unlock_for_attempt(&self, candidate: Context) -> Result<NonZeroU64, Error> {
-            assert_eq!(candidate, context());
-            self.0.set(SETUP_TIMEOUT_MS);
-            Ok(candidate.identity)
-        }
+struct SlowKey<'a> {
+    time: &'a Time,
+    candidate: Context,
+    result: Result<NonZeroU64, Error>,
+}
+
+impl KeyPort for SlowKey<'_> {
+    fn unlock(&self, _: NonZeroU64, _: NonZeroU64) -> Result<NonZeroU64, Error> {
+        panic!("must use the attempt-aware lookup")
     }
+
+    fn unlock_for_attempt(&self, candidate: Context) -> Result<NonZeroU64, Error> {
+        assert_eq!(candidate, self.candidate);
+        self.time.0.set(SETUP_TIMEOUT_MS);
+        self.result
+    }
+}
+
+#[test]
+fn handoff_cannot_extend_the_setup_deadline_or_bind_an_expired_connection() {
     let (driver, lab, time) = connected();
     assert!(matches!(
         Driver::ready(
             &driver,
             context(),
-            &SlowKey(&time.0),
+            &SlowKey {
+                time: &time,
+                candidate: context(),
+                result: Ok(context().identity),
+            },
             MockAudio::default(),
             time.clone()
         ),
@@ -604,6 +676,98 @@ fn handoff_cannot_extend_the_setup_deadline_or_bind_an_expired_connection() {
     ));
     assert_eq!(driver.borrow().phase(), Phase::Closed);
     assert_eq!(lab.registration.get(), None);
+    assert_eq!(lab.quits.get(), 1);
+    assert_eq!(lab.deadline.get(), SETUP_TIMEOUT_MS);
+    assert_eq!(lab.live.get(), 0);
+}
+
+#[test]
+fn handoff_reconnect_timeout_allows_the_same_owner_to_retry() {
+    for expire_in_bind in [false, true] {
+        let (driver, lab, time) = connected();
+        let mut control = client(&driver, time.clone());
+        let old = control.snapshot().context;
+        dispatch(&driver, &lab, &mut control, 3, Update::Lost);
+        let before = control.snapshot();
+        lab.identity.take();
+        lab.registration.take();
+        let candidate = Context::new(old.server, old.identity, id(4));
+        start_next(&mut driver.borrow_mut(), &lab, old, candidate);
+        let expired = FailureOrigin::Setup(lab.setup.get().unwrap());
+        let result = if expire_in_bind {
+            time.0.set(SETUP_TIMEOUT_MS - 1);
+            lab.expire_on_bind.set(Some(time.clone()));
+            Driver::reconnect(&driver, candidate, &keys(), &mut control)
+        } else {
+            let slow = SlowKey {
+                time: &time,
+                candidate,
+                result: Ok(candidate.identity),
+            };
+            Driver::reconnect(&driver, candidate, &slow, &mut control)
+        };
+        assert_eq!(result, Err(Error::Closed));
+        if !expire_in_bind {
+            assert_eq!(control.snapshot(), before);
+        }
+        assert_eq!(control.snapshot().view.phase, ControlPhase::Reconnecting);
+        assert_eq!(driver.borrow().phase(), Phase::Closed);
+        assert_eq!(lab.registration.take().is_some(), expire_in_bind);
+        assert_eq!(lab.quits.get(), 1);
+        assert_eq!(lab.deadline.get(), SETUP_TIMEOUT_MS);
+        assert_eq!(lab.live.get(), 0);
+
+        let next = Context::new(old.server, old.identity, id(5));
+        start_next(&mut driver.borrow_mut(), &lab, candidate, next);
+        assert_eq!(
+            Driver::reconnect(&driver, next, &keys(), &mut control),
+            Ok(())
+        );
+        let issued = control.snapshot().context;
+        assert_eq!(issued.epoch, next.epoch);
+        assert_eq!(lab.registration.get(), Some(issued));
+        lab.frame.set(Some(Err((expired, Failure::Kicked))));
+        assert_eq!(driver.borrow_mut().poll(), None);
+        control.submit(send(issued, 1)).unwrap();
+        assert_eq!(lab.sent.get(), Some(send(issued, 1)));
+    }
+}
+
+#[test]
+fn handoff_failed_unlock_at_deadline_releases_without_a_drain_period() {
+    let (driver, lab, time) = connected();
+    let slow = SlowKey {
+        time: &time,
+        candidate: context(),
+        result: Err(Error::KeyUnavailable),
+    };
+    assert!(matches!(
+        Driver::ready(
+            &driver,
+            context(),
+            &slow,
+            MockAudio::default(),
+            time.clone()
+        ),
+        Err(Error::KeyUnavailable)
+    ));
+    assert_eq!(driver.borrow().phase(), Phase::Closed);
+    assert_eq!(lab.quits.get(), 1);
+    assert_eq!(lab.deadline.get(), SETUP_TIMEOUT_MS);
+    assert_eq!(lab.live.get(), 0);
+}
+
+#[test]
+fn handoff_bind_finishing_at_deadline_never_publishes_ready() {
+    let (driver, lab, time) = connected();
+    time.0.set(SETUP_TIMEOUT_MS - 1);
+    lab.expire_on_bind.set(Some(time.clone()));
+    assert!(matches!(
+        Driver::ready(&driver, context(), &keys(), MockAudio::default(), time),
+        Err(Error::Closed)
+    ));
+    assert!(lab.registration.get().is_some());
+    assert_eq!(driver.borrow().phase(), Phase::Closed);
     assert_eq!(lab.quits.get(), 1);
     assert_eq!(lab.deadline.get(), SETUP_TIMEOUT_MS);
     assert_eq!(lab.live.get(), 0);
