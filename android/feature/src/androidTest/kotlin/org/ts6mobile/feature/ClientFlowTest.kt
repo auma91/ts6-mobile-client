@@ -214,6 +214,45 @@ class ClientFlowTest {
     }
 
     @Test
+    fun tinyUnjoinedChannelChatJumpsToTheNewestMessageAndKeepsTheNoticeReachable() {
+        val viewport = mutableStateOf(640.dp)
+        val fontScale = mutableStateOf(1f)
+        compose.setContent {
+            Box(Modifier.size(320.dp, viewport.value).consumeWindowInsets(WindowInsets.safeDrawing.union(WindowInsets.ime))) {
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale.value)) {
+                    ClientApp()
+                }
+            }
+        }
+        compose.onNodeWithContentDescription("Northstar server, demo online").performClick()
+        compose.onNodeWithText("Campfire").performClick()
+        compose.onNodeWithText("Open channel chat").performScrollTo().performClick()
+
+        compose.runOnIdle {
+            fontScale.value = 2f
+            viewport.value = 120.dp
+        }
+        val notice = Outcome.RoomRequired.message
+        compose.onNode(composer and SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, notice))
+            .assertIsDisplayed()
+        compose.onNodeWithContentDescription("Send demo message").assertIsNotEnabled()
+
+        val newest = compose.onNodeWithText("Count me in!")
+        val messageList = compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex))
+        messageList.performScrollToIndex(3)
+        assertTrue(!newest.isDisplayed())
+
+        val jump = compose.onNodeWithContentDescription("Jump to latest")
+        jump.assertIsDisplayed().assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
+        assertEquals(jump.getUnclippedBoundsInRoot(), jump.getBoundsInRoot())
+        jump.performClick()
+        newest.assertIsDisplayed()
+        jump.assertDoesNotExist()
+
+        compose.onNodeWithText(notice).performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
     fun tinyPrivateChatKeepsTheRecipientVisibleWhileSendingDuringAShare() {
         val adapter = RecordingSession()
         val viewport = mutableStateOf(640.dp)
