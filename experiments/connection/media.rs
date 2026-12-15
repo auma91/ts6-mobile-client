@@ -1,12 +1,12 @@
 //! Synchronous room voice on one independently authenticated connection.
 
-use std::{cell::Cell, net::SocketAddr, num::NonZeroU16};
+use std::{cell::Cell, net::SocketAddr};
 use ts6_audio::{
     wire::{
         self, playout::Burst, IncomingPacket, LocalSlot, MappedSpeaker, PacketKind, PacketOrigin,
         Room, Speech,
     },
-    CaptureSender, CaptureSource, PcmFrame,
+    CaptureGuard, CaptureSender, CaptureSource, PcmFrame,
 };
 use ts6_command_frames::{
     established::Binding,
@@ -16,7 +16,7 @@ use ts6_command_frames::{
 use ts6_session::{
     control::{Control, Phase, Snapshot},
     ports::{AudioSource, Clock, Transport},
-    roster::{MemberId, Roster},
+    roster::{MemberId, Roster, Stamp},
 };
 
 /// Independent evidence for the original encrypted parent, including its
@@ -27,6 +27,8 @@ pub struct PacketEvidence<'a> {
     pub position: Position,
     pub datagram: &'a [u8],
     pub origin: PacketOrigin,
+    /// Original completed enter-view stamp for the authenticated slot map.
+    pub roster_stamp: Stamp,
     pub burst: Burst,
 }
 
@@ -55,7 +57,26 @@ pub struct Media<'a> {
     binding: Binding,
     local: LocalSlot,
     current: &'a Cell<Option<Binding>>,
-    frames: Option<VoiceFrames>,
+    active: Option<Active>,
+}
+
+struct Active {
+    frames: VoiceFrames,
+    capture: Option<CaptureGuard>,
+}
+
+impl Active {
+    fn capture_frames(
+        &mut self,
+        control: &Control<impl Transport, CaptureSource, impl Clock>,
+        sender: &CaptureSender,
+    ) -> &mut VoiceFrames {
+        // Control closes the previous ring before issuing a fresh registration.
+        if self.capture.as_ref().is_none_or(CaptureGuard::is_closed) {
+            self.capture = sender.guard(control);
+        }
+        &mut self.frames
+    }
 }
 
 impl<'a> Media<'a> {
@@ -84,7 +105,10 @@ impl<'a> Media<'a> {
             binding,
             local,
             current,
-            frames: Some(frames),
+            active: Some(Active {
+                frames,
+                capture: None,
+            }),
         })
     }
 
@@ -100,8 +124,9 @@ impl<'a> Media<'a> {
         send: impl FnOnce(Binding, &[u8]) -> R,
     ) -> Result<Option<R>, Error> {
         let local = self.local;
-        let frames = self.live_frames(control.snapshot())?;
+        let active = self.live(control.snapshot())?;
         let room = Room::current(control, roster, local).map_err(Error::Room)?;
+        let frames = active.capture_frames(control, sender);
         let id = frames.next_packet_id().map_err(Error::Framing)?;
         let sealed = room.transmit_next(control, sender, capture_clock, id, encode, |payload| {
             frames.seal(payload)
@@ -119,8 +144,9 @@ impl<'a> Media<'a> {
         send: impl FnOnce(Binding, &[u8]) -> R,
     ) -> Result<Option<R>, Error> {
         let local = self.local;
-        let frames = self.live_frames(control.snapshot())?;
+        let active = self.live(control.snapshot())?;
         let room = Room::current(control, roster, local).map_err(Error::Room)?;
+        let frames = active.capture_frames(control, sender);
         let id = frames.next_packet_id().map_err(Error::Framing)?;
         let sealed = room.transmit_capture_end(control, sender, id, |payload| frames.seal(payload));
         self.send_sealed(control.snapshot(), sender, sealed, send)
@@ -133,7 +159,7 @@ impl<'a> Media<'a> {
         sealed: Result<Option<Result<SealedVoice, FrameError>>, wire::Error>,
         send: impl FnOnce(Binding, &[u8]) -> R,
     ) -> Result<Option<R>, Error> {
-        self.live_frames(state)?;
+        self.live(state)?;
         let packet = sealed
             .map_err(Error::Room)?
             .transpose()
@@ -147,22 +173,24 @@ impl<'a> Media<'a> {
     }
 
     /// Verify framing and original packet evidence before handing off speech.
-    /// The slot lookup supplies the current authenticated map independently.
+    /// Resolve slots against the roster's exact authenticated observation.
     /// Burst evidence passes through unchanged for the consumer's playout checks.
     pub fn receive<R>(
         &mut self,
         control: &Control<impl Transport, impl AudioSource, impl Clock>,
         roster: &mut Roster,
         incoming: ReceivedVoice<'_>,
-        lookup: impl FnOnce(NonZeroU16) -> Option<MappedSpeaker>,
         deliver: impl FnOnce(MemberId, u16, Speech<'_>, Burst) -> R,
     ) -> Result<R, Error> {
         let binding = self.binding;
-        let frames = self.live_frames(control.snapshot())?;
+        let active = self.live(control.snapshot())?;
         if incoming.binding != binding || incoming.source != binding.peer {
             return Err(Error::WrongSource);
         }
-        let voice = frames.open(incoming.datagram).map_err(Error::Framing)?;
+        let voice = active
+            .frames
+            .open(incoming.datagram)
+            .map_err(Error::Framing)?;
         let evidence = incoming.evidence.ok_or(Error::MissingEvidence)?;
         let position = voice.position();
         if evidence.binding != binding
@@ -172,28 +200,45 @@ impl<'a> Media<'a> {
         {
             return Err(Error::EvidenceMismatch);
         }
-        let room = Room::current(control, roster, self.local).map_err(Error::Room)?;
+        let local = self.local;
+        let stamp = evidence.roster_stamp;
+        let slot = evidence.origin.slot;
+        let speaker = roster
+            .resolve_slot(control, stamp, local.slot)
+            .filter(|identity| identity.member.id == local.member)
+            .and_then(|_| roster.resolve_slot(control, stamp, slot))
+            .map(|identity| identity.member.id);
+        let room = Room::current(control, roster, local).map_err(Error::Room)?;
         let packet = IncomingPacket::from_authenticated_parent(
             PacketKind::Voice,
             voice.as_bytes(),
             Some(evidence.origin),
         )
         .map_err(Error::Room)?;
-        room.receive(packet, lookup, |member, sequence, speech| {
-            self.live_frames(control.snapshot())?;
-            Ok(deliver(member, sequence, speech, evidence.burst))
-        })
+        let mapped = speaker.map(|member| MappedSpeaker {
+            scope: room.scope(),
+            slot,
+            member,
+        });
+        room.receive(
+            packet,
+            |_| mapped,
+            |member, sequence, speech| {
+                self.live(control.snapshot())?;
+                Ok(deliver(member, sequence, speech, evidence.burst))
+            },
+        )
         .map_err(Error::Room)?
     }
 
-    fn live_frames(&mut self, state: Snapshot) -> Result<&mut VoiceFrames, Error> {
+    fn live(&mut self, state: Snapshot) -> Result<&mut Active, Error> {
         if self.current.get() != Some(self.binding)
             || state.context != self.local.context
             || state.view.phase != Phase::Ready
         {
-            self.frames = None;
+            self.active = None;
         }
-        self.frames.as_mut().ok_or(Error::Inactive)
+        self.active.as_mut().ok_or(Error::Inactive)
     }
 }
 
