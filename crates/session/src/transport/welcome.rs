@@ -34,19 +34,24 @@ pub enum Error {
     InvalidTree,
 }
 
+/// A decoded initserver tied to the connection that received it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Admission {
+    pub(super) token: SetupToken,
+}
+
 #[derive(Debug)]
 pub enum Step {
-    Admitted,
+    Admitted(Admission),
     Collecting,
     Complete(InitialView),
 }
 
 impl Step {
-    /// Move the completed tree into the synchronization frame. Only successful
-    /// admission on the originating driver makes it visible to Control.
+    /// Move admission and completion into frames with their original setup token.
     pub fn incoming(self) -> Option<Incoming> {
         match self {
-            Self::Admitted => Some(Incoming::Admitted),
+            Self::Admitted(admission) => Some(Incoming::WelcomeAdmitted(admission)),
             Self::Collecting => None,
             Self::Complete(view) => Some(Incoming::Welcome(view)),
         }
@@ -131,7 +136,7 @@ impl Pending {
                 return Err(Error::Malformed);
             }
             self.assigned = Some(row.client("aclid")?);
-            return Ok(Step::Admitted);
+            return Ok(Step::Admitted(Admission { token }));
         }
         if command == "channellistfinished" && body.trim().is_empty() {
             return self.finish(token).map(Step::Complete);

@@ -28,15 +28,27 @@ impl FileIo for &Memory {
         })
     }
 
-    fn open(&mut self, id: ReceiptId, offer: Offer) -> Result<(), IoError> {
+    fn open(
+        &mut self,
+        id: ReceiptId,
+        offer: Offer,
+        deadline: IoDeadline<'_>,
+    ) -> Result<(), IoError> {
         assert_eq!(offer.target().context, id.context);
+        deadline.check()?;
         assert_eq!(self.staged.replace(Some((id, None))), None);
         Ok(())
     }
 
-    fn read(&mut self, id: ReceiptId, buffer: &mut [u8]) -> Result<usize, IoError> {
+    fn read(
+        &mut self,
+        id: ReceiptId,
+        buffer: &mut [u8],
+        deadline: IoDeadline<'_>,
+    ) -> Result<usize, IoError> {
         let (active, byte) = self.staged.get().unwrap();
         assert_eq!(active, id);
+        deadline.check()?;
         buffer[0] = 42;
         Ok(usize::from(byte.is_none()))
     }
@@ -69,8 +81,31 @@ impl FileIo for &Memory {
     }
 
     fn cleanup(&mut self, id: ReceiptId) {
-        assert_eq!(self.staged.take().unwrap().0, id);
+        if self.staged.get().is_some_and(|(owner, _)| owner == id) {
+            self.staged.set(None);
+        }
     }
+}
+
+#[test]
+fn cleanup_only_releases_the_staging_owner() {
+    let memory = Memory::default();
+    let mut io = &memory;
+    let owner = ReceiptId {
+        context: context(),
+        request: id(1),
+    };
+    let unopened = ReceiptId {
+        request: id(2),
+        ..owner
+    };
+    let staged = Some((owner, Some(42)));
+    memory.staged.set(staged);
+
+    io.cleanup(unopened);
+    assert_eq!(memory.staged.get(), staged);
+    io.cleanup(owner);
+    assert_eq!(memory.staged.get(), None);
 }
 
 type Client<'a> = Files<&'a RefCell<TestDriver>, MockAudio, Time, &'a Memory>;
@@ -283,6 +318,60 @@ impl KeyPort for AttemptKey {
         assert!(!self.used.replace(true));
         self.result
     }
+}
+
+#[test]
+fn initial_admission_cannot_unlock_or_retire_an_owned_reconnect() {
+    for result in [Err(Error::KeyUnavailable), Ok(context().identity)] {
+        let (driver, lab, time) = connected();
+        let mut owner = client(&driver, time.clone());
+        let candidate = handoff::retry(&driver, &lab, &mut owner);
+        let before = owner.snapshot();
+        let key = AttemptKey {
+            expected: candidate,
+            used: Cell::new(false),
+            result,
+        };
+        assert!(matches!(
+            Driver::ready(&driver, candidate, &key, MockAudio::default(), time.clone()),
+            Err(Error::Stale)
+        ));
+        let rejected = Control::ready(candidate, id(4), &key, &driver, MockAudio::default(), time);
+        assert!(matches!(rejected, Err(error) if error.error == Error::Stale));
+        assert!(!key.used.get());
+        assert_eq!(owner.snapshot(), before);
+        assert_eq!(driver.borrow().phase(), Phase::AwaitingControl);
+        assert_eq!(lab.quits.get(), 0);
+        assert_eq!(lab.live.get(), 1);
+        Driver::reconnect(&driver, candidate, &keys(), &mut owner).unwrap();
+        assert_eq!(lab.registration.get(), Some(owner.snapshot().context));
+    }
+}
+
+#[test]
+fn only_the_owner_can_expire_a_candidate_before_key_lookup() {
+    let (driver, lab, time) = connected();
+    let mut owner = client(&driver, time.clone());
+    let candidate = handoff::retry(&driver, &lab, &mut owner);
+    let key = AttemptKey {
+        expected: candidate,
+        used: Cell::new(false),
+        result: Err(Error::KeyUnavailable),
+    };
+    time.0.set(SETUP_TIMEOUT_MS);
+    assert!(matches!(
+        Driver::ready(&driver, candidate, &key, MockAudio::default(), time),
+        Err(Error::Stale)
+    ));
+    assert_eq!(driver.borrow().phase(), Phase::AwaitingControl);
+    assert_eq!(lab.quits.get(), 0);
+    assert_eq!(
+        Driver::reconnect(&driver, candidate, &key, &mut owner),
+        Err(Error::Closed)
+    );
+    assert!(!key.used.get());
+    assert_eq!(lab.quits.get(), 1);
+    assert_eq!(lab.live.get(), 0);
 }
 
 #[test]

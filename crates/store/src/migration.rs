@@ -31,6 +31,16 @@ impl Store {
         }
     }
 
+    /// Recover the original V1 input for explicit repair after a failed
+    /// migration. Keep the original protected until migration commits. A
+    /// current store is returned intact and never downgraded.
+    pub fn into_legacy_records(self) -> Result<LegacyRecords, Box<Self>> {
+        match self.records {
+            Records::V1(rows) => Ok(rows),
+            Records::V2(_) => Err(Box::new(self)),
+        }
+    }
+
     pub fn schema_version(&self) -> SchemaVersion {
         match self.records {
             Records::V1(_) => SchemaVersion::V1,
@@ -68,8 +78,15 @@ impl LegacyRecords {
             candidate.confirm_peer(review)?;
         }
         for (scope, bookmark) in &self.bookmarks {
+            // Preserve V1 text for repair. Migration neither opens a connection
+            // nor authorizes an endpoint. Bookmark::address checks it on use.
+            super::metadata::reserve(
+                candidate.profiles()?,
+                super::metadata::BOOKMARK_BYTES + bookmark.endpoint.len(),
+            )?;
+            let profile = candidate.profile_mut(scope.identity)?;
             let row = Bookmark::new(bookmark.id, bookmark.endpoint.clone());
-            if candidate.put_bookmark(*scope, row)?.is_some() {
+            if profile.insert_bookmark(scope.server, row).is_some() {
                 return Err(StoreError::DuplicateBookmark);
             }
         }

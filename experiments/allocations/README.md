@@ -40,7 +40,14 @@ vector and creates and drops a zero-filled vector through the same measurement
 path. The run fails if any allocator method goes undetected, including when
 optimization removes a required probe operation.
 
-Each of 2,000 rounds fills both four-frame rings, rejects one extra frame
+The activation check measures six calls per registration across 2,000 fresh
+registrations. It starts below threshold, opens across a split frame, verifies
+an admitted send and queues one quiet tail frame. The next call retires the
+registration through tail expiry, silence, a timing gap or overflow. A final
+call exercises the retired callback. The probe requires 12,000 calls, zero
+allocator traffic and no transmission after closure.
+
+Each of 2,000 separate PTT rounds fills both four-frame rings, rejects one extra frame
 per ring, and drains them in order. The test checks split and multi-frame
 copies, capture timestamps, every delivered sample, and silence for both a
 17-sample shortfall and a whole missing frame. Reusing the rings exercises
@@ -49,7 +56,7 @@ playback with partial and queued PCM. It checks the retired callbacks once
 before restart and 1,999 times afterward. Old capture cannot send, old
 playback stays silent without counting underruns, and fresh endpoints work.
 
-## Observed result
+## Original PTT and playback result
 
 Debug and release produced the same counts per run on
 `x86_64-pc-windows-msvc`, Rust 1.100.1, with the audio and session crates
