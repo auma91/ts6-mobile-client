@@ -13,7 +13,7 @@ FIXTURES = ROOT / "fixtures"
 def verify_inputs():
     manifest = (FIXTURES / "session.sha256").read_text(encoding="utf-8").splitlines()
     paths = sorted(FIXTURES.glob("session-v*.tsv"))
-    if [p.name for p in paths] != ["session-v1.tsv", "session-v2.tsv"]:
+    if [p.name for p in paths] != ["session-v1.tsv", "session-v2.tsv", "session-v3.tsv"]:
         raise SystemExit("Unexpected fixture set")
     hashes = []
     for path in paths:
@@ -27,7 +27,7 @@ def verify_inputs():
 
 def replay(paths):
     result = subprocess.run(
-        ["cargo", "test", "--workspace", "--locked", "--offline", "--", "--show-output"],
+        ["cargo", "test", "--workspace", "--all-features", "--locked", "--offline", "--", "--show-output"],
         cwd=ROOT, text=True, encoding="utf-8", stdout=subprocess.PIPE,
     )
     if result.returncode:
@@ -39,6 +39,8 @@ def replay(paths):
             print(line)
         if line.startswith("TS6\t"):
             rows.append(line.removeprefix("TS6\t"))
+    if {line.split("\t", 1)[0] for line in rows} != {str(v) for v in range(1, len(paths) + 1)}:
+        raise SystemExit("Unexpected trace versions")
     for version, path in enumerate(paths, 1):
         prefix = f"{version}\t"
         actual = [line.removeprefix(prefix) for line in rows if line.startswith(prefix)]
@@ -85,13 +87,32 @@ def check_kotlin(compiler, trace, dex_tools):
         )
         command = ["java", "-jar", str(jar)]
         subprocess.run(command, input=trace, cwd=ROOT, text=True, check=True)
-        corrupted = trace.replace("uncertain", "accepted", 1)
-        bad = subprocess.run(command, input=corrupted, cwd=ROOT, text=True, capture_output=True)
-        if not bad.returncode or "Snapshot mismatch" not in bad.stderr:
-            raise SystemExit("Kotlin failed to detect a false acceptance")
-        print("Kotlin rejected a corrupted acknowledgement")
+        check_kotlin_rejections(command, trace)
         if dex_tools:
             check_dex(jar, *dex_tools)
+
+
+def check_kotlin_rejections(command, trace):
+    ack = next(line for line in trace.splitlines() if line.startswith("3\t0\t8\t8\tready\t"))
+    snapshot, deltas = ack.rsplit("\t", 1)
+    expiry, acceptance = deltas.split("|")
+    corruptions = [
+        ("false acknowledgement", "uncertain", "accepted"),
+        ("missing timeout error", "3\t13\t7\t3\treconnecting", "3\t0\t7\t3\treconnecting"),
+        ("missing intermediate revision", ack, f"{snapshot}\t{acceptance}"),
+        ("reordered revisions", ack, f"{snapshot}\t{acceptance}|{expiry}"),
+        ("false intermediate outcome", ack,
+         f"{snapshot}\t{expiry.replace('8:1:10:uncertain', '8:1:10:accepted')}|{acceptance}"),
+        ("stale callback admitted", "\tdropped\t-", "\tqueued\t-"),
+    ]
+    for label, original, replacement in corruptions:
+        corrupted = trace.replace(original, replacement, 1)
+        if corrupted == trace:
+            raise SystemExit(f"Negative fixture did not change the trace ({label})")
+        bad = subprocess.run(command, input=corrupted, cwd=ROOT, text=True, capture_output=True)
+        if not bad.returncode or "Snapshot mismatch" not in bad.stderr:
+            raise SystemExit(f"Kotlin failed to reject the corrupted trace ({label})")
+        print(f"Kotlin rejected {label}")
 
 
 if __name__ == "__main__":

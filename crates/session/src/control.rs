@@ -4,6 +4,7 @@ use crate::ports::{AudioSource, Clock, KeyPort, Transport};
 use crate::{ChannelId, Event, RequestId, Session, Share};
 use std::collections::VecDeque;
 use std::num::NonZeroU64 as Id;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(test)]
 mod tests;
@@ -23,6 +24,30 @@ pub struct CaptureGeneration {
     context: Context,
     channel: Option<ChannelId>,
     revision: u64,
+}
+
+/// A device registration's token. Capture and transmission must use the
+/// original token even after a new registration in the same context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioCapture {
+    context: Context,
+    generation: u64,
+}
+
+impl AudioCapture {
+    fn allocate(context: Context) -> Result<Self, Error> {
+        // Only uniqueness is shared across control instances. Each source owns its gate.
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let previous = LAST
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
+            .map_err(|_| Error::Busy)?;
+        Ok(Self {
+            context,
+            generation: previous + 1,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,6 +265,7 @@ pub struct Control<T: Transport, A: AudioSource, C: Clock> {
     move_acknowledged: bool,
     transport: T,
     audio: A,
+    active_audio: Option<AudioCapture>,
     clock: C,
 }
 
@@ -301,12 +327,18 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
             move_acknowledged: false,
             transport,
             audio,
+            active_audio: None,
             clock,
         })
     }
 
     pub fn snapshot(&self) -> Snapshot {
         self.state
+    }
+
+    /// The sender must validate the frame's original token at transmission.
+    pub fn can_transmit_audio(&self, capture: AudioCapture) -> bool {
+        self.active_audio == Some(capture) && self.state.view.microphone_open
     }
 
     pub fn tree(&self, cursor: Cursor) -> Result<&[Room], Error> {
@@ -344,6 +376,8 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         rooms: &[Room],
     ) -> Result<(), Error> {
         self.check_event(context, sequence)?;
+        self.tick();
+        self.check_context(context)?;
         if rooms.len() > 4096 {
             return Err(Error::InvalidTree);
         }
@@ -435,9 +469,14 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         ) {
             self.invalidate_capture();
         }
-        if !room.microphone_open {
-            self.audio.stop_and_purge();
+        if !room.microphone_open && self.active_audio.is_some() {
+            self.stop_audio();
         }
+    }
+
+    fn stop_audio(&mut self) {
+        self.active_audio = None;
+        self.audio.stop_and_purge();
     }
 
     fn invalidate_capture(&mut self) {
@@ -461,19 +500,14 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         Ok(())
     }
 
-    fn check_event(&mut self, context: Context, sequence: u64) -> Result<u64, Error> {
+    fn check_event(&mut self, context: Context, sequence: u64) -> Result<(), Error> {
         self.check_context(context)?;
         if sequence <= self.sequence {
             return Err(Error::Duplicate);
         }
         // A rejected result must never become valid when a later request is admitted.
         self.sequence = sequence;
-        let now = self.clock.now_ms();
-        if self.expire_move(now) {
-            self.publish();
-            return Err(Error::NotReady);
-        }
-        Ok(now)
+        Ok(())
     }
 
     /// An Ok result admits a command. Only a matching event confirms a write.
@@ -484,28 +518,26 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         }
         self.check_context(command.context)?;
         let id = command.id;
-        let mut before = self.state.view;
         let safety = matches!(command.intent, Mute | Release | StopShare | Deafen(true));
-        if matches!(command.intent, Move(channel) if Some(channel) != before.channel)
-            && id.get() > self.last_id
-            && !is_pending(before.movement)
-        {
-            // Close capture before a due cancellation or move admission calls transport.
-            self.apply(Event::Interrupted);
-            self.expire_data_writes(self.clock.now_ms());
-        } else if !safety {
-            // Privacy actions close capture without waiting on transport work.
+        if !safety {
+            if id.get() <= self.last_id {
+                return Err(Error::Duplicate);
+            }
+            let view = self.state.view;
+            if matches!(command.intent, Move(channel) if Some(channel) != view.channel)
+                && !is_pending(view.movement)
+            {
+                // Silence the device before due work can call transport.
+                self.stop_audio();
+            }
             self.tick();
             self.check_context(command.context)?;
-            before = self.state.view;
         }
+        let before = self.state.view;
         if let Press(generation) | ChooseSource(generation) = command.intent {
             if generation != before.capture_generation {
                 return Err(Error::Stale);
             }
-        }
-        if id.get() <= self.last_id && !safety {
-            return Err(Error::Duplicate);
         }
         let pending = Receipt {
             command,
@@ -519,6 +551,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                 if is_pending(before.movement) {
                     return Err(Error::Busy);
                 }
+                self.apply(Event::Interrupted);
                 if let Err(error) = self.enqueue_write(command) {
                     self.publish_view(before);
                     return Err(error);
@@ -564,7 +597,14 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                 }
                 before.permissions.talk.require()?;
                 if !before.microphone_open {
-                    self.audio.start(command.context)?;
+                    let capture = AudioCapture::allocate(command.context)?;
+                    if let Err(error) = self.audio.start(capture) {
+                        self.stop_audio();
+                        self.apply(Event::Mute);
+                        self.publish_view(before);
+                        return Err(error);
+                    }
+                    self.active_audio = Some(capture);
                     self.apply(Event::OpenMicrophone);
                 }
             }
@@ -672,14 +712,12 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         Some((receipt.command.id, channel))
     }
 
-    fn place(&mut self, channel: ChannelId, now: u64) {
+    fn place(&mut self, channel: ChannelId) {
         if self.state.view.channel == Some(channel) {
-            self.expire_data_writes(now);
             return;
         }
         self.state.view.permissions = Permissions::default();
         self.apply(Event::ServerMoved(channel));
-        self.expire_data_writes(now);
         self.cancel_channel_writes();
 
         if let Some((_, target)) = self.pending_move() {
@@ -700,14 +738,13 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         id: RequestId,
         target: ChannelId,
         accepted: bool,
-        now: u64,
     ) -> Result<(), Error> {
         let placed = self.state.view.channel == Some(target);
         if self.move_acknowledged {
             if accepted {
                 return Err(Error::Duplicate);
             }
-            self.end(Phase::Reconnecting, now);
+            self.end(Phase::Reconnecting);
             return Ok(());
         }
         self.transport.complete(self.state.context, id);
@@ -717,7 +754,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                 self.finish_write(Write::Move, Outcome::Accepted);
             }
         } else if placed {
-            self.end(Phase::Reconnecting, now);
+            self.end(Phase::Reconnecting);
         } else {
             self.finish_write(Write::Move, Outcome::Denied);
             self.apply(Event::MoveResult(id, false));
@@ -727,14 +764,25 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
 
     /// Sequence is the adapter's ordered event ID within the current epoch.
     pub fn update(&mut self, context: Context, sequence: u64, update: Update) -> Result<(), Error> {
-        let now = self.check_event(context, sequence)?;
-        if matches!(update, Update::Ack(..) | Update::MoveConfirmed(..)) {
-            // A result can reach the session before the owner's scheduled tick.
-            self.tick_at(now);
+        self.check_event(context, sequence)?;
+        let view = self.state.view;
+        let closes_mic = match update {
+            Update::Placement(channel) => view.channel != Some(channel),
+            Update::Permissions(channel, permissions) => {
+                view.channel == Some(channel) && permissions.talk != Capability::Available
+            }
+            Update::MicPermission(false) | Update::Interrupted | Update::Lost => true,
+            _ => false,
+        };
+        if closes_mic && self.active_audio.is_some() {
+            // Deadline retirement can call transport before this update changes the view.
+            self.stop_audio();
         }
+        self.tick();
+        self.check_context(context)?;
         let before = self.state.view;
         match update {
-            Update::Placement(channel) => self.place(channel, now),
+            Update::Placement(channel) => self.place(channel),
             Update::Permissions(channel, permissions) => {
                 if before.channel != Some(channel) {
                     return Err(Error::WrongTarget);
@@ -763,7 +811,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                 };
                 if let Some((_, target)) = self.pending_move().filter(|(pending, _)| *pending == id)
                 {
-                    self.acknowledge_move(id, target, accepted, now)?;
+                    self.acknowledge_move(id, target, accepted)?;
                 } else if matches_pending(before.message, id) {
                     self.finish_write(Write::Message, result);
                     self.transport.complete(context, id);
@@ -780,12 +828,12 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                     return Err(Error::WrongTarget);
                 };
                 if target != channel {
-                    self.end(Phase::Reconnecting, now);
+                    self.end(Phase::Reconnecting);
                 } else {
                     if !self.move_acknowledged {
-                        self.acknowledge_move(id, channel, true, now)?;
+                        self.acknowledge_move(id, channel, true)?;
                     }
-                    self.place(channel, now);
+                    self.place(channel);
                 }
             }
             Update::BroadcastResult(id, accepted) => {
@@ -795,7 +843,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                 self.apply(Event::BroadcastResult(id, accepted));
             }
             Update::Interrupted => self.apply(Event::Interrupted),
-            Update::Lost => self.end(Phase::Reconnecting, now),
+            Update::Lost => self.end(Phase::Reconnecting),
         }
         self.publish_view(before);
         Ok(())
@@ -811,46 +859,32 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
     }
 
     pub fn tick(&mut self) {
-        self.tick_at(self.clock.now_ms());
-    }
-
-    fn tick_at(&mut self, now: u64) {
-        let before = self.state.view;
-        if !self.expire_move(now) {
-            self.expire_data_writes(now);
-        }
-        if self.state.view != before {
+        let now = self.clock.now_ms();
+        let mut writes = [
+            (self.message_deadline, Write::Message),
+            (self.transfer_deadline, Write::Transfer),
+            (self.move_deadline, Write::Move),
+        ];
+        // At the same deadline, retire data writes before move teardown.
+        writes.sort_by_key(|(deadline, _)| *deadline);
+        for (deadline, write) in writes {
+            if !deadline.is_some_and(|time| now >= time) {
+                continue;
+            }
+            if matches!(write, Write::Move) {
+                // Location is unknown. Resynchronize before accepting room-bound work.
+                self.finish_write(Write::Move, Outcome::Uncertain);
+                self.end(Phase::Reconnecting);
+                self.publish();
+                break;
+            }
+            self.cancel_write(write, Outcome::Uncertain);
             self.publish();
         }
     }
 
-    fn expire_move(&mut self, now: u64) -> bool {
-        if self.move_deadline.is_some_and(|time| now >= time) {
-            // Location is unknown. Resynchronize before accepting room-bound work.
-            self.end(Phase::Reconnecting, now);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn expire_data_writes(&mut self, now: u64) {
-        let mut writes = [
-            (self.message_deadline, Write::Message),
-            (self.transfer_deadline, Write::Transfer),
-        ];
-        // Stable order preserves message before transfer at the same deadline.
-        writes.sort_by_key(|(deadline, _)| *deadline);
-        for (deadline, write) in writes {
-            if deadline.is_some_and(|time| now >= time) {
-                self.cancel_write(write, Outcome::Uncertain);
-            }
-        }
-    }
-
-    fn end(&mut self, phase: Phase, now: u64) {
+    fn end(&mut self, phase: Phase) {
         self.apply(Event::Disconnected);
-        self.expire_data_writes(now);
         self.cancel_write(Write::Transfer, Outcome::Aborted);
         self.cancel_write(Write::Message, Outcome::Uncertain);
         if is_pending(self.state.view.movement) {
@@ -865,7 +899,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         self.state.view.mic_allowed = false;
         self.tree.clear();
         self.state.tree_revision = 0;
-        self.history.clear();
+        // Keep same-epoch deltas available through shutdown. Reconnect clears them.
     }
 
     pub fn reconnect(
@@ -900,7 +934,9 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
 
     pub fn close(&mut self) {
         if self.state.view.phase != Phase::Closed {
-            self.end(Phase::Closed, self.clock.now_ms());
+            self.stop_audio();
+            self.tick();
+            self.end(Phase::Closed);
             self.publish();
         }
     }
@@ -924,6 +960,14 @@ impl Control<MockTransport, MockAudio, FakeClock> {
 
     pub fn mock_audio(&mut self) -> &mut MockAudio {
         &mut self.audio
+    }
+
+    pub fn take_mock_sample(&mut self, capture: AudioCapture) -> Option<i16> {
+        if self.can_transmit_audio(capture) {
+            self.audio.take(capture)
+        } else {
+            None
+        }
     }
 }
 

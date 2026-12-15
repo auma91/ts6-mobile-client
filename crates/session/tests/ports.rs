@@ -30,7 +30,7 @@ fn public_ports_support_deterministic_replay() {
         FakeClock::default(),
     )
     .unwrap();
-    assert!(!client.mock_audio().capture(context, 1));
+    assert_eq!(client.mock_audio().registration(), None);
     let command = Command {
         schema: SCHEMA,
         context,

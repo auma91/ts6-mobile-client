@@ -2,6 +2,8 @@ use super::*;
 use crate::ports::mock::*;
 use std::{cell::RefCell, rc::Rc};
 
+mod transition_replay;
+
 const VECTORS: &str = include_str!("../../../../fixtures/session-v2.tsv");
 type Client = Control<MockTransport, MockAudio, FakeClock>;
 
@@ -184,7 +186,6 @@ fn receipt(value: Option<Receipt>) -> String {
 
 fn encode(client: &Client, error: u16) -> String {
     let state = client.snapshot();
-    let v = state.view;
     let tree = client
         .tree(state.cursor())
         .unwrap()
@@ -200,19 +201,27 @@ fn encode(client: &Client, error: u16) -> String {
         })
         .collect::<Vec<_>>()
         .join(",");
+    let fields = project(state.view, state.tree_revision);
+    let tree = if tree.is_empty() { "-" } else { &tree };
+    format!(
+        "{error}\t{}\t{}\t{}\t{tree}\t{}",
+        state.context.epoch,
+        state.revision,
+        fields[..3].join("\t"),
+        fields[3..].join("\t")
+    )
+}
+
+fn project(v: View, tree_revision: u64) -> [String; 9] {
     let share = match v.share {
         Share::Off => "off".into(),
         Share::Choosing(n) => n.to_string(),
         Share::Live => "live".into(),
     };
     [
-        error.to_string(),
-        state.context.epoch.to_string(),
-        state.revision.to_string(),
         format!("{:?}", v.phase).to_ascii_lowercase(),
         v.channel.map_or(0, Id::get).to_string(),
-        state.tree_revision.to_string(),
-        if tree.is_empty() { "-".into() } else { tree },
+        tree_revision.to_string(),
         format!(
             "{}{}",
             capability(v.permissions.talk),
@@ -229,7 +238,6 @@ fn encode(client: &Client, error: u16) -> String {
         receipt(v.message),
         receipt(v.transfer),
     ]
-    .join("\t")
 }
 
 fn replay() -> Vec<Snapshot> {
@@ -287,7 +295,8 @@ fn talker() -> Client {
     input(&mut client, context(7), "permissions", 10, 2).unwrap();
     input(&mut client, context(7), "allow", 1, 0).unwrap();
     client.submit(command(1, press(&client))).unwrap();
-    assert!(client.audio.capture(context(7), 42));
+    let capture = client.audio.registration().unwrap();
+    assert!(client.audio.capture(capture, 42));
     client
 }
 
@@ -295,6 +304,7 @@ fn talker() -> Client {
 fn privacy_actions_purge_audio_before_return_even_under_backpressure() {
     for intent in [Intent::Mute, Intent::Release, Intent::Deafen(true)] {
         let mut client = talker();
+        let capture = client.audio.registration().unwrap();
         for i in 1..=16 {
             client
                 .transport
@@ -306,14 +316,16 @@ fn privacy_actions_purge_audio_before_return_even_under_backpressure() {
             Err(Error::Busy)
         );
         assert!(!client.snapshot().view.microphone_open);
-        assert!(!client.audio.capture(context(7), 43));
+        assert!(!client.audio.capture(capture, 43));
         client.submit(command(1, intent)).unwrap();
-        assert!(!client.audio.capture(context(7), 43));
+        assert!(!client.audio.capture(capture, 43));
         assert!(!client.snapshot().view.microphone_open);
         client.submit(command(3, Intent::Deafen(false))).unwrap();
         assert!(!client.snapshot().view.microphone_open);
         client.submit(command(4, press(&client))).unwrap();
-        assert_eq!(client.audio.take(context(7)), None);
+        let fresh = client.audio.registration().unwrap();
+        assert_eq!(client.take_mock_sample(capture), None);
+        assert_eq!(client.take_mock_sample(fresh), None);
     }
 }
 
@@ -327,13 +339,19 @@ fn interruptions_and_permission_changes_never_restore_capture() {
         Update::Lost,
     ] {
         let mut client = talker();
-        assert!(!client.audio.capture(context(6), 100));
+        let capture = client.audio.registration().unwrap();
+        let wrong_context = AudioCapture {
+            context: context(6),
+            ..capture
+        };
+        assert!(!client.audio.capture(wrong_context, 100));
         client.update(context(7), 3, update).unwrap();
         assert!(!client.snapshot().view.microphone_open);
-        assert!(!client.audio.capture(context(7), 101));
-        assert_eq!(client.audio.take(context(7)), None);
+        assert!(!client.audio.capture(capture, 101));
+        assert_eq!(client.take_mock_sample(capture), None);
     }
     let mut client = talker();
+    let capture = client.audio.registration().unwrap();
     client.interrupt();
     client.audio.denied = true;
     assert_eq!(
@@ -341,7 +359,7 @@ fn interruptions_and_permission_changes_never_restore_capture() {
         Err(Error::MicDenied)
     );
     assert!(!client.snapshot().view.microphone_open);
-    assert!(!client.audio.capture(context(7), 102));
+    assert!(!client.audio.capture(capture, 102));
 }
 
 #[test]
@@ -1098,8 +1116,8 @@ fn delayed_drain_preserves_independent_deadline_order_across_boundaries() {
 struct ObservedAudio(Rc<RefCell<MockAudio>>);
 
 impl AudioSource for ObservedAudio {
-    fn start(&mut self, context: Context) -> Result<(), Error> {
-        self.0.borrow_mut().start(context)
+    fn start(&mut self, capture: AudioCapture) -> Result<(), Error> {
+        self.0.borrow_mut().start(capture)
     }
 
     fn stop_and_purge(&mut self) {
@@ -1109,23 +1127,25 @@ impl AudioSource for ObservedAudio {
 
 struct ObservingTransport {
     audio: ObservedAudio,
+    capture: Option<AudioCapture>,
     observed: Vec<(&'static str, Option<i16>, bool)>,
     inner: MockTransport,
     reject_move: bool,
 }
 
 impl ObservingTransport {
-    fn observe(&mut self, action: &'static str, context: Context) {
+    fn observe(&mut self, action: &'static str) {
+        let capture = self.capture.unwrap();
         let mut audio = self.audio.0.borrow_mut();
         self.observed
-            .push((action, audio.take(context), audio.capture(context, 43)));
+            .push((action, audio.take(capture), audio.capture(capture, 43)));
     }
 }
 
 impl Transport for ObservingTransport {
     fn enqueue(&mut self, command: Command) -> Result<(), Error> {
         if matches!(command.intent, Intent::Move(_)) {
-            self.observe("move enqueue", command.context);
+            self.observe("move enqueue");
             if self.reject_move {
                 return Err(Error::Busy);
             }
@@ -1138,12 +1158,12 @@ impl Transport for ObservingTransport {
     }
 
     fn cancel(&mut self, context: Context, id: RequestId) {
-        self.observe("cancel", context);
+        self.observe("cancel");
         self.inner.cancel(context, id);
     }
 
     fn disconnect(&mut self, context: Context) {
-        self.observe("disconnect", context);
+        self.observe("disconnect");
         self.inner.disconnect(context);
     }
 }
@@ -1171,6 +1191,7 @@ fn movement_and_disconnect_purge_capture_before_transport_calls() {
             let audio = ObservedAudio::default();
             let transport = ObservingTransport {
                 audio: audio.clone(),
+                capture: None,
                 observed: Vec::new(),
                 inner: MockTransport::default(),
                 reject_move: matches!(boundary, Boundary::BusyMove),
@@ -1202,7 +1223,9 @@ fn movement_and_disconnect_purge_capture_before_transport_calls() {
                 .unwrap();
             let token = client.snapshot().view.capture_generation;
             client.submit(command(1, Intent::Press(token))).unwrap();
-            assert!(audio.0.borrow_mut().capture(context, 42));
+            let capture = audio.0.borrow().registration().unwrap();
+            client.transport.capture = Some(capture);
+            assert!(audio.0.borrow_mut().capture(capture, 42));
             client
                 .submit(command(
                     2,
@@ -1264,7 +1287,7 @@ fn movement_and_disconnect_purge_capture_before_transport_calls() {
                 "{boundary:?}, expired {expired}"
             );
             assert!(!client.snapshot().view.microphone_open);
-            assert!(!audio.0.borrow_mut().capture(context, 44));
+            assert!(!audio.0.borrow_mut().capture(capture, 44));
         }
     }
 }
@@ -1313,6 +1336,7 @@ fn elapsed_transfer_deadline_takes_priority_over_cancellation() {
     ] {
         let run = |elapsed, tick_first| {
             let mut client = talker();
+            let capture = client.audio.registration().unwrap();
             client
                 .submit(command(
                     2,
@@ -1345,10 +1369,10 @@ fn elapsed_transfer_deadline_takes_priority_over_cancellation() {
                 Cancel::Move => client.submit(command(4, Intent::Move(id(20)))),
                 Cancel::Placement => client.update(context(7), 3, Update::Placement(id(20))),
             };
-            (result, client)
+            (result, client, capture)
         };
 
-        let (result, early) = run(ACK_TIMEOUT_MS - 1, false);
+        let (result, early, _) = run(ACK_TIMEOUT_MS - 1, false);
         assert_eq!(result, Ok(()));
         assert_eq!(
             early.snapshot().view.transfer.unwrap().outcome,
@@ -1356,7 +1380,7 @@ fn elapsed_transfer_deadline_takes_priority_over_cancellation() {
             "{action:?}"
         );
 
-        let (result, mut at_deadline) = run(ACK_TIMEOUT_MS, false);
+        let (result, mut at_deadline, capture) = run(ACK_TIMEOUT_MS, false);
         let snapshot = at_deadline.snapshot();
         assert_eq!(
             snapshot.view.transfer.unwrap().outcome,
@@ -1369,11 +1393,11 @@ fn elapsed_transfer_deadline_takes_priority_over_cancellation() {
             "{action:?}"
         );
         assert_eq!(
-            at_deadline.audio.take(context(7)),
+            at_deadline.take_mock_sample(capture),
             matches!(action, Cancel::Abort).then_some(42)
         );
 
-        let (expected, tick_first) = run(ACK_TIMEOUT_MS, true);
+        let (expected, tick_first, _) = run(ACK_TIMEOUT_MS, true);
         assert_eq!(result, expected, "{action:?}");
         assert_eq!(
             at_deadline.terminal_receipts(snapshot.cursor()).unwrap(),
@@ -1483,6 +1507,7 @@ fn terminal_receipts_survive_replacement_and_history_overflow() {
 #[test]
 fn receipt_backpressure_reserves_pending_space_without_blocking_privacy() {
     let mut client = talker();
+    let capture = client.audio.registration().unwrap();
     let send = |n| {
         command(
             n,
@@ -1513,8 +1538,8 @@ fn receipt_backpressure_reserves_pending_space_without_blocking_privacy() {
         RECEIPT_CAPACITY - 1
     );
     client.submit(command(1, Intent::Mute)).unwrap();
-    assert!(!client.audio.capture(context(7), 44));
-    assert_eq!(client.audio.take(context(7)), None);
+    assert!(!client.audio.capture(capture, 44));
+    assert_eq!(client.take_mock_sample(capture), None);
     client
         .submit(command(blocked, Intent::Abort(transfer.id)))
         .unwrap();
@@ -1563,4 +1588,221 @@ fn acknowledging_an_old_receipt_preserves_reused_request_id() {
     client.acknowledge_receipt(old_identity).unwrap();
     let current = client.snapshot().cursor();
     assert_eq!(client.terminal_receipts(current).unwrap(), &[new_outcome]);
+}
+
+#[test]
+fn old_callback_cannot_enqueue_after_fresh_ptt_in_the_same_context() {
+    let mut client = talker();
+    let delayed_callback = client.audio.registration().unwrap();
+    client.interrupt();
+    client.submit(command(2, press(&client))).unwrap();
+    assert!(client.snapshot().view.microphone_open);
+    assert!(
+        !client.audio.capture(delayed_callback, 99),
+        "stale callback queued audio after a fresh PTT"
+    );
+    assert_eq!(client.take_mock_sample(delayed_callback), None);
+    let fresh = client.audio.registration().unwrap();
+    assert_ne!(fresh, delayed_callback);
+    assert_eq!(client.take_mock_sample(fresh), None);
+    assert!(client.audio.capture(fresh, 43));
+    assert_eq!(client.take_mock_sample(delayed_callback), None);
+    assert_eq!(client.take_mock_sample(fresh), Some(43));
+}
+
+#[test]
+fn partial_audio_start_is_purged_and_requires_fresh_activation() {
+    #[derive(Default)]
+    struct PartialAudio {
+        source: MockAudio,
+        failed: Option<AudioCapture>,
+    }
+
+    impl AudioSource for PartialAudio {
+        fn start(&mut self, capture: AudioCapture) -> Result<(), Error> {
+            self.source.start(capture)?;
+            if self.failed.is_none() {
+                self.failed = Some(capture);
+                assert!(self.source.capture(capture, 99));
+                return Err(Error::MicDenied);
+            }
+            Ok(())
+        }
+
+        fn stop_and_purge(&mut self) {
+            self.source.stop_and_purge();
+        }
+    }
+
+    let context = context(7);
+    let mut client = Control::ready(
+        context,
+        id(10),
+        &keys(),
+        MockTransport::default(),
+        PartialAudio::default(),
+        FakeClock::default(),
+    )
+    .unwrap();
+    client
+        .update(
+            context,
+            1,
+            Update::Permissions(
+                id(10),
+                Permissions {
+                    talk: Capability::Available,
+                    broadcast: Capability::Unsupported,
+                },
+            ),
+        )
+        .unwrap();
+    client
+        .update(context, 2, Update::MicPermission(true))
+        .unwrap();
+    let before = client.snapshot();
+    let token = before.view.capture_generation;
+    assert_eq!(
+        client.submit(command(1, Intent::Press(token))),
+        Err(Error::MicDenied)
+    );
+    let after = client.snapshot();
+    assert!(!after.view.microphone_open);
+    assert_eq!(after.revision, before.revision + 1);
+    assert_eq!(
+        client.next_batch(before.cursor(), 1),
+        Batch::Delta {
+            from: before.cursor(),
+            to: after.cursor(),
+            changes: vec![Change {
+                view: after.view,
+                tree_revision: after.tree_revision
+            }],
+        }
+    );
+    let failed = client.audio.failed.unwrap();
+    assert_eq!(
+        client.audio.source.take(failed),
+        None,
+        "start error leaked a queued sample"
+    );
+    assert!(!client.can_transmit_audio(failed));
+    assert!(!client.audio.source.capture(failed, 99));
+    assert_eq!(
+        client.submit(command(2, Intent::Press(token))),
+        Err(Error::Stale)
+    );
+    assert_eq!(client.snapshot(), after);
+    let fresh_intent = Intent::Press(client.snapshot().view.capture_generation);
+    client.submit(command(2, fresh_intent)).unwrap();
+    let fresh = client.audio.source.registration().unwrap();
+    assert_ne!(fresh, failed);
+    assert!(!client.audio.source.capture(failed, 99));
+    assert!(!client.can_transmit_audio(failed));
+    assert!(client.can_transmit_audio(fresh));
+    assert_eq!(client.audio.source.take(fresh), None);
+}
+
+#[test]
+fn ordered_tree_and_permission_inputs_publish_all_due_writes_first() {
+    for tree in [true, false] {
+        let mut client = open();
+        input(&mut client, context(7), "tree", 0, 0).unwrap();
+        input(&mut client, context(7), "transfer", 1, 10).unwrap();
+        client.clock.advance(200);
+        input(&mut client, context(7), "send", 2, 10).unwrap();
+        client.clock.advance(ACK_TIMEOUT_MS);
+        let before = client.snapshot().cursor();
+        assert_eq!(client.replace_tree(context(6), 2, &[]), Err(Error::Stale));
+        assert_eq!(
+            client.replace_tree(context(7), 1, &[]),
+            Err(Error::Duplicate)
+        );
+        assert_eq!(client.snapshot().cursor(), before);
+        if tree {
+            client.replace_tree(context(7), 2, &[]).unwrap();
+        } else {
+            input(&mut client, context(7), "permissions", 10, 2).unwrap();
+        }
+        let after = client.snapshot();
+        assert_eq!(
+            after.view.transfer.unwrap().outcome,
+            Outcome::Uncertain,
+            "ordered input left an expired transfer pending"
+        );
+        assert_eq!(after.view.message.unwrap().outcome, Outcome::Uncertain);
+        let Batch::Delta { from, to, changes } = client.next_batch(before, 3) else {
+            panic!("missing contiguous deltas");
+        };
+        assert_eq!(from, before);
+        assert_eq!(to, after.cursor());
+        assert_eq!(changes.len(), 3);
+        assert_eq!(
+            changes[0].view.transfer.unwrap().outcome,
+            Outcome::Uncertain
+        );
+        assert_eq!(changes[0].view.message.unwrap().outcome, Outcome::Pending);
+        assert_eq!(
+            changes[1].view.transfer.unwrap().outcome,
+            Outcome::Uncertain
+        );
+        assert_eq!(changes[1].view.message.unwrap().outcome, Outcome::Uncertain);
+        assert_eq!(changes[0].tree_revision, 1);
+        assert_eq!(changes[1].tree_revision, 1);
+        assert_eq!(changes[0].view.permissions, Permissions::default());
+        assert_eq!(changes[1].view.permissions, Permissions::default());
+        assert_eq!(changes[2].view, after.view);
+        assert_eq!(changes[2].tree_revision, after.tree_revision);
+        assert!(client.transport.queued.is_empty());
+    }
+}
+
+#[test]
+fn move_expiry_preserves_the_order_of_due_server_writes() {
+    for message_first in [true, false] {
+        let mut client = open();
+        let send = Intent::Send {
+            target: Target::Server,
+            draft: id(1),
+        };
+        let movement = Intent::Move(id(20));
+        let intents = if message_first {
+            [send, movement]
+        } else {
+            [movement, send]
+        };
+        client.submit(command(1, intents[0])).unwrap();
+        client.clock.advance(250);
+        client.submit(command(2, intents[1])).unwrap();
+        client.clock.advance(ACK_TIMEOUT_MS);
+        let before = client.snapshot().cursor();
+        assert_eq!(
+            client.replace_tree(context(7), 1, &rooms()),
+            Err(Error::NotReady)
+        );
+        let after = client.snapshot();
+        let Batch::Delta { from, to, changes } = client.next_batch(before, 2) else {
+            panic!("move expiry must be visible in the current epoch");
+        };
+        assert_eq!(from, before);
+        assert_eq!(to, after.cursor());
+        assert_eq!(
+            to.revision,
+            from.revision + if message_first { 2 } else { 1 }
+        );
+        if message_first {
+            assert_eq!(changes[0].view.phase, Phase::Ready);
+            assert_eq!(changes[0].view.movement.unwrap().outcome, Outcome::Pending);
+            assert_eq!(changes[0].view.message.unwrap().outcome, Outcome::Uncertain);
+        }
+        assert_eq!(changes.last().unwrap().view, after.view);
+        assert_eq!(after.view.phase, Phase::Reconnecting);
+        assert_eq!(after.view.movement.unwrap().outcome, Outcome::Uncertain);
+        assert_eq!(after.view.message.unwrap().outcome, Outcome::Uncertain);
+        let terminal = client.terminal_receipts(after.cursor()).unwrap();
+        assert_eq!(terminal.len(), 2);
+        assert_eq!(terminal[0].command.id, id(1));
+        assert_eq!(terminal[1].command.id, id(2));
+        assert!(client.transport.queued.is_empty());
+    }
 }

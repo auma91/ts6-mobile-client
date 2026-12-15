@@ -1,5 +1,5 @@
 //! Host boundaries for the synchronous session contract. Mock ports never open devices.
-use crate::control::{Command, Context, Error};
+use crate::control::{AudioCapture, Command, Context, Error};
 use crate::RequestId;
 use std::num::NonZeroU64;
 
@@ -22,7 +22,11 @@ pub trait KeyPort {
 }
 
 pub trait AudioSource {
-    fn start(&mut self, context: Context) -> Result<(), Error>;
+    /// Bind callbacks and queued frames to this registration's token.
+    /// Reject an outdated token before enqueueing any sample.
+    /// A partial failure may leave callbacks active until stop_and_purge.
+    fn start(&mut self, capture: AudioCapture) -> Result<(), Error>;
+    /// Invalidate the device gate before stopping callbacks and purging samples.
     fn stop_and_purge(&mut self);
 }
 
@@ -102,16 +106,16 @@ pub mod mock {
     #[derive(Default)]
     pub struct MockAudio {
         pub denied: bool,
-        active: Option<Context>,
+        active: Option<AudioCapture>,
         samples: VecDeque<i16>,
     }
     impl AudioSource for MockAudio {
-        fn start(&mut self, context: Context) -> Result<(), Error> {
+        fn start(&mut self, capture: AudioCapture) -> Result<(), Error> {
             self.stop_and_purge();
             if self.denied {
                 return Err(Error::MicDenied);
             }
-            self.active = Some(context);
+            self.active = Some(capture);
             Ok(())
         }
         fn stop_and_purge(&mut self) {
@@ -120,15 +124,20 @@ pub mod mock {
         }
     }
     impl MockAudio {
-        pub fn capture(&mut self, context: Context, sample: i16) -> bool {
-            if self.active != Some(context) || self.samples.len() >= 960 {
+        /// Copy once to simulate a callback bound at registration.
+        pub fn registration(&self) -> Option<AudioCapture> {
+            self.active
+        }
+
+        pub fn capture(&mut self, capture: AudioCapture, sample: i16) -> bool {
+            if self.active != Some(capture) || self.samples.len() >= 960 {
                 return false;
             }
             self.samples.push_back(sample);
             true
         }
-        pub fn take(&mut self, context: Context) -> Option<i16> {
-            if self.active != Some(context) {
+        pub(crate) fn take(&mut self, capture: AudioCapture) -> Option<i16> {
+            if self.active != Some(capture) {
                 return None;
             }
             self.samples.pop_front()
