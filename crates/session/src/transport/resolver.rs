@@ -1,7 +1,8 @@
 //! One configured server, one owned lookup at a time. Only the session driver
 //! may approve a preview. Resolution never acquires a connection.
 //!
-//! Delegate Backend::resolve and Backend::poll_resolution to [Resolver]. Give
+//! Delegate Backend::resolve and Backend::poll_resolution to [Resolver] using
+//! the driver's clock and unchanged absolute setup deadline. Give
 //! Driver::start the configured [Resolver::explicit_port]. In Backend::acquire,
 //! check [Resolver::take_preview] before using that exact numeric destination.
 //! Keep any additional destination policy and peer verification independent.
@@ -78,7 +79,7 @@ pub struct Resolver<D, C> {
     last: Option<NonZeroU64>,
     // Identify this resolver's operation without keeping the handle alive.
     active: Weak<()>,
-    preview: Option<SocketAddr>,
+    preview: Option<(SocketAddr, u64)>,
 }
 
 enum State<H> {
@@ -90,6 +91,7 @@ enum State<H> {
 pub struct Resolution<H> {
     owner: Arc<()>,
     attempt: Attempt,
+    setup_deadline_ms: u64,
     deadline: u64,
     state: Option<State<H>>,
     port: u16,
@@ -122,7 +124,12 @@ impl<D: PlatformDns, C: Clock> Resolver<D, C> {
         self.explicit
     }
 
-    pub fn resolve(&mut self, attempt: Attempt) -> Result<Resolution<D::Handle>, Failure> {
+    /// The local DNS timeout may shorten the driver's budget, never extend it.
+    pub fn resolve(
+        &mut self,
+        attempt: Attempt,
+        setup_deadline_ms: u64,
+    ) -> Result<Resolution<D::Handle>, Failure> {
         if attempt.server != self.server || self.last.is_some_and(|epoch| epoch >= attempt.epoch) {
             return Err(Failure::Stale);
         }
@@ -131,7 +138,7 @@ impl<D: PlatformDns, C: Clock> Resolver<D, C> {
         }
         self.last = Some(attempt.epoch);
         self.preview = None;
-        let deadline = self.clock.now_ms().saturating_add(self.timeout_ms);
+        let deadline = setup_deadline_ms.min(self.clock.now_ms().saturating_add(self.timeout_ms));
         self.check_time(deadline)?;
         let state = match &self.destination {
             Destination::Literal(ip) => State::Literal(*ip),
@@ -145,6 +152,7 @@ impl<D: PlatformDns, C: Clock> Resolver<D, C> {
         Ok(Resolution {
             owner,
             attempt,
+            setup_deadline_ms,
             deadline,
             state: Some(state),
             port: self.explicit.map_or(DEFAULT_PORT, NonZeroU16::get),
@@ -176,14 +184,19 @@ impl<D: PlatformDns, C: Clock> Resolver<D, C> {
         if self.active.as_ptr() != Arc::as_ptr(&op.owner) {
             return Poll::Ready(Err(Failure::Stale));
         }
-        let result = self.advance(op);
-        if let Poll::Ready(outcome) = result {
-            op.state = None;
-            op.remaining.clear();
-            self.active = Weak::new();
-            self.preview = outcome.ok().map(|(_, endpoint)| endpoint);
-        }
-        result
+        let outcome = match self.advance(op) {
+            Poll::Pending if self.clock.now_ms() < op.deadline => return Poll::Pending,
+            Poll::Pending => Err(Failure::Timeout),
+            Poll::Ready(outcome) => outcome,
+        };
+        op.state = None;
+        op.remaining.clear();
+        self.active = Weak::new();
+        // Releasing the handle and validating the answer also cost time.
+        self.check_time(op.deadline)?;
+        let (attempt, endpoint) = outcome?;
+        self.preview = Some((endpoint, op.setup_deadline_ms));
+        Poll::Ready(Ok((attempt, endpoint)))
     }
 
     fn advance(
@@ -231,7 +244,8 @@ impl<D: PlatformDns, C: Clock> Resolver<D, C> {
                     let name = hostname(&srv.target).ok_or(Failure::Resolution)?;
                     srv.target.truncate(name.len());
                 }
-                records.sort_by_key(|srv| srv.priority);
+                // RFC 2782 puts zeros first within each priority group.
+                records.sort_by_key(|srv| (srv.priority, srv.weight != 0));
                 op.remaining = records;
                 self.next_target(op)?;
             }
@@ -269,21 +283,28 @@ impl<D: PlatformDns, C: Clock> Resolver<D, C> {
         let first = records.first().ok_or(Failure::Resolution)?;
         let count = records.partition_point(|srv| srv.priority == first.priority);
         let group = &records[..count];
-        // At most MAX_ANSWERS u16 weights. Equal odds if all are zero.
+        // At most MAX_ANSWERS u16 weights. For an all-zero group choose
+        // a uniform first record. Otherwise RFC 2782 draws from 0..=total.
         let total: u32 = group.iter().map(|srv| u32::from(srv.weight)).sum();
-        let bound = if total == 0 { count as u32 } else { total };
-        let mut draw = self.dns.draw(bound);
-        let index = group
-            .iter()
-            .position(|srv| {
-                let weight = if total == 0 { 1 } else { u32::from(srv.weight) };
-                if draw < weight {
-                    return true;
-                }
-                draw -= weight;
-                false
-            })
-            .ok_or(Failure::Resolution)?;
+        let bound = if total == 0 { count as u32 } else { total + 1 };
+        self.check_time(op.deadline)?;
+        let draw = self.dns.draw(bound);
+        self.check_time(op.deadline)?;
+        if draw >= bound {
+            return Err(Failure::Resolution);
+        }
+        let index = if total == 0 {
+            draw as usize
+        } else {
+            let mut cumulative = 0;
+            group
+                .iter()
+                .position(|srv| {
+                    cumulative += u32::from(srv.weight);
+                    cumulative >= draw
+                })
+                .ok_or(Failure::Resolution)?
+        };
         let srv = records.remove(index);
         op.port = self.explicit.map_or(srv.port, NonZeroU16::get);
         self.host(op, srv.target)
@@ -299,10 +320,13 @@ impl<D: PlatformDns, C: Clock> Resolver<D, C> {
         if self.last != Some(epoch) {
             return Err(Failure::Stale);
         }
-        if self.preview != Some(endpoint) {
+        let (preview, setup_deadline_ms) = self.preview.ok_or(Failure::Endpoint)?;
+        if preview != endpoint {
             return Err(Failure::Endpoint);
         }
-        self.preview.take().ok_or(Failure::Endpoint)
+        self.preview = None;
+        self.check_time(setup_deadline_ms)?;
+        Ok(preview)
     }
 }
 
