@@ -10,11 +10,7 @@ use ts6_session::ports::mock::{FakeClock, Ids, MockAudio, MockKey, MockTransport
 fn public_ports_support_deterministic_replay() {
     let mut ids = Ids::default();
     let mut next = || ids.issue().unwrap();
-    let context = Context {
-        server: next(),
-        identity: next(),
-        epoch: next(),
-    };
+    let context = Context::new(next(), next(), next());
     let key = MockKey {
         server: context.server,
         identity: context.identity,
@@ -33,7 +29,7 @@ fn public_ports_support_deterministic_replay() {
     assert_eq!(client.mock_audio().registration(), None);
     let command = Command {
         schema: SCHEMA,
-        context,
+        context: client.snapshot().context,
         id: next(),
         intent: Intent::Send {
             target: Target::Channel(channel),

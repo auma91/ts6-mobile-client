@@ -78,21 +78,37 @@ fn capability_update(channel: ChannelId, scenario: u64) -> Update {
     Update::Permissions(channel, Permissions { talk, broadcast })
 }
 
-struct Replay {
-    client: Client,
+pub(super) struct Replay {
+    pub(super) client: Client,
+    // TSV epochs name the original connection, including for late observations.
+    contexts: BTreeMap<u64, Context>,
     registrations: BTreeMap<(u64, u64), AudioCapture>,
 }
 
 impl Replay {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
+        let (client, scope) = open();
         Self {
-            client: open(),
+            client,
+            contexts: BTreeMap::from([(scope.epoch.get(), scope)]),
             registrations: BTreeMap::new(),
         }
     }
 
-    fn apply(&mut self, epoch: u64, action: &str, a: u64, b: u64) -> Result<String, Error> {
+    pub(super) fn apply(
+        &mut self,
+        epoch: u64,
+        action: &str,
+        a: u64,
+        b: u64,
+    ) -> Result<String, Error> {
         let client = &mut self.client;
+        if action == "ready" {
+            client.reconnect(context(epoch), id(a), &keys())?;
+            self.contexts.insert(epoch, client.snapshot().context);
+            return Ok("-".into());
+        }
+        let scope = self.contexts[&epoch];
         match action {
             "deny_move" | "duplicate_denial" => {
                 let reason = match b {
@@ -108,7 +124,7 @@ impl Replay {
                 } else {
                     client.sequence + 1
                 };
-                client.update(context(epoch), sequence, Update::MoveDenied(id(a), reason))
+                client.update(scope, sequence, Update::MoveDenied(id(a), reason))
             }
             "broadcast_complete" => {
                 let outcome = match b {
@@ -118,19 +134,15 @@ impl Replay {
                     _ => panic!("unknown broadcast outcome {b}"),
                 };
                 client.update(
-                    context(epoch),
+                    scope,
                     client.sequence + 1,
                     Update::BroadcastCompleted(id(a), outcome),
                 )
             }
-            "stop" => client.submit(Command {
-                context: context(epoch),
-                ..command(a, Intent::StopShare)
-            }),
+            "stop" => client.submit(scope.command(a, Intent::StopShare)),
             "old_schema" => client.submit(Command {
                 schema: b.try_into().unwrap(),
-                context: context(epoch),
-                ..command(a, choose_source(client))
+                ..scope.command(a, choose_source(client))
             }),
             "overflow" => {
                 for _ in 0..a {
@@ -139,29 +151,22 @@ impl Replay {
                 Ok(())
             }
             "ack_receipt" => client.acknowledge_receipt(ReceiptId {
-                context: context(epoch),
+                context: scope,
                 request: id(a),
             }),
             "elapse" => {
                 client.clock.advance(a);
                 Ok(())
             }
-            "forced" => client.update(
-                context(epoch),
-                client.sequence + 1,
-                Update::Placement(id(a)),
-            ),
-            "capabilities" => client.update(
-                context(epoch),
-                client.sequence + 1,
-                capability_update(id(a), b),
-            ),
+            "forced" => client.update(scope, client.sequence + 1, Update::Placement(id(a))),
+            "capabilities" => {
+                client.update(scope, client.sequence + 1, capability_update(id(a), b))
+            }
             "press" => {
-                let context = context(epoch);
                 let previous = client.audio.registration();
-                input(client, context, action, a, b)?;
+                input(client, scope, action, a, b)?;
                 let registration = client.audio.registration().unwrap();
-                assert_eq!(registration.context, context);
+                assert_eq!(registration.context, scope);
                 if let Some(previous) = previous {
                     assert_eq!(registration, previous, "press restarted open capture");
                 } else {
@@ -186,7 +191,7 @@ impl Replay {
                     .take_mock_sample(self.registrations[&(epoch, a)])
                     .map_or_else(|| "empty".into(), |sample| sample.to_string()));
             }
-            _ => input(client, context(epoch), action, a, b),
+            _ => input(client, scope, action, a, b),
         }
         .map(|()| "-".into())
     }
