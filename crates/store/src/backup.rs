@@ -87,7 +87,9 @@ impl From<StoreError> for BackupError {
 pub trait BackupPort {
     /// Require fresh platform reauthentication for this operation, independent
     /// of any store or session unlock. Reject missing consent or a stale native
-    /// selection. Failure leaves no grant or staged material to clean up.
+    /// selection. A returned error guarantees that no grant or staged material
+    /// remains. If this call unwinds, cleanup must resolve any grant issued for
+    /// the reference.
     fn reauthenticate(&mut self, reference: &BackupReference) -> Result<(), BackupPortError>;
 
     /// Stage under the exact reference using its one-use authentication grant.
@@ -95,8 +97,10 @@ pub trait BackupPort {
     /// complete authenticated, encrypted portable identity.
     /// Restore authenticates the full backup, verifies the recovered key matches
     /// the reviewed identity, and stages it under a fresh, exclusive local handle.
-    /// Keep staged material private and reserved through commit or cleanup. On
-    /// error, any partial work remains addressable by this reference for cleanup.
+    /// Keep staged material private and any restore handle reserved through
+    /// commit or cleanup, even if staging unwinds before returning the handle.
+    /// On error or unwind, partial work remains addressable by this reference
+    /// for cleanup.
     fn stage_verified(
         &mut self,
         reference: &BackupReference,
@@ -104,8 +108,8 @@ pub trait BackupPort {
 
     /// Publish only the verified stage, atomically and with overwrite disabled.
     /// Reject expired or revoked authorization. Associate restored material with
-    /// the exact new registration for later access and deletion. An error,
-    /// including an uncertain outcome, must be recoverable through cleanup.
+    /// the exact new registration for later access and deletion. On error or
+    /// unwind, cleanup must be able to roll back any uncertain outcome.
     fn commit(
         &mut self,
         reference: &BackupReference,
@@ -114,8 +118,9 @@ pub trait BackupPort {
 
     /// Idempotently revoke the grant and roll back all partial or uncertain work
     /// belonging to the exact operation, including a partially published result.
-    /// Preserve all pre-existing material. Return an error if the reference is
-    /// unknown or if complete rollback cannot be established.
+    /// Preserve all pre-existing material. Allow retries after an unwind even
+    /// if rollback already completed. Return an error if the reference is unknown
+    /// or if complete rollback cannot be established.
     fn cleanup(&mut self, reference: &BackupReference) -> Result<(), BackupPortError>;
 }
 
@@ -217,6 +222,8 @@ impl Store {
     /// Call only after explicit confirmation of this reference. It is consumed
     /// even on failure. A restore is published to the store only after native
     /// commit, with its own locked registration and empty local metadata.
+    /// If a platform call unwinds, the host can recover the reference with
+    /// [`Store::pending_backup_cleanup`] and retry rollback.
     pub fn confirm_backup(
         &mut self,
         reference: &BackupReference,
@@ -240,10 +247,16 @@ impl Store {
             }
         }
 
-        platform
-            .reauthenticate(reference)
-            .map_err(BackupError::Platform)?;
-        let mut reserved_handle = None;
+        // Reauthentication can issue a grant before it returns.
+        self.backup = BackupState::Cleanup {
+            reference: reference.clone(),
+            handle: None,
+        };
+        if let Err(error) = platform.reauthenticate(reference) {
+            self.backup = BackupState::Idle;
+            return Err(BackupError::Platform(error));
+        }
+
         let result = (|| {
             let verified = platform
                 .stage_verified(reference)
@@ -263,7 +276,10 @@ impl Store {
                         handle,
                     },
                 ) if verified == *reference => {
-                    reserved_handle = Some(handle);
+                    self.backup = BackupState::Cleanup {
+                        reference: reference.clone(),
+                        handle: Some(handle),
+                    };
                     let owner = Arc::clone(&self.registration_owner);
                     let profiles = self.profiles_mut()?;
                     Self::check_registration(profiles, *identity, handle)?;
@@ -278,12 +294,9 @@ impl Store {
             }
         })();
 
-        if result.is_err() {
-            self.backup = BackupState::Cleanup {
-                reference: reference.clone(),
-                handle: reserved_handle,
-            };
-            self.retry_backup_cleanup(reference, platform)?;
+        match result {
+            Ok(()) => self.backup = BackupState::Idle,
+            Err(_) => self.retry_backup_cleanup(reference, platform)?,
         }
         result
     }
