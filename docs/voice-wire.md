@@ -146,6 +146,42 @@ device callback as required by the playback contract. The host handles
 audio already submitted to the native device. Packet buffering, decoder
 calls, mixer setup and route teardown stay off the real-time callback.
 
+## Native Rust session
+
+With `native-audio`, `Session::room_scope` reads the current Control and
+roster under the session lock using the authenticated `LocalSlot`. Keep that
+scope with the original work. `Session::transmit_room_next` revalidates it and
+runs `Room::transmit_next` with the original `CaptureSender`, its clock, the
+caller-provided Opus encoder and the reserved parent ID. The encoder and send
+closure run under the same lock as mute, placement, reconnect and close. Send
+the payload synchronously in the closure and keep both closures bounded.
+
+Create one worker with `Session::room_playout` and keep it across route
+replacements so it retains the playout replay floors. Start a device callback
+with `Session::start_room_playback` using the original completed enter-view
+stamp, authenticated local slot and a fresh increasing route ID. A display
+roster without authenticated slot bindings cannot authorize this route.
+
+Pass the original stamp, authenticated parent kind and bytes, exact
+`PacketOrigin`, route ID and burst to `Session::receive_room_packet`. The
+session copies the stable member from `Roster::resolve_slot` using the
+packet's stamp and slot while holding the owner lock. `Room` and `Playout`
+then check that mapping against the packet's original origin and the active
+room and route before queueing. `Session::play_room_due` rechecks admission,
+decodes the due mix and queues PCM to the bound device writer under that lock.
+The native playback callback reads only its ring.
+
+On the same worker, stop playback before publishing a roster observation
+that replaces its authority. Run `Session::sync_room_playback` after Control
+or roster changes before resuming packet or mix work. Sync, receive and mix
+retire the worker and silence the device callback on loss of authority. Slot
+conflict also retires the route. Control revokes the device ring immediately
+when a move enters pending state, on deafen or interruption, and when placement
+changes or the session disconnects. A denied move can admit a fresh route once
+the original room is confirmed again.
+
 Synthetic tests exercise the actual room admission and mixer, including
-wrap, jitter, marker handling, revocation and slot reuse. They use stub
-PCM and leave the Opus codec and live packet transport unverified.
+wrap, jitter, marker handling, revocation and slot reuse. The session tests
+also exercise muted join, gated capture, stale packet origin and reconnect
+with a synthetic peer, encoder and decoder. Opus interoperability, device
+audio and live packet transport remain unverified.
