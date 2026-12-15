@@ -1,0 +1,259 @@
+use std::{
+    convert::Infallible,
+    io::{Read, Write},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::{NonZeroU16, NonZeroU64},
+    task::Poll,
+    time::Instant,
+};
+use ts6_session::transport::{
+    resolver::{Answer, DnsError, PlatformDns, Query, Resolver, ServerAddress},
+    Attempt, SETUP_TIMEOUT_MS,
+};
+
+use super::Monotonic;
+
+// The shared parser allows up to 254 host bytes, a colon and five port digits.
+const MAX_ADDRESS_BYTES: usize = 260;
+const MAX_INPUT_BYTES: usize = MAX_ADDRESS_BYTES + 2; // Optional CRLF.
+
+enum Check {
+    NumericPreview,
+    NeedsPlatformDns,
+    InvalidAddress,
+    UnsafeAddress,
+    InputFailed,
+    PreviewFailed,
+}
+
+impl Check {
+    fn report(self) -> (u8, &'static str) {
+        match self {
+            Self::NumericPreview => (0, "Valid numeric address. Local resolver preview ready."),
+            Self::NeedsPlatformDns => (6, "Valid server name. Platform DNS required."),
+            Self::InvalidAddress => (2, "Invalid address. Enter one host with an explicit port."),
+            Self::UnsafeAddress => (7, "Unsafe address. Unspecified, broadcast or multicast."),
+            Self::InputFailed => (1, "Address input could not be read."),
+            Self::PreviewFailed => (1, "Local resolver preview failed."),
+        }
+    }
+}
+
+pub(super) fn run(input: impl Read, mut output: impl Write) -> u8 {
+    let (code, message) = check(input).report();
+    match writeln!(
+        output,
+        "{message} No DNS or sockets used. No trust established. No login. Connection gated pending approval."
+    ) {
+        Ok(()) => code,
+        Err(_) => 1,
+    }
+}
+
+fn check(input: impl Read) -> Check {
+    let mut bytes = Vec::with_capacity(MAX_INPUT_BYTES + 1);
+    if input
+        .take((MAX_INPUT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Check::InputFailed;
+    }
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Check::InvalidAddress;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Check::InvalidAddress;
+    };
+    let text = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
+    if text.len() > MAX_ADDRESS_BYTES {
+        return Check::InvalidAddress;
+    }
+    let Some((host, port)) = text.rsplit_once(':') else {
+        return Check::InvalidAddress;
+    };
+    let ip = numeric_host(host);
+    let address = match text.parse::<ServerAddress>() {
+        Ok(address) => address,
+        // The parser uses the same error for unsafe literals and bad syntax.
+        Err(_) if ip.is_some_and(unsafe_ip) && valid_port(port) => return Check::UnsafeAddress,
+        Err(_) => return Check::InvalidAddress,
+    };
+    let Some(port) = address.explicit_port() else {
+        return Check::InvalidAddress;
+    };
+    match ip {
+        Some(ip) => preview(address, SocketAddr::new(ip, port.get())),
+        None => Check::NeedsPlatformDns,
+    }
+}
+
+fn numeric_host(host: &str) -> Option<IpAddr> {
+    if let Some(ip) = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+    {
+        return ip.parse::<Ipv6Addr>().ok().map(IpAddr::V6);
+    }
+    host.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
+}
+
+fn valid_port(port: &str) -> bool {
+    port.len() <= 5
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<NonZeroU16>().is_ok()
+}
+
+fn unsafe_ip(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    ip.is_unspecified() || ip.is_multicast() || ip == Ipv4Addr::BROADCAST
+}
+
+struct NoDns;
+
+impl PlatformDns for NoDns {
+    type Handle = Infallible;
+
+    fn start(&mut self, _: &Query) -> Result<Self::Handle, DnsError> {
+        Err(DnsError)
+    }
+
+    fn poll(&mut self, handle: &mut Self::Handle) -> Poll<(Query, Answer)> {
+        match *handle {}
+    }
+
+    fn draw(&mut self, _: u32) -> u32 {
+        0
+    }
+}
+
+fn preview(address: ServerAddress, expected: SocketAddr) -> Check {
+    let attempt = Attempt {
+        server: NonZeroU64::MIN,
+        epoch: NonZeroU64::MIN,
+    };
+    let mut resolver = Resolver::from_address(
+        attempt.server,
+        address,
+        NoDns,
+        Monotonic(Instant::now()),
+        SETUP_TIMEOUT_MS,
+    );
+    let Ok(mut resolution) = resolver.resolve(attempt, SETUP_TIMEOUT_MS) else {
+        return Check::PreviewFailed;
+    };
+    if resolver.poll_resolution(&mut resolution) == Poll::Ready(Ok((attempt, expected))) {
+        Check::NumericPreview
+    } else {
+        Check::PreviewFailed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{run, MAX_INPUT_BYTES};
+    use std::io::{self, Cursor, Read};
+
+    fn assert_report(input: impl Read, expected_code: u8, expected_message: &str) {
+        let mut output = Vec::new();
+        assert_eq!(run(input, &mut output), expected_code);
+        assert_eq!(
+            output,
+            format!("{expected_message} No DNS or sockets used. No trust established. No login. Connection gated pending approval.\n").as_bytes()
+        );
+    }
+
+    #[test]
+    fn fixed_reports_for_literals_and_names() {
+        for input in [
+            "192.0.2.40:9987",
+            "[2001:db8::40]:65535\n",
+            "[::ffff:192.0.2.40]:00001\r\n",
+        ] {
+            assert_report(
+                input.as_bytes(),
+                0,
+                "Valid numeric address. Local resolver preview ready.",
+            );
+        }
+        assert_report(
+            b"marker.example.:9987\n".as_slice(),
+            6,
+            "Valid server name. Platform DNS required.",
+        );
+    }
+
+    #[test]
+    fn invalid_input_report_redacts_all_input() {
+        for input in [
+            b"".as_slice(),
+            b"marker.example",
+            b"[2001:db8::40]",
+            b"2001:db8::40:9987",
+            b"127.1:9987",
+            b"marker.example:",
+            b"marker.example:0",
+            b"marker.example:65536",
+            b"marker.example:+80",
+            b" ts.example:9987",
+            b"ts.example:9987\n\n",
+            b"ts.example:9987\r",
+            b"ts.example:9987\nsecond.example:9987\n",
+            b"ts.example:9987\0",
+            b"ts.example\xff:9987",
+            b"ts3://ts.example:9987",
+            b"marker:sentinel@ts.example:9987",
+            b"ts.example:9987?pin=sentinel",
+            b"255.255.255.255:0",
+            b"[ff02::1%1]:9987",
+        ] {
+            assert_report(
+                input,
+                2,
+                "Invalid address. Enter one host with an explicit port.",
+            );
+        }
+    }
+
+    #[test]
+    fn unsafe_literal_reports_are_distinct_and_redacted() {
+        for input in [
+            "0.0.0.0:9987",
+            "255.255.255.255:9987",
+            "224.0.0.1:9987",
+            "[::]:9987",
+            "[ff02::1]:9987",
+            "[::ffff:0.0.0.0]:9987",
+            "[::ffff:255.255.255.255]:9987",
+            "[::ffff:224.0.0.1]:9987",
+        ] {
+            assert_report(
+                input.as_bytes(),
+                7,
+                "Unsafe address. Unspecified, broadcast or multicast.",
+            );
+        }
+    }
+
+    #[test]
+    fn bounds_reads_and_redacts_io_errors() {
+        let mut long_input = Cursor::new([b'x'; MAX_INPUT_BYTES + 16]);
+        assert_report(
+            &mut long_input,
+            2,
+            "Invalid address. Enter one host with an explicit port.",
+        );
+        assert_eq!(long_input.position(), (MAX_INPUT_BYTES + 1) as u64);
+
+        struct BrokenInput;
+        impl Read for BrokenInput {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("synthetic detail"))
+            }
+        }
+        assert_report(BrokenInput, 1, "Address input could not be read.");
+    }
+}
