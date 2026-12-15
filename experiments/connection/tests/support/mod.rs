@@ -81,17 +81,21 @@ fn field(bytes: &[u8]) -> String {
     text.replace('/', "\\/")
 }
 
-fn fragment(id: u16, body: &str) -> Vec<u8> {
+fn fragment(id: u16, body: &str, key: &[u8; 16], nonce: &[u8; 16]) -> Vec<u8> {
     let [hi, lo] = id.to_be_bytes();
     let header = [hi, lo, 0x32];
     let mut bytes = body.as_bytes().to_vec();
-    let tag = Eax::<Aes128, U8>::new((&KEY).into())
-        .encrypt_in_place_detached((&NONCE).into(), &header, &mut bytes)
+    let tag = Eax::<Aes128, U8>::new(key.into())
+        .encrypt_in_place_detached(nonce.into(), &header, &mut bytes)
         .expect("fixture framing");
     [tag.as_slice(), &header, &bytes].concat()
 }
 
 pub fn frames() -> [Vec<u8>; 2] {
+    frames_with(FIRST_ID, &KEY, &NONCE)
+}
+
+pub fn frames_with(first: u16, key: &[u8; 16], nonce: &[u8; 16]) -> [Vec<u8>; 2] {
     let mut chain = vec![1];
     for (scalar, kind, payload) in [(13, 0, &b"abcdLab\0"[..]), (17, 32, &[])] {
         chain.push(0);
@@ -113,8 +117,8 @@ pub fn frames() -> [Vec<u8>; 2] {
         field(&[0xa7; 54])
     );
     [
-        fragment(FIRST_ID, &start),
-        fragment(FIRST_ID.wrapping_add(1), &end),
+        fragment(first, &start, key, nonce),
+        fragment(first.wrapping_add(1), &end, key, nonce),
     ]
 }
 

@@ -1,4 +1,5 @@
-//! Serialized, loopback-only opening through local proof inspection.
+//! Serialized opening through local proof inspection.
+pub mod foreground;
 use crate::{AckConfig, Handoff, Inputs, Probe, Scope};
 use std::{
     net::{Ipv4Addr, SocketAddr},
