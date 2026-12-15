@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "cases": [
+    {"case": "session", "observations": [
+      {"step": "connected", "observed_ms": 29, "snapshot": {"connection": "ready", "epoch": 1, "room": "lobby", "visible_rooms": 3, "mic": "closed", "result": "ok"}},
+      {"step": "denied_move", "observed_ms": 107, "snapshot": {"connection": "ready", "epoch": 1, "room": "lobby", "visible_rooms": 3, "mic": "closed", "result": "denied"}},
+      {"step": "moved", "observed_ms": 211, "snapshot": {"connection": "ready", "epoch": 1, "room": "voice", "visible_rooms": 3, "mic": "closed", "result": "ok"}},
+      {"step": "link_lost", "observed_ms": 304, "snapshot": {"connection": "reconnecting", "epoch": 1, "room": "none", "visible_rooms": 0, "mic": "closed", "result": "link_lost"}},
+      {"step": "stale_move_ignored", "observed_ms": 400, "snapshot": {"connection": "reconnecting", "epoch": 1, "room": "none", "visible_rooms": 0, "mic": "closed", "result": "link_lost"}},
+      {"step": "recovered", "observed_ms": 537, "snapshot": {"connection": "ready", "epoch": 2, "room": "lobby", "visible_rooms": 3, "mic": "closed", "result": "ok", "group_preserved": true}},
+      {"step": "disconnected", "observed_ms": 826, "snapshot": {"connection": "closed", "epoch": 2, "room": "none", "visible_rooms": 0, "mic": "closed", "occupied_slots": 0}}
+    ]},
+    {"case": "cancel", "observations": [
+      {"step": "connecting", "observed_ms": 26, "snapshot": {"connection": "connecting", "occupied_slots": 1, "mic": "closed"}},
+      {"step": "cancelled", "observed_ms": 114, "snapshot": {"connection": "closed", "occupied_slots": 0, "mic": "closed"}},
+      {"step": "late_setup_ignored", "observed_ms": 200, "snapshot": {"connection": "closed", "occupied_slots": 0, "mic": "closed"}}
+    ]},
+    {"case": "chat", "observations": [
+      {"step": "sent", "observed_ms": 48, "snapshot": {"result": "ok", "chat_attempts": 1, "channel_receipts": 1, "out_of_scope_receipts": 0}},
+      {"step": "ack_missing", "observed_ms": 178, "snapshot": {"result": "uncertain", "chat_attempts": 2, "channel_receipts": 2, "out_of_scope_receipts": 0}},
+      {"step": "no_replay", "observed_ms": 249, "snapshot": {"result": "uncertain", "chat_attempts": 2, "channel_receipts": 2, "out_of_scope_receipts": 0}}
+    ]},
+    {"case": "voice", "observations": [
+      {"step": "mic_denied", "observed_ms": 7, "snapshot": {"mic": "closed", "result": "denied", "voice_frames": 0}},
+      {"step": "ptt_active", "observed_ms": 159, "snapshot": {"mic": "open", "result": "ok", "voice_frames": 12, "peer_voice_markers": 10}},
+      {"step": "interrupted", "observed_ms": 201, "snapshot": {"mic": "closed", "voice_frames": 12}},
+      {"step": "stale_voice_dropped", "observed_ms": 313, "snapshot": {"mic": "closed", "voice_frames": 12}}
+    ]},
+    {"case": "files", "observations": [
+      {"step": "in_progress", "observed_ms": 40, "snapshot": {"transfer": "running", "partial_bytes": 64, "file_matches": false}},
+      {"step": "aborted", "observed_ms": 129, "snapshot": {"transfer": "aborted", "partial_bytes": 0, "file_matches": false}},
+      {"step": "retried", "observed_ms": 261, "snapshot": {"transfer": "complete", "partial_bytes": 0, "file_matches": true}}
+    ]},
+    {"case": "legacy_media", "observations": [
+      {"step": "unsupported", "observed_ms": 12, "snapshot": {"result": "unsupported", "share": "off", "picker_opens": 0, "share_frames": 0}}
+    ]},
+    {"case": "watch", "observations": [
+      {"step": "announced", "observed_ms": 25, "snapshot": {"watch": "available", "decoded_frames": 0}},
+      {"step": "viewing", "observed_ms": 156, "snapshot": {"watch": "viewing", "decoded_frames": 1}},
+      {"step": "source_left", "observed_ms": 218, "snapshot": {"watch": "off", "decoded_frames": 1, "connection": "ready"}}
+    ]},
+    {"case": "publish", "observations": [
+      {"step": "picker_cancelled", "observed_ms": 17, "snapshot": {"share": "off", "picker_opens": 1, "share_frames": 0, "peer_share_markers": 0}},
+      {"step": "publishing", "observed_ms": 131, "snapshot": {"share": "live", "picker_opens": 2, "share_frames": 1, "peer_share_markers": 1}},
+      {"step": "revoked", "observed_ms": 205, "snapshot": {"share": "off", "share_frames": 1, "peer_share_markers": 1, "connection": "ready"}},
+      {"step": "stale_share_dropped", "observed_ms": 322, "snapshot": {"share": "off", "share_frames": 1, "peer_share_markers": 1, "connection": "ready"}}
+    ]}
+  ]
+}

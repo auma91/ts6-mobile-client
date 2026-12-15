@@ -1,0 +1,110 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "case": "session",
+      "profiles": ["ts3", "ts6"],
+      "steps": [
+        {"step": "connected", "at_ms": 0, "deadline_ms": 90, "stimulus": "Connect with the disposable identity. Complete initial synchronization with lobby auto-placement, three visible rooms and one hidden room.",
+         "expect": {"connection": "ready", "epoch": 1, "room": "lobby", "visible_rooms": 3, "mic": "closed", "result": "ok"}},
+        {"step": "denied_move", "at_ms": 100, "deadline_ms": 180, "stimulus": "Request the locked room without its password. Return the move denial.",
+         "expect": {"connection": "ready", "epoch": 1, "room": "lobby", "visible_rooms": 3, "mic": "closed", "result": "denied"}},
+        {"step": "moved", "at_ms": 200, "deadline_ms": 280, "stimulus": "Request the open voice room. Confirm the authoritative move.",
+         "expect": {"connection": "ready", "epoch": 1, "room": "voice", "visible_rooms": 3, "mic": "closed", "result": "ok"}},
+        {"step": "link_lost", "at_ms": 300, "deadline_ms": 380, "stimulus": "Cut the link before the next acknowledgement. Withhold reconnect traffic.",
+         "expect": {"connection": "reconnecting", "epoch": 1, "room": "none", "visible_rooms": 0, "mic": "closed", "result": "link_lost"}},
+        {"step": "stale_move_ignored", "at_ms": 400, "deadline_ms": 480, "stimulus": "Deliver a delayed epoch-1 move success naming the locked room.",
+         "expect": {"connection": "reconnecting", "epoch": 1, "room": "none", "visible_rooms": 0, "mic": "closed", "result": "link_lost"}},
+        {"step": "recovered", "at_ms": 500, "deadline_ms": 600, "stimulus": "Restore the link and synchronize the original identity in the lobby with the same group access.",
+         "expect": {"connection": "ready", "epoch": 2, "room": "lobby", "visible_rooms": 3, "mic": "closed", "result": "ok", "group_preserved": true}},
+        {"step": "disconnected", "at_ms": 800, "deadline_ms": 890, "stimulus": "Disconnect the ready session and have the mock peer confirm slot release.",
+         "expect": {"connection": "closed", "epoch": 2, "room": "none", "visible_rooms": 0, "mic": "closed", "occupied_slots": 0}}
+      ]
+    },
+    {
+      "case": "cancel",
+      "profiles": ["ts3", "ts6"],
+      "steps": [
+        {"step": "connecting", "at_ms": 0, "deadline_ms": 90, "stimulus": "Start connecting. Hold the setup response after the mock peer reserves a slot.",
+         "expect": {"connection": "connecting", "occupied_slots": 1, "mic": "closed"}},
+        {"step": "cancelled", "at_ms": 100, "deadline_ms": 180, "stimulus": "Cancel setup before its withheld response arrives. Confirm the mock releases the slot.",
+         "expect": {"connection": "closed", "occupied_slots": 0, "mic": "closed"}},
+        {"step": "late_setup_ignored", "at_ms": 200, "deadline_ms": 280, "stimulus": "Deliver the withheld setup response and close again.",
+         "expect": {"connection": "closed", "occupied_slots": 0, "mic": "closed"}}
+      ]
+    },
+    {
+      "case": "chat",
+      "profiles": ["ts3", "ts6"],
+      "steps": [
+        {"step": "sent", "at_ms": 0, "deadline_ms": 90, "stimulus": "Send one synthetic marker to the current channel. Verify that only the channel peer receives it and acknowledge the submission.",
+         "expect": {"result": "ok", "chat_attempts": 1, "channel_receipts": 1, "out_of_scope_receipts": 0}},
+        {"step": "ack_missing", "at_ms": 100, "deadline_ms": 180, "stimulus": "Send a second marker to the same channel. Let the peer receive it, withhold the acknowledgement and advance through its deadline.",
+         "expect": {"result": "uncertain", "chat_attempts": 2, "channel_receipts": 2, "out_of_scope_receipts": 0}},
+        {"step": "no_replay", "at_ms": 200, "deadline_ms": 280, "stimulus": "Reconnect and deliver a duplicate normalized event for the second marker. Observe writes without another user submission.",
+         "expect": {"result": "uncertain", "chat_attempts": 2, "channel_receipts": 2, "out_of_scope_receipts": 0}}
+      ]
+    },
+    {
+      "case": "voice",
+      "profiles": ["ts3", "ts6"],
+      "network_faults": {"drop_marker_indices": [3, 10], "delay_ms_by_marker_index": {"4": 30, "7": 10}, "reorder_pair": [4, 5]},
+      "steps": [
+        {"step": "mic_denied", "at_ms": 0, "deadline_ms": 90, "stimulus": "Deny local mic access and attempt PTT in the voice room.",
+         "expect": {"mic": "closed", "result": "denied", "voice_frames": 0}},
+        {"step": "ptt_active", "at_ms": 100, "deadline_ms": 180, "stimulus": "Grant mic consent and press PTT. Submit 12 synthetic voice markers and apply the finite receive-side fault schedule.",
+         "expect": {"mic": "open", "result": "ok", "voice_frames": 12, "peer_voice_markers": 10}},
+        {"step": "interrupted", "at_ms": 200, "deadline_ms": 280, "stimulus": "Interrupt input while PTT is held. Close the gate before accepting another frame.",
+         "expect": {"mic": "closed", "voice_frames": 12}},
+        {"step": "stale_voice_dropped", "at_ms": 300, "deadline_ms": 380, "stimulus": "Offer four queued pre-interruption markers. Release PTT and restore focus without pressing PTT again.",
+         "expect": {"mic": "closed", "voice_frames": 12}}
+      ]
+    },
+    {
+      "case": "files",
+      "profiles": ["ts3", "ts6"],
+      "steps": [
+        {"step": "in_progress", "at_ms": 0, "deadline_ms": 90, "stimulus": "Start the classic transfer of a fixed 256-byte synthetic pattern. Hold it after the first 64 bytes.",
+         "expect": {"transfer": "running", "partial_bytes": 64, "file_matches": false}},
+        {"step": "aborted", "at_ms": 100, "deadline_ms": 180, "stimulus": "Abort and observe cleanup before starting another transfer.",
+         "expect": {"transfer": "aborted", "partial_bytes": 0, "file_matches": false}},
+        {"step": "retried", "at_ms": 200, "deadline_ms": 280, "stimulus": "Retry from byte zero. Compare sender and received digests locally and expose the equality flag.",
+         "expect": {"transfer": "complete", "partial_bytes": 0, "file_matches": true}}
+      ]
+    },
+    {
+      "case": "legacy_media",
+      "profiles": ["ts3"],
+      "steps": [
+        {"step": "unsupported", "at_ms": 0, "deadline_ms": 90, "stimulus": "Request the screen share flow on the mock legacy path without media negotiation.",
+         "expect": {"result": "unsupported", "share": "off", "picker_opens": 0, "share_frames": 0}}
+      ]
+    },
+    {
+      "case": "watch",
+      "profiles": ["ts6"],
+      "steps": [
+        {"step": "announced", "at_ms": 0, "deadline_ms": 90, "stimulus": "The stock-role mock announces a stream and has a fixed synthetic frame ready. Observe without opening it.",
+         "expect": {"watch": "available", "decoded_frames": 0}},
+        {"step": "viewing", "at_ms": 100, "deadline_ms": 180, "stimulus": "Explicitly open the stream and decode the marker frame.",
+         "expect": {"watch": "viewing", "decoded_frames": 1}},
+        {"step": "source_left", "at_ms": 200, "deadline_ms": 280, "stimulus": "Remove the source and offer a late queued frame. Keep voice connected.",
+         "expect": {"watch": "off", "decoded_frames": 1, "connection": "ready"}}
+      ]
+    },
+    {
+      "case": "publish",
+      "profiles": ["ts6"],
+      "steps": [
+        {"step": "picker_cancelled", "at_ms": 0, "deadline_ms": 90, "stimulus": "Offer a supported share path. Open and cancel the synthetic picker.",
+         "expect": {"share": "off", "picker_opens": 1, "share_frames": 0, "peer_share_markers": 0}},
+        {"step": "publishing", "at_ms": 100, "deadline_ms": 180, "stimulus": "Open the picker again and grant consent. Send one synthetic frame to the stock-role mock and verify it decodes.",
+         "expect": {"share": "live", "picker_opens": 2, "share_frames": 1, "peer_share_markers": 1}},
+        {"step": "revoked", "at_ms": 200, "deadline_ms": 280, "stimulus": "Revoke capture while voice remains connected.",
+         "expect": {"share": "off", "share_frames": 1, "peer_share_markers": 1, "connection": "ready"}},
+        {"step": "stale_share_dropped", "at_ms": 300, "deadline_ms": 380, "stimulus": "Offer one queued pre-revoke frame. Restore the route without fresh capture consent.",
+         "expect": {"share": "off", "share_frames": 1, "peer_share_markers": 1, "connection": "ready"}}
+      ]
+    }
+  ]
+}
