@@ -7,7 +7,7 @@ python scripts/check_contract.py
 cargo test --locked --offline -p ts6-session --features fixtures --test ports
 ```
 
-Pass `--kotlinc <path-to-kotlinc>` to the Python command for the JVM comparison. On Windows, Android Studio may include `plugins/Kotlin/kotlinc/bin/kotlinc.bat`. Put Java on PATH. Kotlin compares all three Rust traces against the expected values and checks privacy invariants and contiguous revisions. The JVM check must reject traces with false acceptance, a missing timeout error, missing or reordered revisions, a changed intermediate outcome or an admitted stale callback. Android ABI and generated binding checks run separately.
+Pass `--kotlinc <path-to-kotlinc>` to the Python command for the JVM comparison. On Windows, Android Studio may include `plugins/Kotlin/kotlinc/bin/kotlinc.bat`. Put Java on PATH. Kotlin compares all four Rust traces against the expected values and checks privacy invariants and contiguous revisions. The JVM check must reject traces with false acceptance, a missing timeout error, missing or reordered revisions, a changed intermediate outcome, an admitted stale callback or altered capability evidence in a snapshot or delta. Android ABI and generated binding checks run separately.
 
 The [SHA-256 manifest](session.sha256) covers the UTF-8 input files including headers and final LF. Normalize CRLF to LF before hashing for older Windows checkouts. The Python check runs the locked offline Rust suite with all features, compares each version's two emitted traces against the expected columns and prints a digest for one pass. For each snapshot hash concatenate all columns after the first four, separated by tabs, with one LF per row and no header. Keep old vectors intact when introducing a new version.
 
@@ -52,8 +52,8 @@ Get-FileHash "$out\classes.dex" | Format-List
 
 1. Select the test emulator explicitly using `adb -s <emulator>` for each operation. Check `shell getprop ro.product.cpu.abilist` and `shell getprop ro.dalvik.vm.native.bridge`. Record translation separately from native hardware.
 2. For each supported ABI, push only the just-built test executables printed by Cargo into a fresh directory under `/data/local/tmp`. Set their mode to 555. Run each with `--test-threads=1 --show-output`. Require exit zero for the unit, replay and port suites.
-3. Compare the lines beginning with `TS6` and a tab against the Windows output of `cargo test --workspace --all-features --locked --offline -- --show-output`. Compare in order **within each version** since Cargo may run the binaries in different orders. Require 70 v1, 78 v2 and 100 v3 rows, including both passes.
-4. To test ART, retain the DEX from the reader build, put it at the test root with mode 444 and place all three TSVs under `fixtures/`. From that root feed the Android rows without their leading `TS6` field and tab into `CLASSPATH=classes.dex dalvikvm ContractReaderKt`. Require all three versions to pass. Replace the first `uncertain` outcome with `accepted` and require a nonzero exit with a snapshot mismatch. Discard the test emulator state.
+3. Compare the lines beginning with `TS6` and a tab against the Windows output of `cargo test --workspace --all-features --locked --offline -- --show-output`. Compare in order **within each version** since Cargo may run the binaries in different orders. Require 70 v1, 78 v2, 100 v3 and 48 v4 rows, including both passes.
+4. To test ART, retain the DEX from the reader build, put it at the test root with mode 444 and place all four TSVs under `fixtures/`. From that root feed the Android rows without their leading `TS6` field and tab into `CLASSPATH=classes.dex dalvikvm ContractReaderKt`. Require all four versions to pass. Run one negative replay with the first `uncertain` outcome replaced by `accepted` and another with the first `+:2,+:3` capability field replaced by `+:1,+:3`. Require a nonzero exit with a snapshot mismatch for each. Discard the test emulator state.
 
 This tests the native Rust executables and the separate Kotlin reader. Generated bindings, app packaging, user interface, devices and live interoperability have their own gates.
 
@@ -105,10 +105,34 @@ The [mock ports](../crates/session/src/ports.rs) compile only for unit tests or 
 
 ## Version 3
 
-[Session v3](session-v3.tsv) extends the replay format with audio probes and a list of the deltas emitted by each input. It exercises the existing control schema 2. Each `elapse` advances the fake clock without running a scheduled tick. The next ordered adapter input first checks context and sequence, then handles due writes in deadline order before applying the input. A placement change invalidates the active audio registration and purges its queue before deadline retirement can call transport. At a tied deadline, message, transfer and move expire in that order. Move expiry enters reconnecting with the outcome uncertain and terminates any remaining writes for the lost connection. A valid input may return an error after publishing expiration deltas.
+[Session v3](session-v3.tsv) extends the replay format with audio probes and a list of the deltas emitted by each input. It preserves the control schema 2 projection. Each `elapse` advances the fake clock without running a scheduled tick. The next ordered adapter input first checks context and sequence, then handles due writes in deadline order before applying the input. A placement change invalidates the active audio registration and purges its queue before deadline retirement can call transport. At a tied deadline, message, transfer and move expire in that order. Move expiry enters reconnecting with the outcome uncertain and terminates any remaining writes for the lost connection. A valid input may return an error after publishing expiration deltas.
 
 In v3 a `press` that opens capture saves the device registration token under its epoch and request ID. A successful `press` while capture is open leaves the existing registration in place. For `sample` and `take`, the first column is the registration's original epoch and A is the request ID that opened capture. `sample` submits the synthetic sample in B and reports `queued` or `dropped`. `take` reports the sample or `empty`. `forced` reports authoritative placement in channel A. All other actions follow v2. The audio probe field is `-` when no sample operation is requested.
 
 The last column holds deltas separated by `|`, a dash for no change, or `resync` for a new epoch. Each delta lists revision, phase, channel, tree revision, permissions, audio, share, movement, message and transfer, separated by `~`. Rust fetches one change per batch. Both readers verify every intermediate view, the revision sequence, the final projection and the error for each input.
 
 Every start receives a fresh device token. Bind it to the callback at registration, reject samples with outdated tokens before enqueue and check the frame's token against `can_transmit_audio` immediately before sending. Gate closure invalidates the token synchronously and purges queued audio. Rust regression tests exercise repeated presses and request ID reuse after reconnect through the same replay logic. A separate test covers a port that queues a sample before returning a start error. A later attempt requires a fresh user action. Native audio I/O and transport require their own conformance tests.
+
+## Version 4
+
+[Session v4](session-v4.tsv) exercises control schema 3. Commands carrying an older control schema return `Schema` and old cursors require a resnapshot. Versions 2 and 3 replay the same typed inputs through their original two-character permission projection. Version 1 retains its own schema 1.
+
+The permissions field contains the talk and broadcast capabilities in that order, separated by a comma. `?` is unknown. `+:evidence` is available, `!:reason:evidence` is denied and `x:reason:evidence` is unsupported. Snapshots and deltas use the same encoding. Each reason family uses its own numeric codes.
+
+| Code family | 1 | 2 | 3 |
+| --- | --- | --- | --- |
+| Denial reason | Insufficient talk power | Missing permission | — |
+| Unsupported reason | Server feature unavailable | Incompatible codec | — |
+| Evidence source | Synthetic | Server permissions | Negotiation |
+
+The `capabilities` action takes the current channel in A and a scenario in B. Every scenario is synthetic. The source codes exercise the projection of server permission and negotiation evidence in the mock.
+
+| Scenario | Talk | Broadcast |
+| --- | --- | --- |
+| 0 | `!:1:2` | `x:1:3` |
+| 1 | `+:1` | `+:3` |
+| 2 | `+:2` | `+:3` |
+| 3 | `!:1:2` | `!:2:2` |
+| 4 | `!:2:2` | `!:2:2` |
+
+Changing only evidence or a reason publishes a delta and preserves capture authorization. An identical update leaves the revision unchanged. Revoking availability closes the affected gate and purges microphone samples when talk is revoked. Placement changes, disconnect and close reset both feature capabilities to unknown. Once reconnect admits a candidate for key unlock, that epoch is spent even if unlock fails. Unlock failure disconnects that candidate and preserves the published context and revision. Later attempts must use a higher epoch.
