@@ -6,7 +6,7 @@ use std::{
     task::Poll,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use ts6_connection_probe::direct::{Config, Direct, Error};
+use ts6_connection_probe::direct::{valid_answer, Config, Direct, Error};
 use ts6_peer_proof::ActiveSetup;
 use ts6_session::transport::{
     resolver::{Answer, DnsError, PlatformDns, Query, Resolver, ServerAddress, MAX_ANSWERS},
@@ -159,7 +159,7 @@ fn select_answer(input: impl Read) -> Option<SocketAddr> {
             ("28", ip) => IpAddr::V6(ip.parse().ok()?),
             _ => return None,
         };
-        if unsafe_ip(ip) {
+        if !valid_answer(ip) {
             return None;
         }
         first.get_or_insert(ip);
@@ -262,6 +262,19 @@ mod tests {
             let mut output = Vec::new();
             assert_eq!(super::prepare(batch.as_bytes(), &mut output), 8);
             assert_eq!(output, b"Direct route resolved. Authorized host build required. No server traffic or login.\n");
+        }
+    }
+
+    #[test]
+    fn unscoped_link_local_invalidates_the_entire_batch_in_either_order() {
+        for batch in [
+            "9987\n1 192.0.2.19\n28 fe80::1\n.\n",
+            "9987\n28 fe80::1\n1 192.0.2.19\n.\n",
+        ] {
+            assert!(preview_answers(batch.as_bytes()).is_none());
+            let mut output = Vec::new();
+            assert_eq!(super::prepare(batch.as_bytes(), &mut output), 1);
+            assert!(output.is_empty());
         }
     }
 
