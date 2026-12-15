@@ -8,6 +8,8 @@ use crate::ChannelId;
 use std::borrow::Cow;
 use std::num::{NonZeroU16, NonZeroU64};
 
+pub mod outcome;
+
 #[cfg(test)]
 mod roster_tests;
 #[cfg(test)]
@@ -46,6 +48,17 @@ pub fn write_channel_text(
     channel: Option<ChannelId>,
     write: impl FnOnce(&[u8]) -> Result<(), control::Error>,
 ) -> Result<(), control::Error> {
+    let encoded = take_channel_text(payloads, command, context, channel, Ok)?;
+    write(encoded.as_bytes())
+}
+
+fn take_channel_text<R>(
+    payloads: &Payloads,
+    command: Command,
+    context: Context,
+    channel: Option<ChannelId>,
+    prepare: impl FnOnce(String) -> Result<R, control::Error>,
+) -> Result<R, control::Error> {
     if command.schema != control::SCHEMA {
         return Err(control::Error::Schema);
     }
@@ -62,9 +75,10 @@ pub fn write_channel_text(
     if channel.ok_or(control::Error::NotReady)? != target {
         return Err(control::Error::WrongTarget);
     }
-    let (_, encoded) =
-        payloads.take_prepared(command, |payload| encode_channel_text(payload.text()))?;
-    write(encoded.as_bytes())
+    let (_, prepared) = payloads.take_prepared(command, |payload| {
+        prepare(encode_channel_text(payload.text())?)
+    })?;
+    Ok(prepared)
 }
 
 fn encode_channel_text(text: &str) -> Result<String, control::Error> {
