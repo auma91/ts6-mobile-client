@@ -36,44 +36,56 @@ does not log in and leaves the connection gated pending approval.
 
 ## Windows direct name preview
 
-`--resolve-address` is a separate, nonshipping opt-in that **can send a DNS
-query**. Cargo's offline mode does not prevent this. Use only on an approved
-Windows DNS path. Supply just one ASCII name with at least two labels and an
-explicit port through a private stdin pipe, with the same limits and EOF as
-the offline check. A final root dot is optional. Keep real addresses out of
-command lines, history, files and logs. Never include identity or login data.
+[resolve-address.ps1](resolve-address.ps1) is the foreground owner of a
+standalone, synchronous DNS preflight. **It can send a real DNS query.**
+Use it only on an approved Windows DNS path. Cargo offline mode applies
+only to the build. The Rust example no longer accepts `--resolve-address`.
 
-The [preview](examples/connect/resolve.rs) rejects literals, single labels,
-missing ports and extra arguments before platform setup. It submits a single
-`PlatformDns` host request. The shared resolver starts names with SRV even
-with an explicit port, so the preview uses its numeric path only. It checks
-the complete address set, preserves the first address and supplied port,
-then discards the preview. It never approves a route, contacts the server,
-establishes trust or starts login. Reports contain only fixed text.
+Build the matching validator from this directory in a trusted checkout on a
+fixed local drive. The path from `target` to the executable must have no
+junctions or symbolic links.
 
-The [Windows provider](examples/connect/windows_dns.rs) checks the system
-PowerShell and DnsClient manifest paths against the kernel's system root.
-It prepares one hidden, noninteractive process without profiles or inherited
-environment. The fixed script receives only the root-qualified name on stdin.
-It requests A and AAAA through `Resolve-DnsName -DnsOnly -NoHostsFile`.
-Only exact-owner address answers pass. Aliases, malformed or excess records,
-missing platform support and process errors fail closed. There is no SRV,
-nickname, TSDNS, search suffix or alternate resolver path.
+```powershell
+cargo build --offline --locked -j2 --release --example connect --target-dir target
+```
 
-The owner polls for exit before reading a bounded reply. Dropping the
-operation kills and reaps an unfinished helper. One five-second deadline
-covers preparation through numeric validation. Process creation and cleanup
-are synchronous OS operations and can delay return beyond that deadline.
-Exit 0 means a preview succeeded, 2 means invalid input or usage, 4 means
-timeout and 1 covers other failures, including unsupported platforms.
+The operator must run the system's 64-bit Windows PowerShell 5.1 as the
+top-level foreground process with these exact arguments in order,
+`-NoLogo -NoProfile -NonInteractive -File <absolute-path-to-resolve-address.ps1>`.
+Use FullLanguage only where already permitted. No execution policy override,
+background job, wrapper that outlives its caller, or script arguments.
+Supply a private stdin pipe with one ASCII name of at least two labels,
+an explicit port and EOF, within the offline check's byte and newline limits.
+The final root dot is optional. Never put the endpoint on a command line,
+in history, files or logs. Do not supply credentials or identity data.
 
-**Live Windows verification is pending.** The tests use synthetic answers and
-a controlled clock. They launch no helper. Before relying on this path,
-verify system directory resolution, module loading, DNS policy and actual
-egress on an authorized Windows machine, including alias rejection, absence
-of suffix or fallback queries, output privacy and cancellation with no
-surviving helper. The probe cannot control OS DNS caching, system logging or
-upstream recursion. Server traffic requires separate approval and evidence.
+1. The owner uses only `target\release\examples\connect.exe` relative to
+   this script. It sends the address to `--check-address` over stdin. It
+   requires exit 6, the exact name report and empty stderr. A stopped
+   pipeline, failed check or unexpected response cannot authorize DNS.
+2. The same PowerShell process imports the system DnsClient module and
+   calls `Resolve-DnsName -Type A_AAAA -DnsOnly -NoHostsFile` for the exact
+   rooted name. It rejects other owners, aliases and non-answer records.
+   It starts no DNS child and performs no SRV, nickname or fallback lookup.
+3. The offline `--preview-answers` mode reads the original port, 1 to 16
+   records (`1 <IPv4>` or `28 <IPv6>`) and a final dot, each on its own
+   LF-terminated line. A malformed, truncated, oversized or unsafe record
+   invalidates the entire batch.
+   The local resolver previews the first IP with that port and discards it.
+   Neither Rust invocation can send to the server, establish trust or log in.
+
+The owner is silent. Normal completion exits 0 for a valid preview or 1
+for failure. Discard interrupted runs regardless of the host exit code.
+Each offline child has a five-second exit wait. Reading stdin, module loading
+and foreground DNS can block. Ctrl+C can interrupt the pipeline but cannot
+recall a query already submitted to Windows. No detached DNS helper can
+survive owner termination. OS caching, logging and upstream recursion are
+outside this probe's control.
+
+**Live Windows verification is pending.** Socket-free tests cover the CLI
+parser, exact check report and synthetic answer batches. Verify cancellation
+during validation, module loading, privacy and actual DNS egress separately
+on an authorized host. No server traffic is approved by this preflight.
 
 ## Coordinator example
 
