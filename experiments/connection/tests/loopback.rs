@@ -1,0 +1,220 @@
+//! Coordinator only. Both sockets bind ephemeral IPv4 loopback ports.
+#![forbid(unsafe_code)]
+
+mod support;
+use std::{
+    cell::Cell,
+    io::ErrorKind,
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    num::NonZeroU64,
+    task::Poll,
+    thread,
+    time::{Duration, Instant},
+};
+use support::*;
+use ts6_connection_probe::{Inputs, Probe};
+use ts6_peer_proof::{ActiveSetup, Error, OsDisposable};
+use ts6_session::transport::{
+    init1::udp::{LoopbackAuthorization, UdpIssuedResponse, UdpOpening},
+    Attempt, Failure,
+};
+
+// The protocol clock is deterministic. Limit real waiting independently.
+fn drive<T>(mut poll: impl FnMut() -> Poll<T>) -> T {
+    let start = Instant::now();
+    loop {
+        if let Poll::Ready(output) = poll() {
+            return output;
+        }
+        assert!(start.elapsed() < Duration::from_secs(3), "loopback stalled");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn packet(server: &UdpSocket, peer: SocketAddr) -> Poll<Vec<u8>> {
+    let mut bytes = [0; 600];
+    match server.recv_from(&mut bytes) {
+        Ok((len, source)) => {
+            assert_eq!(source, peer);
+            Poll::Ready(bytes[..len].to_vec())
+        }
+        Err(err) if err.kind() == ErrorKind::WouldBlock => Poll::Pending,
+        Err(_) => panic!("fixture receive failed"),
+    }
+}
+
+fn send(server: &UdpSocket, peer: SocketAddr, bytes: &[u8]) {
+    assert!(peer.is_ipv4() && peer.ip().is_loopback());
+    assert_eq!(
+        server.send_to(bytes, peer).expect("fixture send"),
+        bytes.len()
+    );
+}
+
+fn issue<'a>(server: &UdpSocket, attempt: Attempt, clock: Time<'a>) -> UdpIssuedResponse<Time<'a>> {
+    let addr = server.local_addr().expect("fixture endpoint");
+    let mut resolver = preview(attempt, addr, clock);
+    let approved = LoopbackAuthorization::for_build(&build())
+        .begin(&mut resolver, attempt, addr, NOW as u32, RANDOM)
+        .expect("loopback approval");
+    let mut opening = UdpOpening::bind(approved).expect("loopback client");
+    let peer = opening.local_addr().expect("original port");
+    let cookie = cookie();
+    let challenge = challenge();
+    for (step, reply) in [(0, &cookie), (2, &challenge)] {
+        let request = drive(|| {
+            assert!(opening.poll(attempt, addr).is_pending());
+            packet(server, peer)
+        });
+        assert!(request.starts_with(b"TS3INIT1\0\x65\0\0\x08"));
+        assert_eq!(request[17], step);
+        if step == 0 {
+            assert!(request[22..26] == RANDOM);
+        } else {
+            assert!(request[18..] == cookie[12..]);
+        }
+        send(server, peer, reply);
+    }
+    let puzzle = drive(|| opening.poll(attempt, addr)).expect("challenge");
+    let mut step4 = puzzle.into_step4();
+    let issued = drive(|| step4.poll(attempt, addr, 3, &mut OsDisposable)).expect("step 4");
+    assert_eq!(issued.local_addr().expect("issued port"), peer);
+    let request = drive(|| packet(server, peer));
+    assert_eq!(request[17], 4);
+    assert!(request[18..250] == challenge[12..]);
+    assert!(request[314..].starts_with(b"clientinitiv alpha="));
+    issued
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Case {
+    Success,
+    WrongPin,
+    CancelPending,
+    CancelHandoff,
+    StaleHandoff,
+    ExpireSocket,
+    ExpireLicense,
+    Overrun,
+    CancelInspect,
+    ChangeInspect,
+    ExpireInspect,
+}
+
+#[test]
+#[ignore = "coordinator only: opens IPv4 loopback sockets"]
+fn issued_socket_to_scoped_candidate() {
+    use Case::*;
+    let cases = [
+        Success,
+        WrongPin,
+        CancelPending,
+        CancelHandoff,
+        StaleHandoff,
+        ExpireSocket,
+        ExpireLicense,
+        Overrun,
+        CancelInspect,
+        ChangeInspect,
+        ExpireInspect,
+    ];
+    for (index, case) in cases.into_iter().enumerate() {
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("loopback server");
+        server.set_nonblocking(true).expect("nonblocking");
+        let endpoint = server.local_addr().expect("fixture endpoint");
+        let attempt = Attempt {
+            server: NonZeroU64::MIN,
+            epoch: NonZeroU64::new(index as u64 + 1).expect("epoch"),
+        };
+        let ms = Cell::new(0);
+        let issued = issue(&server, attempt, Time(&ms));
+        let peer = issued.local_addr().expect("original port");
+        let pin = omega(if case == WrongPin {
+            PIN_SEED + 1
+        } else {
+            PIN_SEED
+        });
+        let root = point(7);
+        let inputs = Inputs {
+            first_id: FIRST_ID,
+            placeholder_key: KEY,
+            placeholder_nonce: NONCE,
+            pin: &pin,
+            authorized_root: &root,
+        };
+        let current = Cell::new(Some(attempt));
+        let unix = Cell::new(NOW);
+        let mut probe = Probe::new(issued, inputs, || {
+            Some(ActiveSetup {
+                attempt: current.get()?,
+                endpoint,
+                unix_seconds: unix.get(),
+            })
+        })
+        .expect("bind receiver");
+
+        let [first, last] = frames();
+        send(&server, peer, &first);
+        assert!(probe.poll().is_pending());
+        if case == CancelPending {
+            current.set(None);
+        }
+        send(&server, peer, &last);
+        let result = drive(|| probe.poll());
+        assert!(matches!(
+            probe.poll(),
+            Poll::Ready(Err(Error::Init1(Failure::InvalidState)))
+        ));
+        if case == WrongPin {
+            assert_eq!(result.err(), Some(Error::PinMismatch));
+            continue;
+        }
+        if case == CancelPending {
+            assert_eq!(result.err(), Some(Error::SetupExpiredOrChanged));
+            continue;
+        }
+        let handoff = result.expect("candidate");
+        match case {
+            CancelHandoff => current.set(None),
+            StaleHandoff => current.set(Some(Attempt {
+                epoch: attempt.epoch.saturating_add(1),
+                ..attempt
+            })),
+            ExpireSocket => ms.set(DEADLINE),
+            ExpireLicense => unix.set(NOW + 50),
+            _ => {}
+        }
+        let mut called = false;
+        let outcome = handoff.with_material(|material| {
+            called = true;
+            assert!(material.ephemeral_public().iter().any(|&b| b != 0));
+            assert!(material.session_iv().iter().any(|&b| b != 0));
+            match case {
+                Overrun => ms.set(DEADLINE),
+                CancelInspect => current.set(None),
+                ChangeInspect => current.set(Some(Attempt {
+                    epoch: attempt.epoch.saturating_add(1),
+                    ..attempt
+                })),
+                ExpireInspect => unix.set(NOW + 50),
+                _ => {}
+            }
+        });
+        assert_eq!(
+            called,
+            matches!(
+                case,
+                Success | Overrun | CancelInspect | ChangeInspect | ExpireInspect
+            )
+        );
+        let expected = match case {
+            Success => Ok(()),
+            CancelHandoff | CancelInspect => Err(Error::SetupExpiredOrChanged),
+            StaleHandoff | ChangeInspect => Err(Error::Init1(Failure::Stale)),
+            ExpireSocket | Overrun => Err(Error::Init1(Failure::Timeout)),
+            ExpireLicense | ExpireInspect => Err(Error::InvalidWindow),
+            _ => unreachable!(),
+        };
+        assert_eq!(outcome, expected);
+    }
+}
