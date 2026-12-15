@@ -80,6 +80,20 @@ impl Roster {
         commands: impl IntoIterator<Item = EnterViewCommand<'a>>,
         lookup: impl FnMut(&str) -> Option<MemberId>,
     ) -> Result<(), Error> {
+        self.replace_from_enter_view_if(control, batch, commands, lookup, || true)
+            .map(|_| ())
+    }
+
+    /// Returns false when the validated baseline loses its authority at commit.
+    /// An in-scope replacement has already retired the old rows in that case.
+    pub(crate) fn replace_from_enter_view_if<'a, T: Transport, A: AudioSource, C: Clock>(
+        &mut self,
+        control: &Control<T, A, C>,
+        batch: EnterViewBatch,
+        commands: impl IntoIterator<Item = EnterViewCommand<'a>>,
+        lookup: impl FnMut(&str) -> Option<MemberId>,
+        can_commit: impl FnOnce() -> bool,
+    ) -> Result<bool, Error> {
         let current = self
             .begin_replace(control, batch.stamp)
             .map_err(Error::Roster)?;
@@ -93,14 +107,21 @@ impl Roster {
             payloads.push(command.payload);
         }
         let (members, slots) = decode(&payloads, &batch, lookup)?;
-        self.install(
-            current,
-            batch.stamp,
-            batch.local_member,
-            &members,
-            Some(slots),
-        )
-        .map_err(Error::Roster)
+        let mut replacement = Self::new(control);
+        replacement
+            .install(
+                current,
+                batch.stamp,
+                batch.local_member,
+                &members,
+                Some(slots),
+            )
+            .map_err(Error::Roster)?;
+        if !can_commit() {
+            return Ok(false);
+        }
+        self.members = replacement.members;
+        Ok(true)
     }
 }
 
