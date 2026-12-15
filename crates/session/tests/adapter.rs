@@ -398,18 +398,43 @@ fn transfer_dial_and_token_are_one_shot_and_bound_to_the_socket() {
     revoked.emit(EPOCH, Event::Revoke(ticket.key));
     rejects(&revoked, &policy, write, TokenWrite);
 
-    trace.emit(EPOCH, write);
-    trace.emit(EPOCH, Event::Offer(ticket));
-    rejects_transfer(&trace, &policy, ticket);
-    rejects(
-        &trace,
-        &policy,
-        Event::DialTransfer(ticket, 2),
-        TransferDial,
-    );
-    trace.emit(EPOCH, Event::Release(SOCKET));
-    close(&mut trace);
-    assert_eq!(trace.check(&policy), Ok(()));
+    let second_ticket = Ticket {
+        key: TransferKey {
+            request: 2,
+            ..ticket.key
+        },
+        token: 3,
+    };
+    let second_socket = Resource::Socket(2);
+    trace.emit(EPOCH, Event::Grant(second_ticket.key, 10));
+    trace.emit(EPOCH, Event::Offer(second_ticket));
+    trace.emit(EPOCH, Event::DialTransfer(second_ticket, 2));
+    trace.emit(EPOCH, Event::Acquire(second_socket));
+
+    let mut monitor = trace
+        .replay(&policy)
+        .expect("both transfer sockets must open");
+    for (event, expected) in [
+        (Event::WriteToken(ticket, 2), Err(TokenWrite)),
+        (Event::WriteToken(second_ticket, 1), Err(TokenWrite)),
+        (write, Ok(())),
+        (Event::WriteToken(second_ticket, 2), Ok(())),
+        (Event::Offer(ticket), Ok(())),
+        (Event::DialTransfer(ticket, 1), Err(TransferDial)),
+        (write, Err(TokenWrite)),
+        (Event::DialTransfer(ticket, 3), Err(TransferDial)),
+        (Event::Release(SOCKET), Ok(())),
+        (Event::Release(second_socket), Ok(())),
+        (Event::CloseRequested, Ok(())),
+        (Event::Closed, Ok(())),
+    ] {
+        assert_eq!(
+            monitor.observe(trace.stamp(EPOCH, event)),
+            expected,
+            "{event:?}"
+        );
+    }
+    assert_eq!(monitor.finish(), Ok(()));
 }
 
 const SOCKET: Resource = Resource::Socket(1);
