@@ -70,6 +70,16 @@ Each row in [session-v1.tsv](session-v1.tsv) starts with the event epoch, action
 
 This initial contract models state transitions. It cannot acquire a microphone, capture a screen, negotiate a stream or contact a server. Native I/O, queue disposal, network interoperability and the rest of the application contracts need their own tests.
 
+## Connection scope in fixtures v2–v6
+
+Use `Context::new(server, identity, epoch)` to describe a synchronized candidate. After each successful `Control::ready` or `reconnect`, copy `control.snapshot().context`. The session assigns a fresh private instance even if the input came from an earlier snapshot. Reconnect still requires the same server and identity and a newer epoch than every admitted attempt.
+
+Bind commands, transport observations, tree updates and device callbacks to their original context when creating the work. Keep that context with queued work through delivery. Looking up the latest context when a callback fires can attach an old ACK to a new request. Correlate by full context and request ID. Use the original receipt identity to acknowledge outcomes retained across reconnect.
+
+If key unlock or instance allocation fails, the transport receives the unbound candidate for cleanup. Reconnect checks the phase, server, identity and epoch before touching the transport. Loss or close of an active connection disconnects the admitted context.
+
+The instance is local to the running process. Never persist or reconstruct it. A checked counter issues instances without retaining connection history and returns `Busy` on exhaustion. The synthetic replay maps each fixture epoch to its issued context within that run. TSV rows, schema numbers and snapshot digests exclude the process-local instance.
+
 ## Version 2
 
 [Session v2](session-v2.tsv) exercises the [control boundary](../crates/session/src/control.rs) starting at synchronized placement. The first four fields are input epoch, action, A and B. Server reference 60 and identity reference 90 stay constant. IDs are positive unsigned integers. A ready event after loss must increase the epoch and retain the same server and identity. Late events carry their original epoch. The adapter supplies strictly increasing event sequence numbers per epoch, including for rejected results. The duplicate tree input reuses the preceding sequence.
@@ -99,7 +109,7 @@ The three visible receipts show the latest operation of each kind. After resync,
 
 The tree field holds comma-separated `channel:parent:locked:visible` entries. Parent zero denotes a root. Hidden occupancy uses `?`. The two permission characters describe talk and broadcast in order. `?` means unknown, `+` available, `!` denied and `x` unsupported. The three audio digits indicate OS permission, open microphone and deafen. Share uses the v1 encoding. A dash denotes an absent tree or receipt.
 
-The synchronous owner returns a cursor containing schema, server, identity, epoch and revision. Each ordered change replaces the fixed-size control view and tree revision. Read tree rows at the matching current cursor. If the cursor is stale, reload the snapshot. The history holds 64 changes with a tested 32 KiB payload ceiling. A zero limit, gap, wrong scope, schema mismatch or expired cursor requires a new snapshot. A consumer that cancels its wait must discard its cursor and resnapshot. Async cancellation, binding lifetime and pacing still require the binding experiment.
+The synchronous owner returns a cursor containing schema, the full issued context and revision. Each ordered change replaces the fixed-size control view and tree revision. Read tree rows at the matching current cursor. If the cursor is stale, reload the snapshot. The history holds 64 changes with a tested 32 KiB payload ceiling. A zero limit, gap, wrong scope, schema mismatch or expired cursor requires a new snapshot. A consumer that cancels its wait must discard its cursor and resnapshot. Async cancellation, binding lifetime and pacing still require the binding experiment.
 
 The [mock ports](../crates/session/src/ports.rs) compile only for unit tests or with the `fixtures` feature. The external [port test](../crates/session/tests/ports.rs) shows how to supply a fake monotonic clock, deterministic IDs, scoped key lookup, bounded transport and synthetic audio source. Use default features for production. The ports carry opaque references and synthetic samples only. No live grants, private content or recorded media are part of these checks. If key unlock fails at the synchronization barrier, the session disconnects the candidate context and returns the key error. Reconnect checks phase and context before admitting a candidate.
 
