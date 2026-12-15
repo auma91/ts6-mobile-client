@@ -5,6 +5,12 @@ use std::{cell::RefCell, rc::Rc};
 mod transition_replay;
 
 const VECTORS: &str = include_str!("../../../../fixtures/session-v2.tsv");
+const AVAILABLE: Capability = Capability::Available(Evidence::Synthetic);
+const DENIED: Capability = Capability::Denied(DenialReason::PermissionMissing, Evidence::Synthetic);
+const UNSUPPORTED: Capability = Capability::Unsupported(
+    UnsupportedReason::ServerFeatureUnavailable,
+    Evidence::Synthetic,
+);
 type Client = Control<MockTransport, MockAudio, FakeClock>;
 
 fn id(n: u64) -> Id {
@@ -95,11 +101,10 @@ fn input(
         "tree" => client.replace_tree(event_context, sequence, &rooms()),
         "duplicate_tree" => client.replace_tree(event_context, sequence - 1, &rooms()),
         "permissions" => {
-            use Capability::*;
             let (talk, broadcast) = match b {
-                0 => (Denied, Denied),
-                1 => (Available, Unsupported),
-                2 => (Available, Available),
+                0 => (DENIED, DENIED),
+                1 => (AVAILABLE, UNSUPPORTED),
+                2 => (AVAILABLE, AVAILABLE),
                 _ => panic!(),
             };
             event(
@@ -155,12 +160,47 @@ fn input(
     }
 }
 
-fn capability(c: Capability) -> char {
+fn legacy_capability(c: Capability) -> char {
     match c {
         Capability::Unknown => '?',
-        Capability::Available => '+',
-        Capability::Denied => '!',
-        Capability::Unsupported => 'x',
+        Capability::Available(_) => '+',
+        Capability::Denied(..) => '!',
+        Capability::Unsupported(..) => 'x',
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PermissionProjection {
+    Legacy,
+    WithEvidence,
+}
+
+impl PermissionProjection {
+    fn encode(self, permissions: Permissions) -> String {
+        let Permissions { talk, broadcast } = permissions;
+        match self {
+            Self::Legacy => format!(
+                "{}{}",
+                legacy_capability(talk),
+                legacy_capability(broadcast)
+            ),
+            Self::WithEvidence => format!(
+                "{},{}",
+                encode_capability(talk),
+                encode_capability(broadcast)
+            ),
+        }
+    }
+}
+
+fn encode_capability(capability: Capability) -> String {
+    match capability {
+        Capability::Unknown => "?".into(),
+        Capability::Available(evidence) => format!("+:{}", evidence as u16),
+        Capability::Denied(reason, evidence) => format!("!:{}:{}", reason as u16, evidence as u16),
+        Capability::Unsupported(reason, evidence) => {
+            format!("x:{}:{}", reason as u16, evidence as u16)
+        }
     }
 }
 
@@ -184,7 +224,7 @@ fn receipt(value: Option<Receipt>) -> String {
     .to_ascii_lowercase()
 }
 
-fn encode(client: &Client, error: u16) -> String {
+fn encode(client: &Client, error: u16, projection: PermissionProjection) -> String {
     let state = client.snapshot();
     let tree = client
         .tree(state.cursor())
@@ -201,7 +241,7 @@ fn encode(client: &Client, error: u16) -> String {
         })
         .collect::<Vec<_>>()
         .join(",");
-    let fields = project(state.view, state.tree_revision);
+    let fields = project(state.view, state.tree_revision, projection);
     let tree = if tree.is_empty() { "-" } else { &tree };
     format!(
         "{error}\t{}\t{}\t{}\t{tree}\t{}",
@@ -212,7 +252,7 @@ fn encode(client: &Client, error: u16) -> String {
     )
 }
 
-fn project(v: View, tree_revision: u64) -> [String; 9] {
+fn project(v: View, tree_revision: u64, projection: PermissionProjection) -> [String; 9] {
     let share = match v.share {
         Share::Off => "off".into(),
         Share::Choosing(n) => n.to_string(),
@@ -222,11 +262,7 @@ fn project(v: View, tree_revision: u64) -> [String; 9] {
         format!("{:?}", v.phase).to_ascii_lowercase(),
         v.channel.map_or(0, Id::get).to_string(),
         tree_revision.to_string(),
-        format!(
-            "{}{}",
-            capability(v.permissions.talk),
-            capability(v.permissions.broadcast)
-        ),
+        projection.encode(v.permissions),
         format!(
             "{}{}{}",
             u8::from(v.mic_allowed),
@@ -257,9 +293,9 @@ fn replay() -> Vec<Snapshot> {
                 .map_or(0, |e| e as u16)
         };
         let state = client.snapshot();
-        assert_eq!(state.schema, 2);
+        assert_eq!(state.schema, 3);
         assert_eq!(state.context, context(n(5)));
-        let actual = encode(&client, error);
+        let actual = encode(&client, error, PermissionProjection::Legacy);
         assert_eq!(actual, f[4..].join("\t"), "line {} {}", i + 2, f[1]);
         println!("TS6\t2\t{actual}");
         match client.next_batch(cursor, 1) {
@@ -481,6 +517,30 @@ fn overflow_resync_recovers_pending_outcome_and_fresh_deltas() {
 }
 
 #[test]
+fn control_schema_two_is_rejected_without_publishing() {
+    let mut client = open();
+    let before = client.snapshot();
+    assert_eq!(
+        client.submit(Command {
+            schema: 2,
+            ..command(1, Intent::Deafen(true))
+        }),
+        Err(Error::Schema)
+    );
+    assert_eq!(
+        client.next_batch(
+            Cursor {
+                schema: 2,
+                ..before.cursor()
+            },
+            1
+        ),
+        Batch::Resync
+    );
+    assert_eq!(client.snapshot(), before);
+}
+
+#[test]
 fn scoped_keys_identity_and_reconnect_never_replay_a_write() {
     let mut client = open();
     let mut ids = Ids::default();
@@ -530,7 +590,7 @@ fn scoped_keys_identity_and_reconnect_never_replay_a_write() {
         client.reconnect(context(7), id(10), &key),
         Err(Error::Stale)
     );
-    client.reconnect(context(8), id(10), &key).unwrap();
+    client.reconnect(context(9), id(10), &key).unwrap();
     assert_eq!(client.transport.sent, 1);
     assert!(client.transport.queued.is_empty());
     assert_eq!(
@@ -545,7 +605,7 @@ fn scoped_keys_identity_and_reconnect_never_replay_a_write() {
     client.close();
     assert_eq!(client.transport.disconnects, 3);
     assert_eq!(
-        client.update(context(8), 1, Update::Lost),
+        client.update(context(9), 1, Update::Lost),
         Err(Error::Closed)
     );
 }
@@ -609,7 +669,7 @@ fn reconnect_disconnects_only_the_admitted_candidate_when_key_unlock_fails() {
     .unwrap();
     let ready = client.snapshot();
     assert_eq!(
-        client.reconnect(context(8), id(20), &locked),
+        client.reconnect(context(u64::MAX), id(20), &locked),
         Err(Error::NotReady)
     );
     assert_eq!(client.snapshot(), ready);
@@ -617,10 +677,22 @@ fn reconnect_disconnects_only_the_admitted_candidate_when_key_unlock_fails() {
 
     client.update(context(7), 1, Update::Lost).unwrap();
     let reconnecting = client.snapshot();
-    assert_eq!(
-        client.reconnect(context(7), id(20), &locked),
-        Err(Error::Stale)
-    );
+    for inadmissible in [
+        context(7),
+        Context {
+            server: id(61),
+            ..context(u64::MAX)
+        },
+        Context {
+            identity: id(91),
+            ..context(u64::MAX)
+        },
+    ] {
+        assert_eq!(
+            client.reconnect(inadmissible, id(20), &locked),
+            Err(Error::Stale)
+        );
+    }
     assert_eq!(disconnects.0.borrow().as_slice(), &[context(7)]);
     assert_eq!(
         client.reconnect(context(8), id(20), &locked),
@@ -629,7 +701,28 @@ fn reconnect_disconnects_only_the_admitted_candidate_when_key_unlock_fails() {
     assert_eq!(client.snapshot(), reconnecting);
     assert_eq!(disconnects.0.borrow().as_slice(), &[context(7), context(8)]);
 
+    assert_eq!(
+        client.reconnect(context(8), id(20), &key),
+        Err(Error::Stale),
+        "a failed epoch cannot admit its buffered updates through a retry"
+    );
+    assert_eq!(client.snapshot(), reconnecting);
+    assert_eq!(disconnects.0.borrow().as_slice(), &[context(7), context(8)]);
+    assert_eq!(
+        client.update(context(8), 1, Update::Placement(id(30))),
+        Err(Error::Stale)
+    );
     client.reconnect(context(9), id(20), &key).unwrap();
+    let reconnected = client.snapshot();
+    assert_eq!(reconnected.context, context(9));
+    assert_eq!(reconnected.revision, reconnecting.revision + 1);
+    for rejected in [context(7), context(8)] {
+        assert_eq!(
+            client.update(rejected, 1, Update::Placement(id(30))),
+            Err(Error::Stale)
+        );
+    }
+    assert_eq!(client.snapshot(), reconnected);
     drop(client);
     assert_eq!(
         disconnects.0.borrow().as_slice(),
@@ -911,6 +1004,79 @@ fn capture_generation_is_bound_to_context_and_placement() {
 }
 
 #[test]
+fn capability_details_publish_without_invalidating_capture() {
+    let mut client = open();
+    client
+        .update(
+            context(7),
+            1,
+            Update::Permissions(
+                id(10),
+                Permissions {
+                    talk: AVAILABLE,
+                    broadcast: UNSUPPORTED,
+                },
+            ),
+        )
+        .unwrap();
+    client
+        .update(context(7), 2, Update::MicPermission(true))
+        .unwrap();
+    client.submit(command(1, press(&client))).unwrap();
+    let registration = client.audio.registration().unwrap();
+
+    let talk = Capability::Available(Evidence::ServerPermissions);
+    for (sequence, permissions) in [
+        (
+            3,
+            Permissions {
+                talk,
+                broadcast: UNSUPPORTED,
+            },
+        ),
+        (
+            4,
+            Permissions {
+                talk,
+                broadcast: Capability::Unsupported(
+                    UnsupportedReason::IncompatibleCodec,
+                    Evidence::Synthetic,
+                ),
+            },
+        ),
+    ] {
+        let before = client.snapshot();
+        client
+            .update(
+                context(7),
+                sequence,
+                Update::Permissions(id(10), permissions),
+            )
+            .unwrap();
+        let after = client.snapshot();
+        assert_eq!(after.revision, before.revision + 1);
+        assert_eq!(after.view.permissions, permissions);
+        assert_eq!(
+            after.view.capture_generation,
+            before.view.capture_generation
+        );
+        assert_eq!(client.audio.registration(), Some(registration));
+        assert!(client.can_transmit_audio(registration));
+        assert_eq!(
+            client.next_batch(before.cursor(), 1),
+            Batch::Delta {
+                from: before.cursor(),
+                to: after.cursor(),
+                changes: vec![Change {
+                    view: after.view,
+                    tree_revision: after.tree_revision
+                }],
+            }
+        );
+    }
+}
+
+#[test]
 fn capture_generation_changes_when_room_or_authorization_changes() {
     for update in [
         Update::Interrupted,
@@ -918,15 +1084,15 @@ fn capture_generation_changes_when_room_or_authorization_changes() {
         Update::Permissions(
             id(10),
             Permissions {
-                talk: Capability::Denied,
-                broadcast: Capability::Available,
+                talk: DENIED,
+                broadcast: AVAILABLE,
             },
         ),
         Update::Permissions(
             id(10),
             Permissions {
-                talk: Capability::Available,
-                broadcast: Capability::Denied,
+                talk: AVAILABLE,
+                broadcast: DENIED,
             },
         ),
         Update::Placement(id(20)),
@@ -1025,8 +1191,8 @@ fn ordered_input_cannot_pass_an_expired_move_before_tick() {
     let permissions = Update::Permissions(
         id(20),
         Permissions {
-            talk: Capability::Available,
-            broadcast: Capability::Available,
+            talk: AVAILABLE,
+            broadcast: AVAILABLE,
         },
     );
     for update in [Some(permissions), Some(Update::MicPermission(true)), None] {
@@ -1123,8 +1289,8 @@ fn late_move_confirmation_applies_placement_without_reopening_its_receipt() {
             Update::Permissions(
                 id(30),
                 Permissions {
-                    talk: Capability::Available,
-                    broadcast: Capability::Available,
+                    talk: AVAILABLE,
+                    broadcast: AVAILABLE,
                 },
             ),
         )
@@ -1428,8 +1594,8 @@ fn movement_and_disconnect_purge_capture_before_transport_calls() {
                     Update::Permissions(
                         id(10),
                         Permissions {
-                            talk: Capability::Available,
-                            broadcast: Capability::Available,
+                            talk: AVAILABLE,
+                            broadcast: AVAILABLE,
                         },
                     ),
                 )
@@ -1913,8 +2079,8 @@ fn partial_audio_start_is_purged_and_requires_fresh_activation() {
             Update::Permissions(
                 id(10),
                 Permissions {
-                    talk: Capability::Available,
-                    broadcast: Capability::Unsupported,
+                    talk: AVAILABLE,
+                    broadcast: UNSUPPORTED,
                 },
             ),
         )

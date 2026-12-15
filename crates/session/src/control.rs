@@ -1,4 +1,4 @@
-//! Version two of the offline control boundary. All calls are serialized by one owner.
+//! Offline control boundary. All calls are serialized by one owner.
 //! The transport and device ports run outside a real-time callback.
 use crate::ports::{AudioSource, Clock, KeyPort, Transport};
 use crate::{ChannelId, Event, RequestId, Session, Share};
@@ -12,7 +12,7 @@ mod tests;
 #[cfg(any(test, feature = "fixtures"))]
 use crate::ports::mock::{FakeClock, MockAudio, MockTransport};
 
-pub const SCHEMA: u32 = 2;
+pub const SCHEMA: u32 = 3;
 pub const HISTORY: usize = 64;
 /// Pending writes reserve capacity until their terminal receipts are acknowledged.
 pub const RECEIPT_CAPACITY: usize = 64;
@@ -110,21 +110,54 @@ impl Error {
     }
 }
 
+/// Stable denial codes for a supported feature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum DenialReason {
+    InsufficientTalkPower = 1,
+    PermissionMissing = 2,
+}
+
+/// Stable codes for an unavailable feature path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum UnsupportedReason {
+    ServerFeatureUnavailable = 1,
+    IncompatibleCodec = 2,
+}
+
+/// Source of the determination for this feature in the current scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum Evidence {
+    Synthetic = 1,
+    ServerPermissions = 2,
+    Negotiation = 3,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Capability {
     #[default]
     Unknown,
-    Available,
-    Denied,
-    Unsupported,
+    Available(Evidence),
+    Denied(DenialReason, Evidence),
+    Unsupported(UnsupportedReason, Evidence),
 }
 impl Capability {
+    fn is_available(self) -> bool {
+        matches!(self, Self::Available(_))
+    }
+
+    fn same_availability_as(self, other: Self) -> bool {
+        std::mem::discriminant(&self) == std::mem::discriminant(&other)
+    }
+
     fn require(self) -> Result<(), Error> {
         match self {
             Self::Unknown => Err(Error::Unverified),
-            Self::Denied => Err(Error::Denied),
-            Self::Unsupported => Err(Error::Unsupported),
-            Self::Available => Ok(()),
+            Self::Denied(..) => Err(Error::Denied),
+            Self::Unsupported(..) => Err(Error::Unsupported),
+            Self::Available(_) => Ok(()),
         }
     }
 }
@@ -254,6 +287,7 @@ pub enum Batch {
 
 pub struct Control<T: Transport, A: AudioSource, C: Clock> {
     state: Snapshot,
+    highest_attempted_epoch: Id,
     room: Session,
     history: VecDeque<Change>,
     terminal: Vec<Receipt>,
@@ -317,6 +351,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                 view,
                 tree_revision: 0,
             },
+            highest_attempted_epoch: context.epoch,
             room,
             history: VecDeque::with_capacity(HISTORY),
             terminal: Vec::with_capacity(RECEIPT_CAPACITY),
@@ -439,7 +474,9 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
 
     fn publish_view(&mut self, before: View) {
         let after = self.state.view;
-        if before.permissions != after.permissions
+        let Permissions { talk, broadcast } = before.permissions;
+        if !talk.same_availability_as(after.permissions.talk)
+            || !broadcast.same_availability_as(after.permissions.broadcast)
             || before.mic_allowed != after.mic_allowed
             || before.deafened != after.deafened
             || is_pending(before.movement) != is_pending(after.movement)
@@ -774,7 +811,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                 view.channel != Some(channel)
             }
             Update::Permissions(channel, permissions) => {
-                view.channel == Some(channel) && permissions.talk != Capability::Available
+                view.channel == Some(channel) && !permissions.talk.is_available()
             }
             Update::MicPermission(false) | Update::Interrupted | Update::Lost => true,
             _ => false,
@@ -793,14 +830,10 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                     return Err(Error::WrongTarget);
                 }
                 self.state.view.permissions = permissions;
-                if before.permissions.talk == Capability::Available
-                    && permissions.talk != Capability::Available
-                {
+                if before.permissions.talk.is_available() && !permissions.talk.is_available() {
                     self.apply(Event::Mute);
                 }
-                self.apply(Event::ShareAvailable(
-                    permissions.broadcast == Capability::Available,
-                ));
+                self.apply(Event::ShareAvailable(permissions.broadcast.is_available()));
             }
             Update::MicPermission(allowed) => {
                 self.state.view.mic_allowed = allowed;
@@ -909,7 +942,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         // Keep same-epoch deltas available through shutdown. Reconnect clears them.
     }
 
-    /// Admit a synchronized transport context for a newer epoch after link loss.
+    /// Admit a synchronized transport context at an epoch newer than every prior attempt.
     pub fn reconnect(
         &mut self,
         context: Context,
@@ -925,10 +958,11 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         }
         if context.server != old.server
             || context.identity != old.identity
-            || context.epoch <= old.epoch
+            || context.epoch <= self.highest_attempted_epoch
         {
             return Err(Error::Stale);
         }
+        self.highest_attempted_epoch = context.epoch;
         keys.unlock(context.server, context.identity)
             .inspect_err(|_| self.transport.disconnect(context))?;
         self.state.context = context;
