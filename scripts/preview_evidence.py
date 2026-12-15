@@ -44,11 +44,15 @@ def baseline(env, now):
         return None
     if run["head_repository"]["full_name"] != REPO:
         return None
+    if not isinstance(run["created_at"], str):
+        return None
     age = now - datetime.fromisoformat(run["created_at"].replace("Z", "+00:00"))
     if not timedelta() <= age <= timedelta(days=1):
         return None
 
-    run_id, attempt = int(run["id"]), int(run["run_attempt"])
+    run_id, attempt = run["id"], run["run_attempt"]
+    if any(type(value) is not int or value <= 0 for value in (run_id, attempt)):
+        return None
     jobs = api(f"runs/{run_id}/attempts/{attempt}/jobs")["jobs"]
     for job in jobs:
         if (job["name"], job["head_sha"], job["conclusion"]) != ("android-preview", master, "success"):
@@ -61,7 +65,7 @@ def baseline(env, now):
 def main():
     try:
         link = baseline(os.environ, datetime.now(timezone.utc))
-    except (OSError, LookupError, TypeError, ValueError, subprocess.SubprocessError):
+    except (OSError, LookupError, TypeError, ValueError, OverflowError, subprocess.SubprocessError):
         link = None
     if not link:
         print("No verified matching Android preview. Running the full build.")
