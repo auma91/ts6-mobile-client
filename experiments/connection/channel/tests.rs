@@ -592,6 +592,48 @@ fn expiry_while_applying_an_outcome_cannot_authorize_a_retry() {
 }
 
 #[test]
+fn a_fragmented_move_blocks_initial_and_repeat_text_writes() {
+    for sent in [false, true] {
+        let lab = Lab::default();
+        let driver = RefCell::new(Driver::new(&lab, &lab));
+        let mut client = Client::new(&lab, &driver);
+        client.send(1, "old room");
+        if sent {
+            assert!(matches!(client.turn(), Step::Progress));
+            lab.now.set(250);
+        }
+        client.input(packet(1, 1, 0x32, b"notifyclient"), 9);
+        assert!(matches!(client.turn(), Step::Progress));
+        assert!(matches!(client.turn(), Step::IdleUntil(_)));
+        assert_eq!(lab.writes.borrow().len(), usize::from(sent) + 1);
+        client.input(packet(1, 2, 0x32, b"moved clid=7 ctid=22"), 10);
+        client.lost();
+        assert_eq!(client.outcome(), Outcome::Uncertain);
+        let writes = lab.writes.borrow();
+        assert_eq!(writes.len(), usize::from(sent) + 2);
+        assert!(writes[usize::from(sent)..]
+            .iter()
+            .all(|packet| packet[12] == 6));
+    }
+}
+
+#[test]
+fn a_fragmented_notification_allows_writes_only_after_classification() {
+    let lab = Lab::default();
+    let driver = RefCell::new(Driver::new(&lab, &lab));
+    let mut client = Client::new(&lab, &driver);
+    client.send(1, "same room");
+    client.input(packet(1, 1, 0x32, &NOTICE[..8]), 9);
+    assert!(matches!(client.turn(), Step::Progress));
+    assert!(matches!(client.turn(), Step::IdleUntil(_)));
+    client.input(packet(1, 2, 0x32, &NOTICE[8..]), 10);
+    assert!(matches!(client.turn(), Step::Notification(_)));
+    assert_eq!(lab.writes.borrow().len(), 2);
+    assert!(matches!(client.turn(), Step::Progress));
+    assert_eq!(lab.writes.borrow()[2][12], 0x22);
+}
+
+#[test]
 fn same_room_revocation_stops_the_first_write_and_retries() {
     for already_sent in [false, true] {
         let lab = Lab::default();

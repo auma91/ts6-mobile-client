@@ -355,6 +355,12 @@ impl<P: Port> Active<P> {
     }
 
     fn send_command(&mut self) -> Result<Step, Error> {
+        // Even a validated prefix can be the start of a placement change.
+        // Keep draining input and ACKing fragments, but defer all application
+        // writes until the caller can classify the complete inbound command.
+        if !self.frames.at_command_boundary() {
+            return Ok(Step::IdleUntil(self.cutoff()));
+        }
         // First unsent in wire order, then the oldest outstanding transmission.
         let Some((index, packet)) = self
             .flight
