@@ -4,6 +4,52 @@ Use [channel](channel.rs) on one serialized owner. Start [login](login.rs)
 only after independent peer verification, key confirmation and identity
 exchange on the approved connection. The opening probe supplies none of them.
 
+## Connected UDP lab for #10 and #12
+
+[`login::udp::UdpPort`](login/udp.rs) takes exclusive ownership of the
+already-connected UDP socket from that setup. Supply the original local
+address, Driver-issued `SetupBinding` and `Authentication`, transport
+`Binding`, absolute deadline and a live `Current` sampler. Both endpoints
+must be loopback with nonzero ports. The adapter checks the socket against
+the supplied endpoints and enables nonblocking mode. It never binds, dials,
+redirects or derives trust from those addresses. The owner must ensure
+socket provenance, no cloned handles, a clean receive path and fresh keys
+and positions. The opening handoff stays sealed. Live traffic remains disabled.
+
+Move the port into `Established::new` with the same binding and deadline.
+Pass that owner and the original setup into `Login::start` through `Session`.
+Keep the build, disclosure and admission checks in place. Both samplers must
+read the same authorized connection and monotonic clock. Keep the original
+candidate context in `Current` even after Control issues its separate context.
+Return `None` immediately on cancellation, lost consent or uncertainty.
+Keep callbacks bounded, synchronous and free of reentry. The adapter checks
+authority around each socket operation. Scope changes, clock reversal and
+expiry retire the port. A completed send cannot be recalled. A read checks
+the actual source and rejects oversized or truncated input before exposing
+any bytes. The 500-byte limit follows the [framing lab](../command-frames/README.md).
+
+For Channel, install `with_channel` before moving the port. Supply two
+independent callbacks. One reads the live published route. The other must
+consume original `Ingress` evidence for the exact received datagram on this
+connection, including receipts and repeats. Registration's first route
+check activates the lookup. UDP supplies no placement history. Never stamp
+a delayed packet with the current route, infer its origin from queue order
+or reuse evidence for identical bytes. Return `None` for missing or ambiguous
+evidence, which ends the channel. Without an independent source, omit
+`with_channel` and stop at login. The adapter retains at most one result,
+consumed immediately by the channel before framing or a blocked ACK.
+
+Only the coordinator with explicit loopback consent should run the
+[ignored UDP tests](login/tests/established_udp.rs) from this directory.
+They use synthetic Driver evidence, encrypted login and receipt fixtures,
+and an independent one-use ingress record. They also check withdrawal,
+destination changes, clock limits and truncation. These tests cannot prove
+live authentication, interoperability or server admission.
+
+```powershell
+cargo test --offline --locked -j2 --lib login::tests::established_udp:: -- --ignored
+```
+
 ## From login to channel text
 
 Drive `Login::step` in order. A true `settled()` confirms a complete tree,
