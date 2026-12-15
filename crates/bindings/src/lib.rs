@@ -263,7 +263,9 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
             else {
                 unreachable!()
             };
-            result.set(snapshot).unwrap();
+            result
+                .set(snapshot)
+                .expect("only the close owner publishes the shutdown snapshot");
             waiters
         };
         for waiter in close_waiters.into_iter().filter_map(|w| w.upgrade()) {
