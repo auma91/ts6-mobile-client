@@ -205,10 +205,15 @@ impl<'a, C: Clock + Clone + 'a> Flow<'a, C> {
 
         // Take ownership once. Only a live Pending turn may reinstall state.
         let state = std::mem::replace(&mut self.state, State::Finished(stage, false));
-        let result = self
-            .check_live()
-            .and_then(|_| self.advance(state))
-            .and_then(|next| self.check_live().map(|_| next));
+        let result = self.check_live().and_then(|_| {
+            let result = self.advance(state);
+            // Withdrawal also wins when the operation itself timed out.
+            // Never turn a terminal protocol or policy error into a retry.
+            match result {
+                Ok(next) => self.check_live().map(|_| next),
+                Err(error) => self.check_scope().and(Err(error)),
+            }
+        });
         match result {
             Ok(Some(next)) => {
                 self.state = next;
@@ -224,6 +229,17 @@ impl<'a, C: Clock + Clone + 'a> Flow<'a, C> {
     }
 
     fn check_live(&self) -> Result<u64, Cause> {
+        let unix = self.check_scope()?;
+        if self.clock.now_ms() >= self.deadline_ms {
+            // Sample the clock after activation, even on the final success
+            // path. A simultaneous withdrawal still outranks a timeout.
+            self.check_scope()?;
+            return Err(Failure::Timeout.into());
+        }
+        Ok(unix)
+    }
+
+    fn check_scope(&self) -> Result<u64, Cause> {
         let current = (self.config.active)().ok_or(Cause::Cancelled)?;
         let unix = current.unix_seconds;
         let scope = Scope {
@@ -231,9 +247,6 @@ impl<'a, C: Clock + Clone + 'a> Flow<'a, C> {
             endpoint: self.config.endpoint,
         };
         scope.check(Some(current))?;
-        if self.clock.now_ms() >= self.deadline_ms {
-            return Err(Failure::Timeout.into());
-        }
         Ok(unix)
     }
 
