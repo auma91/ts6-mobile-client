@@ -19,6 +19,8 @@ use std::net::SocketAddr;
 use std::num::{NonZeroU16, NonZeroU64};
 use std::task::Poll;
 
+pub mod resolver;
+
 #[cfg(test)]
 mod tests;
 
@@ -113,7 +115,13 @@ pub trait Backend {
 
     /// Resolve the configured destination using only approved platform DNS
     /// (including SRV) or a literal. No vendor, public fallback or TSDNS lookup.
-    fn resolve(&mut self, attempt: Attempt) -> Result<Self::Resolution, Failure>;
+    /// Forward the driver's absolute deadline unchanged on the same monotonic
+    /// clock. No lookup or preview may start at or after this deadline.
+    fn resolve(
+        &mut self,
+        attempt: Attempt,
+        setup_deadline_ms: u64,
+    ) -> Result<Self::Resolution, Failure>;
     fn poll_resolution(
         &mut self,
         op: &mut Self::Resolution,
@@ -312,8 +320,16 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         }
         self.last = Some(context);
         self.sequence = 0;
-        self.deadline = self.clock.now_ms().saturating_add(SETUP_TIMEOUT_MS);
-        self.state = State::Resolving(self.backend.resolve(context.into())?, explicit_port);
+        let now = self.clock.now_ms();
+        self.deadline = now.saturating_add(SETUP_TIMEOUT_MS);
+        if now >= self.deadline {
+            return Err(Failure::Timeout);
+        }
+        let resolution = self.backend.resolve(context.into(), self.deadline);
+        if self.clock.now_ms() >= self.deadline {
+            return Err(Failure::Timeout);
+        }
+        self.state = State::Resolving(resolution?, explicit_port);
         Ok(())
     }
 
@@ -442,7 +458,14 @@ impl<B: Backend, C: Clock> Driver<B, C> {
     pub fn poll(&mut self) -> Option<(Context, Event)> {
         let context = self.last?;
         let state = self.take_state();
-        match self.advance(context, state) {
+        let resolving = matches!(state, State::Resolving(..));
+        let result = self.advance(context, state);
+        // A backend poll or release can consume the last millisecond. Drop
+        // even a pending operation before returning to the session.
+        if resolving && self.clock.now_ms() >= self.deadline {
+            return Some((context, Event::Failed(Failure::Timeout)));
+        }
+        match result {
             Ok((next, event)) => {
                 self.state = next;
                 event.map(|event| (context, event))
