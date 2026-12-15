@@ -1,6 +1,7 @@
 //! Nonshipping backend transition after independent peer and identity verification.
 //! There is no path here from opening agreement or disposable proof inspection.
 
+pub mod credential;
 pub mod mute;
 pub mod udp;
 
