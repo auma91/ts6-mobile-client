@@ -89,8 +89,40 @@ impl Trace {
     }
 }
 
+fn check_activation() {
+    let settings = ts6_audio::VoiceActivation::new(1000, 500, 1).unwrap();
+    let mut calls = Trace::default();
+    let loud = [1000; SPLIT];
+    let quiet = [499; FRAME_SAMPLES];
+    for round in 0..ROUNDS {
+        let (mut session, mut registrations) = session();
+        press(&mut session, 1);
+        let (mut input, mut sender) = registrations.take_voice_activation(settings).unwrap();
+        calls.capture(&mut input, &quiet, 0, 0);
+        calls.capture(&mut input, &loud, 20, 1);
+        calls.capture(&mut input, &loud[..480], 50, 1);
+        assert_eq!(
+            sender.transmit_next(&session, 60, |pcm, ms| (*pcm, ms)),
+            Some(([1000; FRAME_SAMPLES], 20))
+        );
+        calls.capture(&mut input, &quiet, 60, 1);
+        assert!(!sender.is_closed());
+        match round % 4 {
+            0 => calls.capture(&mut input, &quiet, 80, 0),
+            1 => calls.capture(&mut input, &[0; FRAME_SAMPLES], 80, 0),
+            2 => calls.capture(&mut input, &loud, 82, 0),
+            _ => calls.capture(&mut input, &[1000; FRAME_SAMPLES * 3], 80, 2),
+        }
+        assert!(sender.is_closed());
+        assert_eq!(sender.transmit_next(&session, 100, |_, _| ()), None);
+        calls.capture(&mut input, &loud, 140, 0);
+    }
+    calls.verify("voice activation", ROUNDS * 6);
+}
+
 fn main() {
     observer::self_test();
+    check_activation();
     let (mut session, mut registrations) = session();
     press(&mut session, 1);
     let (mut input, mut sender) = registrations.take().unwrap();
