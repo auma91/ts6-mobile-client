@@ -46,6 +46,7 @@ use std::num::{NonZeroU16, NonZeroU64};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 
+pub mod client_init;
 pub mod init1;
 pub mod resolver;
 pub mod welcome;
