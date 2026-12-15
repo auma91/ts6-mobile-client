@@ -1,12 +1,13 @@
-use super::{candidate, id, keys, ready, send};
+use super::{candidate, fixture, id, keys, ready, send};
 use std::cell::{Cell, RefCell};
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
 use std::task::Poll;
-use ts6_bindings::{Command, Context, Error, Session, Update};
-use ts6_session::control::Outcome;
+use ts6_bindings::{Command, Context, Cursor, Error, Room, Session, Update};
+use ts6_session::control::{Capability, Evidence, Outcome, Permissions};
 use ts6_session::ports::mock::{FakeClock, MockAudio, MockKey};
 use ts6_session::ports::KeyPort;
+use ts6_session::transport::welcome::Welcome;
 use ts6_session::transport::{
     Attempt, AuthenticatedPeer, Authentication, Backend, Driver, Event, Failure, FailureOrigin,
     Frame, Incoming, KeyRequest, PeerFingerprint, Phase, SetupToken, VerifiedPeer,
@@ -14,8 +15,10 @@ use ts6_session::transport::{
 
 #[derive(Default)]
 struct Wire {
+    setup: Cell<Option<SetupToken>>,
     registration: Cell<Option<Context>>,
     queued: Cell<Option<Frame>>,
+    first_bound_update: Cell<Option<(u64, Update)>>,
     sent: Cell<Option<Command>>,
 }
 
@@ -61,6 +64,7 @@ impl Backend for &Wire {
         let context = authentication.context();
         assert_eq!(authentication.handle(), context.identity);
         assert_eq!(*epoch, context.epoch);
+        self.setup.set(Some(authentication.token()));
         self.registration.set(None);
         Ok(())
     }
@@ -68,6 +72,16 @@ impl Backend for &Wire {
     fn bind_context(&mut self, epoch: &mut NonZeroU64, issued: Context) {
         assert_eq!(*epoch, issued.epoch);
         assert_eq!(self.registration.replace(Some(issued)), None);
+        if let Some((sequence, update)) = self.first_bound_update.take() {
+            assert_eq!(
+                self.queued.replace(Some(Frame {
+                    context: issued,
+                    sequence,
+                    incoming: Incoming::Update(update),
+                })),
+                None
+            );
+        }
     }
 
     fn poll_frame(&mut self, _: &mut NonZeroU64) -> Poll<Result<Frame, (FailureOrigin, Failure)>> {
@@ -119,8 +133,7 @@ impl KeyPort for FixtureKeys {
     }
 }
 
-fn synchronize(port: &Port<'_>, wire: &Wire, context: Context) -> FixtureKeys {
-    let mut driver = port.borrow_mut();
+fn authenticate(driver: &mut Driver<&Wire, FakeClock>, context: Context) -> FixtureKeys {
     driver.start(context, None).unwrap();
     assert!(matches!(driver.poll(), Some((_, Event::Resolved(_)))));
     driver.approve(context, address()).unwrap();
@@ -130,6 +143,12 @@ fn synchronize(port: &Port<'_>, wire: &Wire, context: Context) -> FixtureKeys {
         local: keys(context),
     };
     driver.authenticate(context, &key).unwrap();
+    key
+}
+
+fn synchronize(port: &Port<'_>, wire: &Wire, context: Context) -> FixtureKeys {
+    let mut driver = port.borrow_mut();
+    let key = authenticate(&mut driver, context);
     wire.queued.set(Some(Frame {
         context,
         sequence: 1,
@@ -159,6 +178,131 @@ fn open<'a, 'b>(port: &'a Port<'b>, wire: &Wire) -> Session<&'a Port<'b>, MockAu
         )
         .unwrap(),
     )
+}
+
+#[test]
+fn named_tree_reads_the_confirmed_welcome_and_expires_on_change() {
+    let wire = Wire::default();
+    let context = candidate();
+    let mut driver = Driver::new(&wire, FakeClock::default());
+    let key = authenticate(&mut driver, context);
+    let token = wire.setup.get().unwrap();
+    let mut welcome = Welcome::new(token);
+    let init = welcome.receive(token, b"initserver aclid=7").unwrap();
+    wire.queued.set(Some(Frame {
+        context,
+        sequence: 1,
+        incoming: init.incoming().unwrap(),
+    }));
+    assert!(matches!(driver.poll(), Some((scope, Event::Admitted)) if scope == context));
+    for command in [
+        r"channellist cid=23 cpid=9 channel_order=0 channel_name=Night\sShift channel_flag_password=1",
+        "notifycliententerview clid=7 ctid=23",
+        "channellist cid=9 cpid=0 channel_order=0 channel_name=Games channel_flag_password=0",
+    ] {
+        assert_eq!(
+            welcome
+                .receive(token, command.as_bytes())
+                .unwrap()
+                .incoming(),
+            None
+        );
+    }
+    let complete = welcome.receive(token, b"channellistfinished").unwrap();
+    wire.queued.set(Some(Frame {
+        context,
+        sequence: 2,
+        incoming: complete.incoming().unwrap(),
+    }));
+    assert!(
+        matches!(driver.poll(), Some((scope, Event::Ready(channel))) if scope == context && channel == id(23))
+    );
+
+    let port = RefCell::new(driver);
+    let permissions = Permissions {
+        talk: Capability::Available(Evidence::Synthetic),
+        ..Permissions::default()
+    };
+    let first = Update::Permissions(id(23), permissions);
+    wire.first_bound_update.set(Some((3, first)));
+    let session = Session::open(
+        Driver::ready(
+            &port,
+            context,
+            &key,
+            MockAudio::default(),
+            FakeClock::default(),
+        )
+        .unwrap(),
+    );
+    let initial = session.snapshot();
+    assert_eq!(initial.view.channel, Some(id(23)));
+    assert_eq!(initial.view.permissions, Permissions::default());
+    let cursor = initial.cursor();
+    let rooms = [
+        Room {
+            id: id(9),
+            parent: None,
+            locked: false,
+            visible: None,
+        },
+        Room {
+            id: id(23),
+            parent: Some(id(9)),
+            locked: true,
+            visible: None,
+        },
+    ];
+    let rows = session.named_tree(cursor).unwrap();
+    assert_eq!(session.tree(cursor).unwrap(), rooms);
+    assert_eq!(rows.iter().map(|row| row.room).collect::<Vec<_>>(), rooms);
+    let expected_names = [Some("Games"), Some("Night Shift")];
+    for (row, name) in rows.iter().zip(expected_names) {
+        assert_eq!(row.name.as_deref(), name);
+    }
+    let debug = format!("{rows:?}\n{rows:#?}");
+    assert!(!debug.contains("Games") && !debug.contains("Night Shift"));
+
+    let foreign = fixture().snapshot().cursor();
+    assert_eq!(foreign.context.epoch, cursor.context.epoch);
+    assert_eq!(foreign.revision, cursor.revision);
+    assert_eq!(session.named_tree(foreign), Err(Error::Stale));
+    assert_eq!(
+        session.named_tree(Cursor {
+            schema: cursor.schema + 1,
+            ..cursor
+        }),
+        Err(Error::Stale)
+    );
+    let issued = wire.registration.get().unwrap();
+    assert_eq!(issued, initial.context);
+    assert_eq!(session.update(issued, 2, first), Err(Error::Duplicate));
+    let Some((scope, Event::Update(sequence, update))) = port.borrow_mut().poll() else {
+        panic!("missing first bound update");
+    };
+    assert_eq!((scope, sequence, update), (issued, 3, first));
+    session.update(scope, sequence, update).unwrap();
+    let after = session.snapshot();
+    assert_eq!(after.view.permissions, permissions);
+    assert_eq!(after.tree_revision, initial.tree_revision);
+    assert_eq!(session.named_tree(cursor), Err(Error::Stale));
+    assert_eq!(session.named_tree(after.cursor()).unwrap(), rows);
+
+    // An accepted metadata-only replacement clears names even for reused IDs.
+    session.replace_tree(issued, 4, &rooms).unwrap();
+    let replaced = session.snapshot().cursor();
+    assert_eq!(session.named_tree(after.cursor()), Err(Error::Stale));
+    let unnamed = session.named_tree(replaced).unwrap();
+    assert_eq!(
+        unnamed.iter().map(|row| row.room).collect::<Vec<_>>(),
+        rooms
+    );
+    assert!(unnamed.iter().all(|row| row.name.is_none()));
+    let closed = ready(session.close()).cursor();
+    assert_eq!(session.named_tree(replaced), Err(Error::Stale));
+    assert!(session.named_tree(closed).unwrap().is_empty());
+    drop(session);
+    assert_eq!(rows[1].name.as_deref(), Some("Night Shift"));
 }
 
 #[test]
