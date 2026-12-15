@@ -241,6 +241,17 @@ fn control_outcome(client: &Client, id: ReceiptId) -> Outcome {
 }
 
 #[test]
+fn upload_negotiation_distinguishes_the_approved_lengths() {
+    fn queued_intent(size: usize) -> Intent {
+        let (mut client, io, _) = client(vec![0; size]);
+        approve(&mut client, Direction::Upload, 1);
+        let queued = io.0.borrow().transport.queued.front().unwrap().intent;
+        queued
+    }
+    assert_ne!(queued_intent(3), queued_intent(7));
+}
+
+#[test]
 fn explicit_approval_ack_chunks_and_eof_gate_both_directions() {
     let bytes: Vec<_> = (0..CHUNK_BYTES + 19).map(|n| (n % 251) as u8).collect();
     for direction in [Direction::Upload, Direction::Download] {
@@ -263,6 +274,7 @@ fn explicit_approval_ack_chunks_and_eof_gate_both_directions() {
                     channel: id(30),
                     file: target.selection.file,
                     direction,
+                    bytes: bytes.len() as u64,
                 },
             })
         );
@@ -454,6 +466,7 @@ fn legacy_transfers_remain_exclusive_and_neither_action_bypasses_approval() {
         channel: id(30),
         file: id(81),
         direction: Direction::Upload,
+        bytes: 3,
     };
     for intent in [legacy, directed] {
         assert_eq!(

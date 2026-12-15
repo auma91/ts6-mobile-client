@@ -126,6 +126,8 @@ pub enum Intent {
         channel: ChannelId,
         file: Id,
         direction: Direction,
+        /// Exact approved upload length or expected download length in bytes.
+        bytes: u64,
     },
 }
 

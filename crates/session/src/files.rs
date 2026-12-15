@@ -268,6 +268,7 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
             id: request,
             intent: Intent::NegotiateTransfer {
                 direction: selection.direction,
+                bytes: access.bytes,
                 channel,
                 file: selection.file,
             },
