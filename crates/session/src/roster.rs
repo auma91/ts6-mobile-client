@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroU64;
 pub mod actions;
+pub mod decoder;
 
 pub const MAX_MEMBERS: usize = 4096;
 pub const MAX_NAME_BYTES: usize = 256;
@@ -192,8 +193,27 @@ impl Roster {
         local: MemberId,
         members: &[Member],
     ) -> Result<(), Error> {
+        let current = self.begin_replace(control, stamp)?;
+        self.install(current, stamp, local, members)
+    }
+
+    fn begin_replace<'a, T: Transport, A: AudioSource, C: Clock>(
+        &mut self,
+        control: &'a Control<T, A, C>,
+        stamp: Stamp,
+    ) -> Result<Current<'a>, Error> {
         let current = self.receive(control, stamp)?;
         self.members = None;
+        Ok(current)
+    }
+
+    fn install(
+        &mut self,
+        current: Current<'_>,
+        stamp: Stamp,
+        local: MemberId,
+        members: &[Member],
+    ) -> Result<(), Error> {
         if members.len() > MAX_MEMBERS {
             return Err(Error::Capacity);
         }
