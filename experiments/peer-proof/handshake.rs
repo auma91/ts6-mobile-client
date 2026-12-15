@@ -53,7 +53,9 @@ impl CandidateSession<'_> {
         self.recheck(active, endpoint)
     }
 
-    fn recheck(&mut self, active: Attempt, endpoint: SocketAddr) -> Result<(), Error> {
+    /// Sample the original setup, deadline and license window again before
+    /// proof I/O. Discard this candidate permanently on any failure.
+    pub fn recheck(&mut self, active: Attempt, endpoint: SocketAddr) -> Result<(), Error> {
         let now = (self.check)(active, endpoint)?;
         self.material.check_window(now)
     }

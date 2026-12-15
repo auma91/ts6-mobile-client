@@ -61,6 +61,38 @@ impl CommandsWithAcks {
         }
     }
 
+    /// Consume the first server ACK only under this attempt's fresh IV.
+    /// Require an exact acknowledgement of the just-sent clientek (Command 1).
+    /// Keep the resulting positions for clientinit. This checks the session
+    /// key only. The owner must enforce peer pinning, scope and consent.
+    /// Never try opening placeholders on failure.
+    pub fn after_clientek(
+        iv: Zeroizing<[u8; 64]>,
+        opening: super::opening::OpeningPositions,
+        datagram: &[u8],
+    ) -> Result<Self, FrameError> {
+        let first = Position {
+            generation: 0,
+            packet_id: 0,
+        };
+        let mut owner = Self::new(
+            iv,
+            0,
+            opening.inbound_command,
+            Position {
+                generation: 0,
+                packet_id: 2,
+            },
+            first,
+            opening.outbound_ack,
+        );
+        if owner.open_ack(first, datagram)? != 1 {
+            return Err(FrameError::UnexpectedPacketId);
+        }
+        owner.inbound_ack = first.successor();
+        Ok(owner)
+    }
+
     /// Send the borrowed batch in order before processing further input.
     pub fn seal_command(&mut self, command: &[u8]) -> Result<&[Datagram], BatchError> {
         if self.frames.failed {

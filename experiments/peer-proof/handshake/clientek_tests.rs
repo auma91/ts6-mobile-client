@@ -434,3 +434,54 @@ fn changes_during_signing_or_inspection_discard_the_result() {
         assert_eq!(checks.get(), fail_at);
     }
 }
+
+#[test]
+fn stage_binds_one_checked_proof_to_its_original_candidate_and_offset() {
+    let fixture = Fixture::signed(chain());
+    let time = Cell::new(0);
+    let (mut response, key) = level_fixture(&time, 4);
+    issue(&mut response);
+    let key = complete_level(&response, key, 8, 90);
+    let agreed = candidate(response, &fixture, || Some(live()));
+    let (agreed, public, offset) = key
+        .stage_exchange(agreed, |command| {
+            let text = std::str::from_utf8(command).expect("ASCII");
+            let (ek, _) = text
+                .strip_prefix("clientek ek=")
+                .unwrap()
+                .split_once(" proof=")
+                .unwrap();
+            decode(ek)
+        })
+        .expect("local staging");
+    assert_eq!(offset, 90);
+    agreed
+        .with_material(attempt(), endpoint(), |material| {
+            assert!(public == material.ephemeral_public());
+        })
+        .expect("same candidate");
+}
+
+#[test]
+fn stage_discards_incomplete_or_withdrawn_work() {
+    let fixture = Fixture::signed(chain());
+    let time = Cell::new(0);
+    let (mut response, key) = level_fixture(&time, 4);
+    issue(&mut response);
+    let agreed = candidate(response, &fixture, || Some(live()));
+    assert!(matches!(
+        key.stage_exchange(agreed, |_| panic!("no level work")),
+        Err(Error::Init1(Failure::InvalidState))
+    ));
+
+    let valid = Cell::new(true);
+    let (mut response, key) = level_fixture(&time, 4);
+    issue(&mut response);
+    let key = complete_level(&response, key, 0, 0);
+    let agreed = candidate(response, &fixture, || valid.get().then(live));
+    assert!(matches!(
+        key.stage_exchange(agreed, |_| valid.set(false)),
+        Err(Error::SetupExpiredOrChanged)
+    ));
+    assert!(!valid.get());
+}
