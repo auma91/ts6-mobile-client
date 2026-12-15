@@ -312,47 +312,69 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
         let Ok(index) = self.current(id) else {
             return Ok(());
         };
-        let active = &mut self.active[index];
-        let progress = active.progress;
-        if progress.status == Status::AwaitingAck {
+        if self.active[index].progress.status == Status::AwaitingAck {
             return Err(control::Error::NotReady.into());
         }
-        if !active.opened {
-            active.opened = true;
-            if self.io.open(id, active.offer).is_err() {
-                self.finish(index, Status::Failed(Error::Io));
-                return Ok(());
-            }
+        match self.pump_chunk(index) {
+            Ok(None) => {}
+            Ok(Some(status)) => self.finish(index, status),
+            Err(error) => self.finish(index, Status::Failed(error)),
         }
-        let approved = active.offer;
-        let remaining = progress.total - offset;
+        self.expire_idle();
+        Ok(())
+    }
+
+    fn check_idle(&self, deadline: u64) -> Result<u64, Error> {
+        let now = self.clock.now_ms();
+        if now >= deadline {
+            return Err(Error::IdleTimeout);
+        }
+        Ok(now)
+    }
+
+    fn pump_chunk(&mut self, index: usize) -> Result<Option<Status>, Error> {
+        let Active {
+            progress,
+            offer,
+            opened,
+            deadline,
+        } = self.active[index];
+        let id = progress.id;
+        self.check_idle(deadline)?;
+        if !opened {
+            self.active[index].opened = true;
+            let result = self.io.open(id, offer);
+            self.check_idle(deadline)?;
+            result?;
+        }
+        let remaining = progress.total - progress.bytes;
         let mut buffer = [0; CHUNK_BYTES];
         let limit = remaining.clamp(1, CHUNK_BYTES as u64) as usize;
-        match self.io.read(id, &mut buffer[..limit]) {
-            Ok(0) if remaining == 0 => {
-                let status = match self.check_access(approved) {
-                    Ok(()) => match self.io.publish(id, approved) {
-                        Ok(()) => Status::Complete,
-                        Err(PublishError::Failed) => Status::Failed(Error::Io),
-                        Err(PublishError::Uncertain) => Status::Uncertain,
-                    },
-                    Err(error) => Status::Failed(error),
-                };
-                self.finish(index, status);
-            }
-            Ok(0) => self.finish(index, Status::Failed(Error::Size)),
-            Ok(count) if remaining > 0 && count <= limit => {
-                if self.io.stage(id, &buffer[..count]).is_err() {
-                    self.finish(index, Status::Failed(Error::Io));
-                } else {
-                    active.deadline = self.clock.now_ms().saturating_add(self.idle_ms.get());
-                    active.progress.bytes += count as u64;
+        let read = self.io.read(id, &mut buffer[..limit]);
+        self.check_idle(deadline)?;
+        match read? {
+            0 if remaining == 0 => {
+                let access = self.check_access(offer);
+                self.check_idle(deadline)?;
+                access?;
+                // Once publication starts, a timeout cannot imply rollback.
+                match self.io.publish(id, offer) {
+                    Ok(()) if self.check_idle(deadline).is_ok() => Ok(Some(Status::Complete)),
+                    Ok(()) | Err(PublishError::Uncertain) => Ok(Some(Status::Uncertain)),
+                    Err(PublishError::Failed) => Err(Error::Io),
                 }
             }
-            Ok(_) => self.finish(index, Status::Failed(Error::Size)),
-            Err(_) => self.finish(index, Status::Failed(Error::Io)),
+            0 => Err(Error::Size),
+            count if remaining > 0 && count <= limit => {
+                let staged = self.io.stage(id, &buffer[..count]);
+                let now = self.check_idle(deadline)?;
+                staged?;
+                self.active[index].deadline = now.saturating_add(self.idle_ms.get());
+                self.active[index].progress.bytes += count as u64;
+                Ok(None)
+            }
+            _ => Err(Error::Size),
         }
-        Ok(())
     }
 
     /// Before acknowledgement, use a fresh Control command ID to abort negotiation.
@@ -483,22 +505,37 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
     }
 
     fn reconcile(&mut self) {
+        let now = self.clock.now_ms();
         let mut index = 0;
         while index < self.active.len() {
-            if let Some(status) = self.reconcile_one(index) {
+            if let Some(status) = self.reconcile_one(index, now) {
                 self.finish(index, status);
             } else {
                 index += 1;
             }
         }
+        self.expire_idle();
     }
 
-    fn reconcile_one(&mut self, index: usize) -> Option<Status> {
+    // Inspection or cleanup of a later sibling can exhaust an earlier budget.
+    // Each pass removes a receipt, so even cascading cleanup is bounded.
+    fn expire_idle(&mut self) {
+        loop {
+            let now = self.clock.now_ms();
+            let Some(index) = self
+                .active
+                .iter()
+                .position(|a| a.progress.status == Status::Transferring && now >= a.deadline)
+            else {
+                break;
+            };
+            self.finish(index, Status::Failed(Error::IdleTimeout));
+        }
+    }
+
+    fn reconcile_one(&mut self, index: usize, now: u64) -> Option<Status> {
         let Active {
-            offer,
-            progress,
-            deadline,
-            ..
+            offer, progress, ..
         } = self.active[index];
         // Observe a terminal negotiation before the consumer can acknowledge it.
         // Other requests may already have replaced the latest control view.
@@ -508,7 +545,7 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
                 Some(Outcome::Accepted) => {
                     let active = &mut self.active[index];
                     active.progress.status = Status::Transferring;
-                    active.deadline = self.clock.now_ms().saturating_add(self.idle_ms.get());
+                    active.deadline = now.saturating_add(self.idle_ms.get());
                 }
                 Some(Outcome::Aborted) => return Some(Status::Canceled),
                 Some(Outcome::Denied) => {
@@ -522,9 +559,6 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
         }
         if let Err(error) = self.check_access(offer) {
             return Some(Status::Failed(error));
-        }
-        if progress.status == Status::Transferring && self.clock.now_ms() >= deadline {
-            return Some(Status::Failed(Error::IdleTimeout));
         }
         None
     }

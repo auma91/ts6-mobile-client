@@ -848,9 +848,13 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         self.require_receipt_space()
             .and_then(|()| enqueue(&mut self.transport))
             .inspect_err(|error| {
-                // A closed send is synchronous link loss. No later poll is required.
                 if *error == Error::Closed {
-                    self.end(Phase::Reconnecting);
+                    let phase = if self.transport.terminal_failure(self.state.context) {
+                        Phase::Closed
+                    } else {
+                        Phase::Reconnecting
+                    };
+                    self.end(phase);
                 }
                 // A rejected move may already have interrupted capture.
                 self.publish_view(before);
@@ -1189,6 +1193,8 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         self.move_acknowledged = false;
         if self.state.view.phase == Phase::Ready {
             self.transport.disconnect(self.state.context);
+        } else if phase == Phase::Closed {
+            self.transport.cancel_reconnect(self.state.context);
         }
         self.state.view.phase = phase;
         self.state.view.permissions = Permissions::default();
