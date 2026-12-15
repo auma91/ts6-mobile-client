@@ -396,29 +396,74 @@ fn setup_quit_uses_only_the_remaining_budget_until_bound() {
     assert_eq!(lab.deadline.get(), SETUP_TIMEOUT_MS + QUIT_TIMEOUT_MS);
 }
 
+fn advance_setup(driver: &mut TestDriver, lab: &Lab, step: usize) {
+    match step {
+        0 => {}
+        1 => resolve(driver, lab),
+        2 => {
+            resolve(driver, lab);
+            driver.approve(context(), address()).unwrap();
+        }
+        3 => verify(driver, lab),
+        4 => {
+            verify(driver, lab);
+            driver.authenticate(context(), &keys()).unwrap();
+        }
+        5 => admit(driver, lab),
+        6 => synchronize(driver, lab),
+        _ => {
+            synchronize(driver, lab);
+            driver.disconnect(context());
+        }
+    }
+}
+
+#[test]
+fn cancelling_setup_is_idempotent_and_cannot_touch_a_bound_connection() {
+    for step in 0..=6 {
+        let (mut driver, lab, _) = start();
+        advance_setup(&mut driver, &lab, step);
+        let before = driver.phase();
+        let foreign = Context::new(context().server, id(99), context().epoch);
+        assert_eq!(driver.cancel_setup(foreign), Err(Failure::Stale));
+        assert_eq!(driver.phase(), before);
+        let expected = if step < 5 {
+            Phase::Closed
+        } else {
+            Phase::Closing
+        };
+        assert_eq!(driver.cancel_setup(context()), Ok(expected));
+        assert_eq!(driver.cancel_setup(context()), Ok(expected));
+        assert_eq!(lab.quits.get(), usize::from(step >= 5));
+        lab.drained.set(Some(Ok(())));
+        assert_eq!(driver.poll(), None);
+        assert_eq!(driver.phase(), Phase::Closed);
+        assert_eq!(lab.live.get(), 0);
+        assert_eq!(driver.start(context(), None), Err(Failure::Stale));
+        let next = Context::new(context().server, context().identity, id(4));
+        driver.start(next, None).unwrap();
+        assert_eq!(driver.cancel_setup(context()), Err(Failure::Stale));
+        assert_eq!(driver.phase(), Phase::Resolving);
+        assert_eq!(driver.cancel_setup(next), Ok(Phase::Closed));
+        assert_eq!(lab.live.get(), 0);
+    }
+    let (driver, lab, time) = connected();
+    let owner = client(&driver, time);
+    let bound = owner.snapshot().context;
+    assert_eq!(
+        driver.borrow_mut().cancel_setup(context()),
+        Err(Failure::Stale)
+    );
+    assert_eq!(driver.borrow_mut().cancel_setup(bound), Err(Failure::Stale));
+    assert_eq!(driver.borrow().phase(), Phase::Ready);
+    assert_eq!(lab.quits.get(), 0);
+}
+
 #[test]
 fn drop_releases_every_phase_and_only_admitted_connections_quit() {
     for step in 0..=7 {
         let (mut driver, lab, _) = start();
-        match step {
-            0 => {}
-            1 => resolve(&mut driver, &lab),
-            2 => {
-                resolve(&mut driver, &lab);
-                driver.approve(context(), address()).unwrap();
-            }
-            3 => verify(&mut driver, &lab),
-            4 => {
-                verify(&mut driver, &lab);
-                driver.authenticate(context(), &keys()).unwrap();
-            }
-            5 => admit(&mut driver, &lab),
-            6 => synchronize(&mut driver, &lab),
-            _ => {
-                synchronize(&mut driver, &lab);
-                driver.disconnect(context());
-            }
-        }
+        advance_setup(&mut driver, &lab, step);
         drop(driver);
         assert_eq!(lab.live.get(), 0);
         assert_eq!(lab.quits.get(), usize::from(step >= 5));

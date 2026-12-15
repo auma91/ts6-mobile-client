@@ -41,6 +41,26 @@ fn failed_authentication_key_lookup_releases_the_unadmitted_connection() {
 }
 
 #[test]
+fn cancelling_an_admitted_setup_keeps_a_queued_terminal_denial() {
+    let (mut driver, lab, _) = start();
+    synchronize(&mut driver, &lab);
+    queue_failure(&lab, Failure::Banned);
+    for _ in 0..2 {
+        assert_eq!(driver.cancel_setup(context()), Ok(Phase::Closed));
+    }
+    assert_eq!(lab.live.get(), 0);
+    assert_eq!(lab.quits.get(), 0);
+    assert_eq!(
+        driver.poll(),
+        Some((context(), Event::Failed(Failure::Banned)))
+    );
+    assert_eq!(driver.poll(), None);
+    let next = Context::new(context().server, context().identity, id(4));
+    assert_eq!(driver.start(next, None), Err(Failure::Banned));
+    assert_eq!(lab.resolutions.get(), 1);
+}
+
+#[test]
 fn retry_ban_survives_the_final_poll_even_at_the_setup_deadline() {
     for at_deadline in [true, false] {
         let (driver, lab, time) = connected();
