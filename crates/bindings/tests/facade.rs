@@ -9,8 +9,8 @@ use std::task::{Context as TaskContext, Poll, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 use ts6_bindings::{
-    Batch, Change, Command, Context, Cursor, Error, ReceiptId, Session, Update, MAX_BATCH_BYTES,
-    MAX_BATCH_CHANGES, MAX_HISTORY_PAYLOAD_BYTES, SCHEMA,
+    Batch, Change, Command, Context, Cursor, Error, ReceiptId, Room, Session, Update,
+    MAX_BATCH_BYTES, MAX_BATCH_CHANGES, MAX_HISTORY_PAYLOAD_BYTES, SCHEMA,
 };
 use ts6_session::control::{
     AudioCapture, Capability, Control, Evidence, Intent, Outcome, Permissions, Phase, Target,
@@ -112,6 +112,24 @@ fn send(context: Context, request: u64) -> Command {
             draft: id(request),
         },
     )
+}
+
+#[test]
+fn named_tree_preserves_unnamed_room_metadata() {
+    let session = fixture();
+    let initial = session.snapshot();
+    assert!(session.named_tree(initial.cursor()).unwrap().is_empty());
+    let room = Room {
+        id: id(4),
+        parent: None,
+        locked: false,
+        visible: Some(0),
+    };
+    session.replace_tree(initial.context, 1, &[room]).unwrap();
+    let rows = session.named_tree(session.snapshot().cursor()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].room, room);
+    assert!(rows[0].name.is_none());
 }
 
 #[test]
@@ -910,6 +928,10 @@ fn disconnect_can_reenter_while_a_competing_close_waits_for_the_final_snapshot()
         paused.recv_timeout(TIMEOUT).unwrap();
         assert_eq!(session.recover(), before);
         assert_eq!(session.snapshot(), before.snapshot);
+        assert_eq!(
+            session.named_tree(before.snapshot.cursor()),
+            Err(Error::Closed)
+        );
         assert_eq!(waking.try_recv(), Err(mpsc::TryRecvError::Empty));
         assert_eq!(session.submit(send(context, 2)), Err(Error::Closed));
         assert!(matches!(session.subscribe(), Err(Error::Closed)));
