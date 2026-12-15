@@ -17,11 +17,13 @@ const DEADLINE: u64 = 5000;
 const NONCE: [u8; 4] = [1, 2, 3, 4];
 
 #[derive(Clone, Default)]
-struct Time(Rc<Cell<u64>>);
+struct Time(Rc<Cell<u64>>, Rc<Cell<u64>>);
 
 impl Clock for Time {
     fn now_ms(&self) -> u64 {
-        self.0.get()
+        let now = self.0.get();
+        self.0.set(now.saturating_add(self.1.get()));
+        now
     }
 }
 
@@ -791,6 +793,24 @@ fn deadline_and_io_failures_retire_step_four_state() {
     let mut issued = issue(&mut fixture);
     fixture.queue(challenge(), ENDPOINT);
     fixture.io.borrow_mut().advance_time_on_receive = Some((fixture.time.clone(), DEADLINE));
+    assert_eq!(
+        Issued::poll_replay(&mut issued, ATTEMPT, ENDPOINT),
+        Err(Failure::Timeout)
+    );
+    let io = fixture.io.borrow();
+    assert!(io.dropped);
+    assert_eq!(io.sends.len(), 3);
+}
+
+#[test]
+fn replay_expiring_while_matching_the_challenge_is_never_sent() {
+    let mut fixture = Fixture::new();
+    let mut issued = issue(&mut fixture);
+    fixture.queue(challenge(), ENDPOINT);
+    // Before receive, after receive and matching all precede the deadline.
+    // The final permission to send must be sampled again after matching.
+    fixture.time.0.set(DEADLINE - 3);
+    fixture.time.1.set(1);
     assert_eq!(
         Issued::poll_replay(&mut issued, ATTEMPT, ENDPOINT),
         Err(Failure::Timeout)

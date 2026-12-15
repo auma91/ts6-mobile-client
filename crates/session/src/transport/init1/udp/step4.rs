@@ -221,6 +221,10 @@ impl<C: Clock, S: Datagram> Issued<C, S> {
                     .replay(self.bound.attempt, source, &self.bound.buffer[..len])?
             {
                 let len = packet.len();
+                // Matching a duplicate may cross the setup deadline.
+                if self.live.clock.now_ms() >= self.live.deadline_ms {
+                    return Err(Failure::Timeout);
+                }
                 let sent = self.bound.socket.send_to(packet, endpoint);
                 self.live.check_time()?;
                 return complete_send(sent, len);
