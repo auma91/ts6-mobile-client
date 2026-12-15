@@ -94,7 +94,11 @@ command is `clientek ek=<public> proof=<DER signature>` with standard padded
 Base64 and each slash escaped as `\/`. The command fits in 299 bytes.
 Fresh checks of the attempt, endpoint, cancellation, original deadline
 and license window bracket both signing and local verification. Only a
-success or error returns. Only synthetic unit tests can inspect wire bytes.
+success or error returns. The separate `stage_exchange` API requires completed identity work and
+runs a bounded local framing callback after the same verification. It
+returns the original candidate, callback result and identity offset only
+after the live checks pass. The callback must have no external effects.
+The connection owner separately authorizes any disposable proof I/O.
 
 This self-check shows that the disposable key matches the issued point.
 Anyone can replay a signed license and supply a different beta. The proof
