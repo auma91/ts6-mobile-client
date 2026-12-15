@@ -111,7 +111,7 @@ pub enum PublishError {
     Uncertain,
 }
 
-/// Exclusive limit for one stage or publish call on the Files monotonic clock.
+/// Exclusive limit for a file I/O operation on the Files monotonic clock.
 /// Progress can renew the idle limit but never extend the approved route.
 pub struct IoDeadline<'a> {
     clock: &'a dyn Clock,
@@ -136,13 +136,27 @@ impl IoDeadline<'_> {
 /// the original receipt, handles and revision. Calls for different receipts may
 /// interleave. An open or write may fail partway. Never dial or write tokens
 /// here. Use only the data stream already bound to this receipt by [egress].
-/// Check its deadline at the actual point of I/O, including publication.
+/// In `open`, `read`, `stage`, and `publish`, call [IoDeadline::check] after
+/// preparation and immediately before each I/O effect, including retries.
+/// If the check fails, stop before that effect.
 pub trait FileIo {
     fn inspect(&self, target: Target) -> Result<Access, IoError>;
     /// Open the approved source revision and prepare private staging.
-    fn open(&mut self, id: ReceiptId, approved: Offer) -> Result<(), IoError>;
+    /// Check the deadline just before acquiring handles or creating staging.
+    fn open(
+        &mut self,
+        id: ReceiptId,
+        approved: Offer,
+        deadline: IoDeadline<'_>,
+    ) -> Result<(), IoError>;
     /// Return zero only at EOF. The session supplies at most CHUNK_BYTES.
-    fn read(&mut self, id: ReceiptId, buffer: &mut [u8]) -> Result<usize, IoError>;
+    /// Check the deadline just before reading a source or receiving data.
+    fn read(
+        &mut self,
+        id: ReceiptId,
+        buffer: &mut [u8],
+        deadline: IoDeadline<'_>,
+    ) -> Result<usize, IoError>;
     /// Call [IoDeadline::check] immediately before writing or sending bytes.
     fn stage(
         &mut self,
@@ -160,7 +174,8 @@ pub trait FileIo {
         deadline: IoDeadline<'_>,
     ) -> Result<(), PublishError>;
     /// Release handles and discard unpublished staging, including after a
-    /// partial open or failed publish. Preserve any already published data.
+    /// failed open or publish. An open may have acquired no resources or only
+    /// some of them. Preserve any already published data.
     fn cleanup(&mut self, id: ReceiptId);
 }
 
@@ -488,10 +503,18 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
             ..
         } = self.active[index];
         let id = progress.id;
+        // The budget stays fixed until a successful stage renews the idle limit.
+        let (deadline_ms, expiry) = self.active[index]
+            .deadline()
+            .ok_or(control::Error::NotReady)?;
+        let deadline = || IoDeadline {
+            clock: &self.clock,
+            deadline_ms,
+        };
         if !opened {
             self.check_data_io(index, false)?;
             self.active[index].opened = true;
-            if let Err(error) = self.io.open(id, offer) {
+            if let Err(error) = self.io.open(id, offer, deadline()) {
                 self.check_deadline(index)?;
                 return Err(error.into());
             }
@@ -501,19 +524,12 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
         let limit = remaining.clamp(1, CHUNK_BYTES as u64) as usize;
         // A sibling callback or this transfer's open may have consumed the budget.
         self.check_data_io(index, false)?;
-        let read = self.io.read(id, &mut buffer[..limit]);
+        let read = self.io.read(id, &mut buffer[..limit], deadline());
         self.check_data_io(index, matches!(read, Ok(0)) && remaining == 0)?;
-        let (deadline_ms, expiry) = self.active[index]
-            .deadline()
-            .ok_or(control::Error::NotReady)?;
-        let deadline = IoDeadline {
-            clock: &self.clock,
-            deadline_ms,
-        };
         match read? {
             0 if remaining == 0 => {
                 // Once publication starts, a timeout cannot imply rollback.
-                match self.io.publish(id, offer, deadline) {
+                match self.io.publish(id, offer, deadline()) {
                     Ok(()) if self.check_deadline(index).is_ok() => Ok(Some(Status::Complete)),
                     Ok(()) | Err(PublishError::Uncertain) => Ok(Some(Status::Uncertain)),
                     Err(PublishError::Expired) => Err(expiry),
@@ -522,7 +538,7 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
             }
             0 => Err(Error::Size),
             count if remaining > 0 && count <= limit => {
-                let staged = self.io.stage(id, &buffer[..count], deadline);
+                let staged = self.io.stage(id, &buffer[..count], deadline());
                 let now = self.check_data_io(index, false)?;
                 staged?;
                 self.active[index].idle_deadline = Some(now.saturating_add(self.idle_ms.get()));

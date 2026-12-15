@@ -28,15 +28,27 @@ impl FileIo for &Memory {
         })
     }
 
-    fn open(&mut self, id: ReceiptId, offer: Offer) -> Result<(), IoError> {
+    fn open(
+        &mut self,
+        id: ReceiptId,
+        offer: Offer,
+        deadline: IoDeadline<'_>,
+    ) -> Result<(), IoError> {
         assert_eq!(offer.target().context, id.context);
+        deadline.check()?;
         assert_eq!(self.staged.replace(Some((id, None))), None);
         Ok(())
     }
 
-    fn read(&mut self, id: ReceiptId, buffer: &mut [u8]) -> Result<usize, IoError> {
+    fn read(
+        &mut self,
+        id: ReceiptId,
+        buffer: &mut [u8],
+        deadline: IoDeadline<'_>,
+    ) -> Result<usize, IoError> {
         let (active, byte) = self.staged.get().unwrap();
         assert_eq!(active, id);
+        deadline.check()?;
         buffer[0] = 42;
         Ok(usize::from(byte.is_none()))
     }
@@ -69,7 +81,9 @@ impl FileIo for &Memory {
     }
 
     fn cleanup(&mut self, id: ReceiptId) {
-        assert_eq!(self.staged.take().unwrap().0, id);
+        if let Some((active, _)) = self.staged.take() {
+            assert_eq!(active, id);
+        }
     }
 }
 
