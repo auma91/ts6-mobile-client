@@ -35,10 +35,11 @@ This handles -32768 without clipping, rounding or allocation.
   frames (20 ms each, at most 100 ms of PCM). The next quiet frame closes
   the ring. An all-zero frame after onset closes it immediately.
 - Timestamp each device slice on the sender's monotonic clock. Before
-  copying its first sample, check the slice against the current frame
-  start plus the number of buffered samples. A fractional offset can round
+  copying its first sample, check both the previous slice's end and the
+  current frame start plus the buffered samples. A fractional offset can round
   to either adjacent millisecond. Allow at most 1 ms of drift from that
-  interval and correct the next frame boundary without retiming queued PCM.
+  interval. A later observation cannot extend the current frame's deadline.
+  Apply drift correction to the next boundary without retiming queued PCM.
   A rewind, gap, timestamp overflow or full-ring publication failure closes
   the ring, including while waiting for onset.
 

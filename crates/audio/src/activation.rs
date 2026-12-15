@@ -35,7 +35,7 @@ pub(crate) struct Gate {
     settings: VoiceActivation,
     frame_start_ms: u64,
     observed_start_ms: u64,
-    last_slice_ms: Option<u64>,
+    last_slice: Option<(u64, usize)>,
     active: bool,
     remaining: u8,
 }
@@ -46,41 +46,44 @@ impl Gate {
             settings,
             frame_start_ms: 0,
             observed_start_ms: 0,
-            last_slice_ms: None,
+            last_slice: None,
             active: false,
             remaining: 0,
         }
     }
 
-    /// Validate every slice, including silence before onset. An integer
-    /// timestamp at a fractional sample offset can imply either of two
-    /// adjacent frame origins. Prefer the current origin when both fit.
-    pub(crate) fn begin_slice(&mut self, timestamp: u64, pending: usize) -> bool {
-        if let Some(last) = self.last_slice_ms {
-            if timestamp < last {
+    /// An integer timestamp at a fractional offset can fall on either
+    /// adjacent millisecond. Return the closest valid sample offset.
+    fn offset(start: u64, samples: usize, timestamp: u64) -> Option<u64> {
+        let per_ms = SAMPLE_RATE_HZ / 1_000;
+        let elapsed = timestamp.checked_sub(start)?;
+        let expected = elapsed.clamp((samples / per_ms) as u64, samples.div_ceil(per_ms) as u64);
+        (elapsed.abs_diff(expected) <= 1).then_some(expected)
+    }
+
+    /// Check adjacent slices as well as accumulated timing within a frame.
+    pub(crate) fn begin_slice(&mut self, timestamp: u64, pending: usize, length: usize) -> bool {
+        if let Some((last, samples)) = self.last_slice {
+            if Self::offset(last, samples, timestamp).is_none() {
                 return false;
             }
-            let per_ms = SAMPLE_RATE_HZ / 1_000;
-            let floor_ms = (pending / per_ms) as u64;
-            let ceil_ms = pending.div_ceil(per_ms) as u64;
-            let Some(first) = self.frame_start_ms.checked_add(floor_ms) else {
-                return false;
-            };
-            let Some(latest) = self.frame_start_ms.checked_add(ceil_ms) else {
-                return false;
-            };
-            let expected = timestamp.clamp(first, latest);
-            if timestamp.abs_diff(expected) > 1 {
-                return false;
+            // A rounded observation can shorten the current lifetime, but it
+            // must never refresh a frame that was already due to start.
+            if pending == 0 {
+                if self.frame_start_ms.abs_diff(timestamp) > 1 {
+                    return false;
+                }
+                self.frame_start_ms = self.frame_start_ms.min(timestamp);
             }
-            self.observed_start_ms = timestamp.saturating_sub(expected - self.frame_start_ms);
+            let Some(offset) = Self::offset(self.frame_start_ms, pending, timestamp) else {
+                return false;
+            };
+            self.observed_start_ms = timestamp.saturating_sub(offset);
         } else {
             self.observed_start_ms = timestamp;
-        }
-        if pending == 0 {
             self.frame_start_ms = timestamp;
         }
-        self.last_slice_ms = Some(timestamp);
+        self.last_slice = Some((timestamp, length));
         true
     }
 
