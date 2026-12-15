@@ -42,6 +42,7 @@ enum Command {
     Loopback(Mode),
     CheckAddress,
     PreviewAnswers,
+    PrepareOpening,
 }
 
 fn parse(mut args: impl Iterator<Item = OsString>) -> Option<Command> {
@@ -54,6 +55,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Option<Command> {
     let mode = match flag.to_str()? {
         "--check-address" => return Some(Command::CheckAddress),
         "--preview-answers" => return Some(Command::PreviewAnswers),
+        "--prepare-opening" => return Some(Command::PrepareOpening),
         "--cancel" => Mode::Cancel,
         "--timeout" => Mode::Timeout,
         "--recover" => Mode::Recover,
@@ -354,9 +356,15 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             };
         }
+        Some(Command::PrepareOpening) => {
+            return ExitCode::from(address_check::prepare(
+                std::io::stdin().lock(),
+                std::io::stdout().lock(),
+            ));
+        }
         Some(Command::Loopback(mode)) => mode,
         None => {
-            eprintln!("usage: connect [--check-address | --preview-answers | --cancel | --timeout | --recover | --wrong-pin]");
+            eprintln!("usage: connect [--check-address | --preview-answers | --prepare-opening | --cancel | --timeout | --recover | --wrong-pin]");
             return ExitCode::from(2);
         }
     };
@@ -427,6 +435,12 @@ fn rejects_unknown_or_combined_options() {
 
 #[test]
 fn address_check_is_opt_in() {
+    assert!(
+        parse([OsString::from("--prepare-opening")].into_iter()) == Some(Command::PrepareOpening)
+    );
+    for more in ["--recover", "--preview-answers", "server.example:9987"] {
+        assert!(parse(["--prepare-opening", more].map(OsString::from).into_iter()).is_none());
+    }
     assert!(parse(std::iter::empty()) == Some(Command::Loopback(Mode::Normal)));
     assert!(parse([OsString::from("--check-address")].into_iter()) == Some(Command::CheckAddress));
     assert!(parse([OsString::from("--resolve-address")].into_iter()).is_none());

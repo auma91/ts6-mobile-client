@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod channel;
+pub mod direct;
 pub mod flow;
 
 use std::{net::SocketAddr, task::Poll};
