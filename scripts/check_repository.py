@@ -416,9 +416,9 @@ def check_linked_launcher():
 
         sol, astra = "gpt-6.2-sol", "gpt-6.3-astra"
         medium = [{"reasoningEffort": "medium"}]
-        high = [*medium, {"reasoningEffort": "high"}]
-        sol_catalog = {sol: high}
-        full_catalog = {**sol_catalog, astra: high}
+        high = [{"reasoningEffort": "high"}]
+        sol_catalog = {sol: [*medium, *high]}
+        full_catalog = {**sol_catalog, astra: [*medium, *high]}
 
         def run_writer(*flags, path=writer):
             with patch.object(sys, "argv", ["run_pstack.py", "--worktree", str(path), *flags]):
@@ -449,6 +449,15 @@ def check_linked_launcher():
                 "sandbox_workspace_write.network_access=false", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
                 "sandbox_workspace_write.exclude_slash_tmp=true",
             )) <= set(command), "linked launcher confines writes and disables network access and approvals")
+            launch.reset_mock()
+            preflight.reset_mock()
+            preflight.return_value = ("trusted", {sol: medium})
+            try:
+                run_writer()
+            except SystemExit as error:
+                check(error.code == 0, "default linked writer launch")
+            check(preflight.call_count == 2 and 'model_reasoning_effort="medium"' in launch.call_args.args[0],
+                  "default linked writer uses both preflights and launches with explicit Medium")
             launch.reset_mock()
             preflight.reset_mock()
             with patch("builtins.print") as message:
@@ -498,26 +507,34 @@ def check_linked_launcher():
                     runtime.assert_not_called()
                     preflight.assert_not_called()
 
-            for platform, mode, model in (("win32", "--astra-code", astra),
-                                          ("win32", "--high", sol), ("linux", "--high", sol)):
+            for platform, mode, model, effort, wrong_effort in (
+                ("win32", (), sol, "medium", high),
+                ("win32", ("--astra-code",), astra, "high", medium),
+                ("win32", ("--high",), sol, "high", medium),
+                ("linux", ("--high",), sol, "high", medium),
+            ):
                 with patch.object(sys, "platform", platform):
                     if platform == "linux":
                         preflight.reset_mock(side_effect=True)
                         try:
-                            run_writer(mode)
+                            run_writer(*mode)
                         except SystemExit as error:
                             check(error.code == 0, "Linux Sol High writer launch")
                         check(preflight.call_count == 2 and 'model_reasoning_effort="high"' in launch.call_args.args[0],
                               "Linux Sol High uses both preflights and launches with explicit High")
                         launch.reset_mock()
                     absent = {name: efforts for name, efforts in full_catalog.items() if name != model}
-                    for flags in ((mode,), (mode, "--check")):
-                        for catalog, error in ((absent, f"{model} is absent"),
-                                               ({**full_catalog, model: None}, f"{model} does not advertise high"),
-                                               ({**full_catalog, model: medium}, f"{model} does not advertise high")):
+                    unsupported = f"{model} does not advertise {effort}"
+                    for flags in (mode, (*mode, "--check")):
+                        for catalog, error in (
+                            (absent, f"{model} is absent"),
+                            ({**full_catalog, model: wrong_effort}, unsupported),
+                            ({**full_catalog, model: None}, unsupported),
+                            ({**full_catalog, model: [{"reasoningEffort": "unknown"}]}, unsupported),
+                        ):
                             for prior_checks in ([], [full_catalog]):
                                 preflight.reset_mock()
-                                preflight.side_effect = [("trusted", entry) for entry in [*prior_checks, catalog]]
+                                preflight.side_effect = [("trusted", entry) for entry in [*prior_checks, catalog, full_catalog]]
                                 expect_blocked(error, *flags)
                                 check(preflight.call_count == len(prior_checks) + 1,
                                       f"{platform} {flags} verification stops at the failed checkout")

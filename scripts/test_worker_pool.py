@@ -1,6 +1,11 @@
 """Offline resource and routing tests. No processes or model calls."""
+from io import StringIO
+import json
+import sys
 import unittest
+from unittest.mock import patch
 
+import worker_pool
 from worker_pool import plan
 
 
@@ -64,3 +69,44 @@ class WorkerPool(unittest.TestCase):
                     free = max(0, 8 - writers - reviewers)
                     self.assertEqual(result["add_reviewers"], min(due, free))
                     self.assertLessEqual(sum(n for k, n in result.items() if k.startswith("add_")), free)
+
+
+class WorkerPoolCli(unittest.TestCase):
+    argv = ["worker_pool.py", "--writers", "0", "--reviewers", "0", "--ready", "8",
+            "--reviews-due", "0", "--clean-batches", "4", "--failures", "0",
+            "--astra-writers", "0", "--complex-ready", "0", "--builds", "0", "--verified"]
+
+    def test_non_windows_rejects_without_sampling_or_planning(self):
+        for platform in ("linux", "darwin"):
+            with (
+                self.subTest(platform=platform),
+                patch.object(sys, "platform", platform),
+                patch.object(sys, "argv", self.argv),
+                patch.object(sys, "stderr", StringIO()) as stderr,
+                patch.object(sys, "stdout", StringIO()) as stdout,
+                patch.object(worker_pool, "windows_sample", return_value=None) as sample,
+                patch.object(worker_pool, "plan", return_value={}) as calculate,
+            ):
+                with self.assertRaises(SystemExit) as error:
+                    worker_pool.main()
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("only supported on Windows", stderr.getvalue())
+                self.assertEqual(stdout.getvalue(), "")
+                sample.assert_not_called()
+                calculate.assert_not_called()
+
+    def test_windows_uses_sample_or_caps_at_four_if_unavailable(self):
+        host = dict(cpu=25, free_gib=14, disk_gib=590)
+        for sample_error, expected_host, expected_limit in ((None, host, 8), (OSError, None, 4)):
+            with (
+                self.subTest(sample_error=sample_error),
+                patch.object(sys, "platform", "win32"),
+                patch.object(sys, "argv", self.argv),
+                patch.object(sys, "stdout", StringIO()) as stdout,
+                patch.object(worker_pool, "windows_sample", return_value=host, side_effect=sample_error) as sample,
+            ):
+                worker_pool.main()
+                sample.assert_called_once_with()
+                result = json.loads(stdout.getvalue())
+                self.assertEqual(result["host"], expected_host)
+                self.assertEqual(result["limit"], expected_limit)

@@ -238,11 +238,11 @@ def require_preflight(command, env, cwd, requirements, *, trusted_sources=None):
         if model not in available:
             raise SystemExit(f"{model} is absent from the OpenAI model catalog for this session. PStack was not started.")
         options = available[model]
-        if effort == "high" and (not isinstance(options, list) or not any(
+        if effort is not None and (not isinstance(options, list) or not any(
             isinstance(option, dict) and option.get("reasoningEffort") == effort for option in options
         )):
             raise SystemExit(
-                f"{model} does not advertise high reasoning effort in the OpenAI model catalog. PStack was not started."
+                f"{model} does not advertise {effort} reasoning effort in the OpenAI model catalog. PStack was not started."
             )
 
 
