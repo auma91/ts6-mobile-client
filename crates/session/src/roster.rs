@@ -118,7 +118,7 @@ pub struct Snapshot<'a> {
     pub channel: ChannelId,
     pub talk: Capability,
     /// Control's parent-first hierarchy. None means the tree is unsynchronized
-    /// or does not yet contain the current placement.
+    /// or does not yet agree with the current placement.
     pub rooms: Option<&'a [Room]>,
     pub membership: Option<Membership<'a>>,
 }
@@ -275,7 +275,12 @@ impl Roster {
         Ok(Current {
             control: state,
             channel,
-            rooms: rooms.iter().any(|room| room.id == channel).then_some(rooms),
+            // Placement can arrive before the room count catches up. Keep
+            // the confirmed channel, but withhold an inconsistent hierarchy.
+            rooms: rooms
+                .iter()
+                .any(|room| room.id == channel && room.visible != Some(0))
+                .then_some(rooms),
         })
     }
 
