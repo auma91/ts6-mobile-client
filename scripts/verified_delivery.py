@@ -76,6 +76,8 @@ def check_pr(pr, head, base):
 def check_rules(rules):
     require(any(rule["type"] == "pull_request" and rule["parameters"]["required_review_thread_resolution"]
                 for rule in rules), "Required PR protection missing")
+    require({"deletion", "non_fast_forward"} <= {rule["type"] for rule in rules},
+            "Missing master deletion or history protection")
     strict_checks = set()
     for rule in rules:
         if rule["type"] != "required_status_checks":
@@ -138,6 +140,20 @@ def check_statuses(head, review_id):
     require(isinstance(history, list) and len(history) < 100, "Incomplete full status list")
     require(all(isinstance(status, dict) and type(status.get("id")) is int and status["id"] > 0
                 and nonempty(status.get("context")) for status in history), "Unconfirmed full status list")
+    # The second response can be newer than the combined view. Require the
+    # newest entry for every external context to agree, including new contexts.
+    external = {}
+    for status in current:
+        key = status["context"].casefold()
+        if key != CONTEXT:
+            require(key not in external, "Duplicate external status")
+            external[key] = (status["id"], status["state"])
+    latest = {}
+    for status in history:
+        key = status["context"].casefold()
+        if key != CONTEXT:
+            latest.setdefault(key, (status["id"], status.get("state")))
+    require(external == latest, "External statuses changed during verification")
     reviews = [status for status in history if status["context"].casefold() == CONTEXT]
     for status in reviews:
         require(status["context"] == CONTEXT, "Unexpected review context spelling in status history")
@@ -196,10 +212,35 @@ def check_base(base):
             "master changed. Refresh the branch and repeat review.")
 
 
-def verify(number, head, base, review_id=None):
-    comparison = api(f"compare/{base}...{head}?per_page=1")
+def check_ancestry(base, head):
+    # GitHub pins only the head at PUT. Strict checks reject a new master
+    # outside this ancestry. A competing protected PR merge, squash or rebase
+    # into master would start with a commit whose first parent is the old tip.
+    # Reject even an intermediate commit that could be such an advance.
+    comparison = api(f"compare/{base}...{head}?per_page=100")
     require(comparison["status"] == "ahead" and comparison["merge_base_commit"]["sha"] == base,
             "Refresh from master and repeat verification")
+    commits = comparison.get("commits")
+    require(isinstance(commits, list) and 0 < len(commits) <= 100
+            and len(commits) == comparison.get("ahead_by") == comparison.get("total_commits"),
+            "Incomplete comparison. Verify a smaller change.")
+    seen = set()
+    linked = False
+    for commit in commits:
+        sha, parents = commit.get("sha"), commit.get("parents")
+        require(isinstance(sha, str) and OID.fullmatch(sha) and sha not in seen and sha != base
+                and isinstance(parents, list) and parents
+                and all(isinstance(p, dict) and OID.fullmatch(p.get("sha", "")) for p in parents),
+                "Unconfirmed comparison history")
+        seen.add(sha)
+        require(sha == head or parents[0]["sha"] != base,
+                "An intermediate commit can advance master. Refresh after the next protected merge.")
+        linked |= any(parent["sha"] == base for parent in parents)
+    require(linked and head in seen, "Missing reviewed endpoints in comparison")
+
+
+def verify(number, head, base, review_id=None):
+    check_ancestry(base, head)
     tree = api(f"git/trees/{head}")
     require(not tree["truncated"], "Incomplete root tree")
     required = {"repository-setup"}

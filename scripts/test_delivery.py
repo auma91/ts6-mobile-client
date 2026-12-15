@@ -40,6 +40,7 @@ class Delivery(unittest.TestCase):
         self.runs = [{"head_sha": HEAD, "name": name, "status": "completed", "conclusion": "success",
                       "app": {"id": flow.ACTIONS}} for name in ("repository-setup", "session-contract")]
         self.root = ["Cargo.toml"]
+        self.commits = [{"sha": HEAD, "parents": [{"sha": "5" * 40}, {"sha": BASE}]}]
         self.master = BASE
         self.login = flow.OWNER
         self.statuses = []
@@ -59,8 +60,9 @@ class Delivery(unittest.TestCase):
             return {"login": self.login}
         if path == "rules/branches/master":
             return RULES
-        if path == f"compare/{BASE}...{HEAD}?per_page=1":
-            return {"status": "ahead", "merge_base_commit": {"sha": BASE}}
+        if path == f"compare/{BASE}...{HEAD}?per_page=100":
+            return {"status": "ahead", "merge_base_commit": {"sha": BASE},
+                    "commits": self.commits, "ahead_by": len(self.commits), "total_commits": len(self.commits)}
         if path == f"git/trees/{HEAD}":
             return {"truncated": False, "tree": [{"path": name} for name in self.root]}
         if path == f"commits/{HEAD}/check-runs?per_page=100":
@@ -515,12 +517,59 @@ class Delivery(unittest.TestCase):
             flow.deliver(12, HEAD, BASE, self.record, True)
         self.assertEqual(self.calls, ["ready", "review", "hold"])
 
+    def test_protected_history_is_required(self):
+        for missing in ("non_fast_forward", "deletion"):
+            with self.subTest(missing=missing), self.assertRaises(flow.Hold):
+                flow.check_rules([rule for rule in RULES if rule["type"] != missing])
+
+    def test_possible_intervening_master_commit_blocks_before_promotion(self):
+        # A competing PR merge, squash or rebase from BASE would be reachable
+        # from HEAD. Strict checks alone would no longer exclude that advance.
+        for parents in ([BASE], [BASE, "5" * 40]):
+            with self.subTest(parents=parents):
+                middle = {"sha": "4" * 40, "parents": [{"sha": sha} for sha in parents]}
+                self.commits = [middle, {"sha": HEAD, "parents": [{"sha": middle["sha"]}, {"sha": BASE}]}]
+                with patch.object(flow, "api", self.fake), self.assertRaises(flow.Hold):
+                    flow.deliver(12, HEAD, BASE, self.record, True)
+                self.assertEqual(self.calls, [])
+
+    def test_incomplete_comparison_blocks_before_promotion(self):
+        def truncated(path, *args, **kwargs):
+            data = self.fake(path, *args, **kwargs)
+            if path.startswith("compare/"):
+                data.update(ahead_by=2, total_commits=2)
+            return data
+
+        with patch.object(flow, "api", truncated), self.assertRaises(flow.Hold):
+            flow.deliver(12, HEAD, BASE, self.record, True)
+        self.assertEqual(self.calls, [])
+
+    def test_external_status_change_before_put_withdraws_review(self):
+        for context in ("EXTERNAL", "new-context"):
+            with self.subTest(context=context):
+                self.assert_status_race_held(context)
+
+    def assert_status_race_held(self, context):
+        self.pr["isDraft"] = True
+        self.calls.clear()
+        self.statuses = [{"id": 4, "context": "external", "state": "success"}]
+
+        def race(path, *args, **kwargs):
+            data = self.fake(path, *args, **kwargs)
+            if path == FULL_STATUSES and "review" in self.calls:
+                return [{"id": 6, "context": context, "state": "failure"}, *data]
+            return data
+
+        with patch.object(flow, "api", race), self.assertRaises(flow.Hold):
+            flow.deliver(12, HEAD, BASE, self.record, True)
+        self.assertEqual(self.calls, ["ready", "review", "hold"])
+
     def test_merge_with_new_base_during_put_is_held(self):
         newer_base = "4" * 40
 
         def race(path, *args, **kwargs):
             if path == "pulls/12/merge":
-                # The head can already contain the new base and satisfy strict checks.
+                # Simulate an unexpected server result even after the ancestry gate.
                 self.master = newer_base
             return self.fake(path, *args, **kwargs)
 
