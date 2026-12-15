@@ -14,7 +14,7 @@ use std::num::NonZeroU32;
 mod puzzle;
 mod response;
 pub use puzzle::{Puzzle, SolvedChallenge};
-pub use response::{DisposableProvider, DisposablePublic, Response};
+pub use response::{DisposableProvider, DisposablePublic, Response, ResponseOrigin};
 pub mod udp;
 
 #[cfg(test)]
