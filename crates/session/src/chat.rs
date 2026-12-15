@@ -5,7 +5,9 @@
 use crate::control::{self, Batch, Capability, Command, Context, Control, Cursor, Intent};
 use crate::control::{Outcome, Phase, Receipt, ReceiptId, Target, View};
 use crate::ports::{AudioSource, Clock, KeyPort, Transport};
+use crate::transport::{Backend, Driver};
 use crate::{ChannelId, RequestId};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::num::NonZeroU64 as Id;
@@ -382,16 +384,34 @@ impl Chat {
     ) -> Result<Scope, Error> {
         self.sync(control)?;
         control.reconnect(context, channel, keys)?;
-        self.cursor = control.snapshot().cursor();
+        Ok(self.resume(control.snapshot()))
+    }
+
+    /// Like [Self::reconnect], with placement and admission owned by the driver.
+    /// A failed handoff must leave the previous chat epoch intact.
+    pub fn reconnect_driver<B: Backend, D: Clock, A: AudioSource, C: Clock>(
+        &mut self,
+        control: &mut Control<&RefCell<Driver<B, D>>, A, C>,
+        driver: &RefCell<Driver<B, D>>,
+        context: Context,
+        keys: &impl KeyPort,
+    ) -> Result<Scope, Error> {
+        self.sync(control)?;
+        Driver::reconnect(driver, context, keys, control)?;
+        Ok(self.resume(control.snapshot()))
+    }
+
+    fn resume(&mut self, state: control::Snapshot) -> Scope {
+        self.cursor = state.cursor();
         self.scope = Scope {
             boundary: self.cursor,
-            channel: Some(channel),
+            channel: settled_channel(state.view),
         };
         self.access = None;
         self.sequence = 0;
         self.last_send = 0;
         self.uncertain.clear();
-        Ok(self.scope)
+        self.scope
     }
 
     /// Replace membership and permission evidence atomically. A full snapshot
