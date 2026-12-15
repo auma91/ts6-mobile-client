@@ -14,4 +14,4 @@ Use PStack selectively. Follow [model routing](docs/pstack-routing.md) for every
 
 Prioritize the Rust engine and real server interoperability. Use Android to validate it. Full visual polish remains a release requirement.
 
-Give each writer an isolated branch and worktree. The coordinator integrates reviewed commits on `codex/windows-integration` using Git. Keep development moving during review. One coordinator merges eligible PRs into protected `master` after independent review and checks. Link evidence in the issue. See [engineering setup](docs/engineering-setup.md).
+Give each writer an isolated branch and worktree. The coordinator integrates reviewed commits on `codex/windows-integration` using Git. Keep development moving during review. One coordinator merges eligible PRs into protected `master` after independent review and checks. Link evidence in the issue. See [engineering setup](docs/engineering-setup.md). Follow [verified delivery](docs/delivery.md) for automatic routine merges. Keep releases and consequential decisions with the owner. Use `$ts6-progress` for product updates.

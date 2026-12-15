@@ -51,9 +51,10 @@ Git emits the common-directory path as UTF-8. The snippet uses UTF-8 to capture 
 
 At the primary checkout root, open the pinned Codex CLI with `& '.\.tools\pstack\node_modules\.bin\codex.cmd'`. Trust the project after reviewing its config, then review and trust **Checking Sol routing** in `/hooks`. Exit the initial chat and run `python scripts/run_pstack.py --check`. The launcher distinguishes missing, disabled, and untrusted hooks from a mismatched source or an unverified app-server response. Diagnose a source mismatch or an unverified result before changing trust.
 
-From the trusted primary checkout, check an assigned linked worktree and start its Sol session with its absolute path.
+From the trusted primary checkout, pass the assigned Windows worktree’s absolute path. Linked Sol writers default to High, and `--check` requires High in both checkouts.
 
 ```powershell
+# Verify and start the default Windows Sol High writer.
 python scripts/run_pstack.py --check --worktree "C:\path\to\writer"
 python scripts/run_pstack.py --worktree "C:\path\to\writer"
 # Optional direct Astra High slot, only for a separately assigned complex implementation.
@@ -61,9 +62,9 @@ python scripts/run_pstack.py --check --astra-code --worktree "C:\path\to\writer"
 python scripts/run_pstack.py --astra-code --worktree "C:\path\to\writer"
 ```
 
-The launcher verifies the worktree’s Git registration and compares its Codex config, hook definition, guard script, Sol role, and plugin marketplace with the primary checkout. Only Git's LF and CRLF line endings may differ. It checks live hook trust from both roots. In the linked checkout, Codex can report the primary hook or the matching linked hook. Either source must be trusted. Any other source blocks the launch. The writer starts with the assigned worktree as its working directory, a workspace-write sandbox, network access off, and approvals disabled. Add `--high` for a complex engineering task.
+The launcher verifies the worktree’s Git registration and compares its Codex config, hook definition, guard script, Sol role, and plugin marketplace with the primary checkout. Only Git's LF and CRLF line endings may differ. It checks live hook trust from both roots. In the linked checkout, Codex can report the primary hook or the matching linked hook. Either source must be trusted. Any other source blocks the launch. The writer starts with the assigned worktree as its working directory, a workspace-write sandbox, network access off, and approvals disabled.
 
-Start routine work with `python scripts/run_pstack.py`, complex engineering with `python scripts/run_pstack.py --high`, and a separate Astra session with `python scripts/run_pstack.py --principal`. The launcher selects OpenAI and applies the skill catalogue as a session override because Codex 0.177.4 ignores repo-layer skill selectors. The runtime caches the pinned PStack download outside the repo. Check that `/skills` includes `architect`, `swarm`, `arena`, `interrogate`, `show-me-your-work`, `tdd`, `blast-radius`, `benchmark-checklist`, and both verification helpers. Plain repo sessions keep the PStack bundle and native delegation disabled. Keep project scope and the repeatable completion check in the prompt.
+For sessions in the primary checkout, use `python scripts/run_pstack.py` for Sol Medium, `python scripts/run_pstack.py --high` for Sol High, and `python scripts/run_pstack.py --principal` for a separate Astra principal. The launcher selects OpenAI and applies the skill catalogue as a session override because Codex 0.177.4 ignores repo-layer skill selectors. The runtime caches the pinned PStack download outside the repo. Check that `/skills` includes `architect`, `swarm`, `arena`, `interrogate`, `show-me-your-work`, `tdd`, `blast-radius`, `benchmark-checklist`, and both verification helpers. Plain repo sessions keep the PStack bundle and native delegation disabled. Keep project scope and the repeatable completion check in the prompt.
 
 Before handing Windows editing work to a worker, verify a read-only shell command and a scoped write in its checkout. On December 14, 2026, authenticated routing passed on the local CLI, but its native Windows sandbox could not provision a shell in the standalone process. Keep the sandbox in place. Verify command execution in a supported Windows Codex environment or the Mac checkout before running unattended writing jobs.
 
@@ -106,7 +107,7 @@ Pushes to `codex/windows-integration` and `master` run repository setup, Rust ch
 
 The Windows branch is a shared development build. The Windows coordinator owns a separate, serial merge path into `master`. Reuse existing drafts. Start with the baseline, then refresh dependent branches from the new master without rewriting history. Keep fixes in their own scope. When a change is already covered, compare the final trees and preserve any unique work before retiring a redundant draft.
 
-For each final head and base, check product acceptance and obtain two independent blind Sol High reviews. Verify identities, routing, findings, resolved conversations and CI. A new head or base requires fresh evidence. Follow the [delivery procedure](https://github.com/auma91/ts6-mobile-client/blob/ce6f1ca802ab78106cea39d08423a15de675be78/docs/delivery.md#merge-procedure) from a separately reviewed coordinator checkout. Never run a helper supplied by the change under review. Verify the helper independently before first use.
+For each final head and base, check product acceptance and obtain one independent Sol High review alongside CI. Verify identities, routing, findings, resolved conversations and CI. A new head or base requires fresh evidence. Follow the [delivery procedure](delivery.md#merge-procedure) from a separately reviewed coordinator checkout. Never run a helper supplied by the change under review. Verify the helper independently before first use.
 
 Immediately promote and merge routine changes once verified. Only the coordinator may attest `ts6/independent-review` from real reports. Leave GitHub's per-PR auto-merge off so the coordinator can recheck the exact revisions. If any check fails, keep the affected change on hold and continue unrelated Git work. Verify the merge commit and master CI before updating the board. Publishing a release remains a separate owner decision.
 

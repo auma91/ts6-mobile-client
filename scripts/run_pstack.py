@@ -255,7 +255,8 @@ def main():
                       help="Windows-only Astra High coding slot. Requires --worktree and disables delegation.")
     parser.add_argument("--check", action="store_true",
                         help="Check hook trust and model availability without starting a model session")
-    parser.add_argument("--worktree", type=Path, help="Use a registered linked checkout for a restricted writer")
+    parser.add_argument("--worktree", type=Path,
+                        help="Use a registered linked checkout for a restricted writer. Defaults to High on Windows.")
     args = parser.parse_args()
     if args.astra_code and sys.platform != "win32":
         parser.error("--astra-code is only supported on Windows")
@@ -276,7 +277,8 @@ def main():
         raise SystemExit("The project configuration and worker role must pin the same supported Sol model.")
     scoped = runtime + session_flags(config, principal=args.principal, astra_code=args.astra_code)
     model = "gpt-6.3-astra" if args.principal or args.astra_code else sol
-    effort = "high" if args.high or args.principal or args.astra_code else "medium"
+    windows_writer = writer is not None and sys.platform == "win32"
+    effort = "high" if args.high or args.principal or args.astra_code or windows_writer else "medium"
     requirements = {sol: None, model: effort}
     preflight_command = runtime + ["--config", 'model_provider="openai"']
     require_preflight(preflight_command, env, ROOT, requirements)
