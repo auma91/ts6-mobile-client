@@ -24,7 +24,7 @@ fn attempt() -> Attempt {
 }
 
 fn endpoint() -> SocketAddr {
-    ([192, 0, 2, 77], 9999).into()
+    ([127, 0, 0, 1], 9999).into()
 }
 
 fn challenge() -> Vec<u8> {
@@ -43,8 +43,10 @@ fn solve(now: &Rc<Cell<u64>>) -> SolvedChallenge<Time> {
 }
 
 fn solve_with_clock<C: Clock>(clock: C) -> SolvedChallenge<C> {
-    let build = ClientBuild::new(MobileOs::Android, "Fixture", &[7; 64], 0x89ab_cdef).unwrap();
-    let mut opening = Opening::new(clock, attempt(), endpoint(), 1500, &build, 1, [1, 2, 3, 4]);
+    let build =
+        ClientBuild::loopback_fixture(MobileOs::Android, "Fixture", &[7; 64], 0x89ab_cdef).unwrap();
+    let mut opening =
+        Opening::new(clock, attempt(), endpoint(), 1500, &build, 1, [1, 2, 3, 4]).unwrap();
     opening.outbound().unwrap().unwrap();
     let mut cookie = b"TS3INIT1\x00\x65\x08\x01".to_vec();
     cookie.extend(0..16);
@@ -136,7 +138,7 @@ fn other_scopes() -> [(Attempt, SocketAddr, Failure); 4] {
             Failure::Stale,
         ),
         (attempt(), ([192, 0, 2, 78], 9999).into(), Failure::Endpoint),
-        (attempt(), ([192, 0, 2, 77], 9987).into(), Failure::Endpoint),
+        (attempt(), ([127, 0, 0, 1], 9987).into(), Failure::Endpoint),
     ]
 }
 

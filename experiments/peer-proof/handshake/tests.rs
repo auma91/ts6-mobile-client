@@ -108,7 +108,7 @@ fn solved(time: &Cell<u64>) -> SolvedChallenge<Time<'_>> {
         resolver.poll_resolution(&mut lookup),
         Poll::Ready(Ok((attempt, endpoint)))
     );
-    let build = ClientBuild::new(MobileOs::Android, "Fixture", &[7; 64], 123)
+    let build = ClientBuild::loopback_fixture(MobileOs::Android, "Fixture", &[7; 64], 123)
         .expect("synthetic build metadata");
     let mut opening = resolver
         .begin_init1(attempt.epoch, endpoint, &build, 123, [1, 2, 3, 4])

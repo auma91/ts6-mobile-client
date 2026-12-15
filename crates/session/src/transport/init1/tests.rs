@@ -59,7 +59,7 @@ fn preview(time: &Time, endpoint: SocketAddr) -> Resolver<NoDns, Time> {
 
 fn test_build() -> ClientBuild<'static> {
     // Fictional test metadata, never a shipping build or an accepted signature.
-    ClientBuild::new(MobileOs::Android, "Test 0.0", &[0x35; 64], 0x01020304).unwrap()
+    ClientBuild::loopback_fixture(MobileOs::Android, "Test 0.0", &[0x35; 64], 0x01020304).unwrap()
 }
 
 fn begin(time: &Time) -> Opening<Time> {
@@ -171,6 +171,38 @@ fn non_loopback_opening_checks_the_executable_before_exposing_revision() {
             assert!(matches!(result, Err(Failure::InvalidState)));
         }
         assert!(matches!(begin(endpoint), Err(Failure::Endpoint)));
+    }
+}
+
+#[test]
+fn loopback_requires_an_explicit_fixture_for_foreign_metadata() {
+    for (platform, matches_host) in [
+        (ClientPlatform::Windows, cfg!(target_os = "windows")),
+        (ClientPlatform::Android, cfg!(target_os = "android")),
+        (ClientPlatform::Ios, cfg!(target_os = "ios")),
+    ] {
+        let ordinary = ClientBuild::new(platform, "Test 0.0", &[0x35; 64], 0x01020304).unwrap();
+        let open = |endpoint, build: &ClientBuild<'_>| {
+            preview(&Time::default(), endpoint).begin_init1(
+                attempt().epoch,
+                endpoint,
+                build,
+                100,
+                [1; 4],
+            )
+        };
+        assert_eq!(open(address(), &ordinary).is_ok(), matches_host);
+        let fixture = ClientBuild::loopback_fixture(platform, "Test 0.0", &[0x35; 64], 0x01020304);
+        if platform == ClientPlatform::Windows {
+            assert!(matches!(fixture, Err(Failure::InvalidState)));
+            continue;
+        }
+        let fixture = fixture.unwrap();
+        assert!(open(address(), &fixture).is_ok());
+        assert!(matches!(
+            open(([192, 0, 2, 27], 9987).into(), &fixture),
+            Err(Failure::InvalidState)
+        ));
     }
 }
 

@@ -16,6 +16,7 @@ ts6-peer-proof = { path = "../peer-proof" }
 ts6-command-frames = { path = "../command-frames" }
 
 [dev-dependencies]
+ts6-session = { path = "../../crates/session", features = ["fixtures"] }
 aes = { version = "=0.8.4", features = ["zeroize"] }
 eax = { version = "=0.5.0", default-features = false }
 p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa"] }

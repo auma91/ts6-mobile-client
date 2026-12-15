@@ -113,13 +113,17 @@ pub struct ClientInput<'a> {
 /// build and app-specific hardware identifier treatment for this peer.
 /// The backend keeps capture closed for the muted join.
 ///
+/// Pair the binding with a fresh read of the authenticated transport's
+/// destination. Return None on cancellation or uncertainty. Never replay the
+/// original destination. Keep the same serialized owner through consumption.
+///
 /// Input is requested only after the setup, platform and policy checks pass.
 /// Each call consumes the binding, including on error.
 /// The consumer receives a private borrow for this call. Keep the command and
 /// its input out of logs, diagnostics and persistent state.
 pub fn encode<'a>(
     authentication: &Authentication,
-    binding: SetupBinding,
+    (binding, mut current_endpoint): (SetupBinding, impl FnMut() -> Option<SocketAddr>),
     build: &ClientBuild<'_>,
     hardware_id: &str,
     authorize: impl FnOnce(&SetupBinding, &ClientBuild<'_>, &str) -> bool,
@@ -136,10 +140,21 @@ pub fn encode<'a>(
     if hardware_id.is_empty() {
         return Err(Error::InvalidInput);
     }
+    let mut check_route = || {
+        if current_endpoint() == Some(binding.endpoint) {
+            Ok(())
+        } else {
+            Err(Error::StaleSetup)
+        }
+    };
+    check_route()?;
     if !authorize(&binding, build, hardware_id) {
         return Err(Error::Unauthorized);
     }
-    let input = provide(authentication)?;
+    check_route()?;
+    let input = provide(authentication);
+    check_route()?;
+    let input = input?;
     validate_text(input.nickname, MAX_FIELD)?;
     validate_text(input.default_channel, MAX_FIELD)?;
     validate_text(input.metadata, MAX_METADATA)?;
@@ -206,6 +221,7 @@ pub fn encode<'a>(
             }
         }
     }
+    check_route()?;
     consume(&command);
     Ok(())
 }
