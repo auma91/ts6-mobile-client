@@ -168,7 +168,6 @@ struct IoState {
     ingress: Cell<Option<Ingress>>,
     remaining: Cell<usize>,
     pending: RefCell<Weak<ChannelTextRequest>>,
-    unresolved: Cell<bool>,
     quit_deadline: Cell<Option<Duration>>,
 }
 
@@ -183,7 +182,6 @@ impl IoState {
             return Err(established::Error::Stale);
         }
         *last = origin.sequence;
-        self.unresolved.set(false);
         Ok(origin)
     }
 }
@@ -258,10 +256,6 @@ impl<P: ChannelPort> Port for Checked<P> {
         if command && n == bytes.len() {
             let remaining = &self.state.remaining;
             remaining.set(remaining.get().saturating_sub(n - HEADER));
-        } else if !command && n == bytes.len() {
-            // An ACK without a complete command can mean a buffered prefix.
-            // Established also ACKs duplicates. Conservatively treat both alike.
-            self.state.unresolved.set(true);
         }
         Ok(n)
     }
