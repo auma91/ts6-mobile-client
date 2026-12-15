@@ -552,6 +552,25 @@ fn capture_to_wire_keeps_the_pcm_age_token_and_ring_gates() {
 }
 
 #[test]
+fn token_only_end_is_suppressed_after_callback_closes() {
+    let mut f = Fixture::new();
+    f.press(1);
+    let (input, sender) = f.registrations.take().unwrap();
+    let token = input.registration();
+    let room = Room::current(&f.control, &mut f.roster, f.local).unwrap();
+
+    drop(input);
+    assert!(sender.is_closed());
+    assert!(f.control.snapshot().view.microphone_open);
+    assert_eq!(
+        room.transmit_end(&f.control, token, 0x1234, |_| {
+            panic!("end marker after capture callback closure")
+        }),
+        Ok(None::<()>)
+    );
+}
+
+#[test]
 fn encoding_rechecks_capture_deadline_and_clock_regression_before_send() {
     for (start, finish, expected) in [(80, 81, None), (79, 80, Some(())), (80, 79, None)] {
         let mut f = Fixture::new();

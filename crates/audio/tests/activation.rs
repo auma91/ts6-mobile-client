@@ -109,8 +109,8 @@ fn local_closure_requires_release_and_a_new_authorized_press() {
     let old = input.registration();
     assert_eq!(input.capture(&[1000; FRAME_SAMPLES], 0), 1);
     assert_eq!(input.capture(&[0; FRAME_SAMPLES], 20), 0);
-    // The device can retire the ring but cannot change Control's snapshot.
-    assert!(owner.can_transmit_audio(old));
+    assert!(owner.snapshot().view.microphone_open);
+    assert!(!owner.can_transmit_audio(old));
     assert!(sender.is_closed());
     assert_blocked(&owner, &mut sender, 20);
     press(&mut owner, 2);

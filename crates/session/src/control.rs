@@ -561,9 +561,20 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         self.state
     }
 
-    /// The sender must validate the frame's original token at transmission.
+    /// Validate the original capture token and source liveness at transmission.
     pub fn can_transmit_audio(&self, capture: AudioCapture) -> bool {
-        self.active_audio == Some(capture) && self.state.view.microphone_open
+        self.active_audio == Some(capture)
+            && self.state.view.microphone_open
+            && self.audio.capture_is_live()
+    }
+
+    /// Also verify that the endpoint belongs to this Control's audio source.
+    pub fn can_transmit_audio_from(
+        &self,
+        capture: AudioCapture,
+        owns_capture: impl FnOnce(&A) -> bool,
+    ) -> bool {
+        self.can_transmit_audio(capture) && owns_capture(&self.audio)
     }
 
     /// Replace the receive route only for the current, confirmed room.

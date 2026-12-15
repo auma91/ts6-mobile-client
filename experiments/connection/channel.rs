@@ -1,6 +1,7 @@
 //! Nonshipping channel text for one externally admitted, settled placement.
 //! This module cannot authenticate a peer or turn opening material into a session.
 
+use crate::login::Continuation;
 use std::{
     cell::{Cell, RefCell},
     io,
@@ -14,19 +15,21 @@ use ts6_command_frames::{
     established::{self, Binding, Established, Port, Submission},
     Plaintext,
 };
+#[cfg(test)]
+use ts6_session::control::Outcome;
 use ts6_session::{
     chat::{
         wire::{
             self,
             outcome::{AuthenticatedOutcome, ChannelTextRequest, CommandOutcomes},
-            AuthenticatedNotification, RosterChannelNotification,
+            AuthenticatedNotification, ChannelRoute, RosterChannelNotification,
         },
         Chat, Payloads, Scope,
     },
-    control::{Command, Context, Control, Error, Outcome, Phase},
+    control::{Command, Context, Control, Error},
     ports::{AudioSource, Clock, Transport},
     roster::{Roster, Stamp},
-    transport::{Authentication, Frame, SetupToken},
+    transport::{welcome::Welcome, Authentication, Frame, SetupToken},
     ChannelId,
 };
 
@@ -69,8 +72,43 @@ impl Registration {
         payloads: Payloads,
         frames: CommandsWithAcks,
         deadline: Duration,
-        mut port: P,
+        port: P,
     ) -> Result<Channel<P>, established::Error> {
+        let state = Rc::new(IoState::default());
+        let (checked, route) = self.checked(issued, port, &state, None)?;
+        let wire = Established::new(frames, self.binding, deadline, checked)?;
+        Ok(self.channel(wire, route, state, last_sequence, payloads))
+    }
+
+    /// Consume the original login on the same Backend connection. Before
+    /// finishing login, drive [crate::login::Login::step] until
+    /// [crate::login::Login::settled] confirms the last clientinit receipt.
+    /// After independent admission, publish the settled [Route] and supply
+    /// the exact `bind_context` value. Failure retires both owners without I/O.
+    /// Publish any admitted member view before pumping the channel. Drop the
+    /// channel on an intervening gap to revoke the unpublished witness.
+    pub fn continue_login<P: ChannelPort>(
+        mut self,
+        issued: Context,
+        payloads: Payloads,
+        login: Continuation<P>,
+    ) -> Result<Channel<P>, established::Error> {
+        let (transport, welcome, last_sequence) =
+            login.into_channel_parts(self.setup, self.binding)?;
+        let state = Rc::new(IoState::default());
+        let (wire, route) = transport.wrap_port(self.binding, |port| {
+            self.checked(issued, port, &state, Some(welcome))
+        })?;
+        Ok(self.channel(wire, route, state, last_sequence, payloads))
+    }
+
+    fn checked<P: ChannelPort>(
+        &mut self,
+        issued: Context,
+        mut port: P,
+        state: &Rc<IoState>,
+        welcome: Option<Welcome>,
+    ) -> Result<(Checked<P>, Route), established::Error> {
         let route = port.route().ok_or(established::Error::Cancelled)?;
         if route.setup != self.setup
             || route.context != issued
@@ -82,14 +120,24 @@ impl Registration {
         self.outcomes
             .bind_context(issued)
             .map_err(|_| established::Error::Stale)?;
-        let state = Rc::new(IoState::default());
         let checked = Checked {
             port,
             route,
             state: state.clone(),
+            _welcome: welcome,
         };
-        let wire = Established::new(frames, self.binding, deadline, checked)?;
-        Ok(Channel {
+        Ok((checked, route))
+    }
+
+    fn channel<P>(
+        self,
+        wire: Established<Checked<P>>,
+        route: Route,
+        state: Rc<IoState>,
+        last_sequence: NonZeroU64,
+        payloads: Payloads,
+    ) -> Channel<P> {
+        Channel {
             wire: Some(wire),
             binding: self.binding,
             route,
@@ -99,7 +147,7 @@ impl Registration {
             outcomes: self.outcomes,
             blocked: false,
             flight: false,
-        })
+        }
     }
 }
 
@@ -120,21 +168,22 @@ impl Route {
         chat: &mut Chat,
         control: &Control<T, A, C>,
     ) -> Option<Self> {
-        let snapshot = control.snapshot();
-        let view = snapshot.view;
-        if view.phase != Phase::Ready
-            || view.movement.is_some_and(|m| m.outcome == Outcome::Pending)
-        {
-            return None;
-        }
-        let scope = chat.sync(control).ok()?;
-        Some(Self {
+        Some(Self::from_projection(
             setup,
-            context: snapshot.context,
-            room: view.channel?,
-            scope,
-            can_send: chat.can_send_channel(scope),
-        })
+            ChannelRoute::capture(chat, control)?,
+        ))
+    }
+
+    /// Use the original connection's setup token with the serialized owner's
+    /// sample. For a native Session, capture it between Session operations.
+    pub fn from_projection(setup: SetupToken, route: ChannelRoute) -> Self {
+        Self {
+            setup,
+            context: route.context(),
+            room: route.channel(),
+            scope: route.scope(),
+            can_send: route.can_send(),
+        }
     }
 
     // Losing send permission does not invalidate the incoming chat feed.
@@ -158,6 +207,8 @@ pub struct Ingress {
 
 pub trait ChannelPort: Port {
     /// Sample independently of queued input. None retires this placement.
+    /// This can run synchronously during Session submission. Read a sample
+    /// published outside that operation to avoid reentering the Session lock.
     fn route(&mut self) -> Option<Route>;
     /// Required for every successful recv_from. Never retag a queue.
     fn ingress(&mut self) -> Option<Ingress>;
@@ -190,6 +241,8 @@ struct Checked<P> {
     port: P,
     route: Route,
     state: Rc<IoState>,
+    // Dropping the decoder revokes the original membership witness.
+    _welcome: Option<Welcome>,
 }
 
 impl<P: ChannelPort> Port for Checked<P> {
@@ -296,20 +349,30 @@ impl Notification {
         self.origin.sequence
     }
 
-    pub fn receive<T: Transport, A: AudioSource, C: Clock>(
-        self,
-        chat: &mut Chat,
-        control: &Control<T, A, C>,
-        roster: &mut Roster,
-    ) -> Result<(), wire::Error> {
+    /// Borrow the original ingress evidence for `Session::receive_roster_channel_text`
+    /// after releasing the Driver borrow.
+    pub fn as_roster_channel_notification(&self) -> RosterChannelNotification<'_> {
         let notification = AuthenticatedNotification {
             context: self.origin.route.context,
             scope: self.origin.route.scope,
             sequence: self.origin.chat_sequence,
             bytes: self.body.as_bytes(),
         };
-        let event = RosterChannelNotification::at_ingress(notification, self.origin.stamp);
-        wire::receive_roster_channel_text(chat, control, roster, event)
+        RosterChannelNotification::at_ingress(notification, self.origin.stamp)
+    }
+
+    pub fn receive<T: Transport, A: AudioSource, C: Clock>(
+        self,
+        chat: &mut Chat,
+        control: &Control<T, A, C>,
+        roster: &mut Roster,
+    ) -> Result<(), wire::Error> {
+        wire::receive_roster_channel_text(
+            chat,
+            control,
+            roster,
+            self.as_roster_channel_notification(),
+        )
     }
 }
 

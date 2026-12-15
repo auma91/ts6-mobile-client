@@ -30,7 +30,9 @@ pub use ts6_session::chat::{
     Error, Incoming, Membership, Payloads, Peer, Scope, MAX_ATTEMPTS, MAX_DRAFTS, MAX_HISTORY,
     MAX_PEERS, MAX_TEXT_BYTES,
 };
-pub use wire::{AuthenticatedNotification, Error as ChannelTextError, RosterChannelNotification};
+pub use wire::{
+    AuthenticatedNotification, ChannelRoute, Error as ChannelTextError, RosterChannelNotification,
+};
 
 #[cfg(test)]
 mod wire_tests;
@@ -118,6 +120,20 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
         self.change_with_chat(|control, chat| {
             apply(chat.ok_or(ControlError::Unsupported)?, control)
         })
+    }
+
+    /// Sample one settled channel and its send permission under the Session lock.
+    /// Returns `None` when chat or settled placement is unavailable.
+    /// Serialize route publication with placement and membership changes. Sample
+    /// between Session operations, before driving the connection. Synchronous
+    /// transport callbacks must read the published sample to avoid reentry.
+    pub fn channel_text_route(&self) -> Option<ChannelRoute> {
+        let mut state = self.lock();
+        let State { owner, chat, .. } = &mut *state;
+        let Owner::Open(control) = owner else {
+            return None;
+        };
+        ChannelRoute::capture(chat.as_deref_mut()?, control)
     }
 
     /// Copy the current projection atomically. Retry a stale cursor with a
