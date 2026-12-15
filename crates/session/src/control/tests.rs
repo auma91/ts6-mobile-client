@@ -41,6 +41,14 @@ fn command(n: u64, intent: Intent) -> Command {
     }
 }
 
+fn press(client: &Client) -> Intent {
+    Intent::Press(client.snapshot().view.capture_generation)
+}
+
+fn choose_source(client: &Client) -> Intent {
+    Intent::ChooseSource(client.snapshot().view.capture_generation)
+}
+
 fn rooms() -> [Room; 3] {
     [
         Room {
@@ -97,13 +105,13 @@ fn input(
             )
         }
         "allow" => event(client, Update::MicPermission(a == 1)),
-        "press" => submit(client, Intent::Press),
+        "press" => submit(client, press(client)),
         "release" => submit(client, Intent::Release),
         "interrupt" => {
             client.interrupt();
             Ok(())
         }
-        "choose" => submit(client, Intent::ChooseSource),
+        "choose" => submit(client, choose_source(client)),
         "broadcast" => event(client, Update::BroadcastResult(id(a), b == 1)),
         "move" => submit(client, Intent::Move(id(b))),
         "send" => submit(
@@ -121,7 +129,16 @@ fn input(
             },
         ),
         "abort" => submit(client, Intent::Abort(id(b))),
-        "ack" => event(client, Update::Ack(id(a), b == 1)),
+        "ack" => {
+            // The legacy positive move vector encodes both authoritative facts.
+            let update = match client.pending_move() {
+                Some((request, target)) if request == id(a) && b == 1 => {
+                    Update::MoveConfirmed(request, target)
+                }
+                _ => Update::Ack(id(a), b == 1),
+            };
+            event(client, update)
+        }
         "tick" => {
             client.advance(a);
             Ok(())
@@ -268,7 +285,7 @@ fn talker() -> Client {
     let mut client = open();
     input(&mut client, context(7), "permissions", 10, 2).unwrap();
     input(&mut client, context(7), "allow", 1, 0).unwrap();
-    client.submit(command(1, Intent::Press)).unwrap();
+    client.submit(command(1, press(&client))).unwrap();
     assert!(client.audio.capture(context(7), 42));
     client
 }
@@ -292,7 +309,7 @@ fn privacy_actions_purge_audio_before_return_even_under_backpressure() {
         assert!(!client.snapshot().view.microphone_open);
         client.submit(command(3, Intent::Deafen(false))).unwrap();
         assert!(!client.snapshot().view.microphone_open);
-        client.submit(command(4, Intent::Press)).unwrap();
+        client.submit(command(4, press(&client))).unwrap();
         assert_eq!(client.audio.take(context(7)), None);
     }
 }
@@ -317,7 +334,7 @@ fn interruptions_and_permission_changes_never_restore_capture() {
     client.interrupt();
     client.audio.denied = true;
     assert_eq!(
-        client.submit(command(2, Intent::Press)),
+        client.submit(command(2, press(&client))),
         Err(Error::MicDenied)
     );
     assert!(!client.snapshot().view.microphone_open);
@@ -327,7 +344,7 @@ fn interruptions_and_permission_changes_never_restore_capture() {
 #[test]
 fn reject_stale_consent_and_never_transfer_between_rooms() {
     let mut client = talker();
-    client.submit(command(2, Intent::ChooseSource)).unwrap();
+    client.submit(command(2, choose_source(&client))).unwrap();
     client
         .submit(command(
             3,
@@ -582,7 +599,7 @@ fn lost_move_ack_requires_fresh_placement_and_blocks_old_room_commands() {
     assert_eq!(v.phase, Phase::Reconnecting);
     assert_eq!(v.movement.unwrap().outcome, Outcome::Uncertain);
     assert_eq!(
-        client.submit(command(3, Intent::Press)),
+        client.submit(command(3, press(&client))),
         Err(Error::NotReady)
     );
     assert!(client.transport.queued.is_empty());
@@ -610,6 +627,12 @@ fn acknowledged_commands_free_the_transport_slot() {
             .update(context(7), n, Update::Ack(id(n), n % 2 == 0))
             .unwrap();
         assert_eq!(client.transport.queued.len(), 0);
+        client
+            .acknowledge_receipt(ReceiptId {
+                context: cmd.context,
+                request: cmd.id,
+            })
+            .unwrap();
     }
     assert_eq!(client.transport.sent, 100);
     assert_eq!(client.transport.cancellations, 0);
@@ -639,4 +662,390 @@ fn an_out_of_order_ack_cannot_confirm_a_future_submission() {
         client.snapshot().view.message.unwrap().outcome,
         Outcome::Pending
     );
+}
+
+#[test]
+fn muted_interruption_publishes_capture_invalidation() {
+    let mut client = open();
+    input(&mut client, context(7), "permissions", 10, 2).unwrap();
+    input(&mut client, context(7), "allow", 1, 0).unwrap();
+    let before = client.snapshot();
+    client.interrupt();
+    let after = client.snapshot();
+    assert_eq!(after.revision, before.revision + 1);
+    let Batch::Delta { changes, .. } = client.next_batch(before.cursor(), 1) else {
+        panic!("muted interruption did not publish a delta");
+    };
+    assert_eq!(
+        changes[0].view.capture_generation,
+        after.view.capture_generation
+    );
+    assert_stale_capture(&mut client, before.view.capture_generation);
+    client.submit(command(1, press(&client))).unwrap();
+    client.submit(command(2, choose_source(&client))).unwrap();
+    assert!(client.snapshot().view.microphone_open);
+    assert_eq!(client.snapshot().view.share, Share::Choosing(id(2)));
+}
+
+fn assert_stale_capture(client: &mut Client, generation: CaptureGeneration) {
+    for intent in [Intent::Press(generation), Intent::ChooseSource(generation)] {
+        assert_eq!(client.submit(command(1, intent)), Err(Error::Stale));
+    }
+}
+
+#[test]
+fn capture_generation_changes_when_room_or_authorization_changes() {
+    for update in [
+        Update::Interrupted,
+        Update::MicPermission(false),
+        Update::Permissions(
+            id(10),
+            Permissions {
+                talk: Capability::Denied,
+                broadcast: Capability::Available,
+            },
+        ),
+        Update::Permissions(
+            id(10),
+            Permissions {
+                talk: Capability::Available,
+                broadcast: Capability::Denied,
+            },
+        ),
+        Update::Placement(id(20)),
+    ] {
+        let mut client = talker();
+        let generation = client.snapshot().view.capture_generation;
+        client.update(context(7), 3, update).unwrap();
+        let channel = client.snapshot().view.channel.unwrap().get();
+        input(&mut client, context(7), "permissions", channel, 2).unwrap();
+        input(&mut client, context(7), "allow", 1, 0).unwrap();
+        assert_stale_capture(&mut client, generation);
+    }
+
+    for safety in [
+        Intent::Release,
+        Intent::Mute,
+        Intent::StopShare,
+        Intent::Deafen(true),
+    ] {
+        let mut client = talker();
+        let generation = client.snapshot().view.capture_generation;
+        client.submit(command(1, safety)).unwrap();
+        assert_stale_capture(&mut client, generation);
+    }
+
+    let mut client = talker();
+    let generation = client.snapshot().view.capture_generation;
+    client.update(context(7), 3, Update::Lost).unwrap();
+    client.reconnect(context(8), id(10), &keys()).unwrap();
+    assert_ne!(client.snapshot().view.capture_generation, generation);
+    assert_eq!(
+        client.submit(Command {
+            context: context(8),
+            ..command(1, Intent::Press(generation))
+        }),
+        Err(Error::Stale)
+    );
+}
+
+#[test]
+fn move_waits_for_both_placement_and_ack() {
+    for placement_first in [true, false] {
+        let mut client = open();
+        client.submit(command(1, Intent::Move(id(20)))).unwrap();
+        let placement = Update::Placement(id(20));
+        let ack = Update::Ack(id(1), true);
+        let (first, second, expected_channel) = if placement_first {
+            (placement, ack, id(20))
+        } else {
+            (ack, placement, id(10))
+        };
+        client.update(context(7), 1, first).unwrap();
+        assert_eq!(client.snapshot().view.channel, Some(expected_channel));
+        assert_eq!(
+            client.snapshot().view.movement.unwrap().outcome,
+            Outcome::Pending
+        );
+        client.update(context(7), 2, second).unwrap();
+        assert_eq!(client.snapshot().view.channel, Some(id(20)));
+        assert_eq!(
+            client.snapshot().view.movement.unwrap().outcome,
+            Outcome::Accepted
+        );
+    }
+}
+
+#[test]
+fn move_contradictions_or_one_sided_deadlines_require_resync() {
+    for first in [Update::Placement(id(20)), Update::Ack(id(1), true)] {
+        for denied in [true, false] {
+            let mut client = open();
+            client.submit(command(1, Intent::Move(id(20)))).unwrap();
+            client.update(context(7), 1, first).unwrap();
+            if denied {
+                client
+                    .update(context(7), 2, Update::Ack(id(1), false))
+                    .unwrap();
+            } else {
+                client.advance(ACK_TIMEOUT_MS - 1);
+                assert_eq!(
+                    client.snapshot().view.movement.unwrap().outcome,
+                    Outcome::Pending
+                );
+                client.advance(1);
+            }
+            let view = client.snapshot().view;
+            assert_eq!(view.phase, Phase::Reconnecting);
+            assert_eq!(view.channel, None);
+            assert_eq!(view.movement.unwrap().outcome, Outcome::Uncertain);
+            assert!(client.transport.queued.is_empty());
+            assert_eq!(client.transport.sent, 1);
+        }
+    }
+}
+
+#[test]
+fn paired_move_result_with_conflicting_placement_requires_resync() {
+    let mut client = open();
+    client.submit(command(1, Intent::Move(id(20)))).unwrap();
+    client
+        .update(context(7), 1, Update::MoveConfirmed(id(1), id(30)))
+        .unwrap();
+    let view = client.snapshot().view;
+    assert_eq!(view.phase, Phase::Reconnecting);
+    assert_eq!(view.movement.unwrap().outcome, Outcome::Uncertain);
+    assert!(client.transport.queued.is_empty());
+}
+
+#[test]
+fn transfer_times_out_alongside_send_without_retry() {
+    let mut client = open();
+    client
+        .submit(command(
+            1,
+            Intent::Send {
+                target: Target::Server,
+                draft: id(1),
+            },
+        ))
+        .unwrap();
+    client
+        .submit(command(
+            2,
+            Intent::Transfer {
+                channel: id(10),
+                file: id(2),
+            },
+        ))
+        .unwrap();
+    client.advance(ACK_TIMEOUT_MS);
+    let view = client.snapshot().view;
+    assert_eq!(view.message.unwrap().outcome, Outcome::Uncertain);
+    assert_eq!(view.transfer.unwrap().outcome, Outcome::Uncertain);
+    assert!(client.transport.queued.is_empty());
+    assert_eq!(client.transport.sent, 2);
+    assert_eq!(
+        client.update(context(7), 1, Update::Ack(id(2), true)),
+        Err(Error::WrongTarget)
+    );
+}
+
+#[test]
+fn late_transfer_ack_cannot_confirm_before_periodic_tick() {
+    let mut client = open();
+    client
+        .submit(command(
+            1,
+            Intent::Transfer {
+                channel: id(10),
+                file: id(1),
+            },
+        ))
+        .unwrap();
+    client.clock.advance(ACK_TIMEOUT_MS);
+    assert_eq!(
+        client.update(context(7), 1, Update::Ack(id(1), true)),
+        Err(Error::WrongTarget)
+    );
+    assert_eq!(
+        client.snapshot().view.transfer.unwrap().outcome,
+        Outcome::Uncertain
+    );
+    assert!(client.transport.queued.is_empty());
+}
+
+#[test]
+fn transfer_cancellation_clears_its_own_deadline_and_slot() {
+    let mut client = open();
+    let transfer = |n| {
+        command(
+            n,
+            Intent::Transfer {
+                channel: id(10),
+                file: id(n),
+            },
+        )
+    };
+    client.submit(transfer(1)).unwrap();
+    client.advance(ACK_TIMEOUT_MS / 2);
+    client.submit(command(2, Intent::Abort(id(1)))).unwrap();
+    client
+        .submit(command(
+            3,
+            Intent::Send {
+                target: Target::Server,
+                draft: id(3),
+            },
+        ))
+        .unwrap();
+    client.submit(transfer(4)).unwrap();
+    client.advance(ACK_TIMEOUT_MS / 2);
+    let view = client.snapshot().view;
+    assert_eq!(view.message.unwrap().outcome, Outcome::Pending);
+    assert_eq!(view.transfer.unwrap().outcome, Outcome::Pending);
+    assert_eq!(
+        client.update(context(7), 1, Update::Ack(id(1), true)),
+        Err(Error::WrongTarget)
+    );
+    client
+        .update(context(7), 2, Update::Ack(id(3), true))
+        .unwrap();
+    client.advance(ACK_TIMEOUT_MS / 2);
+    let view = client.snapshot().view;
+    assert_eq!(view.message.unwrap().outcome, Outcome::Accepted);
+    assert_eq!(view.transfer.unwrap().outcome, Outcome::Uncertain);
+    assert!(client.transport.queued.is_empty());
+    assert_eq!(client.transport.sent, 3);
+    assert_eq!(client.transport.cancellations, 2);
+}
+
+#[test]
+fn terminal_receipts_survive_replacement_and_history_overflow() {
+    let mut client = open();
+    let send = |n| {
+        command(
+            n,
+            Intent::Send {
+                target: Target::Server,
+                draft: id(n),
+            },
+        )
+    };
+    let paused = client.snapshot().cursor();
+    client.submit(send(1)).unwrap();
+    client
+        .update(context(7), 1, Update::Ack(id(1), false))
+        .unwrap();
+    client.submit(send(2)).unwrap();
+    client
+        .update(context(7), 2, Update::Ack(id(2), true))
+        .unwrap();
+    for n in 3..=HISTORY as u64 + 3 {
+        client
+            .update(context(7), n, Update::MicPermission(n % 2 == 1))
+            .unwrap();
+    }
+    assert_eq!(client.next_batch(paused, HISTORY), Batch::Resync);
+    assert_eq!(client.terminal_receipts(paused), Err(Error::Stale));
+    assert_eq!(
+        client
+            .terminal_receipts(client.snapshot().cursor())
+            .unwrap(),
+        &[
+            Receipt {
+                command: send(1),
+                outcome: Outcome::Denied,
+            },
+            Receipt {
+                command: send(2),
+                outcome: Outcome::Accepted,
+            },
+        ]
+    );
+}
+
+#[test]
+fn receipt_backpressure_reserves_pending_space_without_blocking_privacy() {
+    let mut client = talker();
+    let send = |n| {
+        command(
+            n,
+            Intent::Send {
+                target: Target::Server,
+                draft: id(n),
+            },
+        )
+    };
+    for n in 2..=RECEIPT_CAPACITY as u64 {
+        client.submit(send(n)).unwrap();
+        input(&mut client, context(7), "ack", n, 0).unwrap();
+    }
+    let blocked = RECEIPT_CAPACITY as u64 + 2;
+    let transfer = command(
+        blocked - 1,
+        Intent::Transfer {
+            channel: id(10),
+            file: id(100),
+        },
+    );
+    client.submit(transfer).unwrap();
+    let before = client.snapshot();
+    assert_eq!(client.submit(send(blocked)), Err(Error::Busy));
+    assert_eq!(client.snapshot(), before);
+    assert_eq!(
+        client.terminal_receipts(before.cursor()).unwrap().len(),
+        RECEIPT_CAPACITY - 1
+    );
+    client.submit(command(1, Intent::Mute)).unwrap();
+    assert!(!client.audio.capture(context(7), 44));
+    assert_eq!(client.audio.take(context(7)), None);
+    client
+        .submit(command(blocked, Intent::Abort(transfer.id)))
+        .unwrap();
+    assert_eq!(client.submit(send(blocked + 1)), Err(Error::Busy));
+    let current = client.snapshot().cursor();
+    let terminal = client.terminal_receipts(current).unwrap();
+    assert_eq!(terminal.len(), RECEIPT_CAPACITY);
+    assert_eq!(terminal.last().unwrap().outcome, Outcome::Aborted);
+    let first = terminal[0].identity();
+    client.acknowledge_receipt(first).unwrap();
+    assert_eq!(client.terminal_receipts(current), Err(Error::Stale));
+    assert_eq!(client.acknowledge_receipt(first), Err(Error::WrongTarget));
+    client.submit(send(blocked + 1)).unwrap();
+}
+
+#[test]
+fn acknowledging_an_old_receipt_preserves_reused_request_id() {
+    let mut client = open();
+    let old = command(
+        1,
+        Intent::Send {
+            target: Target::Server,
+            draft: id(1),
+        },
+    );
+    client.submit(old).unwrap();
+    client.update(context(7), 1, Update::Lost).unwrap();
+    let old_cursor = client.snapshot().cursor();
+    client.reconnect(context(8), id(10), &keys()).unwrap();
+    let new = Command {
+        context: context(8),
+        ..old
+    };
+    client.submit(new).unwrap();
+    client
+        .update(context(8), 1, Update::Ack(new.id, true))
+        .unwrap();
+    assert_eq!(client.terminal_receipts(old_cursor), Err(Error::Stale));
+    let current = client.snapshot().cursor();
+    let terminal = client.terminal_receipts(current).unwrap();
+    assert_eq!(terminal.len(), 2);
+    assert_eq!(terminal[0].command, old);
+    assert_eq!(terminal[1].command, new);
+    let old_identity = terminal[0].identity();
+    let new_outcome = terminal[1];
+    client.acknowledge_receipt(old_identity).unwrap();
+    let current = client.snapshot().cursor();
+    assert_eq!(client.terminal_receipts(current).unwrap(), &[new_outcome]);
 }
