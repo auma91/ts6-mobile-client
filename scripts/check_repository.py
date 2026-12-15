@@ -5,7 +5,11 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import tomllib
+from unittest.mock import patch
+
+import run_pstack
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -81,6 +85,27 @@ def check_hook(model):
         check(denied == blocked, name)
 
 
+def check_launcher_path():
+    with TemporaryDirectory(dir=ROOT) as directory:
+        common_dir = Path(directory) / "primary checkout \u96ea" / ".git"
+        cli = common_dir.parent / ".tools/pstack/node_modules/@openai/codex/bin/codex.js"
+        cli.parent.mkdir(parents=True)
+        cli.touch()
+
+        def git_output(_command, **options):
+            # Git emits UTF-8 even when Python's default text encoding is CP1252.
+            if options.get("text") and options.get("encoding") is None:
+                options["encoding"] = "cp1252"
+            return subprocess.run(
+                [sys.executable, "-c", "import sys; sys.stdout.buffer.write((sys.argv[1] + '\\n').encode('utf-8'))",
+                 str(common_dir)], capture_output=True, check=True, **options,
+            ).stdout
+
+        with patch.object(run_pstack.subprocess, "check_output", side_effect=git_output):
+            command, _ = run_pstack.launch_environment()
+        check(command == ["node", str(cli)], "launcher resolves the UTF-8 Git common directory")
+
+
 def check_repository_files():
     for path in (
         "AGENTS.md", "README.md", "BACKLOG.md", "docs/pstack-routing.md", "docs/engineering-setup.md",
@@ -97,5 +122,6 @@ def check_repository_files():
 
 if __name__ == "__main__":
     check_hook(check_routing())
+    check_launcher_path()
     check_repository_files()
-    print("Repository configuration, Sol guard cases, board link, and local-file exclusions verified.")
+    print("Repository configuration, Sol guard cases, launcher path, board link, and local-file exclusions verified.")

@@ -19,7 +19,8 @@ def read_toml(path):
 
 def launch_environment():
     common_dir = subprocess.check_output(
-        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=ROOT, text=True,
+        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        cwd=ROOT, text=True, encoding="utf-8",
     ).strip()
     tools = Path(common_dir).parent / ".tools"
     runtime = tools / "pstack/node_modules"
