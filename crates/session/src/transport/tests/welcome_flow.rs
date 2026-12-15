@@ -176,6 +176,99 @@ fn member_welcome_absent_or_partial_evidence_preserves_normal_welcome() {
 }
 
 #[test]
+fn member_welcome_discards_partial_post_tree_entries_without_losing_the_tree() {
+    let (mut driver, lab, time) = authenticating();
+    let token = lab.setup.get().unwrap();
+    let mut welcome = start_member_welcome(&mut driver, &lab, context());
+    welcome.receive_ordered(token, id(3), SELF_ENTRY).unwrap();
+    finish_member_welcome(&mut driver, &lab, context(), &mut welcome, 4);
+
+    for (sequence, entry) in [
+        (5, &b"notifycliententerview clid=8 ctid=4"[..]),
+        (6, PEER_ENTRY),
+    ] {
+        assert!(matches!(
+            welcome.receive_ordered(token, id(sequence), entry),
+            Ok(Step::Collecting)
+        ));
+    }
+    assert_eq!(
+        welcome.complete_member_view(token, id(7)).err(),
+        Some(members::Error::Incomplete)
+    );
+    assert_eq!(
+        welcome.receive_ordered(token, id(8), b"error id=1").err(),
+        Some(WelcomeError::Finished)
+    );
+
+    let driver = RefCell::new(driver);
+    let admitted = Driver::ready_with_members(
+        &driver,
+        context(),
+        &keys(),
+        MockAudio::default(),
+        time,
+        None,
+    )
+    .unwrap();
+    assert!(admitted.members.is_none());
+    let control = admitted.control;
+    let cursor = control.snapshot().cursor();
+    assert_eq!(control.room_name(cursor, id(4)), Ok(Some("Lobby")));
+    assert!(Roster::new(&control)
+        .snapshot(&control)
+        .unwrap()
+        .membership
+        .is_none());
+}
+
+#[test]
+fn member_welcome_revoked_in_final_uid_lookup_installs_no_baseline_or_slots() {
+    let (mut driver, lab, time) = authenticating();
+    let token = lab.setup.get().unwrap();
+    let (mut welcome, completed) = completed_members(&mut driver, &lab, context());
+    let driver = RefCell::new(driver);
+    let admitted = Driver::ready_with_members(
+        &driver,
+        context(),
+        &keys(),
+        MockAudio::default(),
+        time,
+        Some(completed),
+    )
+    .unwrap();
+    let control = admitted.control;
+    let mut roster = Roster::new(&control);
+    let mut lookups = 0;
+    let result = admitted.members.unwrap().publish(
+        &driver,
+        &control,
+        &mut roster,
+        MemberId(id(70)),
+        |uid| {
+            lookups += 1;
+            if uid == "peer" {
+                assert_eq!(lookups, 2);
+                welcome.invalidate_member_view(token);
+            }
+            member_id(uid)
+        },
+    );
+    assert_eq!(lookups, 2);
+    assert_eq!(result, Err(members::Error::Stale));
+    assert!(roster.snapshot(&control).unwrap().membership.is_none());
+    let stamp = crate::roster::Stamp {
+        cursor: control.snapshot().cursor(),
+        sequence: id(5),
+    };
+    for slot in [7, 8] {
+        assert!(roster
+            .resolve_slot(&control, stamp, NonZeroU16::new(slot).unwrap())
+            .is_none());
+    }
+}
+
+#[test]
 fn member_welcome_revokes_on_peer_movement_or_departure() {
     for change in [
         "notifyclientmoved clid=8 ctid=9",

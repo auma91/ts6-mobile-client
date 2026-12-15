@@ -54,6 +54,7 @@ pub(super) struct Collector {
     witness: Witness,
     local_slot: Option<NonZeroU16>,
     tree_finished: bool,
+    boundary_seen: bool,
     last: u64,
     rows: Option<Rows>,
 }
@@ -70,6 +71,7 @@ impl Collector {
             witness: Witness(Arc::new(AtomicBool::new(true))),
             local_slot: None,
             tree_finished: false,
+            boundary_seen: false,
             last: 0,
             rows: Some(Rows {
                 remaining: MAX_WELCOME,
@@ -221,7 +223,7 @@ impl Welcome {
         }
         if let Some(members) = &mut self.members {
             if members.tree_finished {
-                if members.rows.is_some() && command.starts_with(b"notifycliententerview ") {
+                if !members.boundary_seen && command.starts_with(b"notifycliententerview ") {
                     members.observe(sequence, command);
                     return Ok(Step::Collecting);
                 }
@@ -266,6 +268,7 @@ impl Welcome {
             return Err(Error::Stale);
         }
         let members = self.members.as_mut().ok_or(Error::Incomplete)?;
+        members.boundary_seen = true;
         if members.advance(sequence) {
             if let (Some(local_slot), Some(rows)) = (members.local_slot, members.rows.take()) {
                 if rows.slots.contains(&local_slot) {
@@ -320,8 +323,8 @@ impl Admitted {
         if snapshot.cursor() != self.stamp.cursor || !self.current(&port, snapshot) {
             return Err(Error::Stale);
         }
-        roster
-            .replace_from_enter_view(
+        let committed = roster
+            .replace_from_enter_view_if(
                 control,
                 EnterViewBatch {
                     stamp: self.stamp,
@@ -336,9 +339,11 @@ impl Admitted {
                         payload: payload.as_bytes(),
                     }),
                 lookup,
+                // Control and the driver stay borrowed while the lookup can revoke the witness.
+                || self.members.witness.valid(),
             )
             .map_err(Error::Roster)?;
-        Ok(self.stamp)
+        committed.then_some(self.stamp).ok_or(Error::Stale)
     }
 
     fn current<B: Backend, C: Clock>(&self, driver: &Driver<B, C>, snapshot: Snapshot) -> bool {
