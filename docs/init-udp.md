@@ -33,8 +33,8 @@ The socket stays private before, during and after the callback. Outbound operati
 
 ```powershell
 cargo test --locked --offline -p ts6-session --lib transport::init1 -j 2
-cargo check --locked --offline -p ts6-session --example init1_loopback -j 2
+cargo check --locked --offline -p ts6-session --features fixtures --example init1_loopback -j 2
 cargo clippy --locked --offline -p ts6-session --all-targets -j 2 -- -D warnings
 ```
 
-The unit tests use an in-memory datagram port and a manual clock. For a separate socket check, the coordinator runs `cargo run --locked --offline -p ts6-session --example init1_loopback -j 2`. The example checks 30 IPv4 loopback exchanges with a synthetic peer. It verifies the full step-4 wire image, the exact replay and the source address of every client datagram against the original local address. Socket evidence covers only loopback behavior with the synthetic peer.
+The unit tests use an in-memory datagram port and a manual clock. For a separate socket check, the coordinator runs `cargo run --locked --offline -p ts6-session --features fixtures --example init1_loopback -j 2`. The example checks 30 IPv4 loopback exchanges with a synthetic peer. It verifies the full step-4 wire image, the exact replay and the source address of every client datagram against the original local address. Socket evidence covers only loopback behavior with the synthetic peer.
