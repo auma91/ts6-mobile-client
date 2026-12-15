@@ -1,6 +1,6 @@
 //! Classic channel text for an authenticated, serialized transport adapter.
 
-use super::{Chat, Incoming, Payloads, Scope, MAX_TEXT_BYTES};
+use super::{settled_channel, Chat, Incoming, Payloads, Scope, MAX_TEXT_BYTES};
 use crate::control::{self, Command, Context, Control, Intent, Target};
 use crate::ports::{AudioSource, Clock, Transport};
 use crate::roster::{Roster, Stamp, MAX_NAME_BYTES};
@@ -34,6 +34,49 @@ const ESCAPES: &[(char, char)] = &[
     ('\t', 't'),
     ('\u{b}', 'v'),
 ];
+
+/// A sample of one settled channel from the serialized Control and Chat owner.
+/// Refresh after placement or membership changes. A receive-only route is valid.
+#[derive(Clone, Copy)]
+pub struct ChannelRoute {
+    context: Context,
+    channel: ChannelId,
+    scope: Scope,
+    can_send: bool,
+}
+
+impl ChannelRoute {
+    pub fn capture<T: Transport, A: AudioSource, C: Clock>(
+        chat: &mut Chat,
+        control: &Control<T, A, C>,
+    ) -> Option<Self> {
+        let snapshot = control.snapshot();
+        let channel = settled_channel(snapshot.view)?;
+        let scope = chat.sync(control).ok()?;
+        Some(Self {
+            context: snapshot.context,
+            channel,
+            scope,
+            can_send: chat.can_send_channel(scope),
+        })
+    }
+
+    pub fn context(self) -> Context {
+        self.context
+    }
+
+    pub fn channel(self) -> ChannelId {
+        self.channel
+    }
+
+    pub fn scope(self) -> Scope {
+        self.scope
+    }
+
+    pub fn can_send(self) -> bool {
+        self.can_send
+    }
+}
 
 /// Take the exact, authorized payload once during `Transport::enqueue` and
 /// pass an encoded command to a synchronous writer on the same connection.

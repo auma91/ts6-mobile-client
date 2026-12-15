@@ -288,7 +288,7 @@ impl<'a> Room<'a> {
             return Ok(None);
         };
         // Encoding can overlap a callback closing this capture ring.
-        if sender.is_closed() {
+        if !sender.can_transmit(control) {
             return Ok(None);
         }
         let length = length.ok_or(Error::EncodeFailed)?;
@@ -297,6 +297,23 @@ impl<'a> Room<'a> {
         let packet = &mut output[..CLIENT_HEADER_BYTES + length];
         write_client_header(packet, parent_packet_id);
         Ok(Some(send(packet)))
+    }
+
+    /// Send an end marker for the original native capture registration.
+    /// Check ring ownership and liveness immediately before the synchronous send.
+    pub fn transmit_capture_end<R>(
+        &self,
+        control: &Control<impl Transport, CaptureSource, impl Clock>,
+        sender: &CaptureSender,
+        parent_packet_id: u16,
+        send: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>, Error> {
+        self.transmit_end_if(
+            control.snapshot().cursor(),
+            parent_packet_id,
+            || sender.can_transmit(control),
+            send,
+        )
     }
 
     /// Send a header-only end marker while its original capture token is
@@ -308,15 +325,27 @@ impl<'a> Room<'a> {
         parent_packet_id: u16,
         send: impl FnOnce(&[u8]) -> R,
     ) -> Result<Option<R>, Error> {
-        if control.snapshot().cursor() != self.scope.cursor {
+        self.transmit_end_if(
+            control.snapshot().cursor(),
+            parent_packet_id,
+            || control.can_transmit_audio(capture),
+            send,
+        )
+    }
+
+    fn transmit_end_if<R>(
+        &self,
+        cursor: Cursor,
+        parent_packet_id: u16,
+        authorized: impl FnOnce() -> bool,
+        send: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>, Error> {
+        if cursor != self.scope.cursor {
             return Err(Error::StaleScope);
-        }
-        if !control.can_transmit_audio(capture) {
-            return Ok(None);
         }
         let mut output = [0; CLIENT_HEADER_BYTES];
         write_client_header(&mut output, parent_packet_id);
-        Ok(Some(send(&output)))
+        Ok(authorized().then(|| send(&output)))
     }
 }
 
