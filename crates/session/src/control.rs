@@ -753,11 +753,20 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
 
     /// An Ok result admits a command. Only a matching event confirms a write or startup.
     pub fn submit(&mut self, command: Command) -> Result<(), Error> {
-        self.submit_with(command, |transport| transport.enqueue(command))
+        self.submit_with(command, |transport, _| transport.enqueue(command))
     }
 
-    pub(crate) fn submit_transfer(&mut self, approved: ApprovedTransfer) -> Result<(), Error> {
-        self.submit_with(approved.command(), |transport| {
+    pub(crate) fn submit_transfer(
+        &mut self,
+        approved: ApprovedTransfer,
+        offer_cursor: Cursor,
+    ) -> Result<(), Error> {
+        self.submit_with(approved.command(), |transport, cursor| {
+            // Every timeout publishes a revision after its cancellation callback.
+            // Reject consent invalidated even by the final admission tick.
+            if cursor != offer_cursor {
+                return Err(Error::Stale);
+            }
             transport.enqueue_transfer(approved)
         })
     }
@@ -765,7 +774,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
     fn submit_with(
         &mut self,
         command: Command,
-        enqueue: impl FnOnce(&mut T) -> Result<(), Error>,
+        enqueue: impl FnOnce(&mut T, Cursor) -> Result<(), Error>,
     ) -> Result<(), Error> {
         use Intent::*;
         if command.schema != SCHEMA {
@@ -902,11 +911,11 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
 
     fn enqueue_write(
         &mut self,
-        enqueue: impl FnOnce(&mut T) -> Result<(), Error>,
+        enqueue: impl FnOnce(&mut T, Cursor) -> Result<(), Error>,
         before: View,
     ) -> Result<(), Error> {
         self.require_receipt_space()
-            .and_then(|()| enqueue(&mut self.transport))
+            .and_then(|()| enqueue(&mut self.transport, self.state.cursor()))
             .inspect_err(|error| {
                 if *error == Error::Closed {
                     self.end(Phase::Reconnecting);
