@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::future::{poll_fn, Future};
 use std::mem::{self, size_of};
 use std::pin::Pin;
@@ -13,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::task::{Context as TaskContext, Poll, Waker};
 use ts6_session::control::{Control, Phase, HISTORY};
 use ts6_session::ports::{AudioSource, Clock, KeyPort, Transport};
+use ts6_session::transport::{Backend, Driver};
 
 pub use ts6_session::control::{
     Batch, Change, Command, Context, Cursor, Error, Receipt, ReceiptId, Room, Snapshot, Update,
@@ -145,7 +147,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
         self.change(|control| control.submit(command))
     }
 
-    /// Apply a normalized host event to the same control owner.
+    /// Pass the context captured at registration, even if the session reconnected.
     pub fn update(&self, context: Context, sequence: u64, update: Update) -> Result<(), Error> {
         self.change(|control| control.update(context, sequence, update))
     }
@@ -159,6 +161,8 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
         self.change(|control| control.replace_tree(context, sequence, rooms))
     }
 
+    /// Admit a candidate on a transport that needs no explicit callback handoff.
+    /// For a session opened with [Driver::ready], use [Session::reconnect_driver].
     pub fn reconnect(
         &self,
         context: Context,
@@ -307,6 +311,18 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
             waiter.wake();
         }
         result
+    }
+}
+
+impl<B: Backend, D: Clock, A: AudioSource, C: Clock> Session<&RefCell<Driver<B, D>>, A, C> {
+    /// Bind the synchronized driver before publishing the new scope to subscribers.
+    pub fn reconnect_driver(
+        &self,
+        driver: &RefCell<Driver<B, D>>,
+        candidate: Context,
+        keys: &impl KeyPort,
+    ) -> Result<(), Error> {
+        self.change(|control| Driver::reconnect(driver, candidate, keys, control))
     }
 }
 

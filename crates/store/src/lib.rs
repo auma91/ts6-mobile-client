@@ -313,7 +313,8 @@ impl Store {
         Ok(&self.profile(identity)?.recents)
     }
 
-    /// Bind key access to one connection context and its authenticated peer.
+    /// Bind key access to a setup candidate and its authenticated peer.
+    /// Issued snapshot contexts cannot authorize a new attempt.
     /// Supply the fingerprint verified on that attempt, or `None` if peer
     /// evidence is unavailable. Use [`KeyPort::unlock_for_attempt`] with the
     /// matching context. The first matching call consumes the capability even
@@ -351,7 +352,10 @@ impl<P: KeyPort> KeyPort for ConnectionKeys<'_, P> {
         if (context.server, context.identity) != (self.context.server, self.context.identity) {
             return Err(Error::WrongTarget);
         }
-        if context.epoch != self.context.epoch || self.used.swap(true, Ordering::Relaxed) {
+        if context != self.context
+            || context != Context::new(context.server, context.identity, context.epoch)
+            || self.used.swap(true, Ordering::Relaxed)
+        {
             return Err(Error::Stale);
         }
         let profile = self

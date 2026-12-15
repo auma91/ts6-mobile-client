@@ -10,7 +10,7 @@ use ts6_audio::{
 };
 use ts6_session::{
     control::{
-        Capability, Command, Context, Control, Evidence, Intent, Permissions, Update, SCHEMA,
+        Capability, Command, Context, Control, Error, Evidence, Intent, Permissions, Update, SCHEMA,
     },
     ports::mock::{FakeClock, MockKey, MockTransport},
 };
@@ -22,20 +22,16 @@ fn id(n: u64) -> NonZeroU64 {
 }
 
 fn session() -> (Session, CaptureRegistrations) {
-    let context = Context {
-        server: id(7),
-        identity: id(8),
-        epoch: id(1),
-    };
+    let candidate = Context::new(id(7), id(8), id(1));
     let keys = MockKey {
-        server: context.server,
-        identity: context.identity,
+        server: candidate.server,
+        identity: candidate.identity,
         locked: false,
     };
     let (source, registrations) = capture_source();
     let channel = id(9);
     let mut session = Control::ready(
-        context,
+        candidate,
         channel,
         &keys,
         MockTransport::default(),
@@ -43,6 +39,7 @@ fn session() -> (Session, CaptureRegistrations) {
         FakeClock::default(),
     )
     .unwrap();
+    let context = session.snapshot().context;
     session
         .update(
             context,
@@ -140,8 +137,20 @@ fn queued_pcm_can_only_transmit_on_its_original_session() {
     press(&mut second, 1);
     let (mut first_input, mut first_sender) = first_registrations.take().unwrap();
     let (second_input, _second_sender) = second_registrations.take().unwrap();
-    assert_eq!(first.snapshot().context, second.snapshot().context);
+    assert_eq!(
+        first.snapshot().context.epoch,
+        second.snapshot().context.epoch
+    );
+    assert_ne!(first.snapshot().context, second.snapshot().context);
     assert_ne!(first_input.registration(), second_input.registration());
+    let release = Command {
+        schema: SCHEMA,
+        context: first.snapshot().context,
+        id: id(2),
+        intent: Intent::Release,
+    };
+    assert_eq!(second.submit(release), Err(Error::Stale));
+    assert!(second.can_transmit_audio(second_input.registration()));
     assert_eq!(first_input.capture(&tone(), 0), 1);
     assert!(first_sender
         .transmit_next(&second, 20, |_, _| unreachable!())
