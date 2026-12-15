@@ -1,0 +1,403 @@
+use super::*;
+use crate::chat::{Membership, Peer};
+use crate::control::{Capability, DenialReason, Evidence, Outcome, Update};
+use crate::ports::mock::{FakeClock, MockAudio, MockKey};
+use crate::ports::Admission;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+const ROOM: ChannelId = NonZeroU64::new(21).unwrap();
+const SIDE: ChannelId = NonZeroU64::new(22).unwrap();
+const LOCAL: NonZeroU64 = NonZeroU64::new(101).unwrap();
+const PEER: NonZeroU64 = NonZeroU64::new(102).unwrap();
+const REMOTE: NonZeroU64 = NonZeroU64::new(103).unwrap();
+const ALLOWED: Capability = Capability::Available(Evidence::Synthetic);
+
+fn id(value: u64) -> NonZeroU64 {
+    NonZeroU64::new(value).unwrap()
+}
+
+#[derive(Default)]
+struct Adapter {
+    payloads: Payloads,
+    bound: Option<Context>,
+    writes: Rc<RefCell<Vec<Vec<u8>>>>,
+}
+
+impl Transport for Adapter {
+    fn bind_scope(&mut self, admission: Admission<'_>) -> Result<(), control::Error> {
+        self.bound = Some(admission.context());
+        Ok(())
+    }
+
+    fn enqueue(&mut self, command: Command) -> Result<(), control::Error> {
+        use control::Error::*;
+
+        let live = self.bound.unwrap();
+        let is_channel_send = matches!(
+            command.intent,
+            Intent::Send {
+                target: Target::Channel(_),
+                ..
+            }
+        );
+        let try_write = |command, context, channel| {
+            write_channel_text(&self.payloads, command, context, channel, |_| {
+                panic!("invalid handoff exposed text")
+            })
+        };
+        if !is_channel_send {
+            return try_write(command, live, Some(ROOM));
+        }
+        let stale = Context::new(live.server, live.identity, live.epoch);
+        assert_eq!(try_write(command, stale, Some(ROOM)), Err(Stale));
+        assert_eq!(try_write(command, live, None), Err(NotReady));
+        assert_eq!(try_write(command, live, Some(SIDE)), Err(WrongTarget));
+        let forged = Command {
+            id: id(99),
+            ..command
+        };
+        assert_eq!(try_write(forged, live, Some(ROOM)), Err(Unverified));
+
+        write_channel_text(&self.payloads, command, live, Some(ROOM), |bytes| {
+            self.writes.borrow_mut().push(bytes.to_vec());
+            Ok(())
+        })?;
+        assert_eq!(try_write(command, live, Some(ROOM)), Err(Unverified));
+        Ok(())
+    }
+
+    fn complete(&mut self, _: Context, _: NonZeroU64) {}
+    fn cancel(&mut self, _: Context, _: NonZeroU64) {}
+    fn disconnect(&mut self, _: Context) {}
+}
+
+struct Fixture {
+    chat: Chat,
+    control: Control<Adapter, MockAudio, FakeClock>,
+    keys: MockKey,
+    writes: Rc<RefCell<Vec<Vec<u8>>>>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let keys = MockKey {
+            server: id(1),
+            identity: id(2),
+            locked: false,
+        };
+        let adapter = Adapter::default();
+        let payloads = adapter.payloads.clone();
+        let writes = adapter.writes.clone();
+        let control = Control::ready(
+            Context::new(keys.server, keys.identity, id(1)),
+            ROOM,
+            &keys,
+            adapter,
+            MockAudio::default(),
+            FakeClock::default(),
+        )
+        .unwrap();
+        let chat = Chat::new(&control, payloads);
+        Self {
+            chat,
+            control,
+            keys,
+            writes,
+        }
+    }
+
+    fn membership(&mut self, sequence: u64, send_channel: Capability) -> Scope {
+        let scope = self.chat.sync(&self.control).unwrap();
+        self.chat
+            .replace_membership(
+                &self.control,
+                scope,
+                id(sequence),
+                Membership {
+                    local: LOCAL,
+                    peers: &[
+                        Peer {
+                            uid: PEER,
+                            channel: Some(ROOM),
+                            send_private: ALLOWED,
+                        },
+                        Peer {
+                            uid: REMOTE,
+                            channel: Some(SIDE),
+                            send_private: ALLOWED,
+                        },
+                    ],
+                    send_server: ALLOWED,
+                    send_channel,
+                },
+            )
+            .unwrap();
+        scope
+    }
+
+    fn notify(
+        &mut self,
+        scope: Scope,
+        sequence: u64,
+        bytes: &[u8],
+        resolve: impl FnOnce(Scope, NonZeroU64, NonZeroU16) -> Option<NonZeroU64>,
+    ) -> Result<(), Error> {
+        receive_channel_text(
+            &mut self.chat,
+            &self.control,
+            AuthenticatedNotification {
+                context: scope.boundary.context,
+                scope,
+                sequence: id(sequence),
+                bytes,
+            },
+            resolve,
+        )
+    }
+}
+
+const NOTICE: &[u8] = b"notifytextmessage targetmode=2 msg=hi invokerid=9 invokername=Riley";
+
+#[test]
+fn sends_authorized_channel_text_once_with_exact_escaping() {
+    let mut fixture = Fixture::new();
+    let denied = Capability::Denied(DenialReason::PermissionMissing, Evidence::Synthetic);
+    let scope = fixture.membership(1, denied);
+    let text = " café|\\s/=\u{7}\u{8}\u{c}\n\r\t\u{b}🦀 ";
+    let draft = fixture
+        .chat
+        .draft(&fixture.control, scope, Target::Channel(ROOM), text)
+        .unwrap();
+    assert_eq!(
+        fixture.chat.send(&mut fixture.control, draft, id(1)),
+        Err(control::Error::Denied.into())
+    );
+    assert!(fixture.writes.borrow().is_empty());
+
+    let scope = fixture.membership(2, ALLOWED);
+    let server = fixture
+        .chat
+        .draft(&fixture.control, scope, Target::Server, "outside")
+        .unwrap();
+    assert_eq!(
+        fixture.chat.send(&mut fixture.control, server, id(1)),
+        Err(control::Error::WrongTarget.into())
+    );
+    let receipt = fixture
+        .chat
+        .send(&mut fixture.control, draft, id(1))
+        .unwrap();
+    assert_eq!(
+        &*fixture.writes.borrow(),
+        &[r"sendtextmessage targetmode=2 msg=\scafé\p\\s\/=\a\b\f\n\r\t\v🦀\s".as_bytes()]
+    );
+    assert!(fixture
+        .chat
+        .send(&mut fixture.control, draft, id(2))
+        .is_err());
+    assert_eq!(fixture.writes.borrow().len(), 1);
+    assert_eq!(fixture.chat.attempts().next().unwrap().identity(), receipt);
+    assert_eq!(
+        fixture.chat.attempts().next().unwrap().outcome(),
+        Outcome::Pending
+    );
+    assert_eq!(fixture.chat.history().count(), 0);
+}
+
+#[test]
+fn maps_the_original_slot_and_keeps_uncorrelated_local_text_unconfirmed() {
+    let mut fixture = Fixture::new();
+    let scope = fixture.membership(1, ALLOWED);
+    fixture
+        .notify(scope, 2, NOTICE, |original, sequence, slot| {
+            assert_eq!(original, scope);
+            assert_eq!(sequence, id(2));
+            assert_eq!(slot.get(), 9);
+            Some(PEER)
+        })
+        .unwrap();
+    let draft = fixture
+        .chat
+        .draft(&fixture.control, scope, Target::Channel(ROOM), "hi")
+        .unwrap();
+    fixture
+        .chat
+        .send(&mut fixture.control, draft, id(1))
+        .unwrap();
+    fixture
+        .notify(scope, 3, NOTICE, |_, _, _| Some(LOCAL))
+        .unwrap();
+    assert_eq!(
+        fixture.notify(scope, 3, NOTICE, |_, _, _| Some(LOCAL)),
+        Err(Error::Chat(control::Error::Duplicate.into()))
+    );
+
+    let messages: Vec<_> = fixture.chat.history().collect();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].sender(), PEER);
+    assert_eq!(messages[1].sender(), LOCAL);
+    for message in messages {
+        assert_eq!(message.conversation(), Target::Channel(ROOM));
+        assert_eq!(message.text(), "hi");
+        assert_eq!(message.echo(), None);
+    }
+    let attempt = fixture.chat.attempts().next().unwrap();
+    assert_eq!(attempt.outcome(), Outcome::Pending);
+    assert_eq!(attempt.echo_sequence(), None);
+}
+
+#[test]
+fn rejects_unmapped_and_out_of_room_slot_mappings() {
+    let mut fixture = Fixture::new();
+    let scope = fixture.membership(1, ALLOWED);
+    assert_eq!(
+        fixture.notify(scope, 2, NOTICE, |_, _, _| None),
+        Err(Error::UnmappedSender)
+    );
+    fixture.membership(2, ALLOWED);
+    assert_eq!(
+        fixture.notify(scope, 3, NOTICE, |_, _, _| Some(REMOTE)),
+        Err(Error::Chat(control::Error::WrongTarget.into()))
+    );
+    assert_eq!(fixture.chat.history().count(), 0);
+}
+
+#[test]
+fn rejects_previous_room_and_epoch_before_slot_lookup() {
+    let mut fixture = Fixture::new();
+    let original = fixture.membership(1, ALLOWED);
+    let context = fixture.control.snapshot().context;
+    let stale = Err(Error::Chat(control::Error::Stale.into()));
+    let no_lookup = |_, _, _| panic!("stale notification reached identity lookup");
+    fixture
+        .control
+        .update(context, 1, Update::Placement(SIDE))
+        .unwrap();
+    fixture
+        .control
+        .update(context, 2, Update::Placement(ROOM))
+        .unwrap();
+    assert_eq!(fixture.notify(original, 2, NOTICE, no_lookup), stale);
+    let previous = fixture.membership(2, ALLOWED);
+
+    fixture.control.update(context, 3, Update::Lost).unwrap();
+    let candidate = Context::new(context.server, context.identity, id(2));
+    fixture
+        .chat
+        .reconnect(&mut fixture.control, candidate, ROOM, &fixture.keys)
+        .unwrap();
+    let current = fixture.membership(1, ALLOWED);
+    assert_eq!(fixture.notify(previous, 2, NOTICE, no_lookup), stale);
+    assert_eq!(
+        receive_channel_text(
+            &mut fixture.chat,
+            &fixture.control,
+            AuthenticatedNotification {
+                context,
+                scope: current,
+                sequence: id(2),
+                bytes: NOTICE
+            },
+            no_lookup,
+        ),
+        stale
+    );
+    assert_eq!(fixture.chat.history().count(), 0);
+}
+
+#[test]
+fn rejects_ambiguous_fields_before_identity_lookup() {
+    let mut fixture = Fixture::new();
+    let scope = fixture.membership(1, ALLOWED);
+    for field in [
+        "targetmode=2",
+        "msg=hi",
+        "invokerid=9",
+        "invokername=Riley",
+        "target=21",
+        "targetid=21",
+        "cid=21",
+        "invokeruid=external",
+        "",
+        "bare",
+    ] {
+        let raw = format!("{} {field}", std::str::from_utf8(NOTICE).unwrap());
+        assert_eq!(
+            fixture.notify(scope, 2, raw.as_bytes(), |_, _, _| panic!()),
+            Err(Error::Malformed)
+        );
+    }
+    for (mode, text, slot, name) in [
+        ("2", "hi", "0", "Riley"),
+        ("2", "hi", "09", "Riley"),
+        ("2", "hi", "65536", "Riley"),
+        ("2", "hi", "+9", "Riley"),
+        ("2", "hi", "9", r"Ri\qley"),
+        ("2", "multi|row", "9", "Riley"),
+        ("2", "hi\nthere", "9", "Riley"),
+        ("2", "", "9", "Riley"),
+        ("2", r"bad\q", "9", "Riley"),
+        ("2", "bad\\", "9", "Riley"),
+    ] {
+        let raw = format!(
+            "notifytextmessage targetmode={mode} msg={text} invokerid={slot} invokername={name}"
+        );
+        assert_eq!(decode_notification(raw.as_bytes()), Err(Error::Malformed));
+    }
+    for mode in ["1", "3", "02", "+2"] {
+        let raw =
+            format!("notifytextmessage targetmode={mode} msg=hi invokerid=9 invokername=Riley");
+        assert_eq!(decode_notification(raw.as_bytes()), Err(Error::WrongMode));
+    }
+    assert_eq!(
+        decode_notification(b"notifytextmessage targetmode=2 msg=\xff invokerid=9 invokername=A"),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        decode_notification(b"sendtextmessage targetmode=2 msg=hi"),
+        Err(Error::UnexpectedCommand)
+    );
+    assert_eq!(
+        decode_notification(b"notifytextmessage targetmode=2 msg=hi invokerid=9"),
+        Err(Error::Malformed)
+    );
+    assert_eq!(fixture.chat.history().count(), 0);
+}
+
+#[test]
+fn preserves_utf8_and_checks_decoded_and_encoded_bounds() {
+    let mut fixture = Fixture::new();
+    let scope = fixture.membership(1, ALLOWED);
+    let escaped = r"\scafé\p\\s\/=\a\b\f\n\r\t\v🦀\s";
+    let raw =
+        format!("notifytextmessage invokername=Synthetic invokerid=9 msg={escaped} targetmode=2");
+    fixture
+        .notify(scope, 2, raw.as_bytes(), |_, _, _| Some(PEER))
+        .unwrap();
+    let message = fixture.chat.history().next().unwrap();
+    assert_eq!(message.text(), " café|\\s/=\u{7}\u{8}\u{c}\n\r\t\u{b}🦀 ");
+    assert!(!format!("{message:?}").contains("café"));
+
+    for (value, expected_len) in [(r"\s", MAX_TEXT_BYTES), ("é", MAX_TEXT_BYTES / 2)] {
+        let raw = |count| {
+            format!(
+                "notifytextmessage targetmode=2 msg={} invokerid=9 invokername=Synthetic",
+                value.repeat(count)
+            )
+        };
+        let accepted = raw(expected_len);
+        assert_eq!(
+            decode_notification(accepted.as_bytes()).unwrap().1.len(),
+            MAX_TEXT_BYTES
+        );
+        assert_eq!(
+            decode_notification(raw(expected_len + 1).as_bytes()),
+            Err(Error::Limit)
+        );
+    }
+    assert_eq!(
+        decode_notification(&vec![b'x'; MAX_NOTIFICATION_BYTES + 1]),
+        Err(Error::Limit)
+    );
+}
