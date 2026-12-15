@@ -53,10 +53,9 @@ route to enable it.
 The [existing quit codec](../../docs/channel-text-wire.md#disconnect) reserves
 the next code and supplies the complete command. One nonblocking turn must
 find an empty receive path and write the whole datagram. Any queued input,
-live request, sealed chat batch, blocked reply or possible inbound prefix
-prevents quit. An ACK without a completed command can also indicate a duplicate.
-The channel conservatively waits for the next complete command to clear that
-ambiguity during normal operation. Close never waits for this or retries chat.
+live request, sealed chat batch, blocked reply or unfinished inbound prefix
+prevents quit. The transport reports held replies and command fragments
+directly. Close never waits for them or retries chat.
 A short, blocked, interrupted or otherwise uncertain quit write ends the attempt.
 
 Forward only `Closing::poll_quit()` from `Backend::poll_quit`, one turn per

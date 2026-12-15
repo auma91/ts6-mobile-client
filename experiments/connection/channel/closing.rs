@@ -28,7 +28,7 @@ impl<P: ChannelPort> Channel<P> {
         deadline_ms: u64,
     ) -> Result<Closing<P, C>, Failure> {
         let mut wire = self.wire.ok_or(Failure::Lost)?;
-        if self.flight || self.blocked || self.state.request_live() || self.state.unresolved.get() {
+        if self.flight || self.blocked || self.state.request_live() || wire.input_pending() {
             return Err(Failure::InvalidState);
         }
         let deadline_ms = deadline_ms.min(clock.now_ms().saturating_add(QUIT_TIMEOUT_MS));
