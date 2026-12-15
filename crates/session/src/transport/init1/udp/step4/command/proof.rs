@@ -5,6 +5,9 @@ use super::{
 use crate::transport::init1::udp::Mode;
 use std::io::ErrorKind;
 
+mod connected;
+pub use connected::{ConnectedUdp, UdpSetupClock};
+
 #[cfg(test)]
 mod tests;
 
@@ -21,6 +24,7 @@ type ProofOutput<C> = (UdpProofHandoff<C>, Ack);
 /// One disposable proof on the original setup socket. Drop to cancel.
 pub struct UdpProof<C, A> {
     active: Option<Proof<C, UdpSocket, A>>,
+    local: Option<SocketAddr>,
 }
 
 impl<C: Clock> UdpCommandHandoff<C> {
@@ -38,8 +42,13 @@ impl<C: Clock> UdpCommandHandoff<C> {
         activation: A,
     ) -> Result<UdpProof<C, A>, Failure> {
         let held = self.held.ok_or(Failure::InvalidState)?;
+        let local = match held.bound.mode {
+            Mode::Connected => Some(held.bound.local_addr()?),
+            Mode::Loopback => None,
+        };
         Ok(UdpProof {
             active: Some(Proof::new(held, clientek, activation)?),
+            local,
         })
     }
 }
@@ -58,14 +67,24 @@ impl<C: Clock, A: FnMut() -> Option<(Attempt, SocketAddr)>> UdpProof<C, A> {
         &mut self,
         approve: impl FnMut(Attempt, SocketAddr) -> bool,
     ) -> Poll<Result<ProofOutput<C>, Failure>> {
-        Proof::poll(&mut self.active, approve)
-            .map_ok(|(held, ack)| (UdpProofHandoff { held: Some(held) }, ack))
+        Proof::poll(&mut self.active, approve).map_ok(|(held, ack)| {
+            (
+                UdpProofHandoff {
+                    held: Some(held),
+                    local: self.local,
+                    verified: None,
+                },
+                ack,
+            )
+        })
     }
 }
 
 /// Holds the original socket after one ACK candidate. Grants no peer trust.
 pub struct UdpProofHandoff<C> {
     held: Option<CommandSocket<C, UdpSocket>>,
+    local: Option<SocketAddr>,
+    verified: Option<crate::transport::SetupToken>,
 }
 
 impl<C: Clock> UdpProofHandoff<C> {

@@ -13,7 +13,7 @@ fn clientek() -> Vec<u8> {
     packet
 }
 
-fn handoff(fixture: &mut Fixture) -> CommandSocket<Time, FakeSocket> {
+pub(super) fn handoff(fixture: &mut Fixture) -> CommandSocket<Time, FakeSocket> {
     struct Complete;
     impl InitialCommandDeframer for Complete {
         fn receive(&mut self, bytes: &[u8]) -> Result<Option<Vec<u8>>, Failure> {

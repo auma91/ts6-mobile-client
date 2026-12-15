@@ -124,6 +124,16 @@ impl CommandsWithAcks {
         !self.frames.failed && self.frames.pending.is_none()
     }
 
+    // Only future seals read this field. Both retry windows retain their
+    // original authenticated headers, even across the provisional transition.
+    pub(super) fn confirm_client_id(&mut self, assigned: std::num::NonZeroU16) -> bool {
+        if self.frames.client_id != 0 && self.frames.client_id != assigned.get() {
+            return false;
+        }
+        self.frames.client_id = assigned.get();
+        true
+    }
+
     // Only for the consuming teardown path. Keep the original outbound
     // cursor even when prior writes still await transport acknowledgements.
     pub(super) fn seal_disconnect(&mut self) -> Result<Datagram, FrameError> {

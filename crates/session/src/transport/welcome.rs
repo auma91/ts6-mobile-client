@@ -106,6 +106,19 @@ impl Welcome {
         self.decode(command)
     }
 
+    /// Read the transport slot on `Step::Admitted` from this setup's decoder.
+    /// A failed or completed welcome no longer supplies an assignment.
+    pub fn assigned_client_id(&self, source: SetupToken) -> Result<NonZeroU16, Error> {
+        if self.token != source {
+            return Err(Error::Stale);
+        }
+        self.pending
+            .as_ref()
+            .ok_or(Error::Finished)?
+            .assigned
+            .ok_or(Error::Unexpected)
+    }
+
     fn decode(&mut self, command: &[u8]) -> Result<Step, Error> {
         let mut pending = self.pending.take().ok_or(Error::Finished)?;
         let step = pending.apply(self.token, command)?;

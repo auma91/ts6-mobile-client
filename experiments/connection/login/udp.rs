@@ -1,4 +1,4 @@
-//! Connected loopback transport for an independently authenticated setup.
+//! Connected transport for an independently authenticated setup.
 
 use super::{established, Authentication, Binding, Current, Error, Guard, Port, SetupBinding};
 use crate::channel::{is_command, ChannelGuard, ChannelPort, Ingress, Route};
@@ -7,6 +7,11 @@ use std::{
     io::{self, ErrorKind},
     net::{SocketAddr, UdpSocket},
     time::Duration,
+};
+use ts6_session::transport::{
+    client_init::LiveSetup,
+    init1::udp::{ConnectedUdp, UdpProofHandoff, UdpSetupClock},
+    Failure,
 };
 
 // The established framing limit includes the tag and header. One extra byte
@@ -25,8 +30,16 @@ struct Evidence<'a> {
 /// Move directly into Established. No socket clones, concurrent readers,
 /// opening traffic or setup reuse. Drop on teardown, including between turns.
 pub struct UdpPort<'a> {
-    socket: UdpSocket,
-    local: SocketAddr,
+    socket: Socket,
+    checks: Checks<'a>,
+}
+
+enum Socket {
+    Loopback(UdpSocket, SocketAddr),
+    Proof(Box<ConnectedUdp>),
+}
+
+pub(super) struct Checks<'a> {
     guard: Option<Guard<Sample<'a>>>,
     channel: Option<Evidence<'a>>,
     owner: Option<ChannelGuard>,
@@ -62,12 +75,44 @@ impl<'a> UdpPort<'a> {
             .set_nonblocking(true)
             .map_err(|_| Error::Transport(established::Error::Io))?;
         Ok(Self {
-            socket,
-            local,
-            guard: Some(guard),
-            channel: None,
-            owner: None,
-            ingress: None,
+            socket: Socket::Loopback(socket, local),
+            checks: Checks::new(guard),
+        })
+    }
+
+    /// Only inside Backend::authenticate after completing identity exchange on
+    /// this driver's verified connection. Supply the original local address,
+    /// absolute driver deadline and fresh Current with UdpSetupClock::elapsed().
+    pub fn from_proof(
+        handoff: UdpProofHandoff<UdpSetupClock>,
+        local: SocketAddr,
+        setup: &SetupBinding,
+        auth: &Authentication,
+        binding: Binding,
+        deadline: Duration,
+        current: impl FnMut() -> Option<Current> + 'a,
+    ) -> Result<Self, Error> {
+        let current: Sample<'a> = Box::new(current);
+        let mut guard = Guard::new(setup, auth, binding, deadline, current)?;
+        let mut denied = None;
+        let socket = handoff
+            .into_connected(local, setup, auth, deadline, || {
+                if let Err(error) = guard.check() {
+                    denied = Some(error);
+                    return None;
+                }
+                Some(live(guard.expected))
+            })
+            .map_err(|failure| {
+                denied.unwrap_or(match failure {
+                    Failure::Timeout => Error::Expired,
+                    Failure::Lost => Error::Transport(established::Error::Io),
+                    _ => Error::Stale,
+                })
+            })?;
+        Ok(Self {
+            socket: Socket::Proof(Box::new(socket)),
+            checks: Checks::new(guard),
         })
     }
 
@@ -81,7 +126,7 @@ impl<'a> UdpPort<'a> {
         route: &'a Cell<Option<Route>>,
         lookup: impl FnMut(&[u8]) -> Option<Ingress> + 'a,
     ) -> Self {
-        self.channel = Some(Evidence {
+        self.checks.channel = Some(Evidence {
             route,
             lookup: Box::new(lookup),
             checked: None,
@@ -89,20 +134,61 @@ impl<'a> UdpPort<'a> {
         self
     }
 
-    fn check_io(&mut self) -> io::Result<SocketAddr> {
+    fn check_io(&mut self) -> io::Result<Current> {
+        match &mut self.socket {
+            Socket::Loopback(socket, local) => self.checks.loopback(socket, *local),
+            Socket::Proof(socket) => {
+                socket.check_live(|| {
+                    self.checks
+                        .sample()
+                        .map(live)
+                        .ok_or(ErrorKind::PermissionDenied.into())
+                })?;
+                Ok(self
+                    .checks
+                    .guard
+                    .as_ref()
+                    .ok_or(ErrorKind::PermissionDenied)?
+                    .expected)
+            }
+        }
+    }
+}
+
+fn live(current: Current) -> (LiveSetup, Duration) {
+    (
+        LiveSetup {
+            context: current.context,
+            token: current.token,
+            fingerprint: current.fingerprint,
+            endpoint: current.binding.peer,
+        },
+        current.now,
+    )
+}
+
+impl<'a> Checks<'a> {
+    pub(super) fn new(guard: Guard<Sample<'a>>) -> Self {
+        Self {
+            guard: Some(guard),
+            channel: None,
+            owner: None,
+            ingress: None,
+        }
+    }
+
+    fn loopback(&mut self, socket: &UdpSocket, local: SocketAddr) -> io::Result<Current> {
         let guard = self.guard.as_ref().ok_or(ErrorKind::PermissionDenied)?;
-        if self.socket.local_addr().ok() != Some(self.local)
-            || self.socket.peer_addr().ok() != Some(guard.expected.binding.peer)
+        if socket.local_addr().ok() != Some(local)
+            || socket.peer_addr().ok() != Some(guard.expected.binding.peer)
         {
             self.guard = None;
             return Err(ErrorKind::PermissionDenied.into());
         }
-        let (binding, _) = self.sample().ok_or(ErrorKind::PermissionDenied)?;
-        Ok(binding.peer)
+        self.sample().ok_or(ErrorKind::PermissionDenied.into())
     }
 
-    fn before_io(&mut self, cutoff: Duration) -> io::Result<(SocketAddr, Duration)> {
-        let peer = self.check_io()?;
+    fn before_io(&mut self, cutoff: Duration, send: Option<(&[u8], SocketAddr)>) -> io::Result<()> {
         // A wrapper that fails to forward registration must not silently
         // fall back to the pre-channel write policy.
         if self.channel.as_ref().is_some_and(|c| c.checked.is_some()) && self.owner.is_none() {
@@ -116,12 +202,40 @@ impl<'a> UdpPort<'a> {
         {
             return Err(ErrorKind::TimedOut.into());
         }
-        Ok((peer, guard.expected.now))
+        if let Some((bytes, peer)) = send {
+            if peer != guard.expected.binding.peer {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            if let Some(owner) = &self.owner {
+                let checked = self
+                    .channel
+                    .as_ref()
+                    .and_then(|c| c.checked)
+                    .ok_or(ErrorKind::PermissionDenied)?;
+                owner.check(checked, guard.expected.now, is_command(bytes)?)?;
+            }
+        }
+        Ok(())
     }
-}
 
-impl Port for UdpPort<'_> {
-    fn sample(&mut self) -> Option<(Binding, Duration)> {
+    // The connected owner invokes this immediately before and after I/O.
+    // A completed operation still needs a fresh authority and route sample.
+    pub(super) fn approval<'b>(
+        &'b mut self,
+        cutoff: Duration,
+        send: Option<(&'b [u8], SocketAddr)>,
+    ) -> impl FnMut() -> io::Result<(LiveSetup, Duration)> + 'b + use<'a, 'b> {
+        let mut first = true;
+        move || {
+            let current = self.sample().ok_or(ErrorKind::PermissionDenied)?;
+            if std::mem::take(&mut first) {
+                self.before_io(cutoff, send)?;
+            }
+            Ok(live(current))
+        }
+    }
+
+    fn sample(&mut self) -> Option<Current> {
         self.ingress = None;
         let mut guard = self.guard.take()?;
         // A closing turn can still authenticate a denial on the last read.
@@ -150,67 +264,92 @@ impl Port for UdpPort<'_> {
         }
         let live = guard.expected;
         self.guard = Some(guard);
-        Some((live.binding, live.now))
+        Some(live)
+    }
+}
+
+impl Port for UdpPort<'_> {
+    fn sample(&mut self) -> Option<(Binding, Duration)> {
+        let current = self.check_io().ok()?;
+        Some((current.binding, current.now))
     }
 
     fn recv_from(&mut self, buf: &mut [u8], cutoff: Duration) -> io::Result<(usize, SocketAddr)> {
-        let (peer, _) = self.before_io(cutoff)?;
         let mut packet = [0; LIMIT + 1];
-        let received = self.socket.recv_from(&mut packet);
-        self.check_io()?;
-        let (len, source) = received?;
-        if source != peer || len > LIMIT || len > buf.len() {
+        let (len, source) = match &mut self.socket {
+            Socket::Loopback(socket, local) => {
+                let peer = self.checks.loopback(socket, *local)?.binding.peer;
+                self.checks.before_io(cutoff, None)?;
+                let received = socket.recv_from(&mut packet);
+                self.checks.loopback(socket, *local)?;
+                let (len, source) = received?;
+                if source != peer {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                (len, source)
+            }
+            Socket::Proof(socket) => {
+                let (frame, source) =
+                    socket.receive_frame(cutoff, self.checks.approval(cutoff, None))?;
+                packet[..frame.len()].copy_from_slice(frame);
+                (frame.len(), source)
+            }
+        };
+        if len > LIMIT || len > buf.len() {
             return Err(ErrorKind::InvalidData.into());
         }
-        if let Some(channel) = self.channel.as_mut().filter(|c| c.checked.is_some()) {
+        if let Some(channel) = self.checks.channel.as_mut().filter(|c| c.checked.is_some()) {
             let origin = (channel.lookup)(&packet[..len]).ok_or(ErrorKind::InvalidData)?;
             self.check_io()?;
-            self.ingress = Some(origin);
+            self.checks.ingress = Some(origin);
         }
         buf[..len].copy_from_slice(&packet[..len]);
         Ok((len, source))
     }
 
     fn send_to(&mut self, bytes: &[u8], peer: SocketAddr, cutoff: Duration) -> io::Result<usize> {
-        self.ingress = None;
-        if !peer.ip().is_loopback() || peer.port() == 0 || bytes.len() > LIMIT || bytes.is_empty() {
+        self.checks.ingress = None;
+        if peer.port() == 0 || bytes.len() > LIMIT || bytes.is_empty() {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let (approved, now) = self.before_io(cutoff)?;
-        if peer != approved {
-            return Err(ErrorKind::PermissionDenied.into());
+        let send = Some((bytes, peer));
+        match &mut self.socket {
+            Socket::Loopback(socket, local) => {
+                if !peer.ip().is_loopback() {
+                    return Err(ErrorKind::InvalidInput.into());
+                }
+                self.checks.loopback(socket, *local)?;
+                self.checks.before_io(cutoff, send)?;
+                let sent = socket.send(bytes);
+                self.checks.loopback(socket, *local)?;
+                sent
+            }
+            Socket::Proof(socket) => {
+                socket.send_frame(bytes, cutoff, self.checks.approval(cutoff, send))
+            }
         }
-        if let Some(owner) = &self.owner {
-            let command = is_command(bytes)?;
-            let channel = self.channel.as_mut().ok_or(ErrorKind::PermissionDenied)?;
-            let checked = channel.checked.ok_or(ErrorKind::PermissionDenied)?;
-            owner.check(checked, now, command)?;
-        }
-        let sent = self.socket.send(bytes);
-        self.check_io()?;
-        sent
     }
 }
 
 impl ChannelPort for UdpPort<'_> {
     fn install_guard(&mut self, guard: ChannelGuard) {
-        self.owner = Some(guard);
+        self.checks.owner = Some(guard);
     }
 
     fn route(&mut self) -> Option<Route> {
         self.sample()?;
-        let channel = self.channel.as_mut()?;
-        let token = self.guard.as_ref()?.expected.token;
+        let channel = self.checks.channel.as_mut()?;
+        let token = self.checks.guard.as_ref()?.expected.token;
         let route = channel.route.get().filter(|route| route.belongs_to(token));
         if route.is_none() {
-            self.guard = None;
+            self.checks.guard = None;
         }
         channel.checked = route;
         route
     }
 
     fn ingress(&mut self) -> Option<Ingress> {
-        let origin = self.ingress.take()?;
+        let origin = self.checks.ingress.take()?;
         self.check_io().ok()?;
         Some(origin)
     }
