@@ -472,7 +472,9 @@ internal fun Chat(
         !roomAccess -> Outcome.RoomRequired.message
         else -> null
     }
-    val canJumpToLatest = list.canScrollBackward && query.isBlank()
+    val inlineAccessNotice = if (short) accessNotice else null
+    val latestMessageId = matching.lastOrNull()?.id
+    val canJumpToLatest = latestMessageId != null && query.isBlank() && list.canScrollBackward
     val jumpToLatest: () -> Unit = { scope.launch { list.scrollToItem(0) } }
     val toggleSearch: () -> Unit = {
         if (searchOpen) viewState.query = ""
@@ -565,17 +567,23 @@ internal fun Chat(
                     Modifier.fillMaxSize().padding(end = inlineJumpSpace), state = list, reverseLayout = true,
                     verticalArrangement = Arrangement.Top,
                 ) {
-                    if (short && accessNotice != null) item { ChatAccessNotice(accessNotice, online) }
-                    if (matching.isEmpty()) {
+                    if (latestMessageId == null) {
                         item {
-                            EmptyState(
-                                if (query.isBlank()) "No messages yet" else "No messages found",
-                                if (query.isBlank()) "Try the composer with a sample message." else "Try a different search.",
-                            )
+                            Column {
+                                EmptyState(
+                                    if (query.isBlank()) "No messages yet" else "No messages found",
+                                    if (query.isBlank()) "Try the composer with a sample message." else "Try a different search.",
+                                )
+                                if (inlineAccessNotice != null) ChatAccessNotice(inlineAccessNotice, online)
+                            }
                         }
                     } else {
                         items(matching.asReversed(), key = { it.id }) { message ->
                             Column {
+                                // Keep the newest message at the bottom of index 0 as access changes.
+                                if (inlineAccessNotice != null && message.id == latestMessageId) {
+                                    ChatAccessNotice(inlineAccessNotice, online)
+                                }
                                 if (query.isBlank() && message.id == firstUnreadMessageId) UnreadDivider()
                                 MessageRow(message)
                             }
