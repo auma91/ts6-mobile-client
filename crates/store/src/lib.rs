@@ -9,6 +9,15 @@
 //! through portable ports. The store retains pending state only for its own
 //! lifetime. Native owners must provide durable recovery and platform erasure.
 //!
+//! Identity backup moves only identity material through a native [`BackupPort`].
+//! The store authorizes one operation at a time using a [`BackupReference`].
+//! The host owns consent, reauthentication, passphrase entry, the authenticated
+//! encrypted format, bounded parsing, secure staging and atomic publication.
+//! It also owns key protection, exclusion from ordinary device backups and
+//! durable rollback and recovery across process death. The store receives only
+//! sanitized outcomes, references and a verified restore's local key handle.
+//! Restored profiles start locked with empty local metadata.
+//!
 //! ```
 //! use ts6_session::control::{Context, Control, Error};
 //! use ts6_session::ports::{AudioSource, Clock, Transport};
@@ -36,9 +45,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use ts6_session::control::{Context, Error};
 
+mod backup;
 mod deletion;
 mod migration;
 
+pub use backup::{
+    BackupError, BackupPort, BackupPortError, BackupReference, BackupTarget, VerifiedBackup,
+};
 pub use deletion::{
     DeletionConfirmation, ProfileDestructionPort, ProfileInstance, SessionRetirementPort,
 };
@@ -81,6 +94,7 @@ pub enum StoreError {
     DuplicateBookmark,
     ProfileLocked,
     DeletionPending,
+    BackupCleanupPending,
     StaleDeletionConfirmation,
     SessionRetirement(Error),
     MaterialDestruction(Error),
@@ -128,6 +142,17 @@ enum ProfileState {
 }
 
 impl Profile {
+    fn locked(instance: ProfileInstance) -> Self {
+        Self {
+            instance,
+            state: ProfileState::Locked,
+            peers: BTreeMap::new(),
+            bookmarks: BTreeMap::new(),
+            recents_enabled: false,
+            recents: Vec::new(),
+        }
+    }
+
     fn check_available(&self) -> Result<(), StoreError> {
         match self.state {
             ProfileState::Locked | ProfileState::Unlocked => Ok(()),
@@ -158,6 +183,7 @@ impl Profile {
 pub struct Store {
     records: Records,
     registration_owner: Arc<()>,
+    backup: backup::BackupState,
 }
 
 type Profiles = BTreeMap<Id, Profile>;
@@ -172,6 +198,7 @@ impl Default for Store {
         Self {
             records: Records::V2(Profiles::new()),
             registration_owner: Arc::new(()),
+            backup: backup::BackupState::default(),
         }
     }
 }
@@ -179,8 +206,17 @@ impl Default for Store {
 impl Store {
     /// Register an identity and its reference from the platform key inventory.
     pub fn register_profile(&mut self, identity: Id, handle: Id) -> Result<(), StoreError> {
+        self.backup.check_registration(identity, handle)?;
         let owner = Arc::clone(&self.registration_owner);
         let profiles = self.profiles_mut()?;
+        Self::check_registration(profiles, identity, handle)?;
+        let instance = ProfileInstance::new(owner, identity, handle);
+        profiles.insert(identity, Profile::locked(instance));
+        self.backup.invalidate_restore(identity);
+        Ok(())
+    }
+
+    fn check_registration(profiles: &Profiles, identity: Id, handle: Id) -> Result<(), StoreError> {
         if profiles.contains_key(&identity) {
             return Err(StoreError::DuplicateProfile);
         }
@@ -190,17 +226,6 @@ impl Store {
         {
             return Err(StoreError::DuplicateHandle);
         }
-        profiles.insert(
-            identity,
-            Profile {
-                instance: ProfileInstance::new(owner, identity, handle),
-                state: ProfileState::Locked,
-                peers: BTreeMap::new(),
-                bookmarks: BTreeMap::new(),
-                recents_enabled: false,
-                recents: Vec::new(),
-            },
-        );
         Ok(())
     }
 
@@ -276,6 +301,7 @@ impl Store {
         peer: Option<PeerFingerprint>,
         platform: &impl KeyPort,
     ) -> Result<(), StoreError> {
+        self.backup.invalidate_export(scope.identity);
         let profile = self.profile_mut(scope.identity)?;
         profile.state = ProfileState::Locked;
         profile.check_peer(scope.server, peer)?;
@@ -288,6 +314,7 @@ impl Store {
 
     pub fn lock_profile(&mut self, identity: Id) -> Result<(), StoreError> {
         self.profile_mut(identity)?.state = ProfileState::Locked;
+        self.backup.invalidate_export(identity);
         Ok(())
     }
 
