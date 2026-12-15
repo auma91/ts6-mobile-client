@@ -13,6 +13,9 @@ const ACK_DATAGRAM_LEN: usize = 15;
 const C2S_TYPE_OFFSET: usize = 12;
 const ACK_TYPE: u8 = 6;
 
+mod proof;
+pub use proof::{UdpProof, UdpProofHandoff};
+
 #[cfg(test)]
 mod tests;
 

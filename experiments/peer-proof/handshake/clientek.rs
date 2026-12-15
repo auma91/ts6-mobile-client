@@ -184,12 +184,37 @@ impl DisposableClientEk {
         self.inspect_with(candidate, |bytes| inspect(bytes, &public))
     }
 
-    // Keep wire inspection private. Only synthetic tests need to see bytes.
+    /// Stage a disposable proof on the original setup owner. Only for bounded
+    /// local framing. The callback must have no external effects and must
+    /// never log or persist its input. It runs only after self-verification.
+    /// A final live check discards the result if the setup changed. Retain
+    /// the returned candidate, frame and identity offset together. This
+    /// grants neither transmission approval nor evidence of peer possession.
+    pub fn stage_exchange<'a, T>(
+        self,
+        candidate: CandidateSession<'a>,
+        frame: impl FnOnce(&[u8]) -> T,
+    ) -> Result<(CandidateSession<'a>, T, u64), Error> {
+        let offset = self
+            .identity_offset
+            .ok_or(Error::Init1(Failure::InvalidState))?;
+        let (candidate, packet) = self.sign_checked(candidate, frame)?;
+        Ok((candidate, packet, offset))
+    }
+
     fn inspect_with(
         self,
-        mut candidate: CandidateSession<'_>,
+        candidate: CandidateSession<'_>,
         inspect: impl FnOnce(&[u8]),
     ) -> Result<(), Error> {
+        self.sign_checked(candidate, inspect).map(|_| ())
+    }
+
+    fn sign_checked<'a, T>(
+        self,
+        mut candidate: CandidateSession<'a>,
+        inspect: impl FnOnce(&[u8]) -> T,
+    ) -> Result<(CandidateSession<'a>, T), Error> {
         let Self {
             origin,
             attempt,
@@ -228,11 +253,9 @@ impl DisposableClientEk {
         candidate.recheck(attempt, endpoint)?;
         let verified = Signature::from_der(der.as_bytes())
             .and_then(|signature| verifier.verify(&message, &signature));
-        if verified.is_ok() {
-            inspect(&command);
-        }
+        let output = verified.map(|_| inspect(&command));
         candidate.recheck(attempt, endpoint)?;
-        verified.map_err(|_| Error::InvalidSignature)
+        Ok((candidate, output.map_err(|_| Error::InvalidSignature)?))
     }
 }
 

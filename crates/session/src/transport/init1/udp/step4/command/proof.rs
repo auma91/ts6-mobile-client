@@ -1,0 +1,189 @@
+use super::{
+    check_scope, check_time, Attempt, Clock, CommandSocket, Datagram, Failure, Poll, SocketAddr,
+    UdpCommandHandoff, UdpSocket, ACK_TYPE, INIT1_MAGIC,
+};
+use crate::transport::init1::udp::Mode;
+use std::io::ErrorKind;
+
+#[cfg(test)]
+mod tests;
+
+// Eight-byte tag, big-endian Command ID 1 and client ID 0, NewProtocol | Command.
+const CLIENTEK_HEADER: [u8; 5] = [0, 1, 0, 0, 0x22];
+// Bound the encrypted body to the disposable encoder's envelope, well within
+// one 500-byte datagram. Two literals, a Base64 public key and a Base64 DER
+// signature (8..=72 bytes before encoding), allowing for slash escaping.
+const MIN_PACKET: usize = 13 + 12 + 44 + 7 + 12;
+const MAX_PACKET: usize = 13 + 12 + 2 * 44 + 7 + 2 * 96;
+type Ack = [u8; 13];
+type ProofOutput<C> = (UdpProofHandoff<C>, Ack);
+
+/// One disposable proof on the original setup socket. Drop to cancel.
+pub struct UdpProof<C, A> {
+    active: Option<Proof<C, UdpSocket, A>>,
+}
+
+impl<C: Clock> UdpCommandHandoff<C> {
+    /// Consume the handoff and one preframed disposable `clientek` for this
+    /// exact response. The caller must enforce origin, contents and public
+    /// placeholder encryption. UDP validates the clear header (Command 1,
+    /// client 0, type 0x22) and the encoder's 88..=312 byte datagram bounds.
+    ///
+    /// Transfer the original synchronous activation sampler, returning the
+    /// current attempt and endpoint or None on withdrawal or uncertainty.
+    /// Never substitute cached values. No datagrams are sent or received here.
+    pub fn into_proof<A: FnMut() -> Option<(Attempt, SocketAddr)>>(
+        self,
+        clientek: Vec<u8>,
+        activation: A,
+    ) -> Result<UdpProof<C, A>, Failure> {
+        let held = self.held.ok_or(Failure::InvalidState)?;
+        Ok(UdpProof {
+            active: Some(Proof::new(held, clientek, activation)?),
+        })
+    }
+}
+
+impl<C: Clock, A: FnMut() -> Option<(Attempt, SocketAddr)>> UdpProof<C, A> {
+    /// Supply fresh, explicit consent for this proof and its ACK on every
+    /// call to `approve`. Both callbacks must be bounded and synchronous.
+    /// Only Pending permits another turn. A late withdrawal closes the
+    /// socket but cannot undo a send already accepted by the OS.
+    ///
+    /// Any queued input before an offer or immediately after the first ACK
+    /// fails closed. Queue order cannot prove freshness. Success yields the
+    /// held socket and one untrusted 13-byte ACK candidate. The separate
+    /// authenticator must verify its tag, sequence and target before use.
+    pub fn poll(
+        &mut self,
+        approve: impl FnMut(Attempt, SocketAddr) -> bool,
+    ) -> Poll<Result<ProofOutput<C>, Failure>> {
+        Proof::poll(&mut self.active, approve)
+            .map_ok(|(held, ack)| (UdpProofHandoff { held: Some(held) }, ack))
+    }
+}
+
+/// Holds the original socket after one ACK candidate. Grants no peer trust.
+pub struct UdpProofHandoff<C> {
+    held: Option<CommandSocket<C, UdpSocket>>,
+}
+
+impl<C: Clock> UdpProofHandoff<C> {
+    /// Recheck the original scope, peer and deadline. An error closes the socket.
+    pub fn check_live(&mut self, attempt: Attempt, endpoint: SocketAddr) -> Result<(), Failure> {
+        CommandSocket::check_live(&mut self.held, attempt, endpoint)
+    }
+}
+
+struct Proof<C, S, A> {
+    held: CommandSocket<C, S>,
+    activation: A,
+    // None means the complete datagram was sent. Never offer it again.
+    unsent: Option<Box<[u8]>>,
+}
+
+impl<C: Clock, S: Datagram, A: FnMut() -> Option<(Attempt, SocketAddr)>> Proof<C, S, A> {
+    fn new(held: CommandSocket<C, S>, packet: Vec<u8>, activation: A) -> Result<Self, Failure> {
+        check_time(&held.clock, held.deadline_ms)?;
+        if !(MIN_PACKET..=MAX_PACKET).contains(&packet.len())
+            || packet[8..13] != CLIENTEK_HEADER
+            || packet.starts_with(INIT1_MAGIC)
+        {
+            return Err(Failure::Protocol);
+        }
+        Ok(Self {
+            held,
+            activation,
+            unsent: Some(packet.into_boxed_slice()),
+        })
+    }
+
+    fn poll(
+        active: &mut Option<Self>,
+        mut approve: impl FnMut(Attempt, SocketAddr) -> bool,
+    ) -> super::CommandPoll<C, S, Ack> {
+        let mut proof = active.take().ok_or(Failure::InvalidState)?;
+        if proof.unsent.is_some() {
+            // Even after WouldBlock, reject anything queued before the send.
+            // An empty queue cannot rule out a delayed or forged response.
+            if proof.receive(&mut approve)?.is_some() {
+                return Poll::Ready(Err(Failure::Protocol));
+            }
+            proof.send(&mut approve)?;
+        } else if let Some(ack) = proof.receive(&mut approve)? {
+            // Do not choose between multiple queued candidates.
+            if proof.receive(&mut approve)?.is_some() {
+                return Poll::Ready(Err(Failure::Protocol));
+            }
+            return Poll::Ready(Ok((proof.held, ack)));
+        }
+        *active = Some(proof);
+        Poll::Pending
+    }
+
+    fn check(
+        &mut self,
+        approve: &mut impl FnMut(Attempt, SocketAddr) -> bool,
+    ) -> Result<(), Failure> {
+        let bound = &self.held.bound;
+        if !approve(bound.attempt, bound.endpoint) {
+            return Err(Failure::Stale);
+        }
+        let (attempt, endpoint) = (self.activation)().ok_or(Failure::Stale)?;
+        check_scope(bound.attempt, bound.endpoint, attempt, endpoint)?;
+        check_time(&self.held.clock, self.held.deadline_ms)?;
+        bound.check_peer()
+    }
+
+    fn send(
+        &mut self,
+        approve: &mut impl FnMut(Attempt, SocketAddr) -> bool,
+    ) -> Result<(), Failure> {
+        let packet = self.unsent.take().ok_or(Failure::InvalidState)?;
+        self.check(approve)?;
+        let bound = &mut self.held.bound;
+        // Only WouldBlock permits another offer, even on an interrupted write.
+        let sent = match bound.mode {
+            Mode::Loopback => bound.socket.send_to(&packet, bound.endpoint),
+            Mode::Connected => bound.socket.send(&packet),
+        };
+        self.check(approve)?;
+        match sent {
+            Ok(len) if len == packet.len() => Ok(()),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                self.unsent = Some(packet);
+                Ok(())
+            }
+            _ => Err(Failure::Lost),
+        }
+    }
+
+    fn receive(
+        &mut self,
+        approve: &mut impl FnMut(Attempt, SocketAddr) -> bool,
+    ) -> Result<Option<Ack>, Failure> {
+        self.check(approve)?;
+        let bound = &mut self.held.bound;
+        // Keep the full UDP buffer so an oversized prefix cannot pass as an ACK.
+        let received = bound.socket.recv_from(&mut bound.buffer);
+        self.check(approve)?;
+        let bound = &self.held.bound;
+        match received {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(None),
+            Err(_) => Err(Failure::Lost),
+            Ok((_, source)) if source != bound.endpoint => Err(Failure::Endpoint),
+            Ok((len, _)) => {
+                let ack: Ack = bound
+                    .buffer
+                    .get(..len)
+                    .ok_or(Failure::Protocol)?
+                    .try_into()
+                    .map_err(|_| Failure::Protocol)?;
+                if ack[10] != ACK_TYPE || ack.starts_with(INIT1_MAGIC) {
+                    return Err(Failure::Protocol);
+                }
+                Ok(Some(ack))
+            }
+        }
+    }
+}

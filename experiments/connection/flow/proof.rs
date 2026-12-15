@@ -1,0 +1,179 @@
+//! One approved disposable proof and its session-key receipt.
+use super::{Cause, Config, Handoff, Scope};
+use std::{
+    cell::{Cell, RefCell},
+    net::SocketAddr,
+    rc::Rc,
+    task::Poll,
+};
+use ts6_command_frames::{acks::CommandsWithAcks, clientek, opening::OpeningPositions};
+use ts6_peer_proof::{CandidateSession, DisposableClientEk};
+use ts6_session::{
+    ports::Clock,
+    transport::{
+        init1::udp::{UdpProof, UdpProofHandoff},
+        Attempt, Failure,
+    },
+};
+use zeroize::Zeroizing;
+
+type Activation<'a> = Box<dyn FnMut() -> Option<(Attempt, SocketAddr)> + 'a>;
+
+struct Active<'a, C> {
+    proof: UdpProof<C, Activation<'a>>,
+    candidate: Rc<RefCell<CandidateSession<'a>>>,
+    failure: Rc<Cell<Option<ts6_peer_proof::Error>>>,
+    scope: Scope,
+    positions: OpeningPositions,
+    offset: u64,
+}
+
+/// An unsent proof or one outstanding receipt. Drop to cancel.
+pub struct ProofWait<'a, C> {
+    active: Option<Active<'a, C>>,
+}
+
+/// Evidence of the session-key ACK only. Never use this as a Driver
+/// verification or as authorization to release a credential.
+pub struct Receipt<C> {
+    socket: UdpProofHandoff<C>,
+    scope: Scope,
+    commands: CommandsWithAcks,
+    offset: u64,
+}
+
+impl<C: Clock> Receipt<C> {
+    /// Move the original socket, exact next positions and matching identity
+    /// offset together. Revalidate the independent trust and current approval
+    /// on the same owner before any subsequent action.
+    pub fn into_parts(
+        mut self,
+        attempt: Attempt,
+        endpoint: SocketAddr,
+    ) -> Result<(UdpProofHandoff<C>, CommandsWithAcks, u64), Failure> {
+        if attempt != self.scope.attempt {
+            return Err(Failure::Stale);
+        }
+        if endpoint != self.scope.endpoint {
+            return Err(Failure::Endpoint);
+        }
+        self.socket.check_live(attempt, endpoint)?;
+        Ok((self.socket, self.commands, self.offset))
+    }
+}
+
+impl<'a, C: Clock> ProofWait<'a, C> {
+    pub(super) fn stage(
+        mut handoff: Handoff<'a, C>,
+        key: DisposableClientEk,
+        config: &Config<'a>,
+    ) -> Result<Self, Cause> {
+        let scope = handoff.scope;
+        scope.check_socket(&mut handoff.socket)?;
+        if config.acks.client_id != 0 {
+            return Err(Failure::Protocol.into());
+        }
+        let positions = handoff.positions.ok_or(Failure::InvalidState)?;
+        let (candidate, packet, offset) = key.stage_exchange(handoff.candidate, |command| {
+            clientek::seal(
+                command,
+                config.inputs.placeholder_key,
+                config.inputs.placeholder_nonce,
+            )
+        })?;
+        let packet = packet.map_err(|_| Failure::Protocol)?;
+        scope.check_socket(&mut handoff.socket)?;
+        // UDP calls activation after approval at each I/O boundary. Check
+        // the original candidate there, with one complete live sample for
+        // the route, monotonic deadline and license window.
+        let candidate = Rc::new(RefCell::new(candidate));
+        let failure = Rc::new(Cell::new(None));
+        let activate: Activation<'a> = {
+            let owner = Rc::clone(&candidate);
+            let failure = Rc::clone(&failure);
+            Box::new(
+                move || match owner.borrow_mut().recheck(scope.attempt, scope.endpoint) {
+                    Ok(()) => Some((scope.attempt, scope.endpoint)),
+                    Err(error) => {
+                        failure.set(Some(error));
+                        None
+                    }
+                },
+            )
+        };
+        let proof = handoff
+            .socket
+            .into_proof(packet.as_bytes().to_vec(), activate)?;
+        Ok(Self {
+            active: Some(Active {
+                proof,
+                candidate,
+                failure,
+                scope,
+                positions,
+                offset,
+            }),
+        })
+    }
+
+    /// Authorize only the current proof and response on this exact setup,
+    /// separately from the opening. Sample consent afresh, synchronously.
+    /// Any terminal result consumes the exchange. No retry on uncertain I/O.
+    pub fn poll(
+        &mut self,
+        mut approve: impl FnMut(Attempt, SocketAddr) -> bool,
+    ) -> Poll<Result<Receipt<C>, Cause>> {
+        let mut active = self.active.take().ok_or(Failure::InvalidState)?;
+        let Scope { attempt, endpoint } = active.scope;
+        let mut denied = None;
+        let result = active.proof.poll(|id, peer| {
+            if !approve(id, peer) {
+                denied = Some(Cause::ApprovalDenied);
+                return false;
+            }
+            true
+        });
+        if let Some(error) = active.failure.take() {
+            return Poll::Ready(Err(error.into()));
+        }
+        if let Some(error) = denied {
+            return Poll::Ready(Err(error));
+        }
+        let (mut socket, ack) = match result {
+            Poll::Pending => {
+                self.active = Some(active);
+                return Poll::Pending;
+            }
+            Poll::Ready(result) => result?,
+        };
+        let mut frames = None;
+        // Completion drops UDP's activation closure. The last approval
+        // must run inside the candidate's final scope/window checks.
+        drop(active.proof);
+        let candidate = Rc::try_unwrap(active.candidate)
+            .map_err(|_| Failure::InvalidState)?
+            .into_inner();
+        let mut approved = false;
+        candidate.with_material(attempt, endpoint, |material| {
+            frames = Some(CommandsWithAcks::after_clientek(
+                Zeroizing::new(*material.session_iv()),
+                active.positions,
+                &ack,
+            ));
+            approved = approve(attempt, endpoint);
+        })?;
+        if !approved {
+            return Poll::Ready(Err(Cause::ApprovalDenied));
+        }
+        socket.check_live(attempt, endpoint)?;
+        let commands = frames
+            .ok_or(Failure::InvalidState)?
+            .map_err(|_| Failure::Protocol)?;
+        Poll::Ready(Ok(Receipt {
+            socket,
+            scope: active.scope,
+            commands,
+            offset: active.offset,
+        }))
+    }
+}

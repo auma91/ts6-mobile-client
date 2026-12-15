@@ -1,7 +1,8 @@
 //! First pre-key server Command and optional ACKs. Anyone can forge these packets.
 
 use super::{
-    CommandCipher, Datagram, BOUNDARY, DATAGRAM_LIMIT, MODERN_COMMAND, SERVER_HEADER_LEN, TAG_LEN,
+    CommandCipher, Datagram, Position, BOUNDARY, DATAGRAM_LIMIT, MODERN_COMMAND, SERVER_HEADER_LEN,
+    TAG_LEN,
 };
 use eax::aead::{AeadInPlace, KeyInit};
 use zeroize::Zeroizing;
@@ -151,6 +152,13 @@ impl OpeningReceiver {
     }
 }
 
+/// First unused positions in the two streams consumed by an acknowledged opening.
+#[derive(Clone, Copy)]
+pub struct OpeningPositions {
+    pub inbound_command: Position,
+    pub outbound_ack: Position,
+}
+
 /// Opt in at the start of one pre-key attempt. ACKs convey no trust.
 pub struct OpeningWithAcks {
     receiver: OpeningReceiver,
@@ -196,6 +204,27 @@ impl OpeningWithAcks {
             self.acks.push(ack);
         }
         Ok((event, &self.acks[index]))
+    }
+
+    /// Framing bookkeeping only. Both streams start in generation zero.
+    /// The transport must still write the final ACK and complete agreement
+    /// before handing these positions to the subsequent exchange.
+    pub fn completed_positions(&self) -> Option<OpeningPositions> {
+        if !matches!(self.receiver.state, State::Delivered) {
+            return None;
+        }
+        // One cached ACK per distinct accepted frame, including the final one.
+        let next = |packet_id| {
+            let start = Position {
+                generation: 0,
+                packet_id,
+            };
+            self.acks.iter().try_fold(start, |pos, _| pos.successor())
+        };
+        Some(OpeningPositions {
+            inbound_command: next(self.receiver.first_id)?,
+            outbound_ack: next(self.first_ack_id)?,
+        })
     }
 
     // One slot per accepted packet (at most 34). Only the two-byte ID is sealed.

@@ -5,6 +5,17 @@ disabled. It has separate opening and established phases and no sockets or hands
 The caller selects the phase before processing any packet. Never try one path
 after the other fails.
 
+## Disposable proof transition
+
+After an acknowledged opening, carry its first unused inbound Command
+and outbound ACK positions across agreement. [clientek](clientek.rs)
+frames the original owner's self-verified disposable proof at provisional
+client 0, Command 1 with public placeholders. Anyone can read this packet.
+After one authorized write, [after_clientek](acks.rs) requires server ACK 0
+for Command 1 under the fresh session IV. New outbound commands start
+at 2 and inbound ACKs at 1. Discard the attempt on any mismatch. This
+does not authorize credential use or replace peer verification.
+
 ## Before establishment
 
 Use [`opening::OpeningReceiver`](opening.rs) for receive-only framing or
