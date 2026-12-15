@@ -10,6 +10,9 @@ use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::task::Poll;
 
+mod step4;
+pub use step4::{UdpIssuedResponse, UdpStep4};
+
 const MAX_RECEIVES_PER_POLL: usize = 8;
 const MAX_OPENING_DATAGRAM: usize = SERVER_HEADER.len() + 1 + CHALLENGE_LEN;
 // Accommodate any ordinary UDP datagram before checking the opening size.
@@ -65,20 +68,25 @@ pub struct UdpOpening<C> {
 /// Holds the original socket open alongside its unauthenticated puzzle.
 /// The owner can poll the puzzle while retaining the original local port.
 pub struct PuzzleHandoff<C> {
-    socket: UdpSocket,
-    puzzle: Puzzle<C>,
+    exchange: PuzzleExchange<C, UdpSocket>,
 }
 
 impl<C> PuzzleHandoff<C> {
     pub fn local_addr(&self) -> Result<SocketAddr, Failure> {
-        self.socket.local_addr().map_err(|_| Failure::Lost)
+        self.exchange.bound.local_addr()
+    }
+
+    /// Opt in to step 4 on this exchange's original loopback socket. Call
+    /// before `poll_puzzle` returns Ready. The driver accepts no external solution.
+    pub fn into_step4(self) -> UdpStep4<C> {
+        UdpStep4::new(self.exchange)
     }
 }
 
 impl<C: Clock> PuzzleHandoff<C> {
     /// Advance the existing cooperative puzzle without sending any datagrams.
     pub fn poll_puzzle(&mut self, budget: u32) -> Poll<Result<SolvedChallenge<C>, Failure>> {
-        self.puzzle.poll(budget)
+        self.exchange.puzzle.poll(budget)
     }
 }
 
@@ -114,7 +122,7 @@ impl<C: Clock> UdpOpening<C> {
         endpoint: SocketAddr,
     ) -> Poll<Result<PuzzleHandoff<C>, Failure>> {
         Exchange::poll(&mut self.exchange, attempt, endpoint)
-            .map_ok(|(socket, puzzle)| PuzzleHandoff { socket, puzzle })
+            .map_ok(|exchange| PuzzleHandoff { exchange })
     }
 }
 
@@ -129,15 +137,16 @@ fn loopback_bind(endpoint: SocketAddr) -> Result<SocketAddr, Failure> {
     Ok(SocketAddr::new(local, 0))
 }
 
-fn check_scope<C>(
-    opening: &Opening<C>,
+fn check_scope(
+    approved_attempt: Attempt,
+    approved_endpoint: SocketAddr,
     attempt: Attempt,
     endpoint: SocketAddr,
 ) -> Result<(), Failure> {
-    if attempt != opening.attempt {
+    if attempt != approved_attempt {
         return Err(Failure::Stale);
     }
-    if endpoint != opening.endpoint {
+    if endpoint != approved_endpoint {
         return Err(Failure::Endpoint);
     }
     Ok(())
@@ -166,6 +175,24 @@ struct Exchange<C, S> {
     buffer: Box<[u8]>,
 }
 
+struct BoundSocket<S> {
+    socket: S,
+    buffer: Box<[u8]>,
+    attempt: Attempt,
+    endpoint: SocketAddr,
+}
+
+impl BoundSocket<UdpSocket> {
+    fn local_addr(&self) -> Result<SocketAddr, Failure> {
+        self.socket.local_addr().map_err(|_| Failure::Lost)
+    }
+}
+
+struct PuzzleExchange<C, S> {
+    bound: BoundSocket<S>,
+    puzzle: Puzzle<C>,
+}
+
 impl<C: Clock, S: Datagram> Exchange<C, S> {
     fn new(opening: Opening<C>, socket: S) -> Self {
         Self {
@@ -179,14 +206,25 @@ impl<C: Clock, S: Datagram> Exchange<C, S> {
         active: &mut Option<Self>,
         attempt: Attempt,
         endpoint: SocketAddr,
-    ) -> Poll<Result<(S, Puzzle<C>), Failure>> {
+    ) -> Poll<Result<PuzzleExchange<C, S>, Failure>> {
         let Some(mut exchange) = active.take() else {
             return Poll::Ready(Err(Failure::InvalidState));
         };
-        check_scope(&exchange.opening, attempt, endpoint)?;
+        check_scope(
+            exchange.opening.attempt,
+            exchange.opening.endpoint,
+            attempt,
+            endpoint,
+        )?;
         if let Some(challenge) = exchange.poll_challenge()? {
+            let bound = BoundSocket {
+                socket: exchange.socket,
+                buffer: exchange.buffer,
+                attempt: exchange.opening.attempt,
+                endpoint: exchange.opening.endpoint,
+            };
             let puzzle = exchange.opening.into_puzzle(challenge)?;
-            return Poll::Ready(Ok((exchange.socket, puzzle)));
+            return Poll::Ready(Ok(PuzzleExchange { bound, puzzle }));
         }
         *active = Some(exchange);
         Poll::Pending
