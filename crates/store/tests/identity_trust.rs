@@ -9,6 +9,7 @@ use ts6_store::{
 };
 
 mod driver;
+mod metadata;
 
 fn id(value: u64) -> NonZeroU64 {
     NonZeroU64::new(value).unwrap()

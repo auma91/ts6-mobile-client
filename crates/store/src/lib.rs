@@ -11,7 +11,9 @@
 //! for a deleted registration, and close its Control on a synchronous
 //! terminal authentication error. Only explicit user action starts a new
 //! driver after a trust change. These bindings do not survive process exit.
-//! Message content stays in the session. This store keeps metadata in process memory.
+//! Message content stays in the session. A native owner can protect the local
+//! metadata from [Store::checkpoint] and restore it with [Store::reopen].
+//! Treat the entire snapshot as private. Never write its plaintext to disk.
 //!
 //! Profile deletion coordinates session retirement and material destruction
 //! through portable ports. The store retains pending state only for its own
@@ -58,6 +60,7 @@ use ts6_session::transport::{Failure, KeyRequest, KeyUse, SetupToken, VerifiedPe
 
 mod backup;
 mod deletion;
+mod metadata;
 mod migration;
 
 pub use backup::{
@@ -66,6 +69,7 @@ pub use backup::{
 pub use deletion::{
     DeletionConfirmation, ProfileDestructionPort, ProfileInstance, SessionRetirementPort,
 };
+pub use metadata::{MetadataError, MAX_METADATA_BYTES};
 pub use migration::{LegacyRecords, MigrationError, SchemaVersion};
 pub use ts6_session::ports::KeyPort;
 pub use ts6_session::transport::PeerFingerprint;
