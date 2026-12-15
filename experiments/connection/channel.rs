@@ -163,6 +163,10 @@ pub struct Route {
 }
 
 impl Route {
+    pub(crate) fn belongs_to(self, setup: SetupToken) -> bool {
+        self.setup == setup
+    }
+
     pub fn capture<T: Transport, A: AudioSource, C: Clock>(
         setup: SetupToken,
         chat: &mut Chat,
