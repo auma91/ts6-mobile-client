@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::num::NonZeroU64;
 use std::task::Poll;
 use ts6_bindings::{Command, Context, Cursor, Error, Room, Session, Update};
-use ts6_session::control::{Capability, Evidence, Outcome, Permissions};
+use ts6_session::control::{Capability, Evidence, Outcome, Permissions, Phase as SessionPhase};
 use ts6_session::ports::mock::{FakeClock, MockAudio, MockKey};
 use ts6_session::ports::KeyPort;
 use ts6_session::transport::welcome::Welcome;
@@ -12,9 +12,11 @@ use ts6_session::transport::{
     Attempt, AuthenticatedPeer, Authentication, Backend, Driver, Event, Failure, FailureOrigin,
     Frame, Incoming, KeyRequest, PeerFingerprint, Phase, SetupToken, VerifiedPeer,
 };
+use ts6_store::{Scope, Store};
 
 #[derive(Default)]
 struct Wire {
+    fingerprint: Cell<Option<PeerFingerprint>>,
     setup: Cell<Option<SetupToken>>,
     registration: Cell<Option<Context>>,
     queued: Cell<Option<Frame>>,
@@ -52,7 +54,10 @@ impl Backend for &Wire {
             server: candidate().server,
             epoch: *epoch,
             endpoint: address(),
-            fingerprint: PeerFingerprint::new([1; 32]),
+            fingerprint: self
+                .fingerprint
+                .get()
+                .unwrap_or(PeerFingerprint::new([1; 32])),
         }))
     }
 
@@ -133,22 +138,24 @@ impl KeyPort for FixtureKeys {
     }
 }
 
-fn authenticate(driver: &mut Driver<&Wire, FakeClock>, context: Context) -> FixtureKeys {
+fn verify(driver: &mut Driver<&Wire, FakeClock>, context: Context) -> VerifiedPeer {
     driver.start(context, None).unwrap();
     assert!(matches!(driver.poll(), Some((_, Event::Resolved(_)))));
     driver.approve(context, address()).unwrap();
     assert!(matches!(driver.poll(), Some((_, Event::Verified))));
+    driver.take_verified_peer(context).unwrap()
+}
+
+fn authenticate(driver: &mut Driver<&Wire, FakeClock>, context: Context) -> FixtureKeys {
     let key = FixtureKeys {
-        peer: driver.take_verified_peer(context).unwrap(),
+        peer: verify(driver, context),
         local: keys(context),
     };
     driver.authenticate(context, &key).unwrap();
     key
 }
 
-fn synchronize(port: &Port<'_>, wire: &Wire, context: Context) -> FixtureKeys {
-    let mut driver = port.borrow_mut();
-    let key = authenticate(&mut driver, context);
+fn finish_setup(driver: &mut Driver<&Wire, FakeClock>, wire: &Wire, context: Context) {
     wire.queued.set(Some(Frame {
         context,
         sequence: 1,
@@ -163,6 +170,12 @@ fn synchronize(port: &Port<'_>, wire: &Wire, context: Context) -> FixtureKeys {
     assert!(
         matches!(driver.poll(), Some((scope, Event::Ready(channel))) if scope == context && channel == id(4))
     );
+}
+
+fn synchronize(port: &Port<'_>, wire: &Wire, context: Context) -> FixtureKeys {
+    let mut driver = port.borrow_mut();
+    let key = authenticate(&mut driver, context);
+    finish_setup(&mut driver, wire, context);
     key
 }
 
@@ -176,6 +189,127 @@ fn open<'a, 'b>(port: &'a Port<'b>, wire: &Wire) -> Session<&'a Port<'b>, MockAu
         FakeClock::default(),
     )
     .unwrap()
+}
+
+#[derive(Default)]
+struct PlatformKeys(Cell<usize>);
+
+impl KeyPort for PlatformKeys {
+    fn unlock(&self, server: NonZeroU64, identity: NonZeroU64) -> Result<NonZeroU64, Error> {
+        assert_eq!(
+            (server, identity),
+            (candidate().server, candidate().identity)
+        );
+        self.0.set(self.0.get() + 1);
+        Ok(identity)
+    }
+}
+
+#[test]
+fn changed_peer_closes_store_backed_reconnect_and_clears_rooms() {
+    let wire = Wire::default();
+    let port = RefCell::new(Driver::new(&wire, FakeClock::default()));
+    let first = candidate();
+    let scope = Scope::new(first.server, first.identity);
+    let pin = PeerFingerprint::new([1; 32]);
+    let platform = PlatformKeys::default();
+    let mut store = Store::default();
+    store
+        .register_profile(first.identity, first.identity)
+        .unwrap();
+    store
+        .confirm_peer(store.prepare_peer(scope, pin).unwrap())
+        .unwrap();
+    store.unlock_profile(scope, Some(pin), &platform).unwrap();
+
+    let setup = |context| {
+        let mut driver = port.borrow_mut();
+        let keys = store.connection_keys(verify(&mut driver, context), &platform);
+        driver.authenticate(context, &keys).unwrap();
+        finish_setup(&mut driver, &wire, context);
+        keys
+    };
+    let session = Session::open_driver(
+        &port,
+        first,
+        &setup(first),
+        MockAudio::default(),
+        FakeClock::default(),
+    )
+    .unwrap();
+    let lose = |sequence| {
+        wire.queued.set(Some(Frame {
+            context: session.snapshot().context,
+            sequence,
+            incoming: Incoming::Update(Update::Lost),
+        }));
+        let Some((scope, Event::Update(seq, Update::Lost))) = port.borrow_mut().poll() else {
+            panic!("missing link failure");
+        };
+        assert_eq!(seq, sequence);
+        session.update(scope, sequence, Update::Lost).unwrap();
+        assert_eq!(session.snapshot().view.phase, SessionPhase::Reconnecting);
+    };
+    lose(3);
+    let matching = Context::new(first.server, first.identity, id(4));
+    session
+        .reconnect_driver(&port, matching, &setup(matching))
+        .unwrap();
+    let old = session.snapshot().context;
+    assert_eq!(wire.registration.get(), Some(old));
+    assert_eq!(old.epoch, matching.epoch);
+    assert_ne!(old, matching);
+    assert_eq!(session.snapshot().view.phase, SessionPhase::Ready);
+
+    let room = Room {
+        id: id(4),
+        parent: None,
+        locked: false,
+        visible: Some(1),
+    };
+    session.replace_tree(old, 3, &[room]).unwrap();
+    let populated = session.snapshot().cursor();
+    assert_eq!(session.tree(populated).unwrap(), [room]);
+    lose(4);
+    assert!(session
+        .tree(session.snapshot().cursor())
+        .unwrap()
+        .is_empty());
+
+    assert_eq!(platform.0.get(), 5); // Profile unlock and two lookups per successful setup.
+    assert!(wire.setup.take().is_some());
+    wire.fingerprint.set(Some(PeerFingerprint::new([2; 32])));
+    let changed = Context::new(first.server, first.identity, id(5));
+    let changed_keys = store.connection_keys(verify(&mut port.borrow_mut(), changed), &platform);
+    assert_eq!(
+        port.borrow_mut().authenticate(changed, &changed_keys),
+        Err(Failure::TrustChanged)
+    );
+    assert_eq!(
+        session.reconnect_driver(&port, changed, &changed_keys),
+        Err(Error::Closed)
+    );
+
+    let closed = session.snapshot();
+    assert_eq!(closed.view.phase, SessionPhase::Closed);
+    assert_eq!(closed.context, old);
+    assert_eq!(session.tree(populated), Err(Error::Stale));
+    assert!(session.tree(closed.cursor()).unwrap().is_empty());
+
+    wire.fingerprint.set(None);
+    let retry = Context::new(first.server, first.identity, id(6));
+    assert_eq!(
+        port.borrow_mut().start(retry, None),
+        Err(Failure::TrustChanged)
+    );
+    assert_eq!(
+        session.reconnect_driver(&port, retry, &changed_keys),
+        Err(Error::Closed)
+    );
+    assert_eq!(session.snapshot(), closed);
+    assert_eq!(platform.0.get(), 5);
+    assert!(wire.setup.get().is_none());
+    assert_eq!(wire.registration.get(), Some(old));
 }
 
 #[test]
