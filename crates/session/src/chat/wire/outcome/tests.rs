@@ -28,6 +28,8 @@ struct Lab {
     origin: Cell<Option<(SetupToken, Context)>>,
     input: Cell<Option<Input>>,
     writes: RefCell<Vec<Vec<u8>>>,
+    quits: RefCell<Vec<Vec<u8>>>,
+    quit_received_at: Cell<Option<u64>>,
     fail_write: Cell<bool>,
     last_code: u32,
     now: Cell<u64>,
@@ -39,6 +41,7 @@ enum Input {
 }
 
 struct Link {
+    drain: Option<QuitDrain>,
     epoch: NonZeroU64,
     setup: Option<(Context, CommandOutcomes)>,
     sequence: u64,
@@ -69,6 +72,7 @@ impl Backend for &Lab {
     fn acquire(&mut self, epoch: NonZeroU64, address: SocketAddr) -> Result<Link, Failure> {
         assert_eq!(address, ENDPOINT);
         Ok(Link {
+            drain: None,
             epoch,
             setup: None,
             sequence: 0,
@@ -145,12 +149,31 @@ impl Backend for &Lab {
         )
     }
 
-    fn quit(&mut self, _: &mut Link, _: u64) -> Result<(), Failure> {
+    fn quit(&mut self, link: &mut Link, deadline: u64) -> Result<(), Failure> {
+        let (context, mut outcomes) = link.setup.take().ok_or(Failure::InvalidState)?;
+        // Closing before publication can bind the setup registration for the final command.
+        outcomes.bind_context(context).map_err(|_| Failure::Stale)?;
+        let setup = outcomes.setup;
+        link.drain =
+            Some(
+                outcomes.begin_quit(setup, context, link.sequence, self, deadline, |bytes| {
+                    self.quits.borrow_mut().push(bytes.to_vec());
+                    Ok(())
+                })?,
+            );
         Ok(())
     }
 
-    fn poll_quit(&mut self, _: &mut Link) -> Poll<Result<(), Failure>> {
-        Poll::Ready(Ok(()))
+    fn poll_quit(&mut self, link: &mut Link) -> Poll<Result<(), Failure>> {
+        let frame = match self.input.take() {
+            Some(Input::Lost) => return Poll::Ready(Err(Failure::Lost)),
+            Some(Input::Outcome(reply)) => Some(reply),
+            None => None,
+        };
+        if let Some(now) = self.quit_received_at.take() {
+            self.now.set(now);
+        }
+        link.drain.as_mut().unwrap().poll(self, frame)
     }
 }
 
@@ -265,6 +288,169 @@ impl<'driver, 'lab> Client<'driver, 'lab> {
     fn latest_outcome(&self) -> Outcome {
         self.chat.attempts().last().unwrap().outcome()
     }
+}
+
+#[test]
+fn close_sends_one_quit_and_only_its_matching_outcome_finishes_the_drain() {
+    use crate::transport::Phase;
+    let lab = Lab::default();
+    let driver = RefCell::new(Driver::new(&lab, &lab));
+    let mut client = Client::new(&driver, &lab);
+    client.send(1);
+    let (setup, context) = lab.origin.get().unwrap();
+    client.control.close();
+    client.control.close();
+    assert_eq!(driver.borrow().phase(), Phase::Closing);
+    assert_eq!(
+        &lab.quits.borrow()[0],
+        b"clientdisconnect reasonid=8 reasonmsg=Shutdown return_code=3"
+    );
+    let done = b"error id=0 msg=ok return_code=3";
+    let other = Context::new(context.server, context.identity, context.epoch);
+    for (scope, seq, bytes) in [
+        (context, 2, done.as_slice()),
+        (other, 3, done),
+        (context, 4, OK),
+        (context, 4, done),
+    ] {
+        lab.input.set(Some(Input::Outcome(AuthenticatedOutcome {
+            setup,
+            context: scope,
+            sequence: id(seq),
+            bytes,
+        })));
+        assert_eq!(driver.borrow_mut().poll(), None);
+        assert_eq!(driver.borrow().phase(), Phase::Closing);
+    }
+    lab.input.set(Some(Input::Outcome(AuthenticatedOutcome {
+        setup,
+        context,
+        sequence: id(5),
+        bytes: done,
+    })));
+    assert_eq!(driver.borrow_mut().poll(), None);
+    assert_eq!(driver.borrow().phase(), Phase::Closed);
+    assert_eq!(lab.quits.borrow().len(), 1);
+}
+
+#[test]
+fn quit_never_reuses_a_code_or_extends_the_original_deadline() {
+    let lab = Lab::default();
+    let driver = RefCell::new(Driver::new(&lab, &lab));
+    let _client = Client::new(&driver, &lab);
+    let (setup, context) = lab.origin.get().unwrap();
+    let make = || {
+        let mut tracker = CommandOutcomes::new(setup);
+        tracker.bind_context(context).unwrap();
+        tracker
+    };
+    let clock = &lab;
+    let stale = Context::new(context.server, context.identity, context.epoch);
+    assert!(matches!(
+        make().begin_quit(setup, stale, 1, &clock, 10, |_| unreachable!()),
+        Err(Failure::Stale)
+    ));
+    let mut exhausted = make();
+    exhausted.last_code = u32::MAX;
+    assert!(matches!(
+        exhausted.begin_quit(setup, context, 1, &clock, 10, |_| unreachable!()),
+        Err(Failure::InvalidState)
+    ));
+    assert!(matches!(
+        make().begin_quit(setup, context, 1, &clock, 10, |_| Err(Failure::Lost)),
+        Err(Failure::Lost)
+    ));
+    let mut drain = make()
+        .begin_quit(setup, context, 1, &clock, 10, |_| Ok(()))
+        .unwrap();
+    assert!(matches!(
+        make().begin_quit(setup, context, 1, &clock, 10, |_| {
+            lab.now.set(10);
+            Ok(())
+        }),
+        Err(Failure::Timeout)
+    ));
+    assert!(matches!(
+        make().begin_quit(setup, context, 1, &clock, 10, |_| unreachable!()),
+        Err(Failure::Timeout)
+    ));
+    let late = AuthenticatedOutcome {
+        setup,
+        context,
+        sequence: id(2),
+        bytes: b"error id=0 msg=ok return_code=1",
+    };
+    assert_eq!(
+        drain.poll(&clock, Some(late)),
+        Poll::Ready(Err(Failure::Timeout))
+    );
+    assert_eq!(
+        drain.poll(&clock, None),
+        Poll::Ready(Err(Failure::InvalidState))
+    );
+}
+
+#[test]
+fn quit_rejection_seen_during_last_poll_stops_reconnect() {
+    use crate::transport::QUIT_TIMEOUT_MS;
+    let lab = Lab::default();
+    let driver = RefCell::new(Driver::new(&lab, &lab));
+    let mut client = Client::new(&driver, &lab);
+    let (setup, context) = lab.origin.get().unwrap();
+    client.control.close();
+    lab.now.set(QUIT_TIMEOUT_MS - 1);
+    lab.quit_received_at.set(Some(QUIT_TIMEOUT_MS));
+    lab.input.set(Some(Input::Outcome(AuthenticatedOutcome {
+        setup,
+        context,
+        sequence: id(3),
+        bytes: b"error id=256 msg=denied return_code=2",
+    })));
+    assert!(matches!(
+        driver.borrow_mut().poll(),
+        Some((_, Event::Failed(Failure::Protocol)))
+    ));
+    let newer = Context::new(context.server, context.identity, id(2));
+    assert!(driver.borrow_mut().start(newer, None).is_err());
+}
+
+#[test]
+fn quit_denial_is_terminal_only_for_the_original_setup() {
+    let lab = Lab::default();
+    let driver = RefCell::new(Driver::new(&lab, &lab));
+    let mut client = Client::new(&driver, &lab);
+    let (setup, context) = lab.origin.get().unwrap();
+    let other_lab = Lab::default();
+    let other_driver = RefCell::new(Driver::new(&other_lab, &other_lab));
+    let _other_client = Client::new(&other_driver, &other_lab);
+    let (unrelated, _) = other_lab.origin.get().unwrap();
+    client.control.close();
+    let denial = b"error id=256 msg=denied return_code=2";
+    for (token, sequence, bytes) in [
+        (unrelated, 99, denial.as_slice()),
+        (setup, 3, b"error id=0 msg=ok return_code=2 return_code=2"),
+    ] {
+        lab.input.set(Some(Input::Outcome(AuthenticatedOutcome {
+            setup: token,
+            context,
+            sequence: id(sequence),
+            bytes,
+        })));
+        assert_eq!(driver.borrow_mut().poll(), None);
+        assert_eq!(driver.borrow().phase(), crate::transport::Phase::Closing);
+    }
+    lab.input.set(Some(Input::Outcome(AuthenticatedOutcome {
+        setup,
+        context,
+        sequence: id(4),
+        bytes: denial,
+    })));
+    assert!(matches!(
+        driver.borrow_mut().poll(),
+        Some((_, Event::Failed(Failure::Protocol)))
+    ));
+    assert_eq!(driver.borrow().phase(), crate::transport::Phase::Closed);
+    assert_eq!(lab.quits.borrow().len(), 1);
 }
 
 #[test]

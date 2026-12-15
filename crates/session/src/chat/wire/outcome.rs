@@ -8,6 +8,9 @@ use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::{Arc, Weak};
 
+mod quit;
+pub use quit::QuitDrain;
+
 #[cfg(test)]
 mod tests;
 
