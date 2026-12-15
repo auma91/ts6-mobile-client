@@ -206,6 +206,10 @@ impl Drop for CaptureCallback {
 }
 
 impl CaptureSender {
+    pub(crate) fn registration(&self) -> AudioCapture {
+        self.registration
+    }
+
     /// Terminal for this registration. On local closure the owner must
     /// release the still-current session capture before arming another.
     pub fn is_closed(&self) -> bool {

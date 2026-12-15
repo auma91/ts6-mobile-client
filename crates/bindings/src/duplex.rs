@@ -60,12 +60,45 @@ impl<T: Transport, C: Clock> Session<T, CaptureSource, C> {
     /// reenter the session. The transport must send within the closure.
     pub fn transmit_room_next<R>(
         &self,
-        (local, scope): (LocalSlot, Scope),
+        original: (LocalSlot, Scope),
         sender: &mut CaptureSender,
         capture_clock: &impl Clock,
         parent_packet_id: u16,
         encode: impl FnOnce(&PcmFrame, &mut [u8]) -> Option<usize>,
         send: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>, wire::Error> {
+        self.with_room_transmit(original, |control, room| {
+            room.transmit_next(
+                control,
+                sender,
+                capture_clock,
+                parent_packet_id,
+                encode,
+                send,
+            )
+        })
+    }
+
+    /// Synchronously send an end marker for the original room and capture
+    /// registration while capture is still authorized and its ring is open.
+    /// Use the reserved parent packet ID. Send runs under the session lock
+    /// and must neither block nor reenter the session.
+    pub fn transmit_room_end<R>(
+        &self,
+        original: (LocalSlot, Scope),
+        sender: &CaptureSender,
+        parent_packet_id: u16,
+        send: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>, wire::Error> {
+        self.with_room_transmit(original, |control, room| {
+            room.transmit_capture_end(control, sender, parent_packet_id, send)
+        })
+    }
+
+    fn with_room_transmit<R>(
+        &self,
+        (local, scope): (LocalSlot, Scope),
+        transmit: impl FnOnce(&Control<T, CaptureSource, C>, Room<'_>) -> Result<Option<R>, wire::Error>,
     ) -> Result<Option<R>, wire::Error> {
         let mut state = self.lock();
         let State { owner, roster, .. } = &mut *state;
@@ -76,14 +109,7 @@ impl<T: Transport, C: Clock> Session<T, CaptureSource, C> {
         if room.scope() != scope {
             return Err(wire::Error::StaleScope);
         }
-        room.transmit_next(
-            control,
-            sender,
-            capture_clock,
-            parent_packet_id,
-            encode,
-            send,
-        )
+        transmit(control, room)
     }
 
     /// Create a worker for this session's room playout. Device callbacks use
