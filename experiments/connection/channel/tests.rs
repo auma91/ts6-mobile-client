@@ -1053,7 +1053,7 @@ fn expired_or_withdrawn_authority_blocks_quit_and_reply_ack() {
 
 #[test]
 fn final_quit_denial_survives_expired_or_blocked_ack_and_prevents_restart() {
-    for fault in [Fault::Expire, Fault::Block] {
+    for fault in [None, Some(Fault::Expire), Some(Fault::Block)] {
         let lab = Lab::default();
         let driver = RefCell::new(Driver::new(&lab, &lab));
         let mut client = Client::new(&lab, &driver);
@@ -1061,12 +1061,16 @@ fn final_quit_denial_survives_expired_or_blocked_ack_and_prevents_restart() {
         client.control.close();
         lab.now.set(QUIT_TIMEOUT_MS - 1);
         client.input(packet(1, 1, 0x22, DENIED), 4);
-        lab.fault.set(Some(fault));
+        let expired_on_read = fault.is_none();
+        if expired_on_read {
+            lab.after_recv.set(Some(QUIT_TIMEOUT_MS));
+        }
+        lab.fault.set(fault);
         assert!(matches!(
             driver.borrow_mut().poll(),
             Some((owner, Event::Failed(Failure::Protocol))) if owner == context
         ));
-        assert_eq!(lab.attempts.get(), 2);
+        assert_eq!(lab.attempts.get(), if expired_on_read { 1 } else { 2 });
         assert_eq!(lab.quit_result.get(), Some(Err(Failure::Protocol)));
         assert_eq!(driver.borrow().phase(), DriverPhase::Closed);
         let next = Context::new(context.server, context.identity, id(2));
@@ -1074,6 +1078,27 @@ fn final_quit_denial_survives_expired_or_blocked_ack_and_prevents_restart() {
             driver.borrow_mut().start(next, None),
             Err(Failure::Protocol)
         );
+    }
+}
+
+#[test]
+fn expired_receive_cannot_confirm_success_or_promote_an_unmatched_denial() {
+    for (response, sequence) in [
+        (OK, 4),
+        (DENIED, 3),
+        (b"error id=1 msg=other return_code=1".as_slice(), 4),
+    ] {
+        let lab = Lab::default();
+        let driver = RefCell::new(Driver::new(&lab, &lab));
+        let mut client = Client::new(&lab, &driver);
+        client.control.close();
+        lab.now.set(QUIT_TIMEOUT_MS - 1);
+        client.input(packet(1, 1, 0x22, response), sequence);
+        lab.after_recv.set(Some(QUIT_TIMEOUT_MS));
+        assert!(driver.borrow_mut().poll().is_none());
+        assert_eq!(lab.attempts.get(), 1);
+        assert_eq!(driver.borrow().phase(), DriverPhase::Closed);
+        assert_eq!(lab.quit_result.get(), Some(Err(Failure::Timeout)));
     }
 }
 
