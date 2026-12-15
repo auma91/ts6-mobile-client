@@ -68,8 +68,15 @@ impl LegacyRecords {
             candidate.confirm_peer(review)?;
         }
         for (scope, bookmark) in &self.bookmarks {
+            // Preserve V1 text for repair. Migration neither opens a connection
+            // nor authorizes an endpoint. Bookmark::address checks it on use.
+            let profile = candidate.profile_mut(scope.identity)?;
             let row = Bookmark::new(bookmark.id, bookmark.endpoint.clone());
-            if candidate.put_bookmark(*scope, row)?.is_some() {
+            if profile
+                .bookmarks
+                .insert((scope.server, row.id), row)
+                .is_some()
+            {
                 return Err(StoreError::DuplicateBookmark);
             }
         }
