@@ -15,6 +15,7 @@ mod puzzle;
 mod response;
 pub use puzzle::{Puzzle, SolvedChallenge};
 pub use response::{DisposableProvider, DisposablePublic, Response};
+pub mod udp;
 
 #[cfg(test)]
 mod puzzle_tests;
