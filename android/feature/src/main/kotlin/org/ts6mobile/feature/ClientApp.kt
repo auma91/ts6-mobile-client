@@ -1,6 +1,12 @@
 package org.ts6mobile.feature
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent as AndroidIntent
+import android.content.IntentFilter
+import android.os.PowerManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
@@ -15,32 +21,47 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.ScrollState
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.runtime.retain.retain
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.delay
 import kotlin.time.TimeSource
 
-internal enum class Page { Inbox, Tree, Chat, Stage, Profile, Settings }
+internal sealed interface Page {
+    data object Inbox : Page
+    data object Tree : Page
+    data class Chat(val thread: ThreadId) : Page
+    data object Stage : Page
+    data object Profile : Page
+    data object Settings : Page
+}
+
 internal enum class Appearance(val label: String) { System("System"), Light("Light"), Dark("Dark") }
 internal enum class ProfileTab(val label: String) { Profile("Profile"), Identities("Identities") }
 
 private sealed interface Overlay {
     data class Join(val room: Room) : Overlay
-    data class Person(val member: Member) : Overlay
+    data class Person(val member: Member, val isSelf: Boolean = false) : Overlay
     data object Share : Overlay
     data object ShareConsent : Overlay
     data object RoomDetails : Overlay
@@ -50,87 +71,152 @@ private sealed interface Overlay {
     data object About : Overlay
 }
 
+private class PreviewState(val adapter: SessionAdapter) {
+    var session by mutableStateOf(adapter.initial())
+        private set
+    var navigation by mutableStateOf<List<Page>>(listOf(Page.Inbox))
+    var inboxQuery by mutableStateOf("")
+    var treeQuery by mutableStateOf("")
+    var settingsQuery by mutableStateOf("")
+    var collapsed by mutableStateOf(emptySet<String>())
+    var selectedRoom by mutableStateOf<RoomId?>(null)
+    var drafts by mutableStateOf(emptyMap<ThreadId, String>())
+    var name by mutableStateOf(adapter.identity.name)
+    var appearance by mutableStateOf(Appearance.System)
+    var watchDemo by mutableStateOf(false)
+    var profileTab by mutableStateOf(ProfileTab.Profile)
+    var memberVolumes by mutableStateOf(emptyMap<Portrait, Float>())
+    var streamVolume by mutableStateOf(.65f)
+    var joinedAt by mutableStateOf(session.call?.let { TimeSource.Monotonic.markNow() })
+        private set
+    val inboxScroll = ScrollState(0)
+    val treeScroll = ScrollState(0)
+    val conversations = adapter.threads.associate { it.id to ChatViewState() }
+
+    fun submit(intent: Intent) {
+        val next = adapter.submit(session, intent)
+        if (session.call?.room != next.call?.room) {
+            joinedAt = next.call?.let { TimeSource.Monotonic.markNow() }
+        }
+        session = next
+    }
+
+    fun cancelConsent() {
+        if (session.consent != null) submit(Intent.CancelConsent)
+    }
+}
+
 /** Entry point for the native, offline Android preview. */
 @Composable
 fun ClientApp() {
     ClientApp(DemoSessionAdapter)
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ClientApp(adapter: SessionAdapter) {
-    var session by remember(adapter) { mutableStateOf(adapter.initial()) }
-    var navigation by remember { mutableStateOf(listOf(Page.Inbox)) }
-    val page = navigation.last()
-    var thread by remember { mutableStateOf(ThreadId.Campfire) }
-    var overlay by remember { mutableStateOf<Overlay?>(null) }
-    var shareOptions by remember { mutableStateOf(ShareOptions()) }
-    var inboxQuery by remember { mutableStateOf("") }
-    var treeQuery by remember { mutableStateOf("") }
-    var settingsQuery by remember { mutableStateOf("") }
-    var collapsed by remember { mutableStateOf(emptySet<String>()) }
-    var selectedRoom by remember { mutableStateOf<RoomId?>(null) }
-    var drafts by remember { mutableStateOf(emptyMap<ThreadId, String>()) }
-    var name by remember { mutableStateOf("Kai") }
-    var appearance by remember { mutableStateOf(Appearance.System) }
-    var watchDemo by remember { mutableStateOf(false) }
-    var profileTab by remember { mutableStateOf(ProfileTab.Profile) }
-    var memberVolumes by remember { mutableStateOf(emptyMap<Portrait, Float>()) }
-    var streamVolume by remember { mutableStateOf(.65f) }
-    val inboxScroll = rememberScrollState()
-    val treeScroll = rememberScrollState()
-    val retainedContent = rememberSaveableStateHolder()
+    val state = retain(adapter) { PreviewState(adapter) }
+    state.Content()
+}
 
-    fun submit(intent: Intent) {
-        session = adapter.submit(session, intent)
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PreviewState.Content() {
+    val page = navigation.last()
+    var overlay by remember(this) { mutableStateOf<Overlay?>(null) }
+    var shareOptions by remember(this) { mutableStateOf(ShareOptions()) }
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+
+    fun endTextInput() {
+        focus.clearFocus()
+        keyboard?.hide()
+    }
+
+    fun showOverlay(target: Overlay?) {
+        if (target != Overlay.ShareConsent) cancelConsent()
+        overlay = target
     }
 
     fun dismiss() {
-        if (overlay == Overlay.ShareConsent) submit(Intent.CancelConsent)
-        else submit(Intent.ClearOutcome)
-        overlay = null
+        showOverlay(null)
+        if (session.outcome != null) submit(Intent.ClearOutcome)
     }
 
-    fun showPage(target: Page) {
-        navigation = navigation.filterNot { it == target } + target
+    fun interruptTransmission() {
+        val call = session.call
+        if (call?.mic == Mic.On || call?.share != null || session.consent != null) {
+            submit(Intent.InterruptTransmission)
+        }
+        if (overlay == Overlay.Share || overlay == Overlay.ShareConsent) showOverlay(null)
+        endTextInput()
     }
 
-    fun openChat(id: ThreadId) {
-        submit(Intent.Read(id))
-        thread = id
-        showPage(Page.Chat)
-        overlay = null
-    }
-
-    fun openStage() {
-        if (session.call != null) {
-            showPage(Page.Stage)
-            overlay = null
+    val activity = LocalActivity.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(this, activity, lifecycle) {
+        // Screen-off can arrive before the activity stops, including during a quick lock and wake.
+        val screenOff = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: AndroidIntent) {
+                if (intent.action == AndroidIntent.ACTION_SCREEN_OFF) interruptTransmission()
+            }
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) interruptTransmission()
+        }
+        if (activity != null) {
+            ContextCompat.registerReceiver(
+                activity, screenOff, IntentFilter(AndroidIntent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            if (activity.getSystemService(PowerManager::class.java)?.isInteractive == false) interruptTransmission()
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            activity?.unregisterReceiver(screenOff)
+            cancelConsent()
         }
     }
 
+    fun navigateTo(target: List<Page>) {
+        if (navigation != target) endTextInput()
+        showOverlay(null)
+        navigation = target
+    }
+
+    fun showPage(target: Page) {
+        navigateTo(if (navigation.last() == target) navigation else navigation + target)
+    }
+
+    fun openChat(id: ThreadId) {
+        showPage(Page.Chat(id))
+        submit(Intent.Read(id))
+    }
+
+    fun openStage() {
+        if (session.call != null) showPage(Page.Stage)
+    }
+
     fun goBack() {
-        if (navigation.size > 1) navigation = navigation.dropLast(1)
+        navigateTo(if (navigation.size > 1) navigation.dropLast(1) else navigation)
     }
 
     fun openRoom(room: Room) {
         submit(Intent.ClearOutcome)
         selectedRoom = room.id
-        overlay = Overlay.Join(room)
+        showOverlay(Overlay.Join(room))
     }
 
     fun leave() {
         submit(Intent.Leave)
         watchDemo = false
-        overlay = null
-        navigation = navigation.filterNot { it == Page.Stage }.ifEmpty { listOf(Page.Inbox) }
+        navigateTo(navigation.filterNot { it == Page.Stage })
     }
 
     fun toggleMic() {
         val call = session.call ?: return
         if (call.deafened) return
         submit(Intent.ToggleMic)
-        if (session.outcome == Outcome.MicDenied) overlay = Overlay.Microphone
+        if (session.outcome == Outcome.MicDenied) showOverlay(Overlay.Microphone)
     }
 
     fun stopShare() {
@@ -146,10 +232,10 @@ internal fun ClientApp(adapter: SessionAdapter) {
     }
     val call = session.call
     val activeRoom = adapter.rooms.firstOrNull { it.id == call?.room }
-    var elapsedSeconds by remember(call?.room) { mutableStateOf(0L) }
-    LaunchedEffect(call?.room) {
-        if (call == null) return@LaunchedEffect
-        val joined = TimeSource.Monotonic.markNow()
+    val joined = joinedAt
+    var elapsedSeconds by remember(joined) { mutableStateOf(joined?.elapsedNow()?.inWholeSeconds ?: 0L) }
+    LaunchedEffect(joined) {
+        if (joined == null) return@LaunchedEffect
         while (true) {
             delay(1_000)
             elapsedSeconds = joined.elapsedNow().inWholeSeconds
@@ -164,40 +250,46 @@ internal fun ClientApp(adapter: SessionAdapter) {
                 Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.union(WindowInsets.ime))
                     .background(p.canvas),
             ) {
-                val split = maxWidth >= 760.dp && LocalDensity.current.fontScale < 1.6f
+                val largeType = LocalDensity.current.fontScale >= 1.6f
+                val short = maxHeight < 360.dp
+                val compactCall = short || (page is Page.Chat && maxWidth < 440.dp && largeType)
+                val tightCall = page is Page.Chat && maxHeight < 200.dp
+                val split = maxWidth >= 760.dp && !largeType
                 val railVisible = page == Page.Inbox || page == Page.Tree || split
                 Column(Modifier.fillMaxSize()) {
                     if (call != null && activeRoom != null && page != Page.Stage) {
                         CallStrip(
                             server = adapter.serverName, room = activeRoom, call = call, elapsed = elapsed,
-                            expand = ::openStage, mic = ::toggleMic, stop = ::stopShare, leave = ::leave,
+                            expand = ::openStage, mic = ::toggleMic, stop = ::stopShare, leave = ::leave, compact = compactCall,
+                            tight = tightCall,
                         )
                     }
                     Row(Modifier.weight(1f)) {
                         if (railVisible) {
                             ServerRail(
                                 page = page,
+                                server = adapter.serverName,
                                 name = name,
+                                portrait = adapter.identity.portrait,
                                 online = session.online,
                                 inVoice = call != null,
                                 unread = adapter.threads.filter { it.id !in session.read }.sumOf { it.unread },
-                                openInbox = { navigation = listOf(Page.Inbox) },
-                                openServer = { navigation = listOf(Page.Inbox, Page.Tree) },
-                                add = { overlay = Overlay.About },
+                                openInbox = { navigateTo(listOf(Page.Inbox)) },
+                                openServer = { navigateTo(listOf(Page.Inbox, Page.Tree)) },
+                                add = { showOverlay(Overlay.About) },
                                 openProfile = {
                                     profileTab = ProfileTab.Profile
-                                    navigation = navigation.filterNot { it == Page.Settings }
-                                    showPage(Page.Profile)
+                                    navigateTo(navigation.filterNot { it == Page.Settings || it == Page.Profile } + Page.Profile)
                                 },
                             )
                         }
-                        if (split && page in listOf(Page.Chat, Page.Stage) && Page.Tree in navigation) {
+                        if (split && (page is Page.Chat || page == Page.Stage) && Page.Tree in navigation) {
                             Box(Modifier.width(300.dp).fillMaxHeight()) {
                                 ChannelTree(
                                     adapter, session, treeQuery, { treeQuery = it }, treeScroll, collapsed,
                                     { group -> collapsed = if (group in collapsed) collapsed - group else collapsed + group },
-                                    selectedRoom, ::openRoom, { openChat(ThreadId.Server) },
-                                    { overlay = Overlay.Connection }, { overlay = Overlay.Person(it) },
+                                    selectedRoom, ::openRoom, ::openChat,
+                                    { showOverlay(Overlay.Connection) }, { showOverlay(Overlay.Person(it)) },
                                 )
                             }
                             Box(Modifier.width(1.dp).fillMaxHeight().background(p.line))
@@ -211,14 +303,17 @@ internal fun ClientApp(adapter: SessionAdapter) {
                                 Page.Tree -> ChannelTree(
                                     adapter, session, treeQuery, { treeQuery = it }, treeScroll, collapsed,
                                     { group -> collapsed = if (group in collapsed) collapsed - group else collapsed + group },
-                                    selectedRoom, ::openRoom, { openChat(ThreadId.Server) },
-                                    { overlay = Overlay.Connection }, { overlay = Overlay.Person(it) },
+                                    selectedRoom, ::openRoom, ::openChat,
+                                    { showOverlay(Overlay.Connection) }, { showOverlay(Overlay.Person(it)) },
                                 )
-                                Page.Chat -> retainedContent.SaveableStateProvider(thread.name) {
+                                is Page.Chat -> BoxWithConstraints(Modifier.fillMaxSize()) {
+                                    val thread = page.thread
                                     Chat(
                                         thread = adapter.threads.first { it.id == thread },
+                                        viewState = conversations.getValue(thread),
                                         messages = adapter.messages(session, thread),
                                         online = session.online, draft = drafts[thread].orEmpty(),
+                                        viewportHeight = maxHeight,
                                         roomAccess = adapter.rooms.none { it.thread == thread && it.id != session.call?.room },
                                         edit = { drafts = drafts + (thread to it) },
                                         send = {
@@ -234,21 +329,23 @@ internal fun ClientApp(adapter: SessionAdapter) {
                                 Page.Stage -> if (call != null && activeRoom != null) {
                                     Stage(
                                         server = adapter.serverName, room = activeRoom, call = call, elapsed = elapsed,
+                                        identity = adapter.identity,
                                         watching = watchDemo, volume = streamVolume, updateVolume = { streamVolume = it },
                                         minimize = ::goBack, route = { submit(Intent.ToggleRoute) },
                                         chat = activeRoom.thread?.let { id -> { openChat(id) } },
                                         mic = ::toggleMic, deafen = { submit(Intent.ToggleDeafen) },
                                         share = {
                                             shareOptions = ShareOptions()
-                                            overlay = Overlay.Share
+                                            showOverlay(Overlay.Share)
                                         },
-                                        more = { overlay = Overlay.RoomDetails }, leave = ::leave, stop = ::stopShare,
-                                        watch = { watchDemo = it }, member = { overlay = Overlay.Person(it) },
+                                        more = { showOverlay(Overlay.RoomDetails) }, leave = ::leave, stop = ::stopShare,
+                                        watch = { watchDemo = it }, member = { showOverlay(Overlay.Person(it)) },
+                                        self = { showOverlay(Overlay.Person(adapter.identity, isSelf = true)) },
                                     )
                                 }
                                 Page.Profile -> Profile(
-                                    name, adapter.serverName, call != null, profileTab,
-                                    { profileTab = it }, ::goBack, { overlay = Overlay.Rename },
+                                    name, adapter.identity, adapter.serverName, call != null, profileTab,
+                                    { profileTab = it }, ::goBack, { showOverlay(Overlay.Rename) },
                                     {
                                         settingsQuery = ""
                                         showPage(Page.Settings)
@@ -260,12 +357,11 @@ internal fun ClientApp(adapter: SessionAdapter) {
                                     appearance = appearance,
                                     chooseAppearance = { appearance = it },
                                     micAllowed = session.micAllowed,
-                                    openMic = { overlay = Overlay.Microphone },
-                                    openConnection = { overlay = Overlay.Connection },
+                                    openMic = { showOverlay(Overlay.Microphone) },
+                                    openConnection = { showOverlay(Overlay.Connection) },
                                     openIdentity = {
                                         profileTab = ProfileTab.Identities
-                                        navigation = navigation.filterNot { it == Page.Settings }
-                                        showPage(Page.Profile)
+                                        navigateTo(navigation.filterNot { it == Page.Settings })
                                     },
                                     back = ::goBack,
                                 )
@@ -285,11 +381,14 @@ internal fun ClientApp(adapter: SessionAdapter) {
                 contentColor = p.ink,
             ) {
                 if (call != null && activeRoom != null) {
-                    CallStrip(
-                        server = adapter.serverName, room = activeRoom, call = call, elapsed = elapsed,
-                        expand = ::openStage,
-                        mic = ::toggleMic, stop = ::stopShare, leave = ::leave,
-                    )
+                    BoxWithConstraints {
+                        val largeType = LocalDensity.current.fontScale >= 1.6f
+                        CallStrip(
+                            server = adapter.serverName, room = activeRoom, call = call, elapsed = elapsed,
+                            expand = ::openStage, mic = ::toggleMic, stop = ::stopShare, leave = ::leave,
+                            compact = maxHeight < 360.dp || (maxWidth < 440.dp && largeType),
+                        )
+                    }
                 }
                 when (visibleOverlay) {
                     is Overlay.Join -> JoinSheet(
@@ -312,7 +411,8 @@ internal fun ClientApp(adapter: SessionAdapter) {
                         retry = { submit(Intent.Reconnect) },
                     )
                     is Overlay.Person -> MemberSheet(
-                        member = visibleOverlay.member, name = name,
+                        member = visibleOverlay.member, name = name, server = adapter.serverName,
+                        self = visibleOverlay.isSelf,
                         volume = memberVolumes[visibleOverlay.member.portrait] ?: 1f,
                         updateVolume = { memberVolumes = memberVolumes + (visibleOverlay.member.portrait to it) },
                         close = ::dismiss,
@@ -321,24 +421,28 @@ internal fun ClientApp(adapter: SessionAdapter) {
                         room = requireNotNull(activeRoom), options = shareOptions,
                         update = { shareOptions = it }, close = ::dismiss,
                         choose = {
-                            submit(Intent.RequestShare(shareOptions))
-                            if (session.consent != null) overlay = Overlay.ShareConsent
+                            if (overlay == Overlay.Share) {
+                                submit(Intent.RequestShare(shareOptions))
+                                if (session.consent != null) showOverlay(Overlay.ShareConsent)
+                            }
                         },
                     )
                     Overlay.ShareConsent -> session.consent?.let { consent ->
                         ConsentSheet(
                             consent, requireNotNull(activeRoom).title, ::dismiss,
                             confirm = {
-                                submit(Intent.ConfirmShare(consent.id))
-                                watchDemo = false
-                                overlay = null
+                                if (session.consent?.id == consent.id) {
+                                    submit(Intent.ConfirmShare(consent.id))
+                                    watchDemo = false
+                                    showOverlay(null)
+                                }
                             },
                         )
                     }
                     Overlay.RoomDetails -> RoomDetailsSheet(
                         room = requireNotNull(activeRoom), server = adapter.serverName,
                         call = requireNotNull(call), close = ::dismiss,
-                        connection = { overlay = Overlay.Connection },
+                        connection = { showOverlay(Overlay.Connection) },
                     )
                     Overlay.Microphone -> MicrophoneSheet(
                         allowed = session.micAllowed,
@@ -347,24 +451,22 @@ internal fun ClientApp(adapter: SessionAdapter) {
                         change = { submit(Intent.MicPermission(it)) },
                     )
                     Overlay.Connection -> ConnectionSheet(
+                        server = adapter.serverName,
                         online = session.online,
                         close = ::dismiss,
                         change = {
                             if (session.online) {
                                 leave()
                                 submit(Intent.GoOffline)
-                                overlay = Overlay.Connection
+                                showOverlay(Overlay.Connection)
                             } else submit(Intent.Reconnect)
                         },
                     )
                     Overlay.Rename -> RenameSheet(name, ::dismiss) {
                         name = it
-                        overlay = null
+                        showOverlay(null)
                     }
-                    Overlay.About -> DemoAboutSheet(::dismiss) {
-                        overlay = null
-                        navigation = listOf(Page.Inbox, Page.Tree)
-                    }
+                    Overlay.About -> DemoAboutSheet(adapter.serverName, ::dismiss) { navigateTo(listOf(Page.Inbox, Page.Tree)) }
                 }
             }
         }

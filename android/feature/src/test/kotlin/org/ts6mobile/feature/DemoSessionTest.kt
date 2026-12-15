@@ -8,7 +8,7 @@ import org.junit.Test
 
 class DemoSessionTest {
     private val adapter = DemoSessionAdapter
-    private val campfire = RoomId.Campfire
+    private val campfire = DemoRoomIds.Campfire
 
     @Test
     fun deniedMovePreservesCurrentVoiceAndListenOnlyJoin() {
@@ -16,7 +16,7 @@ class DemoSessionTest {
         assertEquals(campfire, start.call?.room)
         assertEquals(Mic.Off, start.call?.mic)
 
-        val denied = adapter.submit(start, Intent.Join(RoomId.Observatory))
+        val denied = adapter.submit(start, Intent.Join(DemoRoomIds.Observatory))
         assertEquals(start.call, denied.call)
         assertEquals(Outcome.JoinDenied, denied.outcome)
     }
@@ -59,17 +59,65 @@ class DemoSessionTest {
     }
 
     @Test
+    fun interruptionMutesTheCallAndRequiresFreshShareConsent() {
+        val joined = adapter.submit(adapter.initial().copy(micAllowed = true), Intent.Join(campfire))
+        val speaking = adapter.submit(joined, Intent.ToggleMic)
+        val requested = adapter.submit(speaking, Intent.RequestShare(ShareOptions(audio = true)))
+        val consent = requireNotNull(requested.consent)
+        val sharing = adapter.submit(requested, Intent.ConfirmShare(consent.id))
+        assertEquals(Mic.On, sharing.call?.mic)
+        assertEquals(consent.options, sharing.call?.share)
+
+        val interrupted = adapter.submit(sharing, Intent.InterruptTransmission)
+        assertEquals(Call(campfire), interrupted.call)
+
+        val interruptedConsent = adapter.submit(requested, Intent.InterruptTransmission)
+        assertEquals(Call(campfire), interruptedConsent.call)
+        assertNull(interruptedConsent.consent)
+        assertNull(adapter.submit(interruptedConsent, Intent.ConfirmShare(consent.id)).call?.share)
+        val renewed = adapter.submit(interrupted, Intent.RequestShare(ShareOptions()))
+        val freshConsent = requireNotNull(renewed.consent)
+        assertTrue(freshConsent.id > consent.id)
+        assertEquals(freshConsent.options, adapter.submit(renewed, Intent.ConfirmShare(freshConsent.id)).call?.share)
+    }
+
+    @Test
+    fun leavingRevokesPendingConsentBeforeRejoining() {
+        val joined = adapter.submit(adapter.initial().copy(micAllowed = true), Intent.Join(campfire))
+        val speaking = adapter.submit(joined, Intent.ToggleMic)
+        val requested = adapter.submit(speaking, Intent.RequestShare(ShareOptions()))
+        val consent = requireNotNull(requested.consent)
+
+        val left = adapter.submit(requested, Intent.Leave)
+        assertNull(left.call)
+        assertNull(left.consent)
+        val rejoined = adapter.submit(left, Intent.Join(campfire))
+        assertEquals(Call(campfire), adapter.submit(rejoined, Intent.ConfirmShare(consent.id)).call)
+    }
+
+    @Test
     fun sendsStayInTheirScopeAndOfflineSendNeverAppearsAccepted() {
         val initial = adapter.initial()
-        val accepted = adapter.submit(initial, Intent.Send(ThreadId.Mira, "Meet at dusk"))
-        assertEquals("Meet at dusk", adapter.messages(accepted, ThreadId.Mira).last().body)
-        assertEquals(adapter.messages(initial, ThreadId.Campfire), adapter.messages(accepted, ThreadId.Campfire))
+        val accepted = adapter.submit(initial, Intent.Send(DemoThreadIds.Mira, "Meet at dusk"))
+        assertEquals("Meet at dusk", adapter.messages(accepted, DemoThreadIds.Mira).last().body)
+        assertEquals(adapter.messages(initial, DemoThreadIds.Campfire), adapter.messages(accepted, DemoThreadIds.Campfire))
 
         val offline = adapter.submit(accepted, Intent.GoOffline)
-        val denied = adapter.submit(offline, Intent.Send(ThreadId.Campfire, "Try later"))
+        val denied = adapter.submit(offline, Intent.Send(DemoThreadIds.Campfire, "Try later"))
         assertEquals(Outcome.Offline, denied.outcome)
-        assertEquals(adapter.messages(initial, ThreadId.Campfire), adapter.messages(denied, ThreadId.Campfire))
-        assertTrue(adapter.messages(denied, ThreadId.Mira).any { it.body == "Meet at dusk" })
+        assertEquals(adapter.messages(initial, DemoThreadIds.Campfire), adapter.messages(denied, DemoThreadIds.Campfire))
+        assertTrue(adapter.messages(denied, DemoThreadIds.Mira).any { it.body == "Meet at dusk" })
+    }
+
+    @Test
+    fun inboxSearchFindsOlderChannelMessageAfterReadingWithoutSending() {
+        val read = adapter.submit(adapter.initial(), Intent.Read(DemoThreadIds.Campfire))
+
+        assertTrue(read.sent.isEmpty())
+        assertEquals(
+            listOf(DemoThreadIds.Campfire),
+            adapter.findInboxThreads(read, "Which trail are we taking?").map { it.id },
+        )
     }
 
     @Test
@@ -80,18 +128,18 @@ class DemoSessionTest {
         val sharing = adapter.submit(requested, Intent.ConfirmShare(consent.id))
         assertTrue(sharing.call?.share?.audio == true)
 
-        val moved = adapter.submit(sharing, Intent.Join(RoomId.Lobby))
-        assertEquals(RoomId.Lobby, moved.call?.room)
+        val moved = adapter.submit(sharing, Intent.Join(DemoRoomIds.Lobby))
+        assertEquals(DemoRoomIds.Lobby, moved.call?.room)
         assertNull(moved.call?.share)
-        val denied = adapter.submit(moved, Intent.Send(ThreadId.Campfire, "Wrong room"))
+        val denied = adapter.submit(moved, Intent.Send(DemoThreadIds.Campfire, "Wrong room"))
         assertEquals(Outcome.RoomRequired, denied.outcome)
-        val accepted = adapter.submit(denied, Intent.Send(ThreadId.Lobby, "I am in Lobby"))
-        assertEquals("I am in Lobby", adapter.messages(accepted, ThreadId.Lobby).last().body)
+        val accepted = adapter.submit(denied, Intent.Send(DemoThreadIds.Lobby, "I am in Lobby"))
+        assertEquals("I am in Lobby", adapter.messages(accepted, DemoThreadIds.Lobby).last().body)
     }
 
     @Test
     fun cancelledConsentAndUnsupportedRoomsNeverActivateSharing() {
-        val lobby = adapter.submit(adapter.initial(), Intent.Join(RoomId.Lobby))
+        val lobby = adapter.submit(adapter.initial(), Intent.Join(DemoRoomIds.Lobby))
         val denied = adapter.submit(lobby, Intent.RequestShare(ShareOptions()))
         assertEquals(Outcome.ShareUnavailable, denied.outcome)
         assertNull(denied.consent)

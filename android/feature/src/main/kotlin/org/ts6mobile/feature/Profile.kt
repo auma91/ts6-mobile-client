@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
@@ -35,6 +36,7 @@ import androidx.compose.ui.unit.dp
 @Composable
 internal fun Profile(
     name: String,
+    identity: Member,
     server: String,
     inCall: Boolean,
     selectedTab: ProfileTab,
@@ -47,6 +49,7 @@ internal fun Profile(
     Column(Modifier.fillMaxSize()) {
         PageTitle(
             "Your profile",
+            "Local demo",
             leading = { GlyphButton(Glyph.Back, "Back", back) },
             trailing = { GlyphButton(Glyph.Settings, "Settings", settings) },
         )
@@ -54,7 +57,7 @@ internal fun Profile(
             Box(Modifier.fillMaxWidth().height(204.dp)) {
                 RidgeArt(Modifier.fillMaxWidth().height(166.dp))
                 Avatar(
-                    Portrait.Kai,
+                    identity.portrait,
                     Modifier.align(Alignment.BottomStart).padding(start = 16.dp).size(86.dp)
                         .border(4.dp, p.canvas, CircleShape).padding(4.dp),
                 )
@@ -88,7 +91,7 @@ internal fun Profile(
             if (selectedTab == ProfileTab.Profile) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     SectionLabel("SAMPLE SERVER PROFILE", Modifier.semantics { heading() })
-                    Text("$name · Channel operator", style = MaterialTheme.typography.bodyLarge)
+                    Text("$name · ${identity.detail}", style = MaterialTheme.typography.bodyLarge)
                     Rule()
                     SectionLabel("LOCAL TO THIS PREVIEW", Modifier.semantics { heading() })
                     Text("Sunset banner", style = MaterialTheme.typography.bodyLarge)
@@ -99,7 +102,7 @@ internal fun Profile(
                     SectionLabel("DEMO IDENTITY", Modifier.semantics { heading() })
                     Text(name, style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "$server · Sample channel operator",
+                        "$server · Sample ${identity.detail.replaceFirstChar { it.lowercase() }}",
                         color = p.secondary, style = MaterialTheme.typography.bodyLarge,
                     )
                 }
@@ -119,8 +122,9 @@ internal fun Settings(
     openConnection: () -> Unit,
     openIdentity: () -> Unit,
     back: () -> Unit,
-) {
+) = BoxWithConstraints(Modifier.fillMaxSize()) {
     val p = LocalPalette.current
+    val short = maxHeight < 240.dp
     var appearanceExpanded by remember { mutableStateOf(false) }
     val voice = listOf(
         Setting("Microphone", if (micAllowed) "Demo permission on" else "Demo permission off", Glyph.Mic, openMic, "audio permissions"),
@@ -134,12 +138,23 @@ internal fun Settings(
         settings.filter { it.matches(query.trim()) }
     }.filterValues { it.isNotEmpty() }
     Column(Modifier.fillMaxSize()) {
-        PageTitle("Settings", leading = { GlyphButton(Glyph.Back, "Back", back) })
-        Finder(query, search, "Find a setting", Modifier.padding(horizontal = 16.dp))
+        if (!short) PageTitle("Settings", "Local demo", leading = { GlyphButton(Glyph.Back, "Back", back) })
+        Row(
+            Modifier.fillMaxWidth().padding(start = if (short) 8.dp else 16.dp, end = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (short) GlyphButton(Glyph.Back, "Back", back)
+            Finder(query, search, "Find a setting", Modifier.weight(1f), short = short, showSearchIcon = !short)
+        }
         Column(
-            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(top = 12.dp),
+            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(top = if (short) 4.dp else 12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            if (short) Text(
+                "Settings",
+                modifier = Modifier.padding(horizontal = 16.dp).semantics { heading() },
+                style = MaterialTheme.typography.titleMedium,
+            )
             if (groups.isEmpty()) EmptyState("No settings found", "Try microphone, identity or appearance.")
             groups.forEach { (group, settings) ->
                 SectionLabel(group, Modifier.padding(horizontal = 16.dp, vertical = 8.dp).semantics { heading() })
