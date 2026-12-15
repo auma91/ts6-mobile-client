@@ -13,7 +13,7 @@ use std::{
 };
 use support::*;
 use ts6_connection_probe::{AckConfig, Inputs, Probe};
-use ts6_peer_proof::{ActiveSetup, Error, OsDisposable};
+use ts6_peer_proof::{ActiveSetup, DisposableClientEk, Error, OsDisposable, UdpClientEk};
 use ts6_session::transport::{
     init1::udp::{LoopbackAuthorization, UdpIssuedResponse, UdpOpening},
     Attempt, Failure,
@@ -51,7 +51,12 @@ fn send(server: &UdpSocket, peer: SocketAddr, bytes: &[u8]) {
     );
 }
 
-fn issue<'a>(server: &UdpSocket, attempt: Attempt, clock: Time<'a>) -> UdpIssuedResponse<Time<'a>> {
+fn issue<'a>(
+    server: &UdpSocket,
+    attempt: Attempt,
+    clock: Time<'a>,
+    signing: bool,
+) -> (UdpIssuedResponse<Time<'a>>, Option<DisposableClientEk>) {
     let addr = server.local_addr().expect("fixture endpoint");
     let mut resolver = preview(attempt, addr, clock);
     let approved = LoopbackAuthorization::for_build(&build())
@@ -77,13 +82,26 @@ fn issue<'a>(server: &UdpSocket, attempt: Attempt, clock: Time<'a>) -> UdpIssued
     }
     let puzzle = drive(|| opening.poll(attempt, addr)).expect("challenge");
     let mut step4 = puzzle.into_step4();
-    let issued = drive(|| step4.poll(attempt, addr, 3, &mut OsDisposable)).expect("step 4");
+    let (issued, key) = if signing {
+        let mut owned = UdpClientEk::new(step4);
+        let (issued, key) = drive(|| owned.poll(attempt, addr, 3)).expect("owned step 4");
+        assert!(matches!(
+            owned.poll(attempt, addr, 3),
+            Poll::Ready(Err(Error::Init1(Failure::InvalidState)))
+        ));
+        (issued, Some(key))
+    } else {
+        (
+            drive(|| step4.poll(attempt, addr, 3, &mut OsDisposable)).expect("step 4"),
+            None,
+        )
+    };
     assert_eq!(issued.local_addr().expect("issued port"), peer);
     let request = drive(|| packet(server, peer));
     assert_eq!(request[17], 4);
     assert!(request[18..250] == challenge[12..]);
     assert!(request[314..].starts_with(b"clientinitiv alpha="));
-    issued
+    (issued, key)
 }
 
 fn check_ack(packet: &[u8], id: u16, command: u16) {
@@ -109,6 +127,10 @@ fn check_ack(packet: &[u8], id: u16, command: u16) {
 enum Case {
     Success,
     Acknowledged,
+    Proof,
+    CrossedProof,
+    CancelProof,
+    ExpireDuringProof,
     WrongPin,
     CancelPending,
     CancelHandoff,
@@ -128,6 +150,10 @@ fn issued_socket_to_scoped_candidate() {
     let cases = [
         Success,
         Acknowledged,
+        Proof,
+        CrossedProof,
+        CancelProof,
+        ExpireDuringProof,
         WrongPin,
         CancelPending,
         CancelHandoff,
@@ -148,7 +174,8 @@ fn issued_socket_to_scoped_candidate() {
             epoch: NonZeroU64::new(index as u64 + 1).expect("epoch"),
         };
         let ms = Cell::new(0);
-        let issued = issue(&server, attempt, Time(&ms));
+        let signing = matches!(case, Proof | CrossedProof | CancelProof | ExpireDuringProof);
+        let (issued, key) = issue(&server, attempt, Time(&ms), signing);
         let peer = issued.local_addr().expect("original port");
         let pin = omega(if case == WrongPin {
             PIN_SEED + 1
@@ -165,14 +192,23 @@ fn issued_socket_to_scoped_candidate() {
         };
         let current = Cell::new(Some(attempt));
         let unix = Cell::new(NOW);
+        let remaining = Cell::new(None::<u8>);
         let sample = || {
+            if let Some(n) = remaining.get() {
+                if n == 1 {
+                    ms.set(DEADLINE);
+                    return None;
+                }
+                remaining.set(Some(n - 1));
+            }
             Some(ActiveSetup {
                 attempt: current.get()?,
                 endpoint,
                 unix_seconds: unix.get(),
             })
         };
-        let mut probe = if case == Acknowledged {
+        let acknowledge = case == Acknowledged || signing;
+        let mut probe = if acknowledge {
             Probe::with_acks(
                 issued,
                 inputs,
@@ -189,7 +225,7 @@ fn issued_socket_to_scoped_candidate() {
 
         let [first, last] = frames();
         send(&server, peer, &first);
-        if case == Acknowledged {
+        if acknowledge {
             let mut receive_ack = || {
                 drive(|| {
                     assert!(probe.poll().is_pending());
@@ -209,7 +245,7 @@ fn issued_socket_to_scoped_candidate() {
         }
         send(&server, peer, &last);
         let result = drive(|| probe.poll());
-        if case == Acknowledged {
+        if acknowledge {
             let ack = drive(|| packet(&server, peer));
             check_ack(&ack, 0, FIRST_ID.wrapping_add(1));
         } else {
@@ -228,6 +264,32 @@ fn issued_socket_to_scoped_candidate() {
             continue;
         }
         let handoff = result.expect("candidate");
+        if let Some(key) = key {
+            let expected = match case {
+                ExpireDuringProof => {
+                    remaining.set(Some(4));
+                    Err(Error::Init1(Failure::Timeout))
+                }
+                CancelProof => {
+                    current.set(None);
+                    Err(Error::SetupExpiredOrChanged)
+                }
+                CrossedProof => Err(Error::Init1(Failure::InvalidState)),
+                Proof => Ok(()),
+                _ => unreachable!(),
+            };
+            // Same logical labels deliberately reused here to test key binding.
+            let key = if case == CrossedProof {
+                issue(&server, attempt, Time(&ms), true)
+                    .1
+                    .expect("other key")
+            } else {
+                key
+            };
+            assert_eq!(handoff.inspect_proof(key), expected);
+            assert!(packet(&server, peer).is_pending());
+            continue;
+        }
         match case {
             CancelHandoff => current.set(None),
             StaleHandoff => current.set(Some(Attempt {

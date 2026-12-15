@@ -6,7 +6,7 @@ use ts6_session::ports::Clock;
 use ts6_session::transport::{init1::Response, Attempt, Failure};
 
 mod clientek;
-pub use clientek::DisposableClientEk;
+pub use clientek::{DisposableClientEk, UdpClientEk};
 
 /// A fresh sample from the serialized setup owner. Unix seconds are for the
 /// license window. The original Init1 clock supplies the monotonic deadline.
@@ -19,6 +19,7 @@ pub struct ActiveSetup {
 /// Unconfirmed material for one still-active setup. A replay can produce it.
 /// Drop on cancellation. Neither this value nor its material is peer evidence.
 pub struct CandidateSession<'a> {
+    origin: ts6_session::transport::init1::ResponseOrigin,
     material: SessionMaterial,
     client_point: ([u8; 32], [u8; 32]),
     alpha: [u8; 10],
@@ -76,6 +77,7 @@ pub fn derive_candidate<'a, C: Clock + 'a>(
     mut activation: impl FnMut() -> Option<ActiveSetup> + 'a,
 ) -> Result<CandidateSession<'a>, Error> {
     check_activation(&mut activation, attempt, source)?;
+    let origin = response.origin();
     let expansion = response
         .into_expansion(attempt, source, command)
         .map_err(Error::Init1)?;
@@ -99,6 +101,7 @@ pub fn derive_candidate<'a, C: Clock + 'a>(
         },
     )?;
     Ok(CandidateSession {
+        origin,
         material,
         client_point: *expansion.client_point(),
         alpha: inputs.alpha,
