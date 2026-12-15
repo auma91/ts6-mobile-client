@@ -30,6 +30,7 @@ fn attempt() -> Attempt {
 
 fn proof(tag: Attempt, endpoint: SocketAddr) -> AuthenticatedPeer {
     AuthenticatedPeer {
+        fingerprint: PeerFingerprint::new([1; 32]),
         epoch: tag.epoch,
         server: tag.server,
         endpoint,
@@ -134,9 +135,11 @@ impl Backend for Rc<Lab> {
     fn authenticate(
         &mut self,
         _: &mut Lease,
-        context: Context,
-        token: SetupToken,
+        authentication: &Authentication,
     ) -> Result<(), Failure> {
+        let context = authentication.context();
+        let token = authentication.token();
+        assert_eq!(authentication.handle(), context.identity);
         assert!(self.identity.replace(Some(context)).is_none());
         self.setup.set(Some(token));
         if let Some(reason) = self.failure_on_auth.take() {
@@ -270,7 +273,7 @@ fn approval_and_authenticated_peer_are_distinct_gates() {
         assert_eq!(lab.dialed.get(), None);
         driver.approve(context(), address()).unwrap();
         assert_eq!(lab.dialed.get(), Some(address()));
-        assert!(driver.authenticate(context()).is_err());
+        assert!(driver.authenticate(context(), &keys()).is_err());
         lab.peer.set(Some(Ok(proof(old, address()))));
         assert_eq!(driver.poll(), None);
         lab.peer.set(Some(Ok(proof(peer, endpoint))));
@@ -278,7 +281,7 @@ fn approval_and_authenticated_peer_are_distinct_gates() {
             driver.poll(),
             Some((context(), Event::Failed(Failure::TrustChanged)))
         );
-        assert!(driver.authenticate(context()).is_err());
+        assert!(driver.authenticate(context(), &keys()).is_err());
         assert_eq!(lab.identity.get(), None);
         assert_eq!(lab.live.get(), 0);
         assert_eq!(driver.phase(), Phase::Closed);
@@ -304,8 +307,8 @@ fn frame(lab: &Lab, context: Context, sequence: u64, incoming: Incoming) {
 
 fn admit(driver: &mut TestDriver, lab: &Lab) {
     verify(driver, lab);
-    driver.authenticate(context()).unwrap();
-    assert!(driver.authenticate(context()).is_err());
+    driver.authenticate(context(), &keys()).unwrap();
+    assert!(driver.authenticate(context(), &keys()).is_err());
     assert_eq!(lab.identity.get(), Some(context()));
     frame(lab, context(), 1, Incoming::Admitted);
     assert_eq!(driver.poll(), Some((context(), Event::Admitted)));
@@ -391,7 +394,7 @@ fn drop_releases_every_phase_and_only_admitted_connections_quit() {
             3 => verify(&mut driver, &lab),
             4 => {
                 verify(&mut driver, &lab);
-                driver.authenticate(context()).unwrap();
+                driver.authenticate(context(), &keys()).unwrap();
             }
             5 => admit(&mut driver, &lab),
             6 => synchronize(&mut driver, &lab),
@@ -411,7 +414,10 @@ fn setup_expires_even_at_an_explicit_gate_and_sync_timeout_quits() {
     let (mut driver, lab, time) = start();
     verify(&mut driver, &lab);
     time.0.set(SETUP_TIMEOUT_MS);
-    assert_eq!(driver.authenticate(context()), Err(Failure::Timeout));
+    assert_eq!(
+        driver.authenticate(context(), &keys()),
+        Err(Failure::Timeout)
+    );
     assert_eq!(lab.live.get(), 0);
     assert_eq!(lab.identity.get(), None);
 
@@ -468,7 +474,7 @@ fn setup_callbacks_cannot_advance_past_the_absolute_deadline() {
             assert_eq!(driver.poll(), Some((context(), Event::Verified)));
         }
         if phase == Phase::Authenticating {
-            driver.authenticate(context()).unwrap();
+            driver.authenticate(context(), &keys()).unwrap();
             frame(&lab, context(), 1, Incoming::Admitted);
         }
         time.0.set(SETUP_TIMEOUT_MS - 1);
@@ -477,7 +483,10 @@ fn setup_callbacks_cannot_advance_past_the_absolute_deadline() {
             Phase::AwaitingApproval => {
                 assert_eq!(driver.approve(context(), address()), Err(Failure::Timeout))
             }
-            Phase::Verified => assert_eq!(driver.authenticate(context()), Err(Failure::Timeout)),
+            Phase::Verified => assert_eq!(
+                driver.authenticate(context(), &keys()),
+                Err(Failure::Timeout)
+            ),
             _ => assert_eq!(
                 driver.poll(),
                 Some((context(), Event::Failed(Failure::Timeout)))
@@ -493,7 +502,7 @@ fn setup_callbacks_cannot_advance_past_the_absolute_deadline() {
 fn stale_and_early_frames_cannot_skip_admission_or_revive_a_terminal_epoch() {
     let (mut driver, lab, _) = start();
     verify(&mut driver, &lab);
-    driver.authenticate(context()).unwrap();
+    driver.authenticate(context(), &keys()).unwrap();
     frame(
         &lab,
         Context::new(id(1), id(8), id(3)),
@@ -657,6 +666,23 @@ fn connected() -> (RefCell<TestDriver>, Rc<Lab>, Time) {
     let (mut driver, lab, time) = start();
     synchronize(&mut driver, &lab);
     (RefCell::new(driver), lab, time)
+}
+
+#[test]
+fn admission_cannot_bind_a_second_synchronized_driver_after_key_lookup() {
+    let (first, _, time) = connected();
+    let (second, lab, _) = connected();
+    let control = client(&first, time);
+    let admission = Admission {
+        previous: None,
+        channel: id(4),
+        issued: control.snapshot().context,
+        token: first.borrow().setup_token,
+        handle: context().identity,
+    };
+    assert_eq!(second.borrow_mut().bind_scope(admission), Err(Error::Stale));
+    assert_eq!(lab.registration.get(), None);
+    assert_eq!(second.borrow().phase(), Phase::AwaitingControl);
 }
 
 fn client(
@@ -954,6 +980,14 @@ struct SlowKey<'a> {
 }
 
 impl KeyPort for SlowKey<'_> {
+    fn verify_peer(&self, _: SetupToken) -> Result<(), Failure> {
+        Ok(())
+    }
+
+    fn unlock_for_connection(&self, request: &KeyRequest) -> Result<NonZeroU64, Error> {
+        self.unlock_for_attempt(request.context())
+    }
+
     fn unlock(&self, _: NonZeroU64, _: NonZeroU64) -> Result<NonZeroU64, Error> {
         panic!("must use the attempt-aware lookup")
     }
@@ -963,6 +997,49 @@ impl KeyPort for SlowKey<'_> {
         self.time.0.set(SETUP_TIMEOUT_MS);
         self.result
     }
+}
+
+#[test]
+fn lookup_at_the_setup_deadline_drops_the_connection_before_authentication() {
+    let (mut driver, lab, time) = start();
+    verify(&mut driver, &lab);
+    let slow = SlowKey {
+        time: &time,
+        candidate: context(),
+        result: Ok(context().identity),
+    };
+    assert_eq!(driver.authenticate(context(), &slow), Err(Failure::Timeout));
+    assert_eq!(driver.phase(), Phase::Closed);
+    assert_eq!(lab.identity.get(), None);
+    assert_eq!(lab.frame_polls.get(), 0);
+    assert_eq!(lab.quits.get(), 0);
+    assert_eq!(lab.live.get(), 0);
+}
+
+#[test]
+fn a_successful_lookup_of_another_handle_cannot_bind_the_authenticated_connection() {
+    struct OtherKey;
+    impl KeyPort for OtherKey {
+        fn unlock(&self, _: NonZeroU64, _: NonZeroU64) -> Result<NonZeroU64, Error> {
+            panic!("unscoped lookup")
+        }
+
+        fn unlock_for_connection(&self, request: &KeyRequest) -> Result<NonZeroU64, Error> {
+            assert_eq!(request.context(), context());
+            Ok(id(99))
+        }
+    }
+
+    let (driver, lab, time) = connected();
+    assert!(matches!(
+        Driver::ready(&driver, context(), &OtherKey, MockAudio::default(), time),
+        Err(Error::KeyUnavailable)
+    ));
+    assert_eq!(lab.registration.get(), None);
+    assert_eq!(lab.quits.get(), 1);
+    lab.drained.set(Some(Ok(())));
+    assert_eq!(driver.borrow_mut().poll(), None);
+    assert_eq!(lab.live.get(), 0);
 }
 
 #[test]
@@ -1405,8 +1482,8 @@ fn start_next(driver: &mut TestDriver, lab: &Lab, previous: Context, current: Co
     driver.approve(current, address()).unwrap();
     lab.peer.set(Some(Ok(proof(tag, address()))));
     assert_eq!(driver.poll(), Some((current, Event::Verified)));
-    assert_eq!(driver.authenticate(previous), Err(Failure::Stale));
-    driver.authenticate(current).unwrap();
+    assert_eq!(driver.authenticate(previous, &keys()), Err(Failure::Stale));
+    driver.authenticate(current, &keys()).unwrap();
     assert_eq!(lab.identity.take(), Some(current));
     frame(lab, current, 1, Incoming::Admitted);
     assert_eq!(driver.poll(), Some((current, Event::Admitted)));
