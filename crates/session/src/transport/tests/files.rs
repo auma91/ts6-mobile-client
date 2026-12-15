@@ -81,10 +81,31 @@ impl FileIo for &Memory {
     }
 
     fn cleanup(&mut self, id: ReceiptId) {
-        if let Some((active, _)) = self.staged.take() {
-            assert_eq!(active, id);
+        if self.staged.get().is_some_and(|(owner, _)| owner == id) {
+            self.staged.set(None);
         }
     }
+}
+
+#[test]
+fn cleanup_only_releases_the_staging_owner() {
+    let memory = Memory::default();
+    let mut io = &memory;
+    let owner = ReceiptId {
+        context: context(),
+        request: id(1),
+    };
+    let unopened = ReceiptId {
+        request: id(2),
+        ..owner
+    };
+    let staged = Some((owner, Some(42)));
+    memory.staged.set(staged);
+
+    io.cleanup(unopened);
+    assert_eq!(memory.staged.get(), staged);
+    io.cleanup(owner);
+    assert_eq!(memory.staged.get(), None);
 }
 
 type Client<'a> = Files<&'a RefCell<TestDriver>, MockAudio, Time, &'a Memory>;
