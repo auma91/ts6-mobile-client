@@ -106,16 +106,16 @@ fn admission_checks_peer_scope_and_lock_before_platform_unlock() {
     );
     assert_eq!(
         store
-            .connection_keys(scope, Some(peer(1)), &platform)
-            .unlock(initial.server, initial.identity),
+            .connection_keys(initial, Some(peer(1)), &platform)
+            .unlock_for_attempt(initial),
         Err(Error::Unverified)
     );
 
     store.confirm_peer(scope, None, peer(1)).unwrap();
     assert_eq!(
         store
-            .connection_keys(scope, Some(peer(1)), &platform)
-            .unlock(initial.server, initial.identity),
+            .connection_keys(initial, Some(peer(1)), &platform)
+            .unlock_for_attempt(initial),
         Err(Error::KeyUnavailable)
     );
     assert!(platform.calls.borrow().is_empty());
@@ -124,13 +124,23 @@ fn admission_checks_peer_scope_and_lock_before_platform_unlock() {
         .unlock_profile(scope, Some(peer(1)), &platform)
         .unwrap();
     platform.calls.borrow_mut().clear();
-    let approved = store.connection_keys(scope, Some(peer(1)), &platform);
+    let approved = store.connection_keys(initial, Some(peer(1)), &platform);
     assert_eq!(
-        approved.unlock(id(9), initial.identity),
+        approved.unlock(initial.server, initial.identity),
+        Err(Error::Unverified)
+    );
+    assert_eq!(
+        approved.unlock_for_attempt(Context {
+            server: id(9),
+            ..initial
+        }),
         Err(Error::WrongTarget)
     );
     assert_eq!(
-        approved.unlock(initial.server, id(9)),
+        approved.unlock_for_attempt(Context {
+            identity: id(9),
+            ..initial
+        }),
         Err(Error::WrongTarget)
     );
     assert!(platform.calls.borrow().is_empty());
@@ -142,7 +152,7 @@ fn admission_checks_peer_scope_and_lock_before_platform_unlock() {
     for (epoch, observation) in [(1, None), (2, Some(peer(2)))] {
         let attempt = context(epoch);
         attempts.borrow_mut().push(attempt);
-        let keys = store.connection_keys(scope, observation, &platform);
+        let keys = store.connection_keys(attempt, observation, &platform);
         let result = Control::ready(
             attempt,
             id(5),
@@ -164,11 +174,83 @@ fn admission_checks_peer_scope_and_lock_before_platform_unlock() {
         store.check_peer(scope, Some(peer(2))),
         Err(StoreError::ChangedPeer)
     );
-    assert_eq!(
-        approved.unlock(initial.server, initial.identity),
-        Ok(handle)
-    );
+    assert_eq!(approved.unlock_for_attempt(initial), Ok(handle));
+    assert_eq!(approved.unlock_for_attempt(initial), Err(Error::Stale));
     assert!(platform.calls.borrow().iter().copied().eq([scope]));
+}
+
+#[test]
+fn reconnect_requires_fresh_peer_evidence_for_its_epoch() {
+    let first = context(1);
+    let reused = context(2);
+    let unused = context(3);
+    let mismatched = context(4);
+    let fresh = context(5);
+    let scope = Scope::new(first.server, first.identity);
+    let handle = id(31);
+    let platform = Keys::new(handle);
+    let mut store = Store::default();
+    store.register_profile(first.identity, handle).unwrap();
+    store.confirm_peer(scope, None, peer(1)).unwrap();
+    store
+        .unlock_profile(scope, Some(peer(1)), &platform)
+        .unwrap();
+    platform.calls.borrow_mut().clear();
+
+    let attempts = RefCell::new(vec![first]);
+    let disconnected = RefCell::new(Vec::new());
+    let stops = Cell::new(0);
+    let first_keys = store.connection_keys(first, Some(peer(1)), &platform);
+    let mut control = Control::ready(
+        first,
+        id(5),
+        &first_keys,
+        Connection {
+            attempts: &attempts,
+            disconnected: &disconnected,
+        },
+        Audio(&stops),
+        FixedClock,
+    )
+    .unwrap();
+    control.update(first, 1, Update::Lost).unwrap();
+
+    attempts.borrow_mut().push(reused);
+    assert_eq!(
+        (
+            control.reconnect(reused, id(5), &first_keys),
+            platform.calls.borrow().len(),
+        ),
+        (Err(Error::Stale), 1)
+    );
+
+    let unused_keys = store.connection_keys(unused, Some(peer(1)), &platform);
+    attempts.borrow_mut().extend([unused, mismatched]);
+    assert_eq!(
+        control.reconnect(mismatched, id(5), &unused_keys),
+        Err(Error::Stale)
+    );
+    assert_eq!(platform.calls.borrow().len(), 1);
+    assert_eq!(control.snapshot().context, first);
+    assert_eq!(control.snapshot().view.phase, Phase::Reconnecting);
+    assert_eq!(*attempts.borrow(), [unused]);
+    assert_eq!(*disconnected.borrow(), [first, reused, mismatched]);
+
+    attempts.borrow_mut().push(fresh);
+    control
+        .reconnect(
+            fresh,
+            id(6),
+            &store.connection_keys(fresh, Some(peer(1)), &platform),
+        )
+        .unwrap();
+    assert_eq!(platform.calls.borrow().len(), 2);
+    assert_eq!(control.snapshot().context, fresh);
+    assert_eq!(control.snapshot().view.phase, Phase::Ready);
+    assert!(!control.snapshot().view.microphone_open);
+    control.close();
+    assert_eq!(*attempts.borrow(), [unused]);
+    assert_eq!(*disconnected.borrow(), [first, reused, mismatched, fresh]);
 }
 
 #[test]
@@ -191,7 +273,7 @@ fn failed_platform_unlock_retires_only_attempted_epoch_and_requires_fresh_epoch(
     let result = Control::ready(
         failed,
         id(5),
-        &store.connection_keys(scope, Some(peer(1)), &platform),
+        &store.connection_keys(failed, Some(peer(1)), &platform),
         Connection {
             attempts: &attempts,
             disconnected: &disconnected,
@@ -208,7 +290,7 @@ fn failed_platform_unlock_retires_only_attempted_epoch_and_requires_fresh_epoch(
     let mut control = Control::ready(
         first,
         id(5),
-        &store.connection_keys(scope, Some(peer(1)), &platform),
+        &store.connection_keys(first, Some(peer(1)), &platform),
         Connection {
             attempts: &attempts,
             disconnected: &disconnected,
@@ -224,7 +306,7 @@ fn failed_platform_unlock_retires_only_attempted_epoch_and_requires_fresh_epoch(
     let changed = context(3);
     attempts.borrow_mut().push(changed);
     let call_count = platform.calls.borrow().len();
-    let changed_keys = store.connection_keys(scope, Some(peer(2)), &platform);
+    let changed_keys = store.connection_keys(changed, Some(peer(2)), &platform);
     assert_eq!(
         control.reconnect(changed, id(5), &changed_keys),
         Err(Error::Unverified)
@@ -234,7 +316,7 @@ fn failed_platform_unlock_retires_only_attempted_epoch_and_requires_fresh_epoch(
     let wrong_handle = context(4);
     attempts.borrow_mut().push(wrong_handle);
     platform.result.set(Ok(id(32)));
-    let keys = store.connection_keys(scope, Some(peer(1)), &platform);
+    let keys = store.connection_keys(wrong_handle, Some(peer(1)), &platform);
     assert_eq!(
         control.reconnect(wrong_handle, id(5), &keys),
         Err(Error::KeyUnavailable)
@@ -243,7 +325,7 @@ fn failed_platform_unlock_retires_only_attempted_epoch_and_requires_fresh_epoch(
     let unavailable = context(5);
     attempts.borrow_mut().push(unavailable);
     platform.result.set(Err(Error::Busy));
-    let keys = store.connection_keys(scope, Some(peer(1)), &platform);
+    let keys = store.connection_keys(unavailable, Some(peer(1)), &platform);
     assert_eq!(
         control.reconnect(unavailable, id(5), &keys),
         Err(Error::Busy)
@@ -258,6 +340,7 @@ fn failed_platform_unlock_retires_only_attempted_epoch_and_requires_fresh_epoch(
 
     platform.result.set(Ok(handle));
     let call_count = platform.calls.borrow().len();
+    assert_eq!(keys.unlock_for_attempt(unavailable), Err(Error::Stale));
     assert_eq!(
         control.reconnect(unavailable, id(5), &keys),
         Err(Error::Stale)
@@ -269,7 +352,7 @@ fn failed_platform_unlock_retires_only_attempted_epoch_and_requires_fresh_epoch(
         .reconnect(
             fresh,
             id(6),
-            &store.connection_keys(scope, Some(peer(1)), &platform),
+            &store.connection_keys(fresh, Some(peer(1)), &platform),
         )
         .unwrap();
     assert_eq!(control.snapshot().context, fresh);
@@ -285,8 +368,13 @@ fn failed_platform_unlock_retires_only_attempted_epoch_and_requires_fresh_epoch(
 #[test]
 fn explicit_replacement_lock_failed_unlock_and_delete_are_profile_local() {
     let mut store = Store::default();
-    let a = Scope::new(id(1), id(2));
+    let attempt_a = context(1);
+    let a = Scope::new(attempt_a.server, attempt_a.identity);
     let b = Scope::new(id(1), id(3));
+    let attempt_b = Context {
+        identity: b.identity,
+        ..attempt_a
+    };
     let other_server = Scope::new(id(4), a.identity);
     let a_handle = id(31);
     let b_handle = id(32);
@@ -340,15 +428,15 @@ fn explicit_replacement_lock_failed_unlock_and_delete_are_profile_local() {
     let before = platform.calls.borrow().len();
     assert_eq!(
         store
-            .connection_keys(a, Some(peer(3)), &platform)
-            .unlock(a.server, a.identity),
+            .connection_keys(attempt_a, Some(peer(3)), &platform)
+            .unlock_for_attempt(attempt_a),
         Err(Error::KeyUnavailable)
     );
     assert_eq!(platform.calls.borrow().len(), before);
     assert_eq!(
         store
-            .connection_keys(b, Some(peer(2)), &platform)
-            .unlock(b.server, b.identity),
+            .connection_keys(attempt_b, Some(peer(2)), &platform)
+            .unlock_for_attempt(attempt_b),
         Ok(b_handle)
     );
 
@@ -358,15 +446,15 @@ fn explicit_replacement_lock_failed_unlock_and_delete_are_profile_local() {
     let before = platform.calls.borrow().len();
     assert_eq!(
         store
-            .connection_keys(a, Some(peer(3)), &platform)
-            .unlock(a.server, a.identity),
+            .connection_keys(attempt_a, Some(peer(3)), &platform)
+            .unlock_for_attempt(attempt_a),
         Err(Error::KeyUnavailable)
     );
     store.delete_profile(a.identity).unwrap();
     assert_eq!(
         store
-            .connection_keys(a, Some(peer(3)), &platform)
-            .unlock(a.server, a.identity),
+            .connection_keys(attempt_a, Some(peer(3)), &platform)
+            .unlock_for_attempt(attempt_a),
         Err(Error::KeyUnavailable)
     );
     assert_eq!(platform.calls.borrow().len(), before);
@@ -458,7 +546,8 @@ fn bookmarks_and_opt_in_recents_are_isolated_and_delete_with_profile() {
 
 #[test]
 fn migration_publishes_only_after_commit_and_can_retry_from_original_records() {
-    let a = Scope::new(id(1), id(2));
+    let attempt = context(1);
+    let a = Scope::new(attempt.server, attempt.identity);
     let b = Scope::new(a.server, id(3));
     let bookmark = id(20);
     let mut store = Store::from_v1(LegacyRecords {
@@ -479,8 +568,8 @@ fn migration_publishes_only_after_commit_and_can_retry_from_original_records() {
     ));
     assert_eq!(
         store
-            .connection_keys(a, Some(peer(1)), &keys)
-            .unlock(a.server, a.identity),
+            .connection_keys(attempt, Some(peer(1)), &keys)
+            .unlock_for_attempt(attempt),
         Err(Error::KeyUnavailable)
     );
     assert!(keys.calls.borrow().is_empty());
@@ -505,16 +594,16 @@ fn migration_publishes_only_after_commit_and_can_retry_from_original_records() {
     assert!(store.recents(a.identity).unwrap().is_empty());
     assert_eq!(
         store
-            .connection_keys(a, Some(peer(1)), &keys)
-            .unlock(a.server, a.identity),
+            .connection_keys(attempt, Some(peer(1)), &keys)
+            .unlock_for_attempt(attempt),
         Err(Error::KeyUnavailable)
     );
     assert!(keys.calls.borrow().is_empty());
     store.unlock_profile(a, Some(peer(1)), &keys).unwrap();
     assert_eq!(
         store
-            .connection_keys(a, Some(peer(1)), &keys)
-            .unlock(a.server, a.identity),
+            .connection_keys(attempt, Some(peer(1)), &keys)
+            .unlock_for_attempt(attempt),
         Ok(id(31))
     );
     store
@@ -522,8 +611,8 @@ fn migration_publishes_only_after_commit_and_can_retry_from_original_records() {
         .unwrap();
     assert_eq!(
         store
-            .connection_keys(a, Some(peer(1)), &keys)
-            .unlock(a.server, a.identity),
+            .connection_keys(attempt, Some(peer(1)), &keys)
+            .unlock_for_attempt(attempt),
         Ok(id(31))
     );
 }

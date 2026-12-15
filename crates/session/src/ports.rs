@@ -21,6 +21,12 @@ pub trait Transport {
 pub trait KeyPort {
     /// Resolve an opaque handle for this pair. Never export key material.
     fn unlock(&self, server: NonZeroU64, identity: NonZeroU64) -> Result<NonZeroU64, Error>;
+
+    /// Resolve a handle for a connection attempt. Ports carrying attempt evidence
+    /// can enforce the full context. Pair-based ports use the default lookup.
+    fn unlock_for_attempt(&self, context: Context) -> Result<NonZeroU64, Error> {
+        self.unlock(context.server, context.identity)
+    }
 }
 
 pub trait AudioSource {

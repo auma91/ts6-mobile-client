@@ -1,15 +1,15 @@
 //! In-memory identity references and peer trust for the portable session.
 //!
-//! Verify the peer through the protocol adapter and use [`Store::connection_keys`]
-//! before authenticating. Supply the same scoped key port when handing that
-//! synchronized connection to the session. Obtain fresh evidence for each attempt.
+//! Authenticate the peer through the protocol adapter for each connection
+//! attempt. Use [`Store::connection_keys`] with that attempt's context and
+//! verified peer when handing the synchronized connection to the session.
 //! Message content stays in the session. This store keeps metadata in process memory.
 //!
 //! ```
 //! use ts6_session::control::{Context, Control, Error};
 //! use ts6_session::ports::{AudioSource, Clock, Transport};
 //! use ts6_session::ChannelId;
-//! use ts6_store::{KeyPort, PeerFingerprint, Scope, Store};
+//! use ts6_store::{KeyPort, PeerFingerprint, Store};
 //!
 //! fn ready<T: Transport, A: AudioSource, C: Clock>(
 //!     context: Context,
@@ -19,8 +19,7 @@
 //!     keys: &impl KeyPort,
 //!     (transport, audio, clock): (T, A, C),
 //! ) -> Result<Control<T, A, C>, Error> {
-//!     let scope = Scope::new(context.server, context.identity);
-//!     let keys = store.connection_keys(scope, verified_peer, keys);
+//!     let keys = store.connection_keys(context, verified_peer, keys);
 //!     Control::ready(context, channel, &keys, transport, audio, clock)
 //! }
 //! ```
@@ -29,7 +28,8 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64 as Id;
-use ts6_session::control::Error;
+use std::sync::atomic::{AtomicBool, Ordering};
+use ts6_session::control::{Context, Error};
 
 mod migration;
 
@@ -115,8 +115,8 @@ impl Profile {
         }
     }
 
-    fn verify_handle(&self, scope: Scope, platform: &impl KeyPort) -> Result<Id, Error> {
-        let resolved = platform.unlock(scope.server, scope.identity)?;
+    fn verify_handle(&self, resolved: Result<Id, Error>) -> Result<Id, Error> {
+        let resolved = resolved?;
         if resolved != self.handle {
             return Err(Error::KeyUnavailable);
         }
@@ -232,7 +232,7 @@ impl Store {
         profile.unlocked = false;
         profile.check_peer(scope.server, peer)?;
         profile
-            .verify_handle(scope, platform)
+            .verify_handle(platform.unlock(scope.server, scope.identity))
             .map_err(StoreError::KeyPort)?;
         profile.unlocked = true;
         Ok(())
@@ -313,46 +313,57 @@ impl Store {
         Ok(&self.profile(identity)?.recents)
     }
 
-    /// Scope key access to one attempt's verified peer and local identity.
-    /// The platform port resolves the handle for the supplied pair. The store
-    /// releases it only after it matches the registered identity reference.
+    /// Bind key access to one connection context and its authenticated peer.
+    /// Supply the fingerprint verified on that attempt, or `None` if peer
+    /// evidence is unavailable. Use [`KeyPort::unlock_for_attempt`] with the
+    /// matching context. The first matching call consumes the capability even
+    /// if unlocking fails. Each new attempt requires fresh peer evidence.
     pub fn connection_keys<'a, P: KeyPort>(
         &'a self,
-        scope: Scope,
+        context: Context,
         peer: Option<PeerFingerprint>,
         platform: &'a P,
     ) -> impl KeyPort + 'a {
         ConnectionKeys {
             store: self,
-            scope,
+            context,
             peer,
             platform,
+            used: AtomicBool::new(false),
         }
     }
 }
 
 struct ConnectionKeys<'a, P> {
     store: &'a Store,
-    scope: Scope,
+    context: Context,
     peer: Option<PeerFingerprint>,
     platform: &'a P,
+    used: AtomicBool,
 }
 
 impl<P: KeyPort> KeyPort for ConnectionKeys<'_, P> {
-    fn unlock(&self, server: Id, identity: Id) -> Result<Id, Error> {
-        if Scope::new(server, identity) != self.scope {
+    fn unlock(&self, _: Id, _: Id) -> Result<Id, Error> {
+        Err(Error::Unverified)
+    }
+
+    fn unlock_for_attempt(&self, context: Context) -> Result<Id, Error> {
+        if (context.server, context.identity) != (self.context.server, self.context.identity) {
             return Err(Error::WrongTarget);
+        }
+        if context.epoch != self.context.epoch || self.used.swap(true, Ordering::Relaxed) {
+            return Err(Error::Stale);
         }
         let profile = self
             .store
-            .profile(identity)
+            .profile(context.identity)
             .map_err(|_| Error::KeyUnavailable)?;
         profile
-            .check_peer(server, self.peer)
+            .check_peer(context.server, self.peer)
             .map_err(|_| Error::Unverified)?;
         if !profile.unlocked {
             return Err(Error::KeyUnavailable);
         }
-        profile.verify_handle(self.scope, self.platform)
+        profile.verify_handle(self.platform.unlock_for_attempt(context))
     }
 }
