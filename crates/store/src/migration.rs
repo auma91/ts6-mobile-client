@@ -27,6 +27,7 @@ impl Store {
     pub fn from_v1(records: LegacyRecords) -> Self {
         Self {
             records: Records::V1(records),
+            ..Self::default()
         }
     }
 
@@ -48,7 +49,7 @@ impl Store {
         if !allow_commit() {
             return Err(MigrationError::CommitAborted);
         }
-        self.records = candidate.records;
+        *self = candidate;
         Ok(())
     }
 }
