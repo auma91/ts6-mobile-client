@@ -127,10 +127,11 @@ fn playback_is_silent_inside_transport_teardown() {
 
 fn endpoint() -> (Endpoint, CaptureRegistrations) {
     let (source, registrations) = capture_source();
+    let channel = id(4);
     let session = Session::open(
         Control::ready(
             candidate(),
-            id(4),
+            channel,
             &keys(candidate()),
             MockTransport::default(),
             source,
@@ -138,13 +139,18 @@ fn endpoint() -> (Endpoint, CaptureRegistrations) {
         )
         .unwrap(),
     );
+    open_microphone(&session, channel);
+    (session, registrations)
+}
+
+fn open_microphone(session: &Endpoint, channel: NonZeroU64) {
     let context = session.snapshot().context;
     session
         .update(
             context,
             1,
             Update::Permissions(
-                id(4),
+                channel,
                 Permissions {
                     talk: Capability::Available(Evidence::Synthetic),
                     ..Permissions::default()
@@ -159,7 +165,6 @@ fn endpoint() -> (Endpoint, CaptureRegistrations) {
     session
         .submit(command(context, 1, Intent::Press(generation)))
         .unwrap();
-    (session, registrations)
 }
 
 #[test]
@@ -320,4 +325,61 @@ fn revoke_queued_capture_and_partial_playback_even_with_endpoints_retained() {
             assert!(s.start_playback(s.snapshot().cursor()).is_err());
         }
     }
+}
+
+#[test]
+fn loss_then_same_channel_reconnect_keeps_old_duplex_endpoints_retired() {
+    let (session, mut registrations) = endpoint();
+    let before = session.snapshot();
+    let channel = before.view.channel.unwrap();
+    let (mut old_capture, mut old_sender) = registrations.take().unwrap();
+    let (mut old_writer, mut old_playback) = session.start_playback(before.cursor()).unwrap();
+    let old_capture_pcm = [142; FRAME_SAMPLES];
+    let old_playback_pcm = [-252; FRAME_SAMPLES];
+    assert_eq!(old_capture.capture(&old_capture_pcm, 20), 1);
+    assert!(old_writer.queue(&old_playback_pcm));
+    assert!(old_writer.queue(&old_playback_pcm));
+    let mut partial = [0; 8];
+    assert_eq!(old_playback.render(&mut partial), partial.len());
+    assert_eq!(partial, [-252; 8]);
+
+    let old = before.context;
+    session.update(old, 3, Update::Lost).unwrap();
+    assert_eq!(session.snapshot().view.phase, Phase::Reconnecting);
+    let retry = Context::new(old.server, old.identity, id(old.epoch.get() + 1));
+    session.reconnect(retry, channel, &keys(retry)).unwrap();
+    let after = session.snapshot();
+    assert_eq!(after.view.phase, Phase::Ready);
+    assert_eq!(after.view.channel, Some(channel));
+    assert_eq!(after.context.epoch, retry.epoch);
+    assert!(!after.view.microphone_open);
+
+    open_microphone(&session, channel);
+    let (mut capture, mut sender) = registrations.take().unwrap();
+    let (mut writer, mut playback) = session.start_playback(session.snapshot().cursor()).unwrap();
+    let fresh_capture_pcm = [363; FRAME_SAMPLES];
+    let fresh_playback_pcm = [-474; FRAME_SAMPLES];
+    assert_eq!(capture.capture(&fresh_capture_pcm, 40), 1);
+    assert!(writer.queue(&fresh_playback_pcm));
+
+    // The old capture frame is still within the send age limit at 60 ms.
+    assert_eq!(old_capture.capture(&old_capture_pcm, 60), 0);
+    assert_eq!(
+        session.transmit_next(&mut old_sender, 60, |pcm, ms| (*pcm, ms)),
+        None
+    );
+    assert!(!old_writer.queue(&old_playback_pcm));
+    let mut out = old_playback_pcm;
+    assert_eq!(old_playback.render(&mut out), 0);
+    assert_eq!(out, [0; FRAME_SAMPLES]);
+
+    assert_eq!(
+        session.transmit_next(&mut sender, 60, |pcm, ms| (*pcm, ms)),
+        Some((fresh_capture_pcm, 40))
+    );
+    assert_eq!(playback.render(&mut out), FRAME_SAMPLES);
+    assert_eq!(out, fresh_playback_pcm);
+    assert_eq!(session.transmit_next(&mut sender, 60, |pcm, _| *pcm), None);
+    assert_eq!(playback.render(&mut out), 0);
+    assert_eq!(out, [0; FRAME_SAMPLES]);
 }
