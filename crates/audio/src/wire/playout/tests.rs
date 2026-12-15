@@ -102,6 +102,129 @@ fn mix(playout: &mut Playout<SyntheticDecoder>, room: &Room<'_>, now: u64, expec
 }
 
 #[test]
+fn fresh_route_joins_mid_burst_with_bounded_reorder_and_normal_delay() {
+    let mut fixture = Fixture::new();
+    let room = Room::current(&fixture.control, &mut fixture.roster, fixture.local).unwrap();
+    for reorder in [false, true] {
+        let mut playout = Playout::new(SyntheticDecoder::default());
+        let source = Source::new(&room, 200, 1, 100);
+        playout.sync(Some(&room), source.route, 200).unwrap();
+        assert_eq!(
+            source.input(&mut playout, &room, 108, Some(80), 200),
+            Ok(PacketAdmission::Queued)
+        );
+        if reorder {
+            assert_eq!(
+                source.input(&mut playout, &room, 105, Some(50), 205),
+                Ok(PacketAdmission::Late)
+            );
+            assert_eq!(
+                source.input(&mut playout, &room, 107, Some(70), 216),
+                Ok(PacketAdmission::Queued)
+            );
+        }
+        assert_eq!(
+            source.input(&mut playout, &room, 109, Some(90), 220),
+            Ok(PacketAdmission::Queued)
+        );
+        mix(&mut playout, &room, 220, 0);
+        mix(&mut playout, &room, 240, if reorder { 70 } else { 80 });
+        mix(&mut playout, &room, 260, if reorder { 80 } else { 90 });
+        if reorder {
+            mix(&mut playout, &room, 280, 90);
+        }
+    }
+}
+
+#[test]
+fn route_replacement_and_reactivation_keep_burst_replay_bounds() {
+    let mut fixture = Fixture::new();
+    let room = Room::current(&fixture.control, &mut fixture.roster, fixture.local).unwrap();
+    let mut playout = Playout::new(SyntheticDecoder::default());
+    let old = Source::new(&room, 200, 1, 100);
+    let current = Source {
+        burst: Burst {
+            generation: id(2),
+            first_sequence: 500,
+        },
+        ..old
+    };
+    playout.sync(Some(&room), old.route, 0).unwrap();
+    assert_eq!(
+        old.input(&mut playout, &room, 100, Some(20), 0),
+        Ok(PacketAdmission::Queued)
+    );
+    mix(&mut playout, &room, 40, 20);
+    for (seq, now) in [(500, 41), (501, 61)] {
+        assert_eq!(
+            current.input(&mut playout, &room, seq, Some(99), now),
+            Ok(PacketAdmission::Queued)
+        );
+    }
+    let second_route = Source {
+        route: id(2),
+        ..current
+    };
+    playout.sync(Some(&room), second_route.route, 80).unwrap();
+    assert_eq!(
+        old.input(&mut playout, &room, 101, Some(99), 80),
+        Err(Error::StaleRoute)
+    );
+    assert_eq!(
+        Source {
+            route: second_route.route,
+            ..old
+        }
+        .input(&mut playout, &room, 101, Some(99), 80),
+        Err(Error::RetiredBurst)
+    );
+    for seq in [500, 501] {
+        assert_eq!(
+            second_route.input(&mut playout, &room, seq, Some(99), 80),
+            Ok(PacketAdmission::Late)
+        );
+    }
+    assert_eq!(
+        second_route.input(&mut playout, &room, 504, Some(40), 80),
+        Ok(PacketAdmission::Queued)
+    );
+    assert_eq!(
+        second_route.input(&mut playout, &room, 503, Some(30), 81),
+        Ok(PacketAdmission::Queued)
+    );
+    mix(&mut playout, &room, 100, 0);
+    mix(&mut playout, &room, 120, 30);
+    mix(&mut playout, &room, 140, 40);
+    playout.sync(None, second_route.route, 141).unwrap();
+
+    let third_route = Source {
+        route: id(3),
+        ..current
+    };
+    playout.sync(Some(&room), third_route.route, 200).unwrap();
+    assert_eq!(
+        Source {
+            route: third_route.route,
+            ..old
+        }
+        .input(&mut playout, &room, 101, Some(99), 200),
+        Err(Error::RetiredBurst)
+    );
+    for seq in [502, 503, 504] {
+        assert_eq!(
+            third_route.input(&mut playout, &room, seq, Some(99), 200),
+            Ok(PacketAdmission::Late)
+        );
+    }
+    assert_eq!(
+        third_route.input(&mut playout, &room, 505, Some(50), 200),
+        Ok(PacketAdmission::Queued)
+    );
+    mix(&mut playout, &room, 220, 0);
+    mix(&mut playout, &room, 240, 50);
+}
+
+#[test]
 fn reorders_wrapped_packets_before_decode_and_stops_at_the_marker() {
     let mut fixture = Fixture::new();
     let room = Room::current(&fixture.control, &mut fixture.roster, fixture.local).unwrap();
@@ -311,12 +434,16 @@ fn scope_route_and_deafen_revoke_queued_audio_and_slot_reuse() {
         );
         mix(&mut playout, &room, 143, 0);
         assert_eq!(
-            new_route.input(&mut playout, &room, 10, Some(40), 144),
+            new_route.input(&mut playout, &room, 10, Some(99), 144),
+            Ok(PacketAdmission::Late)
+        );
+        assert_eq!(
+            new_route.input(&mut playout, &room, 12, Some(40), 144),
             Ok(PacketAdmission::Queued)
         );
         mix(&mut playout, &room, 203, 40);
         assert_eq!(
-            new_route.input(&mut playout, &room, 11, Some(99), 204),
+            new_route.input(&mut playout, &room, 13, Some(99), 204),
             Ok(PacketAdmission::Queued)
         );
         new_route
@@ -343,7 +470,7 @@ fn scope_route_and_deafen_revoke_queued_audio_and_slot_reuse() {
     );
     playout.sync(Some(&room), id(3), 210).unwrap();
     assert_eq!(
-        replacement.input(&mut playout, &room, 11, Some(99), 211),
+        replacement.input(&mut playout, &room, 13, Some(99), 211),
         Err(Error::StaleRoute)
     );
     mix(&mut playout, &room, 250, 0);

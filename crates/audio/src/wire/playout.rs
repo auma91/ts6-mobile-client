@@ -8,6 +8,8 @@ use crate::{
 use std::num::{NonZeroU16, NonZeroU64};
 use ts6_session::roster::MemberId;
 
+const INITIAL_REORDER_FRAMES: u16 = (JITTER_DELAY_MS / FRAME_MS) as u16;
+
 /// Packet-specific evidence from the adapter. Generations increase per mapped
 /// speaker. Every packet in a generation carries the same first sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,25 +54,61 @@ struct Encoded {
     bytes: [u8; MAX_OPUS_BYTES],
 }
 
+struct Schedule {
+    first_offset: u16,
+    first_ms: u64,
+    earliest_offset: u16,
+}
+
+impl Schedule {
+    fn offset_at(&self, tick_ms: u64) -> Option<u64> {
+        let elapsed = tick_ms.checked_sub(self.first_ms)?;
+        Some(u64::from(self.first_offset) + elapsed / FRAME_MS)
+    }
+}
+
 struct Timeline {
     burst: Burst,
-    start_ms: u64,
+    schedule: Option<Schedule>,
     end: Option<u16>,
+    highest_audio: Option<u16>,
+    min_offset: u16,
     play_through: Option<u16>,
     slots: [Option<Encoded>; JITTER_FRAMES],
     invalid: bool,
 }
 
 impl Timeline {
-    fn new(burst: Burst, start_ms: u64) -> Self {
+    fn new(burst: Burst) -> Self {
         Self {
             burst,
-            start_ms,
+            schedule: None,
             end: None,
+            highest_audio: None,
+            min_offset: 0,
             play_through: None,
             slots: std::array::from_fn(|_| None),
             invalid: false,
         }
+    }
+
+    fn retire_schedule(&mut self, now_ms: u64) {
+        if let Some(expired) = self
+            .schedule
+            .take()
+            .and_then(|schedule| schedule.offset_at(now_ms))
+        {
+            self.min_offset = self
+                .min_offset
+                .max((expired + 1).min(u64::from(u16::MAX)) as u16);
+        }
+        if let Some(highest) = self.highest_audio {
+            self.min_offset = self.min_offset.max(highest + 1);
+        }
+        if let Some(end) = self.end {
+            self.min_offset = self.min_offset.max(end);
+        }
+        self.play_through = None;
     }
 
     fn queue(
@@ -101,25 +139,55 @@ impl Timeline {
             // Even a late or out-of-window marker closes the sequence range.
             // Only an in-window marker can prove additional playout ticks.
             self.end = Some(offset);
+        } else {
+            // The final offset belongs to the end marker. Audio may not
+            // consume a position that will alias the start on the next step.
+            if offset == u16::MAX {
+                return Err(Error::AmbiguousBurst);
+            }
+            self.highest_audio = self.highest_audio.max(Some(offset));
         }
-        let deadline = self
-            .start_ms
-            .checked_add(u64::from(offset) * FRAME_MS)
+        if offset < self.min_offset {
+            return Ok(PacketAdmission::Late);
+        }
+        if self.schedule.is_none() {
+            self.schedule = Some(Schedule {
+                first_offset: offset,
+                first_ms: first_tick(next_tick_ms, now_ms)?,
+                earliest_offset: self
+                    .min_offset
+                    .max(offset.saturating_sub(INITIAL_REORDER_FRAMES)),
+            });
+        }
+        let schedule = self.schedule.as_mut().expect("schedule initialized above");
+        if offset < schedule.first_offset {
+            if offset < schedule.earliest_offset
+                || now_ms > schedule.first_ms
+                || next_tick_ms > schedule.first_ms
+            {
+                return Ok(PacketAdmission::Late);
+            }
+            if self
+                .play_through
+                .is_some_and(|last| usize::from(last.saturating_sub(offset)) >= JITTER_FRAMES)
+            {
+                return Ok(PacketAdmission::OutsideWindow);
+            }
+            schedule.first_offset = offset;
+        }
+        let deadline = schedule
+            .first_ms
+            .checked_add(u64::from(offset - schedule.first_offset) * FRAME_MS)
             .ok_or(Error::Clock)?;
         if deadline < now_ms || deadline < next_tick_ms {
             return Ok(PacketAdmission::Late);
         }
-        let head = self.start_ms.max(tick_at(next_tick_ms, now_ms));
+        let head = schedule.first_ms.max(tick_at(next_tick_ms, now_ms));
         if deadline - head >= JITTER_FRAMES as u64 * FRAME_MS {
             return Ok(PacketAdmission::OutsideWindow);
         }
         match speech {
             Speech::Audio(opus) => {
-                // Reserve the last wire position for a marker. Wrapping a
-                // second time within one burst would alias an old position.
-                if offset == u16::MAX {
-                    return Err(Error::AmbiguousBurst);
-                }
                 let body = opus.as_bytes();
                 let mut frame = Encoded {
                     offset,
@@ -156,10 +224,14 @@ impl Speaker {
     }
 
     fn prepare_tick(&mut self, tick_ms: u64, decoder: &mut impl Decoder, mixer: &mut Mixer) {
-        let Some(elapsed) = tick_ms.checked_sub(self.timeline.start_ms) else {
+        let Some(offset) = self
+            .timeline
+            .schedule
+            .as_ref()
+            .and_then(|schedule| schedule.offset_at(tick_ms))
+        else {
             return;
         };
-        let offset = elapsed / FRAME_MS;
         if self.timeline.invalid
             || self
                 .timeline
@@ -216,6 +288,7 @@ pub struct Playout<D: Decoder> {
     mixer: Mixer,
     speakers: Vec<Speaker>,
     binding: Option<(Scope, NonZeroU64)>,
+    speaker_scope: Option<Scope>,
     last_route: Option<NonZeroU64>,
     blocked: bool,
     next_tick_ms: Option<u64>,
@@ -229,6 +302,7 @@ impl<D: Decoder> Playout<D> {
             mixer: Mixer::new(0),
             speakers: Vec::with_capacity(MAX_SPEAKERS),
             binding: None,
+            speaker_scope: None,
             last_route: None,
             blocked: false,
             next_tick_ms: None,
@@ -252,14 +326,19 @@ impl<D: Decoder> Playout<D> {
             .filter(|_| !stale_route)
             .map(|room| (room.scope(), route));
         if self.binding != binding {
-            self.clear(now_ms);
-            self.binding = binding;
-            self.blocked = false;
-            self.next_tick_ms = binding.map(|_| now_ms);
-            self.last_ms = now_ms;
-            if binding.is_some() {
+            self.retire_playout(now_ms);
+            self.mixer.reset_playout(now_ms);
+            if let Some((scope, _)) = binding {
+                if self.speaker_scope != Some(scope) {
+                    self.speakers.clear();
+                    self.speaker_scope = Some(scope);
+                    self.blocked = false;
+                }
                 self.last_route = Some(route);
             }
+            self.binding = binding;
+            self.next_tick_ms = binding.map(|_| now_ms);
+            self.last_ms = now_ms;
         }
         if stale_route {
             return Err(Error::StaleRoute);
@@ -267,12 +346,11 @@ impl<D: Decoder> Playout<D> {
         Ok(())
     }
 
-    fn clear(&mut self, tick_ms: u64) {
+    fn retire_playout(&mut self, now_ms: u64) {
         for speaker in &mut self.speakers {
             speaker.clear(&mut self.decoder, &mut self.mixer);
+            speaker.timeline.retire_schedule(now_ms);
         }
-        self.speakers.clear();
-        self.mixer.reset_playout(tick_ms);
     }
 
     pub fn receive(
@@ -308,48 +386,48 @@ impl<D: Decoder> Playout<D> {
         next_tick_ms: u64,
         now_ms: u64,
     ) -> Result<PacketAdmission, Error> {
-        if let Some(speaker) = self.speakers.iter_mut().find(|speaker| {
+        let index = self.speakers.iter().position(|speaker| {
             speaker.mapped.slot == mapped.slot || speaker.mapped.member == mapped.member
-        }) {
-            if speaker.mapped != mapped {
+        });
+        let speaker = if let Some(index) = index {
+            if self.speakers[index].mapped != mapped {
                 // Slot changes require a fresh roster observation, even if
                 // both purported occupants are in the room.
-                self.clear(next_tick_ms);
+                self.retire_playout(now_ms);
                 self.blocked = true;
                 return Err(Error::SlotConflict);
             }
-            if burst.generation < speaker.timeline.burst.generation {
-                return Err(Error::RetiredBurst);
+            &mut self.speakers[index]
+        } else {
+            if self.speakers.len() == MAX_SPEAKERS {
+                return Err(Error::SpeakerLimit);
             }
-            if burst.generation > speaker.timeline.burst.generation {
-                let start_ms = first_tick(next_tick_ms, now_ms)?;
-                speaker.clear(&mut self.decoder, &mut self.mixer);
-                speaker.timeline = Timeline::new(burst, start_ms);
-            }
-            let result = if speaker.timeline.burst == burst && !speaker.timeline.invalid {
-                speaker
-                    .timeline
-                    .queue(sequence, speech, next_tick_ms, now_ms)
-            } else {
-                Err(Error::AmbiguousBurst)
-            };
-            if result == Err(Error::AmbiguousBurst) {
-                speaker.clear(&mut self.decoder, &mut self.mixer);
-                speaker.timeline.invalid = true;
-            }
-            return result;
+            self.speakers.push(Speaker {
+                mapped,
+                timeline: Timeline::new(burst),
+                last_decoded: None,
+            });
+            self.speakers.last_mut().expect("speaker registered above")
+        };
+        if burst.generation < speaker.timeline.burst.generation {
+            return Err(Error::RetiredBurst);
         }
-        if self.speakers.len() == MAX_SPEAKERS {
-            return Err(Error::SpeakerLimit);
+        if burst.generation > speaker.timeline.burst.generation {
+            speaker.clear(&mut self.decoder, &mut self.mixer);
+            speaker.timeline = Timeline::new(burst);
         }
-        let mut timeline = Timeline::new(burst, first_tick(next_tick_ms, now_ms)?);
-        let admission = timeline.queue(sequence, speech, next_tick_ms, now_ms)?;
-        self.speakers.push(Speaker {
-            mapped,
-            timeline,
-            last_decoded: None,
-        });
-        Ok(admission)
+        let result = if speaker.timeline.burst == burst && !speaker.timeline.invalid {
+            speaker
+                .timeline
+                .queue(sequence, speech, next_tick_ms, now_ms)
+        } else {
+            Err(Error::AmbiguousBurst)
+        };
+        if result == Err(Error::AmbiguousBurst) {
+            speaker.clear(&mut self.decoder, &mut self.mixer);
+            speaker.timeline.invalid = true;
+        }
+        result
     }
 
     /// Decode at most one packet per speaker for the latest due 20 ms tick.
