@@ -1,8 +1,33 @@
 # Established channel text experiment
 
-Use [channel](channel.rs) on one serialized owner. Peer verification, login,
-key confirmation, synchronized admission and the approved endpoint must
-come from outside this experiment. The opening probe supplies none of them.
+Use [channel](channel.rs) on one serialized owner. Start [login](login.rs)
+only after independent peer verification, key confirmation and identity
+exchange on the approved connection. The opening probe supplies none of them.
+
+## From login to channel text
+
+Drive `Login::step` until `settled()` confirms a complete tree and drained
+setup traffic. Apply the original frames in order. For display only, sample
+`Login::observed_occupants` with the authenticated local member and a
+server-scoped UID lookup. Present unavailable evidence as unknown. The sample
+can be partial and expires on new input or setup loss. A command ID gap
+suppresses further samples during that login. It cannot authorize
+a roster, speaking, sending text or identifying a speaker.
+
+Use `complete_member_view` only with independent evidence of completeness.
+After the tree settles, call `finish()`. Complete independent admission before
+passing the continuation to `Registration::continue_login`.
+Keep the same encrypted port, sequencing, retransmission history and session
+deadline. Never reopen the socket to simulate this handoff. Publish any
+complete member evidence before pumping the channel.
+
+For native callers, publish `Session::channel_text_route` through
+`Route::from_projection` between session operations. Transport callbacks
+read the published sample without reentering the lock. After releasing the
+Driver borrow, pass `Notification::as_roster_channel_notification()` to
+`Session::receive_roster_channel_text` with the original ingress evidence.
+
+## Channel owner contract
 
 1. Keep one `Registration` on the original Backend connection from
    `authenticate`. Supply its exact session, epoch and peer in `Binding`.
@@ -15,7 +40,8 @@ come from outside this experiment. The opening probe supplies none of them.
    Withdraw immediately on unsettled placement, cancellation or uncertainty.
    Never reenter Control from the port. Supply live binding and monotonic time
    via `Port::sample` and the published placement via `ChannelPort::route`.
-3. Consume the registration once with the issued context, last consumed wire
+3. For a separately established channel, consume the registration once
+   with the issued context, last consumed wire
    sequence, fresh established framing owner at known boundaries, absolute
    deadline and exclusive nonblocking port. In `Backend::send`, pass the exact
    command and live route to `Channel::send`. Retain `Request` until retirement.
@@ -74,5 +100,6 @@ Dropping the drain cancels it. Timeout, cancellation and loss leave the remote
 outcome unknown. Verify slot removal separately with an authorized observer.
 
 The [in-memory tests](channel/tests.rs) exercise Driver, Control, Chat and
-Roster with synthetic packets. Opening, login integration, pre-channel quit
-and live interoperability remain outside this path.
+Roster with synthetic packets. The [login tests](login/tests.rs)
+exercise transfer and invalidation on the original port. Live authentication,
+server interoperability and remote slot release still require separate proof.
