@@ -5,7 +5,11 @@ edition = "2021"
 license = "Apache-2.0"
 publish = false
 
+[features]
+native-audio = ["dep:ts6-audio"]
+
 [dependencies]
+ts6-audio = { path = "../audio", optional = true }
 ts6-session = { path = "../session" }
 
 [dev-dependencies]

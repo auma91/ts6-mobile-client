@@ -17,6 +17,9 @@ use ts6_session::control::{Control, Phase, HISTORY};
 use ts6_session::ports::{AudioSource, Clock, KeyPort, Transport};
 use ts6_session::transport::{Backend, Driver};
 
+#[cfg(feature = "native-audio")]
+mod duplex;
+
 pub use ts6_session::control::{
     Batch, Change, Command, Context, Cursor, Error, Receipt, ReceiptId, Room, Snapshot, Update,
     SCHEMA,
@@ -325,10 +328,10 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
         self.state.lock().expect("session control owner panicked")
     }
 
-    fn change(
+    fn change<R>(
         &self,
-        apply: impl FnOnce(&mut Control<T, A, C>) -> Result<(), Error>,
-    ) -> Result<(), Error> {
+        apply: impl FnOnce(&mut Control<T, A, C>) -> Result<R, Error>,
+    ) -> Result<R, Error> {
         let (result, waiter, closed_control) = {
             let mut state = self.lock();
             let Owner::Open(control) = &mut state.owner else {

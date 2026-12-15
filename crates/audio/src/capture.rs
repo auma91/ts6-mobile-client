@@ -16,6 +16,7 @@ type Handoff = Arc<Mutex<Option<Registration>>>;
 pub struct CaptureSource {
     handoff: Handoff,
     active: Option<Arc<Ring>>,
+    playback: Option<crate::playback::PlaybackGuard>,
 }
 
 /// Non-real-time handoff from a successful session capture start.
@@ -49,12 +50,17 @@ pub fn capture_source() -> (CaptureSource, CaptureRegistrations) {
         CaptureSource {
             handoff: Arc::clone(&handoff),
             active: None,
+            playback: None,
         },
         CaptureRegistrations(handoff),
     )
 }
 
 impl AudioSource for CaptureSource {
+    fn stop_playback(&mut self) {
+        self.playback = None;
+    }
+
     fn start(&mut self, registration: AudioCapture) -> Result<(), Error> {
         self.stop_and_purge();
         let ring = Arc::new(Ring::new());
@@ -85,6 +91,16 @@ impl AudioSource for CaptureSource {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
+    }
+}
+
+impl ts6_session::ports::DuplexAudio for CaptureSource {
+    type Route = (crate::PlaybackWriter, crate::PlaybackCallback);
+
+    fn start_playback(&mut self) -> Self::Route {
+        let (writer, callback) = crate::playback();
+        self.playback = Some(writer.guard());
+        (writer, callback)
     }
 }
 

@@ -97,6 +97,9 @@ fn main() -> audiopus::Result<()> {
 }
 
 #[cfg(test)]
+mod duplex;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

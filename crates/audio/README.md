@@ -58,6 +58,16 @@ and empty rings, so its overrun and underrun counts vary with scheduling.
 
 ## Related checks
 
+Run `cargo test --locked --offline -p ts6-bindings --features native-audio --test facade duplex::`
+to exercise both PCM directions through the Rust session owner with synthetic
+permissions and transport. The worker sends each frame synchronously inside
+`Session::transmit_next`. A Rust receive worker uses a fresh mixer and the
+writer from `Session::start_playback` for each route. Keep both methods off
+device callback threads. Session shutdown, room changes, interruptions,
+deafening and route replacement retire the old playback endpoints. The host
+still owns stream attribution, decoder and mixer disposal, callback quiescence
+and buffers already submitted to hardware. These tests cover local PCM only.
+
 The [allocator experiment](../../experiments/allocations/README.md) counts
 Rust allocator operations during the callback bodies in a standalone
 test process. The [Windows codec experiment](../../experiments/opus/README.md)

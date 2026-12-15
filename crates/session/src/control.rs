@@ -498,6 +498,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         mut audio: A,
         clock: C,
     ) -> Result<Self, ReadyError<T>> {
+        audio.stop_playback();
         audio.stop_and_purge();
         let mut request = KeyRequest::new(context);
         let admission = transport
@@ -562,6 +563,26 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
     /// The sender must validate the frame's original token at transmission.
     pub fn can_transmit_audio(&self, capture: AudioCapture) -> bool {
         self.active_audio == Some(capture) && self.state.view.microphone_open
+    }
+
+    /// Replace the receive route only for the current, confirmed room.
+    pub fn start_playback(&mut self, cursor: Cursor) -> Result<A::Route, Error>
+    where
+        A: crate::ports::DuplexAudio,
+    {
+        self.check_context(cursor.context)?;
+        self.tick();
+        self.check_context(cursor.context)?;
+        if cursor != self.state.cursor() {
+            return Err(Error::Stale);
+        }
+        if self.state.view.channel.is_none() {
+            return Err(Error::NotReady);
+        }
+        if self.state.view.deafened {
+            return Err(Error::Denied);
+        }
+        Ok(self.audio.start_playback())
     }
 
     pub fn tree(&self, cursor: Cursor) -> Result<&[Room], Error> {
@@ -875,6 +896,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
             Deafen(on) => {
                 self.state.view.deafened = on;
                 if on {
+                    self.audio.stop_playback();
                     self.apply(Event::Mute);
                 }
             }
@@ -1108,16 +1130,35 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
     pub fn update(&mut self, context: Context, sequence: u64, update: Update) -> Result<(), Error> {
         self.check_event(context, sequence)?;
         let view = self.state.view;
-        let closes_mic = match update {
-            Update::Placement(channel) | Update::MoveConfirmed(_, channel) => {
+        // Playback must already be silent when due work or room retirement
+        // calls a synchronous transport port. Reject stale events above.
+        let retire_room = match update {
+            Update::Placement(channel) => view.channel != Some(channel),
+            Update::MoveConfirmed(id, channel) => {
                 view.channel != Some(channel)
+                    || self
+                        .pending_move()
+                        .is_some_and(|(pending, target)| pending == id && target != channel)
             }
-            Update::Permissions(channel, permissions) => {
-                view.channel == Some(channel) && !permissions.talk.is_available()
+            Update::Ack(id, false) | Update::MoveDenied(id, _) => {
+                self.pending_move().is_some_and(|(pending, target)| {
+                    pending == id && (self.move_acknowledged || view.channel == Some(target))
+                })
             }
-            Update::MicPermission(false) | Update::Interrupted | Update::Lost => true,
+            Update::Interrupted | Update::Lost => true,
             _ => false,
         };
+        if retire_room {
+            self.audio.stop_playback();
+        }
+        let closes_mic = retire_room
+            || match update {
+                Update::Permissions(channel, permissions) => {
+                    view.channel == Some(channel) && !permissions.talk.is_available()
+                }
+                Update::MicPermission(false) => true,
+                _ => false,
+            };
         if closes_mic && self.active_audio.is_some() {
             // Deadline retirement can call transport before this update changes the view.
             self.stop_audio();
@@ -1215,6 +1256,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
     /// It never depends on network ordering or queue admission.
     pub fn interrupt(&mut self) {
         if self.state.view.phase != Phase::Closed {
+            self.audio.stop_playback();
             self.apply(Event::Interrupted);
             self.publish();
         }
@@ -1222,6 +1264,10 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
 
     pub fn tick(&mut self) {
         let now = self.clock.now_ms();
+        // A due data cancellation may itself block before move teardown.
+        if self.move_deadline.is_some_and(|time| now >= time) {
+            self.audio.stop_playback();
+        }
         // At the same deadline, retire data writes before move teardown.
         while let Some((_, write)) = [
             (self.message_deadline, Write::Message),
@@ -1248,6 +1294,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
     }
 
     fn end(&mut self, phase: Phase) {
+        self.audio.stop_playback();
         self.apply(Event::Disconnected);
         self.cancel_transfers();
         self.cancel_write(Write::Message, Outcome::Uncertain);
@@ -1332,6 +1379,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
 
     pub fn close(&mut self) {
         if self.state.view.phase != Phase::Closed {
+            self.audio.stop_playback();
             self.stop_audio();
             self.tick();
             self.end(Phase::Closed);
