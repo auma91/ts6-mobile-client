@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 use support::*;
-use ts6_connection_probe::{Inputs, Probe};
+use ts6_connection_probe::{AckConfig, Inputs, Probe};
 use ts6_peer_proof::{ActiveSetup, Error, OsDisposable};
 use ts6_session::transport::{
     init1::udp::{LoopbackAuthorization, UdpIssuedResponse, UdpOpening},
@@ -86,9 +86,29 @@ fn issue<'a>(server: &UdpSocket, attempt: Attempt, clock: Time<'a>) -> UdpIssued
     issued
 }
 
+fn check_ack(packet: &[u8], id: u16, command: u16) {
+    use aes::Aes128;
+    use eax::{
+        aead::{consts::U8, AeadInPlace, KeyInit},
+        Eax,
+    };
+
+    assert_eq!(packet.len(), 15);
+    let (tag, rest) = packet.split_at(8);
+    let (header, payload) = rest.split_at(5);
+    let [hi, lo] = id.to_be_bytes();
+    assert_eq!(header, [hi, lo, 0x02, 0x31, 6]);
+    let mut decoded = payload.to_vec();
+    Eax::<Aes128, U8>::new((&KEY).into())
+        .decrypt_in_place_detached((&NONCE).into(), header, &mut decoded, tag.into())
+        .expect("ACK tag");
+    assert_eq!(decoded, command.to_be_bytes());
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Case {
     Success,
+    Acknowledged,
     WrongPin,
     CancelPending,
     CancelHandoff,
@@ -107,6 +127,7 @@ fn issued_socket_to_scoped_candidate() {
     use Case::*;
     let cases = [
         Success,
+        Acknowledged,
         WrongPin,
         CancelPending,
         CancelHandoff,
@@ -144,23 +165,56 @@ fn issued_socket_to_scoped_candidate() {
         };
         let current = Cell::new(Some(attempt));
         let unix = Cell::new(NOW);
-        let mut probe = Probe::new(issued, inputs, || {
+        let sample = || {
             Some(ActiveSetup {
                 attempt: current.get()?,
                 endpoint,
                 unix_seconds: unix.get(),
             })
-        })
+        };
+        let mut probe = if case == Acknowledged {
+            Probe::with_acks(
+                issued,
+                inputs,
+                AckConfig {
+                    first_ack_id: u16::MAX,
+                    client_id: 0x231,
+                },
+                sample,
+            )
+        } else {
+            Probe::new(issued, inputs, sample)
+        }
         .expect("bind receiver");
 
         let [first, last] = frames();
         send(&server, peer, &first);
-        assert!(probe.poll().is_pending());
+        if case == Acknowledged {
+            let mut receive_ack = || {
+                drive(|| {
+                    assert!(probe.poll().is_pending());
+                    packet(&server, peer)
+                })
+            };
+            let ack = receive_ack();
+            check_ack(&ack, u16::MAX, FIRST_ID);
+            // Simulate loss of the first ACK. A retry must not use another ID.
+            send(&server, peer, &first);
+            assert_eq!(receive_ack(), ack);
+        } else {
+            assert!(probe.poll().is_pending());
+        }
         if case == CancelPending {
             current.set(None);
         }
         send(&server, peer, &last);
         let result = drive(|| probe.poll());
+        if case == Acknowledged {
+            let ack = drive(|| packet(&server, peer));
+            check_ack(&ack, 0, FIRST_ID.wrapping_add(1));
+        } else {
+            assert!(packet(&server, peer).is_pending());
+        }
         assert!(matches!(
             probe.poll(),
             Poll::Ready(Err(Error::Init1(Failure::InvalidState)))
@@ -204,11 +258,11 @@ fn issued_socket_to_scoped_candidate() {
             called,
             matches!(
                 case,
-                Success | Overrun | CancelInspect | ChangeInspect | ExpireInspect
+                Success | Acknowledged | Overrun | CancelInspect | ChangeInspect | ExpireInspect
             )
         );
         let expected = match case {
-            Success => Ok(()),
+            Success | Acknowledged => Ok(()),
             CancelHandoff | CancelInspect => Err(Error::SetupExpiredOrChanged),
             StaleHandoff | ChangeInspect => Err(Error::Init1(Failure::Stale)),
             ExpireSocket | Overrun => Err(Error::Init1(Failure::Timeout)),
