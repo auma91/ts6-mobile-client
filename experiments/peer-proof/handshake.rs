@@ -5,6 +5,9 @@ use std::net::SocketAddr;
 use ts6_session::ports::Clock;
 use ts6_session::transport::{init1::Response, Attempt, Failure};
 
+mod clientek;
+pub use clientek::DisposableClientEk;
+
 /// A fresh sample from the serialized setup owner. Unix seconds are for the
 /// license window. The original Init1 clock supplies the monotonic deadline.
 pub struct ActiveSetup {
@@ -17,6 +20,9 @@ pub struct ActiveSetup {
 /// Drop on cancellation. Neither this value nor its material is peer evidence.
 pub struct CandidateSession<'a> {
     material: SessionMaterial,
+    client_point: ([u8; 32], [u8; 32]),
+    alpha: [u8; 10],
+    beta: [u8; 54],
     check: Box<dyn FnMut(Attempt, SocketAddr) -> Result<u64, Error> + 'a>,
 }
 
@@ -94,6 +100,9 @@ pub fn derive_candidate<'a, C: Clock + 'a>(
     )?;
     Ok(CandidateSession {
         material,
+        client_point: *expansion.client_point(),
+        alpha: inputs.alpha,
+        beta: inputs.beta,
         check: Box::new(move |active, endpoint| {
             check_scope(attempt, source, active, endpoint)?;
             let now = check_activation(&mut activation, active, endpoint)?;

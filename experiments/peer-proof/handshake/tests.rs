@@ -9,13 +9,18 @@ use std::{cell::Cell, net::SocketAddr, num::NonZeroU64, task::Poll};
 use ts6_session::{
     ports::Clock,
     transport::{
-        init1::{ClientBuild, DisposableProvider, DisposablePublic, MobileOs, Response},
+        init1::{
+            ClientBuild, DisposableProvider, DisposablePublic, MobileOs, Response, SolvedChallenge,
+        },
         resolver::{Answer, DnsError, PlatformDns, Query, Resolver},
         Attempt, Failure,
     },
 };
 
 const DEADLINE: u64 = 1500;
+
+#[path = "clientek_tests.rs"]
+mod clientek;
 
 fn attempt() -> Attempt {
     Attempt {
@@ -87,7 +92,7 @@ impl DisposableProvider for Disposable {
     }
 }
 
-fn response<'a>(time: &'a Cell<u64>, alpha: [u8; 10], issue: bool) -> Response<Time<'a>> {
+fn solved(time: &Cell<u64>) -> SolvedChallenge<Time<'_>> {
     let attempt = attempt();
     let endpoint = endpoint();
     let mut resolver = Resolver::new(
@@ -133,7 +138,13 @@ fn response<'a>(time: &'a Cell<u64>, alpha: [u8; 10], issue: bool) -> Response<T
     let Poll::Ready(Ok(solved)) = puzzle.poll(3) else {
         panic!("small fixture puzzle must finish");
     };
-    let mut response = solved
+    solved
+}
+
+fn response(time: &Cell<u64>, alpha: [u8; 10], issue: bool) -> Response<Time<'_>> {
+    let attempt = attempt();
+    let endpoint = endpoint();
+    let mut response = solved(time)
         .into_response(attempt, endpoint, &mut Disposable(alpha))
         .expect("fixture response");
     if issue {

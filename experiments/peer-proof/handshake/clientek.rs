@@ -1,0 +1,219 @@
+//! Offline only. A disposable signature cannot establish server trust.
+//! Wire behavior from HoneyBBQ handshake.ts and crypto/primitives.ts, see README.
+
+use super::CandidateSession;
+use crate::{Error, MAX_DRAWS};
+use p256::ecdsa::{
+    signature::{Signer, Verifier},
+    Signature, SigningKey,
+};
+use p256::EncodedPoint;
+use std::net::SocketAddr;
+use ts6_session::{
+    ports::Clock,
+    transport::{
+        init1::{DisposableProvider, DisposablePublic, Response, SolvedChallenge},
+        Attempt, Failure,
+    },
+};
+use zeroize::Zeroizing;
+
+/// Local counterpart to one step-4 response. Drop both on any setup failure
+/// or cancellation. No persisted identity, key export or arbitrary signing.
+pub struct DisposableClientEk {
+    attempt: Attempt,
+    endpoint: SocketAddr,
+    key: SigningKey,
+    alpha: [u8; 10],
+}
+
+struct PublicOnce(Option<DisposablePublic>);
+
+impl DisposableProvider for PublicOnce {
+    fn fresh(&mut self) -> Option<DisposablePublic> {
+        self.0.take()
+    }
+}
+
+impl DisposableClientEk {
+    /// Prepare a fresh step 4. Issue locally with Response::first and pass
+    /// that response through derive_candidate on the original setup owner.
+    pub fn prepare<C: Clock>(
+        solved: SolvedChallenge<C>,
+        attempt: Attempt,
+        endpoint: SocketAddr,
+    ) -> Result<(Response<C>, Self), Error> {
+        let (key, alpha) = draw(|out| getrandom::getrandom(out).ok())?;
+        let point = key.verifying_key().to_encoded_point(false);
+        let public = DisposablePublic::new(
+            (*point.x().ok_or(Error::InvalidKey)?).into(),
+            (*point.y().ok_or(Error::InvalidKey)?).into(),
+            alpha,
+        );
+        let response = solved
+            .into_response(attempt, endpoint, &mut PublicOnce(Some(public)))
+            .map_err(Error::Init1)?;
+        Ok((
+            response,
+            Self {
+                attempt,
+                endpoint,
+                key,
+                alpha,
+            },
+        ))
+    }
+
+    /// Consume both values even on failure. Only a local self-check result
+    /// leaves the lab. Success grants no trust or permission to send.
+    pub fn inspect(self, candidate: CandidateSession<'_>) -> Result<(), Error> {
+        self.inspect_with(candidate, |_| {})
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inspect_fixture(
+        self,
+        candidate: CandidateSession<'_>,
+        inspect: impl FnOnce(&[u8], &[u8; 32]),
+    ) -> Result<(), Error> {
+        let public = *candidate.material.ephemeral_public();
+        self.inspect_with(candidate, |bytes| inspect(bytes, &public))
+    }
+
+    // Keep wire inspection private. Only synthetic tests need to see bytes.
+    fn inspect_with(
+        self,
+        mut candidate: CandidateSession<'_>,
+        inspect: impl FnOnce(&[u8]),
+    ) -> Result<(), Error> {
+        let Self {
+            attempt,
+            endpoint,
+            key,
+            alpha,
+        } = self;
+        let verifier = *key.verifying_key();
+        let (x, y) = &candidate.client_point;
+        let issued = EncodedPoint::from_affine_coordinates(x.into(), y.into(), false);
+        if verifier.to_encoded_point(false) != issued || candidate.alpha != alpha {
+            return Err(Error::Init1(Failure::InvalidState));
+        }
+
+        let mut message = [0; 86];
+        message[..32].copy_from_slice(candidate.material.ephemeral_public());
+        message[32..].copy_from_slice(&candidate.beta);
+        candidate.recheck(attempt, endpoint)?;
+        // P-256's message signer hashes the exact 32 + 54 bytes with SHA-256.
+        let signed: Result<Signature, _> = key.try_sign(&message);
+        drop(key);
+        candidate.recheck(attempt, endpoint)?;
+        let der = signed.map_err(|_| Error::InvalidSignature)?.to_der();
+
+        // At most two wire bytes per Base64 digit, including slash escapes.
+        let mut command = Zeroizing::new(Vec::with_capacity(12 + 2 * 44 + 7 + 2 * 96));
+        command.extend_from_slice(b"clientek ek=");
+        escaped_base64(&mut command, candidate.material.ephemeral_public());
+        command.extend_from_slice(b" proof=");
+        escaped_base64(&mut command, der.as_bytes());
+
+        candidate.recheck(attempt, endpoint)?;
+        let verified = Signature::from_der(der.as_bytes())
+            .and_then(|signature| verifier.verify(&message, &signature));
+        if verified.is_ok() {
+            inspect(&command);
+        }
+        candidate.recheck(attempt, endpoint)?;
+        verified.map_err(|_| Error::InvalidSignature)
+    }
+}
+
+fn draw(mut fill: impl FnMut(&mut [u8]) -> Option<()>) -> Result<(SigningKey, [u8; 10]), Error> {
+    for _ in 0..MAX_DRAWS {
+        let key = {
+            let mut bytes = Zeroizing::new([0; 32]);
+            fill(&mut bytes[..]).ok_or(Error::EntropyUnavailable)?;
+            let Ok(key) = SigningKey::from_bytes((&*bytes).into()) else {
+                continue;
+            };
+            key
+        };
+        let mut alpha = [0; 10];
+        fill(&mut alpha).ok_or(Error::EntropyUnavailable)?;
+        return Ok((key, alpha));
+    }
+    Err(Error::EntropyUnavailable)
+}
+
+fn escaped_base64(out: &mut Vec<u8>, bytes: &[u8]) {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for chunk in bytes.chunks(3) {
+        let mut block = [0; 3];
+        block[..chunk.len()].copy_from_slice(chunk);
+        let [a, b, c] = block;
+        let digits = [
+            a >> 2,
+            (a & 3) << 4 | b >> 4,
+            (b & 15) << 2 | c >> 6,
+            c & 63,
+        ];
+        for index in &digits[..=chunk.len()] {
+            let byte = DIGITS[usize::from(*index)];
+            if byte == b'/' {
+                out.push(b'\\');
+            }
+            out.push(byte);
+        }
+        out.extend(std::iter::repeat_n(b'=', 3 - chunk.len()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_invalid_keys_and_stop_on_entropy_failure() {
+        let mut sizes = Vec::new();
+        let (_, alpha) = draw(|out| {
+            sizes.push(out.len());
+            out.fill(match sizes.len() {
+                1 => 0,
+                2 => 0xff,
+                3 => 13,
+                4 => 21,
+                _ => panic!("unexpected entropy request"),
+            });
+            Some(())
+        })
+        .expect("valid third draw");
+        assert_eq!(sizes, [32, 32, 32, 10]);
+        assert!(alpha == [21; 10]);
+
+        for fail_at in [1, 2, MAX_DRAWS + 1] {
+            let mut calls = 0;
+            let result = draw(|out| {
+                calls += 1;
+                out.fill(if fail_at > MAX_DRAWS { 0 } else { 13 });
+                (calls != fail_at).then_some(())
+            });
+            assert_eq!(result.err(), Some(Error::EntropyUnavailable));
+            assert_eq!(calls, fail_at.min(MAX_DRAWS));
+        }
+    }
+
+    #[test]
+    fn canonical_padding_and_worst_case_slash_expansion() {
+        for (input, expected) in [
+            (&[0xff][..], &br"\/w=="[..]),
+            (&[0xfb, 0xff], br"+\/8="),
+            (&[0xff; 3], br"\/\/\/\/"),
+        ] {
+            let mut wire = Vec::new();
+            escaped_base64(&mut wire, input);
+            assert_eq!(wire, expected);
+        }
+        let mut wire = Vec::new();
+        escaped_base64(&mut wire, &[0xff; 72]);
+        assert_eq!(wire.len(), 2 * 96);
+    }
+}
