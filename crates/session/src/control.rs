@@ -94,8 +94,8 @@ impl KeyRequest {
         } else {
             keys.unlock_for_attempt(candidate)
         }
-        .and_then(|_| next_generation(&LAST))
-        .and_then(|instance| {
+        .and_then(|handle| {
+            let instance = next_generation(&LAST)?;
             let issued = Context {
                 instance,
                 ..candidate
@@ -105,6 +105,7 @@ impl KeyRequest {
                 channel,
                 issued,
                 token: self.token,
+                handle,
             })?;
             Ok(issued)
         });

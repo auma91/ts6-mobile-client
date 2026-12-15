@@ -8,8 +8,8 @@ use ts6_session::control::Outcome;
 use ts6_session::ports::mock::{FakeClock, MockAudio, MockKey};
 use ts6_session::ports::KeyPort;
 use ts6_session::transport::{
-    Attempt, AuthenticatedPeer, Backend, Driver, Event, Failure, FailureOrigin, Frame, Incoming,
-    KeyRequest, PeerFingerprint, Phase, SetupToken, VerifiedPeer,
+    Attempt, AuthenticatedPeer, Authentication, Backend, Driver, Event, Failure, FailureOrigin,
+    Frame, Incoming, KeyRequest, PeerFingerprint, Phase, SetupToken, VerifiedPeer,
 };
 
 #[derive(Default)]
@@ -56,9 +56,10 @@ impl Backend for &Wire {
     fn authenticate(
         &mut self,
         epoch: &mut NonZeroU64,
-        context: Context,
-        _: SetupToken,
+        authentication: &Authentication,
     ) -> Result<(), Failure> {
+        let context = authentication.context();
+        assert_eq!(authentication.handle(), context.identity);
         assert_eq!(*epoch, context.epoch);
         self.registration.set(None);
         Ok(())
