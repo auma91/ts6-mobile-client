@@ -4,6 +4,7 @@ use curve25519_dalek::{
     scalar::{clamp_integer, Scalar},
 };
 use sha2::{Digest, Sha512};
+use std::ops::Range;
 use zeroize::Zeroizing;
 
 /// One offline attempt. Obtain both the pin and authorized Edwards root
@@ -20,6 +21,7 @@ pub struct ExchangeInputs<'a> {
 pub struct SessionMaterial {
     public: [u8; 32],
     iv: Zeroizing<[u8; 64]>,
+    valid: Range<u64>,
 }
 
 impl SessionMaterial {
@@ -29,6 +31,13 @@ impl SessionMaterial {
 
     pub fn session_iv(&self) -> &[u8; 64] {
         &self.iv
+    }
+
+    pub(super) fn check_window(&self, now: u64) -> Result<(), Error> {
+        self.valid
+            .contains(&now)
+            .then_some(())
+            .ok_or(Error::InvalidWindow)
     }
 }
 
@@ -49,21 +58,22 @@ pub(super) fn derive_with(
     fill: impl FnOnce(&mut [u8; 32]) -> Option<()>,
 ) -> Result<SessionMaterial, Error> {
     let now = check_setup().ok_or(Error::SetupExpiredOrChanged)?;
-    let ServerReply::InitIvExpand2 { license, .. } = inputs.reply else {
-        return Err(Error::Legacy);
-    };
-    check_license_signature(inputs.pin, inputs.reply)?;
-    let key = license::derive(inputs.authorized_root, license, now)?;
-    let material = agree(&key.point, inputs.alpha, inputs.beta, fill)?;
+    let result = (|| {
+        let ServerReply::InitIvExpand2 { license, .. } = inputs.reply else {
+            return Err(Error::Legacy);
+        };
+        check_license_signature(inputs.pin, inputs.reply)?;
+        let key = license::derive(inputs.authorized_root, license, now)?;
+        agree(key, inputs.alpha, inputs.beta, fill)
+    })();
     let finished = check_setup().ok_or(Error::SetupExpiredOrChanged)?;
-    if !key.valid.contains(&finished) {
-        return Err(Error::InvalidWindow);
-    }
+    let material = result?;
+    material.check_window(finished)?;
     Ok(material)
 }
 
 fn agree(
-    peer: &EdwardsPoint,
+    key: license::LicenseKey,
     alpha: &[u8; 10],
     beta: &[u8; 54],
     fill: impl FnOnce(&mut [u8; 32]) -> Option<()>,
@@ -77,12 +87,16 @@ fn agree(
     // nonidentity prime-order point, so the shared point cannot be identity.
     let scalar: &Scalar = &secret;
     let public = EdwardsPoint::mul_base(scalar).compress().to_bytes();
-    let shared = Zeroizing::new(peer * scalar);
+    let shared = Zeroizing::new(key.point * scalar);
     let compressed = Zeroizing::new(shared.compress());
     let mut iv = Zeroizing::new([0; 64]);
     Sha512::new_with_prefix(compressed.as_bytes()).finalize_into((&mut *iv).into());
     for (byte, mask) in iv.iter_mut().zip(alpha.iter().chain(beta)) {
         *byte ^= mask;
     }
-    Ok(SessionMaterial { public, iv })
+    Ok(SessionMaterial {
+        public,
+        iv,
+        valid: key.valid,
+    })
 }

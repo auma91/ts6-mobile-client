@@ -21,7 +21,8 @@ key store or authenticated peer output.
   separately supplied canonical TS3 public key pin. The caller must obtain
   the pin independently and reject missing fields. Never derive the pin
   from the reply. Legacy replies, absent pins, empty fields and mismatches
-  fail. There is no first-use enrollment, command parser or Base64 decoder.
+  fail. For an issued response, the bridge uses the session crate's command
+  parser and Base64 decoder.
 - Omega must be exactly one short-form DER sequence containing the public
   BIT STRING with contents `07 00`, INTEGER 32 and two minimal nonnegative
   INTEGERs of at most 32 magnitude bytes each. RustCrypto checks the point.
@@ -31,6 +32,29 @@ key store or authenticated peer output.
   SHA-256 over only the original decoded license bytes. The experiment
   accepts 1–4096 bytes as a local work bound. This limit makes no claim
   about server limits, license syntax, expiry or issuer authority.
+
+## Scoped Init1 handoff
+
+[`derive_candidate`](handshake.rs) consumes the issued Init1 `Response` with
+the original callback attempt, actual source address and port, and one
+complete deframed `initivexpand2` command. It uses `Response::into_expansion`
+to obtain the original client alpha and decode omega, license, proof and
+beta from that command. Supply the P-256 pin and authorized Edwards root
+from independent configuration. There is no built-in root or enrollment.
+
+Run the bridge on the serialized setup owner. The activation callback must
+read the current attempt, endpoint and Unix seconds on every call. Return
+`None` on cancellation or uncertainty. The bridge checks activation before
+parsing and before and after agreement. The original Init1 clock and
+absolute deadline travel with the expansion, so the caller supplies no
+replacement clock or timeout. The work is synchronous. A failed final
+check drops the result.
+
+`CandidateSession::into_material` consumes the candidate on every outcome.
+It checks the receiving attempt and endpoint, reads activation again and
+checks both the original monotonic deadline and the license window. Use
+the material immediately on that setup and drop any pending candidate on
+cancellation. The material remains unconfirmed even when every check passes.
 
 ## Local agreement only
 
@@ -53,8 +77,8 @@ this synchronous operation interruptible or validate its own provenance.
 - The [parser](license.rs) accepts version 1 and one to eight complete blocks.
   The 42-byte header has key kind zero, a compressed Edwards point, a type
   byte and two big-endian u32 offsets from Unix second `0x50e22700`.
-  Each window includes its start and excludes its end. Both clock samples
-  must fall inside every window.
+  Each window includes its start and excludes its end. The Unix samples
+  during agreement and handoff must fall inside every window.
 - Intermediate (0) and Server (2) skip four and five bytes respectively,
   then consume an issuer through the first NUL. Ts5Server (8) has a server
   type, a property count and that many length-prefixed byte strings, with
@@ -89,6 +113,7 @@ From this directory with the locked packages already cached, run
 ```powershell
 cargo test --locked --offline -j2
 cargo clippy --locked --offline -j2 --all-targets -- -D warnings -D clippy::unwrap_used
+cargo fmt --check
 ```
 
 On a restricted Windows checkout, create the ignored `target` directory if
@@ -108,6 +133,11 @@ weighted scalars to 2 and multiplied the client public point by that sum.
 The client draw was 32 repetitions of `a5` hex and the mask was bytes 0
 through 63. Tests use no network, vendor fixtures or private inputs and
 establish local behavior only.
+
+[Handoff tests](handshake/tests.rs) use the public resolver and `Opening`
+to issue step 4, then feed a synthetic signed expansion command through
+the bridge. They compare the derived IV with the synthetic server's own
+agreement and cover source, pin, scope and deadline failures through handoff.
 
 ## Sources and dependencies
 
