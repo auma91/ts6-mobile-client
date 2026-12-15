@@ -217,6 +217,31 @@ fn entry_uid(raw: &str) -> Result<String, WelcomeError> {
     Ok(uid)
 }
 
+// An optional entry can lack display fields. Its target still has to be
+// unambiguous before we keep the placement already queued for Driver.
+fn check_entry_targets(command: &[u8], local: Option<NonZeroU16>) -> Result<(), WelcomeError> {
+    if command.len() > MAX_COMMAND {
+        return Err(WelcomeError::Limit);
+    }
+    let local = local.ok_or(WelcomeError::Unexpected)?;
+    let body = std::str::from_utf8(&command[ENTER.len()..])
+        .map_err(|_| WelcomeError::Malformed)?
+        .trim_ascii();
+    // A bare notification has no target and only invalidates the optional view.
+    if body.is_empty() {
+        return Ok(());
+    }
+    for (index, record) in body.split('|').enumerate() {
+        if index >= MAX_MEMBERS {
+            return Err(WelcomeError::Limit);
+        }
+        if Fields::parse(record)?.client("clid")? == local {
+            return Err(WelcomeError::Unexpected);
+        }
+    }
+    Ok(())
+}
+
 // After tree publication only a fully parsed, exclusively remote batch can
 // preserve the placement already queued for Driver.
 fn remote_change(bytes: &[u8], local: NonZeroU16) -> Result<(), WelcomeError> {
@@ -323,6 +348,8 @@ impl Welcome {
             if members.tree_finished {
                 let name = command_name(command);
                 if !members.boundary_seen && name == ENTER {
+                    check_entry_targets(command, members.local_slot)
+                        .inspect_err(|_| members.invalidate())?;
                     members.observe(sequence, command);
                     return Ok(Step::Collecting);
                 }
