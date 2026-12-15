@@ -177,16 +177,24 @@ fn member_welcome_absent_or_partial_evidence_preserves_normal_welcome() {
 
 #[test]
 fn member_welcome_discards_partial_post_tree_entries_without_losing_the_tree() {
+    for partial in [
+        &b"notifycliententerview clid=8 ctid=4"[..],
+        b"notifycliententerview",
+        b"notifycliententerview ",
+        b"notifycliententerview\tclid=8",
+    ] {
+        check_partial_entry(partial);
+    }
+}
+
+fn check_partial_entry(partial: &[u8]) {
     let (mut driver, lab, time) = authenticating();
     let token = lab.setup.get().unwrap();
     let mut welcome = start_member_welcome(&mut driver, &lab, context());
     welcome.receive_ordered(token, id(3), SELF_ENTRY).unwrap();
     finish_member_welcome(&mut driver, &lab, context(), &mut welcome, 4);
 
-    for (sequence, entry) in [
-        (5, &b"notifycliententerview clid=8 ctid=4"[..]),
-        (6, PEER_ENTRY),
-    ] {
+    for (sequence, entry) in [(5, partial), (6, PEER_ENTRY)] {
         assert!(matches!(
             welcome.receive_ordered(token, id(sequence), entry),
             Ok(Step::Collecting)
