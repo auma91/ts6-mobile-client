@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod acks;
+pub mod established;
 pub mod opening;
 
 use aes::Aes128;

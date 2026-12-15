@@ -1,8 +1,9 @@
 //! Server-confirmed roster observations for a single [Session].
 //!
 //! Feed observations with their original [Stamp], captured after any related
-//! control updates. Establish a baseline with [Session::replace_roster],
-//! then use consecutive sequence numbers with [Session::apply_roster].
+//! control updates. Establish a baseline during driver admission or with
+//! [Session::replace_roster], then use consecutive sequence numbers with
+//! [Session::apply_roster].
 //! Each admitted context has an independent sequence. After reconnect,
 //! establish a fresh baseline for the newly issued context.
 //!
@@ -10,18 +11,61 @@
 //! or processing control changes. Roster-only changes leave the control
 //! cursor unchanged and do not wake a batch wait, so two reads at the
 //! same cursor can have different membership. Discard cached views on
-//! loss, close, or reconnect. Roster observations convey display state
-//! only. Chat authorization continues to use its own feed.
+//! loss, close, or reconnect. A completed [EnterViewBatch] also supplies
+//! scoped sender identity evidence for wire channel text. Chat authorization
+//! continues to use its own feed, and talk capability comes from Control.
 
 use super::{Cursor, Owner, Room, Session, State};
+use std::cell::RefCell;
 use ts6_session::control::{Capability, Control, Phase};
 use ts6_session::ports::{AudioSource, Clock, Transport};
 use ts6_session::roster::Roster;
+use ts6_session::transport::welcome::members::{self, Admitted, Completed};
+use ts6_session::transport::{Backend, Driver};
 use ts6_session::ChannelId;
 
+pub use ts6_session::roster::decoder::{EnterViewBatch, EnterViewCommand, Error as EnterViewError};
 pub use ts6_session::roster::{
     DisplayName, Error, Member, MemberId, Stamp, TalkPower, Update, MAX_MEMBERS, MAX_NAME_BYTES,
 };
+
+/// Optional one-use evidence and trusted identity mapping for this connection.
+/// Keep the decoder alive through admission. The lookup runs synchronously
+/// with the driver borrowed and must not reenter the session.
+pub struct WelcomeMembers<F> {
+    pub completed: Option<Completed>,
+    pub local: MemberId,
+    pub lookup: F,
+}
+
+/// Channel admission succeeded. Only a published baseline supplies slot evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WelcomeOutcome {
+    Published(Stamp),
+    /// No eligible completion reached the issued context. Membership is unknown.
+    ChannelOnly,
+    /// Publication failed after binding. Membership remains unknown.
+    Rejected(members::Error),
+}
+
+pub(super) fn publish_welcome<B: Backend, D: Clock, A: AudioSource, C: Clock>(
+    driver: &RefCell<Driver<B, D>>,
+    control: &Control<&RefCell<Driver<B, D>>, A, C>,
+    roster: &mut Option<Roster>,
+    admitted: Option<Admitted>,
+    local: MemberId,
+    lookup: impl FnMut(&str) -> Option<MemberId>,
+) -> WelcomeOutcome {
+    let Some(admitted) = admitted else {
+        return WelcomeOutcome::ChannelOnly;
+    };
+    // Retain the roster's sequence watermark even when it rejects the batch.
+    let fresh = roster.insert(Roster::new(control));
+    match admitted.publish(driver, control, fresh, local, lookup) {
+        Ok(stamp) => WelcomeOutcome::Published(stamp),
+        Err(error) => WelcomeOutcome::Rejected(error),
+    }
+}
 
 /// An owned view of the confirmed placement, talk capability and roster.
 #[derive(Debug)]
@@ -71,7 +115,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
                     members: membership.members.values().cloned().collect(),
                 }),
             })
-        })
+        })?
     }
 
     /// Install a full baseline of the adapter's visible members, including
@@ -83,18 +127,33 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
         local: MemberId,
         members: &[Member],
     ) -> Result<(), Error> {
-        self.with_roster(|roster, control| roster.replace(control, stamp, local, members))
+        self.with_roster(|roster, control| roster.replace(control, stamp, local, members))?
+    }
+
+    /// Install a completed authenticated enter view using the original batch
+    /// stamp and the adapter's trusted lookup of decoded UIDs. The iterator
+    /// and lookup run under the Session lock and must not reenter it.
+    pub fn replace_roster_from_enter_view<'a>(
+        &self,
+        batch: EnterViewBatch,
+        commands: impl IntoIterator<Item = EnterViewCommand<'a>>,
+        lookup: impl FnMut(&str) -> Option<MemberId>,
+    ) -> Result<(), EnterViewError> {
+        self.with_roster(|roster, control| {
+            roster.replace_from_enter_view(control, batch, commands, lookup)
+        })
+        .map_err(EnterViewError::Roster)?
     }
 
     /// Apply the next stamped observation. A gap or malformed update
     /// invalidates membership and requires a newer baseline.
     pub fn apply_roster(&self, stamp: Stamp, update: Update) -> Result<(), Error> {
-        self.with_roster(|roster, control| roster.apply(control, stamp, update))
+        self.with_roster(|roster, control| roster.apply(control, stamp, update))?
     }
 
     fn with_roster<R>(
         &self,
-        apply: impl FnOnce(&mut Roster, &Control<T, A, C>) -> Result<R, Error>,
+        apply: impl FnOnce(&mut Roster, &Control<T, A, C>) -> R,
     ) -> Result<R, Error> {
         let mut state = self.lock();
         let State { owner, roster, .. } = &mut *state;
@@ -104,6 +163,9 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
         if control.snapshot().view.phase != Phase::Ready {
             return Err(Error::NotReady);
         }
-        apply(roster.get_or_insert_with(|| Roster::new(control)), control)
+        Ok(apply(
+            roster.get_or_insert_with(|| Roster::new(control)),
+            control,
+        ))
     }
 }
