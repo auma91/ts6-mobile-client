@@ -1,6 +1,7 @@
 name: Android preview
 
 on:
+  workflow_dispatch:
   pull_request:
   push:
     branches: [master, codex/windows-integration]
@@ -9,8 +10,21 @@ permissions:
   contents: read
 
 jobs:
+  preview-evidence-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check preview reuse rules
+        run: python3 -B -m unittest discover -s scripts -p "test_preview_evidence.py"
+
   android-preview:
     runs-on: windows-2025
+    permissions:
+      contents: read
+      actions: read
     timeout-minutes: 30
     defaults:
       run:
@@ -20,7 +34,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'push' && github.ref == 'refs/heads/codex/windows-integration' && '0' || '1' }}
+      - name: Look for a verified standalone preview on master
+        id: preview
+        if: github.event_name == 'push' && github.ref == 'refs/heads/codex/windows-integration'
+        # A lookup failure requires both full build steps below.
+        continue-on-error: true
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Set-Location -LiteralPath $env:RUNNER_TEMP
+          & 'C:\Program Files\Git\cmd\git.exe' -C $env:GITHUB_WORKSPACE show refs/remotes/origin/master:scripts/preview_evidence.py | python -IB -
+          if ($LASTEXITCODE) { throw 'Preview evidence unavailable' }
       - name: Verify the wrapper and install Android 37
+        if: steps.preview.outcome != 'success' || steps.preview.outputs.reuse != 'true'
         run: |
           $hash = (Get-FileHash gradle/wrapper/gradle-wrapper.jar -Algorithm SHA256).Hash
           if ($hash -ne '621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8') { throw 'Unexpected Gradle wrapper' }
@@ -28,6 +56,7 @@ jobs:
           & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" 'platforms;android-37.0' 'build-tools;36.0.0'
           if ($LASTEXITCODE) { throw 'Android SDK setup failed' }
       - name: Compile both debug APKs and run JVM tests and Android lint
+        if: steps.preview.outcome != 'success' || steps.preview.outputs.reuse != 'true'
         run: |
           $env:JAVA_HOME = $env:JAVA_HOME_21_X64
           .\gradlew.bat --no-daemon --dependency-verification strict :feature:testDebugUnitTest :app:assembleDebug :feature:assembleDebugAndroidTest :app:lintDebug :feature:lintDebug
