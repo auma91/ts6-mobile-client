@@ -120,8 +120,8 @@ pub enum StoreError {
     KeyPort(Error),
 }
 
-/// A proposed destination. The store checks direct address syntax before
-/// saving or migrating it. Never include passwords or invite links.
+/// A proposed destination. New saves require direct address syntax.
+/// Never include passwords or invite links.
 pub struct Bookmark {
     id: Id,
     endpoint: String,
@@ -136,10 +136,12 @@ impl Bookmark {
         self.id
     }
 
+    /// Original text for editing, including unsupported legacy syntax.
     pub fn endpoint(&self) -> &str {
         &self.endpoint
     }
 
+    /// Validate the saved destination before starting a direct connection.
     pub fn address(&self) -> Result<ServerAddress, StoreError> {
         self.endpoint
             .parse()
