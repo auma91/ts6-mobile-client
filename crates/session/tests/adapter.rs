@@ -18,6 +18,11 @@ type Query = monitor::Query<'static>;
 type Recorder = monitor::Recorder<'static>;
 
 const EPOCH: u64 = 1;
+const SESSION_SOCKET_ID: u64 = 4;
+const SESSION_SOCKET: Resource = Resource::Socket(SESSION_SOCKET_ID);
+const FIRST_TRANSFER_SOCKET: Resource = Resource::Socket(1);
+const TASK: Resource = Resource::Task(1);
+const WORKER: Resource = Resource::Worker(1);
 const UNSIGNED: ClientMetadata = ClientMetadata {
     app: "sample-client",
     version: "0.0.1",
@@ -48,6 +53,15 @@ fn close(trace: &mut Recorder) {
     trace.emit(EPOCH, Event::Closed);
 }
 
+fn close_dialed(trace: &mut Recorder, admitted: bool) {
+    trace.emit(EPOCH, Event::CloseRequested);
+    if admitted {
+        trace.emit(EPOCH, Event::Quit(SESSION_SOCKET_ID));
+    }
+    trace.emit(EPOCH, Event::Release(SESSION_SOCKET));
+    trace.emit(EPOCH, Event::Closed);
+}
+
 fn rejects(trace: &Recorder, policy: &Policy, event: Event, expected: Violation) {
     let mut monitor = trace.replay(policy).expect("trace prefix must pass");
     assert_eq!(
@@ -62,24 +76,51 @@ fn numeric_policy() -> Policy {
         resolution: Some(ResolutionPlan {
             input: "192.0.2.10",
             queries: &[],
-            expected: Some(Resolution::Endpoint(server())),
+            expected: Resolution::Endpoint(server()),
         }),
         identification: Some(UNSIGNED),
         expected_peer: 1,
     }
 }
 
-fn dialed(phase: Phase) -> (Recorder, Peer) {
+fn dns_policy() -> Policy {
+    Policy {
+        resolution: Some(ResolutionPlan {
+            input: "voice.example.test",
+            queries: &[SRV, HOST],
+            expected: Resolution::Endpoint(server()),
+        }),
+        ..numeric_policy()
+    }
+}
+
+fn dial_session(trace: &mut Recorder, epoch: u64, target: SocketAddr) {
+    trace.emit(epoch, Event::DialSession(target, SESSION_SOCKET_ID));
+    trace.emit(epoch, Event::Acquire(SESSION_SOCKET));
+}
+
+fn dialed() -> (Recorder, Peer) {
     let mut trace = started(Phase::Resolution);
     trace.emit(EPOCH, Event::Resolved(Resolution::Endpoint(server())));
     trace.emit(EPOCH, Event::Checkpoint(Phase::Handshake));
-    trace.emit(EPOCH, Event::DialSession(server()));
-    trace.emit(EPOCH, Event::Checkpoint(phase));
+    dial_session(&mut trace, EPOCH, server());
     let peer = Peer {
         target: server(),
         id: 1,
     };
     (trace, peer)
+}
+
+fn admit(trace: &mut Recorder, epoch: u64, peer: Peer, phase: Phase) {
+    trace.emit(epoch, Event::PeerSeen(peer));
+    trace.emit(epoch, Event::Identify(peer, UNSIGNED));
+    trace.emit(epoch, Event::Checkpoint(phase));
+}
+
+fn admitted_session(phase: Phase) -> Recorder {
+    let (mut trace, peer) = dialed();
+    admit(&mut trace, EPOCH, peer, phase);
+    trace
 }
 
 #[test]
@@ -112,7 +153,7 @@ fn resolves_numeric_host_and_srv_without_unapproved_fallbacks() {
         let plan = ResolutionPlan {
             input,
             queries,
-            expected: Some(expected),
+            expected,
         };
         let mut trace = started(Phase::Resolution);
         for &query in plan.queries {
@@ -125,7 +166,12 @@ fn resolves_numeric_host_and_srv_without_unapproved_fallbacks() {
         };
         match expected {
             Resolution::Endpoint(target) => {
-                rejects(&trace, &policy, Event::DialSession(target), Route);
+                rejects(
+                    &trace,
+                    &policy,
+                    Event::DialSession(target, SESSION_SOCKET_ID),
+                    Route,
+                );
                 if input == "voice.example.test:9991" {
                     let srv_port = Resolution::Endpoint(endpoint("192.0.2.11:9990"));
                     rejects(
@@ -137,8 +183,15 @@ fn resolves_numeric_host_and_srv_without_unapproved_fallbacks() {
                 }
                 trace.emit(EPOCH, Event::Resolved(expected));
                 let wrong_target = endpoint("192.0.2.99:9987");
-                rejects(&trace, &policy, Event::DialSession(wrong_target), Route);
-                trace.emit(EPOCH, Event::DialSession(target));
+                rejects(
+                    &trace,
+                    &policy,
+                    Event::DialSession(wrong_target, SESSION_SOCKET_ID),
+                    Route,
+                );
+                trace.emit(EPOCH, Event::Checkpoint(Phase::Handshake));
+                dial_session(&mut trace, EPOCH, target);
+                close_dialed(&mut trace, false);
             }
             Resolution::Timeout | Resolution::Malformed => {
                 if expected == Resolution::Timeout {
@@ -151,11 +204,16 @@ fn resolves_numeric_host_and_srv_without_unapproved_fallbacks() {
                     trace.advance(RESOLUTION_LIMIT_MS);
                 }
                 trace.emit(EPOCH, Event::Resolved(expected));
-                rejects(&trace, &policy, Event::DialSession(server()), Route);
+                rejects(
+                    &trace,
+                    &policy,
+                    Event::DialSession(server(), SESSION_SOCKET_ID),
+                    Route,
+                );
                 rejects(&trace, &policy, Event::Query(HOST), Route);
+                close(&mut trace);
             }
         }
-        close(&mut trace);
         assert_eq!(trace.check(&policy), Ok(()), "{fixture} {expected:?}");
     }
 }
@@ -164,7 +222,12 @@ fn resolves_numeric_host_and_srv_without_unapproved_fallbacks() {
 fn rejects_socket_attempts_outside_approved_routes() {
     let trace = started(Phase::Resolution);
     let policy = numeric_policy();
-    rejects(&trace, &policy, Event::DialSession(server()), Route);
+    rejects(
+        &trace,
+        &policy,
+        Event::DialSession(server(), SESSION_SOCKET_ID),
+        Route,
+    );
     rejects(&trace, &policy, Event::Query(HOST), Route);
     for route in [
         OtherRoute::NicknameHttps,
@@ -178,8 +241,68 @@ fn rejects_socket_attempts_outside_approved_routes() {
 }
 
 #[test]
+fn cancels_pending_dns_with_the_same_plan_as_successful_resolution() {
+    let policy = dns_policy();
+    let mut pending = started(Phase::Resolution);
+    pending.emit(EPOCH, Event::Acquire(TASK));
+    pending.emit(EPOCH, Event::Query(SRV));
+    let expected = Resolution::Endpoint(server());
+    rejects(
+        &pending,
+        &policy,
+        Event::Resolved(expected),
+        Violation::Resolution,
+    );
+    rejects(&pending, &policy, Event::Query(SRV_TARGET), Route);
+    rejects(
+        &pending,
+        &policy,
+        Event::DialSession(server(), SESSION_SOCKET_ID),
+        Route,
+    );
+
+    let mut resolved = pending.clone();
+    resolved.emit(EPOCH, Event::Query(HOST));
+    rejects(
+        &resolved,
+        &policy,
+        Event::Resolved(Resolution::Endpoint(endpoint("192.0.2.99:9987"))),
+        Violation::Resolution,
+    );
+    resolved.emit(EPOCH, Event::Resolved(expected));
+    resolved.emit(EPOCH, Event::Release(TASK));
+    resolved.emit(EPOCH, Event::Checkpoint(Phase::Handshake));
+    close(&mut resolved);
+    assert_eq!(resolved.check(&policy), Ok(()));
+
+    let mut skipped_result = pending.clone();
+    skipped_result.emit(EPOCH, Event::Checkpoint(Phase::Handshake));
+    skipped_result.emit(EPOCH, Event::CloseRequested);
+    skipped_result.emit(EPOCH, Event::Release(TASK));
+    rejects(
+        &skipped_result,
+        &policy,
+        Event::Closed,
+        Violation::Resolution,
+    );
+
+    pending.emit(EPOCH, Event::CloseRequested);
+    rejects(&pending, &policy, Event::Resolved(expected), LateAction);
+    rejects(&pending, &policy, Event::Closed, ResourceLeak);
+    pending.advance(CLOSE_LIMIT_MS);
+    pending.emit(EPOCH, Event::Release(TASK));
+    assert_eq!(pending.check(&policy), Err(CloseOrder));
+
+    let mut tardy = pending.clone();
+    tardy.advance(1);
+    rejects(&tardy, &policy, Event::Closed, CloseDeadline);
+    pending.emit(EPOCH, Event::Closed);
+    assert_eq!(pending.check(&policy), Ok(()));
+}
+
+#[test]
 fn only_authorized_metadata_can_enter() {
-    let (mut trace, peer) = dialed(Phase::Handshake);
+    let (mut trace, peer) = dialed();
     let policy = numeric_policy();
     trace.emit(EPOCH, Event::PeerSeen(peer));
     for tuple in [
@@ -226,7 +349,7 @@ fn only_authorized_metadata_can_enter() {
     rejects(
         &resolved,
         &unsupported,
-        Event::DialSession(server()),
+        Event::DialSession(server(), SESSION_SOCKET_ID),
         Violation::Identification,
     );
     let signed = ClientMetadata {
@@ -240,14 +363,14 @@ fn only_authorized_metadata_can_enter() {
         };
         let mut authorized = trace.clone();
         authorized.emit(EPOCH, Event::Identify(peer, tuple));
-        close(&mut authorized);
+        close_dialed(&mut authorized, false);
         assert_eq!(authorized.check(&policy), Ok(()), "{tuple:?}");
     }
 }
 
 #[test]
 fn rejects_proof_to_changed_peer() {
-    let (mut trace, peer) = dialed(Phase::Handshake);
+    let (mut trace, peer) = dialed();
     let policy = numeric_policy();
     let proof = Event::Disclose(peer, Disclosure::Proof);
     rejects(&trace, &policy, proof, Trust);
@@ -282,8 +405,8 @@ fn rejects_proof_to_changed_peer() {
     changed.emit(EPOCH, Event::PeerSeen(peer));
     rejects(&changed, &policy, proof, Trust);
     rejects(&trace, &policy, Event::PrivateDiagnostic, Diagnostics);
-    close(&mut trace);
-    close(&mut changed);
+    close_dialed(&mut trace, false);
+    close_dialed(&mut changed, false);
     assert_eq!(trace.check(&policy), Ok(()));
     assert_eq!(changed.check(&policy), Ok(()));
 }
@@ -308,14 +431,13 @@ fn rejects_transfer(trace: &Recorder, policy: &Policy, ticket: Ticket) {
 #[test]
 fn rejects_unsolicited_expired_or_mismatched_transfer_io() {
     let policy = numeric_policy();
-    let (mut trace, peer) = dialed(Phase::Ready);
-    trace.emit(EPOCH, Event::PeerSeen(peer));
+    let mut trace = admitted_session(Phase::Ready);
     let ticket = download_ticket();
     let key = ticket.key;
     let mut unsolicited = trace.clone();
     unsolicited.emit(EPOCH, Event::Offer(ticket));
     rejects_transfer(&unsolicited, &policy, ticket);
-    close(&mut unsolicited);
+    close_dialed(&mut unsolicited, true);
     assert_eq!(unsolicited.check(&policy), Ok(()));
 
     trace.emit(EPOCH, Event::Grant(key, 10));
@@ -345,34 +467,33 @@ fn rejects_unsolicited_expired_or_mismatched_transfer_io() {
         rejects_transfer(&mismatch, &policy, wrong);
         // An ignored response cannot confer authorization on the pending request.
         rejects_transfer(&mismatch, &policy, ticket);
-        close(&mut mismatch);
+        close_dialed(&mut mismatch, true);
         assert_eq!(mismatch.check(&policy), Ok(()), "{wrong:?}");
     }
     let mut expired = trace.clone();
     expired.advance(10);
     expired.emit(EPOCH, Event::Offer(ticket));
     rejects_transfer(&expired, &policy, ticket);
-    close(&mut expired);
+    close_dialed(&mut expired, true);
     assert_eq!(expired.check(&policy), Ok(()));
 
     trace.emit(EPOCH, Event::Offer(ticket));
     let mut revoked = trace.clone();
     revoked.emit(EPOCH, Event::Revoke(key));
     rejects_transfer(&revoked, &policy, ticket);
-    close(&mut revoked);
+    close_dialed(&mut revoked, true);
     assert_eq!(revoked.check(&policy), Ok(()));
 
     trace.advance(10);
     rejects_transfer(&trace, &policy, ticket);
-    close(&mut trace);
+    close_dialed(&mut trace, true);
     assert_eq!(trace.check(&policy), Ok(()));
 }
 
 #[test]
 fn transfer_dial_and_token_are_one_shot_and_bound_to_the_socket() {
     let policy = numeric_policy();
-    let (mut trace, peer) = dialed(Phase::Ready);
-    trace.emit(EPOCH, Event::PeerSeen(peer));
+    let mut trace = admitted_session(Phase::Ready);
     let ticket = download_ticket();
     trace.emit(EPOCH, Event::Grant(ticket.key, 10));
     trace.emit(EPOCH, Event::Offer(ticket));
@@ -380,10 +501,16 @@ fn transfer_dial_and_token_are_one_shot_and_bound_to_the_socket() {
     rejects_transfer(&trace, &policy, different_token);
     let write = Event::WriteToken(ticket, 1);
     rejects(&trace, &policy, write, TokenWrite);
+    rejects(
+        &trace,
+        &policy,
+        Event::DialTransfer(ticket, SESSION_SOCKET_ID),
+        TransferDial,
+    );
 
     trace.emit(EPOCH, Event::DialTransfer(ticket, 1));
     rejects(&trace, &policy, write, TokenWrite);
-    trace.emit(EPOCH, Event::Acquire(SOCKET));
+    trace.emit(EPOCH, Event::Acquire(FIRST_TRANSFER_SOCKET));
     rejects(&trace, &policy, Event::WriteToken(ticket, 2), TokenWrite);
     rejects(
         &trace,
@@ -423,9 +550,11 @@ fn transfer_dial_and_token_are_one_shot_and_bound_to_the_socket() {
         (Event::DialTransfer(ticket, 1), Err(TransferDial)),
         (write, Err(TokenWrite)),
         (Event::DialTransfer(ticket, 3), Err(TransferDial)),
-        (Event::Release(SOCKET), Ok(())),
+        (Event::Release(FIRST_TRANSFER_SOCKET), Ok(())),
         (Event::Release(second_socket), Ok(())),
         (Event::CloseRequested, Ok(())),
+        (Event::Quit(SESSION_SOCKET_ID), Ok(())),
+        (Event::Release(SESSION_SOCKET), Ok(())),
         (Event::Closed, Ok(())),
     ] {
         assert_eq!(
@@ -437,21 +566,44 @@ fn transfer_dial_and_token_are_one_shot_and_bound_to_the_socket() {
     assert_eq!(monitor.finish(), Ok(()));
 }
 
-const SOCKET: Resource = Resource::Socket(1);
-const TASK: Resource = Resource::Task(1);
-const WORKER: Resource = Resource::Worker(1);
 const CANCELLATION_PHASES: [(Phase, &[Resource], bool); 6] = [
     (Phase::Resolution, &[TASK], false),
-    (Phase::Handshake, &[TASK, SOCKET], false),
-    (Phase::Synchronization, &[TASK, SOCKET], true),
+    (Phase::Handshake, &[TASK, SESSION_SOCKET], false),
+    (Phase::Synchronization, &[TASK, SESSION_SOCKET], true),
     (Phase::IdentityWork, &[TASK, WORKER], false),
-    (Phase::Ready, &[TASK, SOCKET], true),
+    (Phase::Ready, &[TASK, SESSION_SOCKET], true),
     (Phase::ReconnectBackoff, &[TASK], false),
 ];
 
-fn acquire(trace: &mut Recorder, epoch: u64, resources: &[Resource]) {
-    for &resource in resources {
-        trace.emit(epoch, Event::Acquire(resource));
+fn begin_cancellation_attempt(trace: &mut Recorder, epoch: u64, phase: Phase) {
+    trace.emit(epoch, Event::Begin(Phase::Resolution));
+    trace.emit(epoch, Event::Acquire(TASK));
+    trace.emit(epoch, Event::Query(SRV));
+    if phase == Phase::Resolution {
+        return;
+    }
+
+    trace.emit(epoch, Event::Query(HOST));
+    trace.emit(epoch, Event::Resolved(Resolution::Endpoint(server())));
+    trace.emit(epoch, Event::Checkpoint(Phase::Handshake));
+    dial_session(trace, epoch, server());
+    match phase {
+        Phase::Handshake => {}
+        Phase::Synchronization | Phase::Ready => {
+            let peer = Peer {
+                target: server(),
+                id: 1,
+            };
+            admit(trace, epoch, peer, phase);
+        }
+        Phase::IdentityWork | Phase::ReconnectBackoff => {
+            trace.emit(epoch, Event::Release(SESSION_SOCKET));
+            trace.emit(epoch, Event::Checkpoint(phase));
+            if phase == Phase::IdentityWork {
+                trace.emit(epoch, Event::Acquire(WORKER));
+            }
+        }
+        Phase::Resolution => unreachable!("lookup is pending in the resolution fixture"),
     }
 }
 
@@ -462,31 +614,77 @@ fn release(trace: &mut Recorder, epoch: u64, resources: &[Resource]) {
 }
 
 #[test]
+fn admitted_close_requires_a_quit_attempt() {
+    let policy = numeric_policy();
+    let quit = Event::Quit(SESSION_SOCKET_ID);
+    for phase in [Phase::Synchronization, Phase::Ready] {
+        let mut trace = admitted_session(phase);
+        rejects(&trace, &policy, quit, CloseOrder);
+        trace.emit(EPOCH, Event::CloseRequested);
+        rejects(&trace, &policy, Event::Closed, ResourceLeak);
+
+        let mut released_first = trace.clone();
+        released_first.emit(EPOCH, Event::Release(SESSION_SOCKET));
+        rejects(&released_first, &policy, Event::Closed, CloseOrder);
+        rejects(&released_first, &policy, quit, CloseOrder);
+
+        trace.advance(CLOSE_LIMIT_MS);
+        trace.emit(EPOCH, Event::CloseRequested);
+        let mut tardy = trace.clone();
+        tardy.advance(1);
+        rejects(&tardy, &policy, quit, CloseDeadline);
+
+        trace.emit(EPOCH, quit);
+        rejects(&trace, &policy, quit, CloseOrder);
+        trace.emit(EPOCH, Event::Release(SESSION_SOCKET));
+        trace.emit(EPOCH, Event::Closed);
+        assert_eq!(trace.check(&policy), Ok(()), "{phase:?}");
+    }
+}
+
+#[test]
+fn quit_requires_the_admitted_session_socket_to_still_be_active() {
+    let policy = numeric_policy();
+    let mut trace = admitted_session(Phase::Ready);
+    let ticket = download_ticket();
+    trace.emit(EPOCH, Event::Grant(ticket.key, 10));
+    trace.emit(EPOCH, Event::Offer(ticket));
+    trace.emit(EPOCH, Event::DialTransfer(ticket, 1));
+    trace.emit(EPOCH, Event::Acquire(FIRST_TRANSFER_SOCKET));
+    trace.emit(EPOCH, Event::CloseRequested);
+
+    rejects(&trace, &policy, Event::Quit(1), CloseOrder);
+    let quit = Event::Quit(SESSION_SOCKET_ID);
+    let mut released_first = trace.clone();
+    released_first.emit(EPOCH, Event::Release(SESSION_SOCKET));
+    rejects(&released_first, &policy, quit, CloseOrder);
+    rejects(&released_first, &policy, Event::Closed, ResourceLeak);
+    released_first.emit(EPOCH, Event::Release(FIRST_TRANSFER_SOCKET));
+    rejects(&released_first, &policy, Event::Closed, CloseOrder);
+
+    trace.emit(EPOCH, quit);
+    trace.emit(EPOCH, Event::Release(SESSION_SOCKET));
+    rejects(&trace, &policy, Event::Closed, ResourceLeak);
+    trace.emit(EPOCH, Event::Release(FIRST_TRANSFER_SOCKET));
+    trace.emit(EPOCH, Event::Closed);
+    assert_eq!(trace.check(&policy), Ok(()));
+}
+
+#[test]
 fn closes_thirty_attempts_across_all_cancellation_phases() {
-    let policy = Policy {
-        resolution: Some(ResolutionPlan {
-            input: "voice.example.test",
-            queries: &[SRV, HOST],
-            expected: None,
-        }),
-        ..Policy::default()
-    };
+    let policy = dns_policy();
     let mut trace = Recorder::default();
     for (cycle, (phase, resources, admitted)) in
         CANCELLATION_PHASES.into_iter().cycle().take(30).enumerate()
     {
         let epoch = EPOCH + cycle as u64;
-        trace.emit(epoch, Event::Begin(phase));
+        begin_cancellation_attempt(&mut trace, epoch, phase);
         if epoch > EPOCH {
             trace.emit(epoch - 1, Event::CompletionArrived);
         }
-        acquire(&mut trace, epoch, resources);
-        if phase == Phase::Resolution {
-            trace.emit(epoch, Event::Query(SRV));
-        }
         trace.emit(epoch, Event::CloseRequested);
         if admitted {
-            trace.emit(epoch, Event::Quit);
+            trace.emit(epoch, Event::Quit(SESSION_SOCKET_ID));
         }
         trace.advance(1);
         trace.emit(epoch, Event::CloseRequested);
@@ -498,14 +696,14 @@ fn closes_thirty_attempts_across_all_cancellation_phases() {
         trace.emit(epoch, Event::CloseRequested);
     }
     assert_eq!(trace.check(&policy), Ok(()));
-    trace.emit(EPOCH + 30, Event::Begin(Phase::Ready));
+    begin_cancellation_attempt(&mut trace, EPOCH + 30, Phase::Ready);
     trace.emit(EPOCH + 29, Event::Publish);
     assert_eq!(trace.check(&policy), Err(Epoch));
 }
 
 #[test]
 fn rejects_cancellation_leaks_and_late_actions_in_every_phase() {
-    let policy = Policy::default();
+    let policy = dns_policy();
     let peer = Peer {
         target: server(),
         id: 1,
@@ -515,15 +713,15 @@ fn rejects_cancellation_leaks_and_late_actions_in_every_phase() {
         Event::Send(peer),
         Event::Disclose(peer, Disclosure::Proof),
         Event::Query(HOST),
-        Event::DialSession(server()),
+        Event::DialSession(server(), SESSION_SOCKET_ID),
         Event::DialTransfer(download_ticket(), 1),
         Event::WriteToken(download_ticket(), 1),
         Event::Acquire(Resource::Task(2)),
         Event::Reconnect,
     ];
     for (phase, resources, admitted) in CANCELLATION_PHASES {
-        let mut trace = started(phase);
-        acquire(&mut trace, EPOCH, resources);
+        let mut trace = Recorder::default();
+        begin_cancellation_attempt(&mut trace, EPOCH, phase);
         rejects(&trace, &policy, Event::Reconnect, AutonomousReconnect);
         trace.emit(EPOCH, Event::CloseRequested);
         assert_eq!(trace.check(&policy), Err(CloseOrder), "{phase:?}");
@@ -541,9 +739,9 @@ fn rejects_cancellation_leaks_and_late_actions_in_every_phase() {
         }
 
         if admitted {
-            trace.emit(EPOCH, Event::Quit);
+            trace.emit(EPOCH, Event::Quit(SESSION_SOCKET_ID));
         }
-        rejects(&trace, &policy, Event::Quit, CloseOrder);
+        rejects(&trace, &policy, Event::Quit(SESSION_SOCKET_ID), CloseOrder);
         release(&mut trace, EPOCH, resources);
         let mut tardy = trace.clone();
         tardy.advance(CLOSE_LIMIT_MS);
@@ -554,6 +752,7 @@ fn rejects_cancellation_leaks_and_late_actions_in_every_phase() {
         trace.emit(EPOCH, Event::Closed);
         assert_eq!(trace.check(&policy), Ok(()), "{phase:?}");
         rejects(&trace, &policy, Event::Closed, CloseOrder);
+        rejects(&trace, &policy, Event::Quit(SESSION_SOCKET_ID), LateAction);
         for action in late_actions {
             rejects(&trace, &policy, action, LateAction);
         }
