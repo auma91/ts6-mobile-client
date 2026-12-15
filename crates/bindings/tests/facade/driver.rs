@@ -14,6 +14,9 @@ use ts6_session::transport::{
 };
 use ts6_store::{Scope, Store};
 
+#[path = "welcome_members.rs"]
+mod welcome_members;
+
 #[derive(Default)]
 struct Wire {
     fingerprint: Cell<Option<PeerFingerprint>>,

@@ -1,13 +1,82 @@
 # Loopback connection probe for issue #10
 
-This nonshipping workspace takes an already issued Init1 step 4 through one
-unconfirmed key agreement on the same loopback socket. Anyone
+This nonshipping workspace runs a numeric resolver preview, explicit
+approval, Init1, opening command ACKs, unconfirmed key agreement and
+local disposable proof inspection on one client socket. Anyone
 can forge the opening EAX frames. A replayed license signature can pass the
 pin check without binding beta or proving current possession of a key.
 **Never release an identity or password, log in or send application traffic
 on the strength of this result.**
 
-## Owner contract
+## Coordinator example
+
+Only the coordinator with explicit IPv4 loopback consent should run
+[`connect`](examples/connect.rs). From the repository root, use cached
+dependencies and the standalone manifest. Cargo's offline flag controls
+dependency access. The example itself opens two real ephemeral UDP sockets
+on `127.0.0.1`.
+
+```powershell
+cargo run --example connect --offline --locked -j2 --manifest-path experiments/connection/Cargo.toml
+cargo run --example connect --offline --locked -j2 --manifest-path experiments/connection/Cargo.toml -- --recover
+```
+
+Supply at most one option after Cargo's `--`.
+
+| Option | Expected result | Exit |
+| --- | --- | --- |
+| None | Both ACKs checked and disposable proof inspected locally | 0 |
+| `--cancel` | Cancel immediately after client bind, before the first send | 3 |
+| `--timeout` | Withhold the cookie until the 250 ms opening deadline | 4 |
+| `--recover` | Withhold the first cookie, then approve one fresh epoch and finish inspection | 0 |
+| `--wrong-pin` | Check both ACKs and reject the mismatched pin during agreement | 5 |
+| Unknown or extra arguments | Print usage without echoing arguments or opening sockets | 2 |
+
+Other flow or fixture failures exit 1. Each ordinary attempt gets five
+seconds. An independent 5.5 second limit per attempt covers the synthetic
+peer and final ACK wait. The peer checks the preselected client port,
+hello, cookie echo, challenge echo and ACKs across packet-ID rollover.
+It sends the second signed-command fragment only after checking the first ACK.
+
+The example accepts no address, credential, identity, key or payload.
+It uses a synthetic build, fixed license time, public per-epoch hello
+bytes and [local fixtures](tests/support/mod.rs). Step 4 generates a fresh
+disposable key. Only the opening packets and ACKs leave the client socket.
+Diagnostics contain fixed categories without addresses, packets or key
+material. **Trust remains unconfirmed. No client proof is sent and no
+login occurs.** This cannot establish live interoperability.
+
+## Serialized flow
+
+[`flow::Flow`](flow.rs) owns the full exchange independently of the example.
+Supply an unused `Attempt`, a shared monotonic `Clock`, a millisecond budget
+and `Config` with independently selected build, pin, root and framing inputs.
+Only `127.0.0.1` with a nonzero port is accepted. The resolver has no DNS
+provider capable of issuing a query. The `active` callback samples the current
+attempt, endpoint and Unix seconds on demand. Return `None` on uncertainty
+or withdrawal. The separate `approve` callback must check the exact preview
+and consent for this build, step 4, challenge replays and ACKs before
+returning a fresh four-byte nonce. Use OS randomness outside synthetic tests.
+
+Poll on one serialized owner. Each turn advances at most one stage.
+`UdpOpening` hands its socket to `UdpClientEk` with eight puzzle rounds
+per turn. `Probe::with_acks` consumes the issued response and keeps the
+matching key beside it until `Handoff::inspect_proof` consumes both.
+The UDP drivers bound a turn to eight receives and one send. Schedule the
+next turn after `Pending` using `poll_after()` (up to 2 ms, capped by the
+remaining budget). A single absolute deadline covers preview through
+inspection, capped at the session's 30 seconds. Keep callbacks bounded.
+Synchronous work can be checked for expiry but cannot be interrupted.
+
+Call `cancel()` between turns or drop the flow to release the socket and
+any key immediately. Every `Ready` ends the attempt. Only socket loss
+and timeout allow explicit `retry(timeout_ms)`. It increments the epoch
+without wrapping and restarts at preview with a new budget. Activate the
+returned attempt before polling again. No previous approval, socket, key
+or response carries forward. Pin, protocol, scope and consent failures
+cannot restart this flow.
+
+## Lower-level probe contract
 
 1. Obtain consent for the exact build, destination and exchange before
    starting Init1. The session driver can replay the cached step 4 for an
@@ -64,7 +133,7 @@ check takes precedence when proof inspection reports an error at expiry.
 
 The [lock](Cargo.lock) resolves 46 registry packages offline. Their checksums
 match the union of the [command](../command-frames/Cargo.lock) and
-[proof](../peer-proof/Cargo.lock) lab locks. The test-only wire builders
+[proof](../peer-proof/Cargo.lock) lab locks. The synthetic wire builders
 follow the local [session example](../../crates/session/examples/init1_loopback.rs)
 and [synthetic agreement fixtures](../peer-proof/agreement_tests.rs).
 See the [framing](../command-frames/README.md) and [proof](../peer-proof/README.md)
@@ -73,38 +142,46 @@ labs for source notes and limitations.
 Run from this directory with cached dependencies in PowerShell.
 
 ```powershell
-New-Item -ItemType Directory -Force -Path target | Out-Null
-$env:TEMP = (Resolve-Path -LiteralPath target).Path
+New-Item -ItemType Directory -Force -Path target/tmp | Out-Null
+$env:TEMP = (Resolve-Path -LiteralPath target/tmp).Path
 $env:TMP = $env:TEMP
-$env:CARGO_TARGET_DIR = $env:TEMP
+$env:TMPDIR = $env:TEMP
+$env:CARGO_TARGET_DIR = (Resolve-Path -LiteralPath target).Path
 $env:CARGO_NET_OFFLINE = 'true'
 cargo fmt --all -- --check
 cargo clippy --offline --locked -j2 --all-targets -- -D warnings
-cargo test --offline --locked -j2
+cargo build --offline --locked -j2 --example connect
+cargo test --offline --locked -j2 --all-targets --no-run
+cargo test --offline --locked -j2 --lib
 ```
 
-Formatting and Clippy passed. All three [socket-free tests](tests.rs) passed.
-They check scope changes and missing activation, reject bad tags, gaps and
-conflicting copies, and drive a signed two-block fixture through duplicate
-handling, packet-ID rollover and in-memory agreement. They do not exercise
-the UDP driver.
+The [socket-free owner tests](flow_tests.rs) stop before socket acquisition
+and cover preview approval, withdrawal, cancellation, deadline accounting,
+route restrictions, retry eligibility, stale activation and epoch exhaustion.
+The [other library tests](tests.rs) verify ACK tags and counters, check
+scope changes and missing activation, reject bad tags, gaps and conflicting
+copies, and drive a signed two-block fixture through duplicate handling,
+packet-ID rollover and in-memory agreement.
 
-The [coordinator test](tests/loopback.rs) is ignored by default and was
-run separately in debug and release.
-Only the coordinator should run it with explicit loopback consent.
+Only the coordinator should run the ignored socket tests with explicit
+loopback consent. The example test checks all five modes. The
+[UDP tests](tests/loopback.rs) include port release after cancellation,
+drop and timeout.
 
 ```powershell
-cargo test --offline --locked -j2 --test loopback -- --ignored --exact issued_socket_to_scoped_candidate
+cargo test --offline --locked -j2 --example connect -- --ignored --exact connection_modes
+cargo test --offline --locked -j2 --test loopback -- --ignored
 ```
 
-It uses an IPv4 literal with DNS disabled, ephemeral loopback ports, the
-real resolver and UDP opening, a synthetic cookie and challenge, and
-`OsDisposable` for step 4. It sends the signed fixture in two initial EAX
+The lower-level probe test uses an IPv4 literal with DNS disabled, ephemeral
+loopback ports, the real resolver and UDP opening, a synthetic cookie and
+challenge, and `OsDisposable` or `UdpClientEk` for step 4.
+It sends the signed fixture in two initial EAX
 frames and checks one-shot handoff, wrong pin, cancellation, changed epoch,
 socket and license expiry, including changes during inspection.
-The ACK case decrypts both
-acknowledgements at the synthetic peer. It verifies the original source
+The ACK case decrypts both acknowledgements at the synthetic peer.
+It verifies the original source
 port, both packet counters at rollover and an exact retry after simulated
 loss of the first ACK. The passive cases check for unexpected sends.
-Neither test path
-establishes server interoperability, key confirmation or peer trust.
+These tests cannot establish server interoperability, key confirmation
+or peer trust.
