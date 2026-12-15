@@ -1,6 +1,8 @@
-//! Serialized classic channel transfers over opaque handles and injected I/O.
+//! Concurrent classic channel transfers over opaque handles and injected I/O.
 //! Drive control events and deadlines through `Files` while it owns the session.
 //! A positive control acknowledgement permits data I/O. Publication completes it.
+//! On a control revision change or resync, read `Files::terminal_results` at the
+//! current cursor. Acknowledge negotiation receipts and file results separately.
 
 use crate::control::{
     self, Capability, Command, Context, Control, Cursor, Intent, Outcome, Phase, ReceiptId, Update,
@@ -14,11 +16,7 @@ mod tests;
 
 pub const CHUNK_BYTES: usize = 16 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Direction {
-    Upload,
-    Download,
-}
+pub use crate::control::Direction;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection {
@@ -91,7 +89,8 @@ pub enum PublishError {
 }
 
 /// Synchronous, bounded port. Keep staged bytes private and bind resources to
-/// the original receipt, handles and revision. An open or write may fail partway.
+/// the original receipt, handles and revision. Calls for different receipts may
+/// interleave. An open or write may fail partway.
 pub trait FileIo {
     fn inspect(&self, target: Target) -> Result<Access, IoError>;
     /// Open the approved source revision and prepare private staging.
@@ -149,20 +148,21 @@ pub struct Progress {
 
 #[derive(Clone, Copy)]
 struct Active {
+    progress: Progress,
     offer: Offer,
     opened: bool,
     deadline: u64,
 }
 
-/// Owns one data slot and keeps the latest progress. Control's receipt journal
-/// remains available separately to the single session consumer.
+/// Each admission reserves a file result slot through explicit acknowledgement,
+/// even across reconnect or control history overflow.
 pub struct Files<T: Transport, A: AudioSource, C: Clock, I: FileIo> {
     control: Control<T, A, C>,
     io: I,
     clock: C,
     idle_ms: Id,
-    active: Option<Active>,
-    progress: Option<Progress>,
+    active: Vec<Active>,
+    terminal: Vec<Progress>,
 }
 
 impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
@@ -174,8 +174,8 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
             io,
             clock,
             idle_ms,
-            active: None,
-            progress: None,
+            active: Vec::new(),
+            terminal: Vec::with_capacity(control::RECEIPT_CAPACITY),
         }
     }
 
@@ -183,8 +183,36 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
         &self.control
     }
 
+    /// Single-transfer convenience. Returns the newest active or last retained result.
     pub fn progress(&self) -> Option<Progress> {
-        self.progress
+        self.active
+            .last()
+            .map(|a| a.progress)
+            .or_else(|| self.terminal.last().copied())
+    }
+
+    /// Sample coalesced progress in admission order, including pending negotiations.
+    pub fn active_progress(&self) -> impl Iterator<Item = Progress> + '_ {
+        self.active.iter().map(|a| a.progress)
+    }
+
+    /// Terminal file outcomes in completion order, including earlier epochs.
+    pub fn terminal_results(&self, cursor: Cursor) -> Result<&[Progress], control::Error> {
+        if cursor != self.control.snapshot().cursor() {
+            return Err(control::Error::Stale);
+        }
+        Ok(&self.terminal)
+    }
+
+    pub fn acknowledge_result(&mut self, id: ReceiptId) -> Result<(), control::Error> {
+        let index = self
+            .terminal
+            .iter()
+            .position(|p| p.id == id)
+            .ok_or(control::Error::WrongTarget)?;
+        self.terminal.remove(index);
+        self.control.publish_file_results();
+        Ok(())
     }
 
     /// Inspect the destination and quota before asking the user to approve.
@@ -208,9 +236,21 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
 
     /// Call only on explicit approval of this offer. Request IDs follow
     /// Control's monotonic sequence. Each attempt needs a new approval.
+    /// Concurrent attempts need distinct remote objects and picker handles.
+    /// A full result journal returns Busy until the consumer frees a slot.
     pub fn approve(&mut self, offer: Offer, request: RequestId) -> Result<ReceiptId, Error> {
         self.tick();
-        if self.active.is_some() {
+        let Target {
+            context,
+            channel,
+            selection,
+        } = offer.target;
+        if self.active.len() + self.terminal.len() >= control::RECEIPT_CAPACITY
+            || self.active.iter().any(|active| {
+                let other = active.offer.target.selection;
+                other.file == selection.file || other.local == selection.local
+            })
+        {
             return Err(control::Error::Busy.into());
         }
         if offer.cursor != self.control.snapshot().cursor() {
@@ -222,31 +262,27 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
         if access != offer.access {
             return Err(control::Error::Stale.into());
         }
-        let Target {
-            context,
-            channel,
-            selection,
-        } = offer.target;
-        self.control.submit(Command {
+        self.submit_and_reconcile(Command {
             schema: control::SCHEMA,
             context,
             id: request,
-            intent: Intent::Transfer {
+            intent: Intent::NegotiateTransfer {
+                direction: selection.direction,
                 channel,
                 file: selection.file,
             },
         })?;
         let id = ReceiptId { context, request };
-        self.active = Some(Active {
+        self.active.push(Active {
+            progress: Progress {
+                id,
+                bytes: 0,
+                total: access.bytes,
+                status: Status::AwaitingAck,
+            },
             offer,
             opened: false,
             deadline: 0,
-        });
-        self.progress = Some(Progress {
-            id,
-            bytes: 0,
-            total: access.bytes,
-            status: Status::AwaitingAck,
         });
         Ok(id)
     }
@@ -254,21 +290,23 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
     /// Copy at most one chunk, or check EOF and publish. Use the original
     /// receipt and expected offset. Operational failures appear in progress.
     pub fn pump(&mut self, id: ReceiptId, offset: u64) -> Result<(), Error> {
-        let progress = self.current(id)?;
-        if offset != progress.bytes {
+        let index = self.current(id)?;
+        if offset != self.active[index].progress.bytes {
             return Err(control::Error::Stale.into());
         }
         self.tick();
-        let Some(active) = self.active.as_mut() else {
+        let Ok(index) = self.current(id) else {
             return Ok(());
         };
+        let active = &mut self.active[index];
+        let progress = active.progress;
         if progress.status == Status::AwaitingAck {
             return Err(control::Error::NotReady.into());
         }
         if !active.opened {
             active.opened = true;
             if self.io.open(id, active.offer).is_err() {
-                self.finish(Status::Failed(Error::Io));
+                self.finish(index, Status::Failed(Error::Io));
                 return Ok(());
             }
         }
@@ -286,22 +324,19 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
                     },
                     Err(error) => Status::Failed(error),
                 };
-                self.finish(status);
+                self.finish(index, status);
             }
-            Ok(0) => self.finish(Status::Failed(Error::Size)),
+            Ok(0) => self.finish(index, Status::Failed(Error::Size)),
             Ok(count) if remaining > 0 && count <= limit => {
                 if self.io.stage(id, &buffer[..count]).is_err() {
-                    self.finish(Status::Failed(Error::Io));
+                    self.finish(index, Status::Failed(Error::Io));
                 } else {
                     active.deadline = self.clock.now_ms().saturating_add(self.idle_ms.get());
-                    self.progress = Some(Progress {
-                        bytes: offset + count as u64,
-                        ..progress
-                    });
+                    active.progress.bytes += count as u64;
                 }
             }
-            Ok(_) => self.finish(Status::Failed(Error::Size)),
-            Err(_) => self.finish(Status::Failed(Error::Io)),
+            Ok(_) => self.finish(index, Status::Failed(Error::Size)),
+            Err(_) => self.finish(index, Status::Failed(Error::Io)),
         }
         Ok(())
     }
@@ -309,31 +344,37 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
     /// Before acknowledgement, use a fresh Control command ID to abort negotiation.
     /// After acknowledgement, cancel staging locally.
     pub fn cancel(&mut self, id: ReceiptId, abort_request: RequestId) -> Result<(), Error> {
-        let progress = self.current(id)?;
+        self.current(id)?;
         self.tick();
-        if self.active.is_none() {
+        let Ok(index) = self.current(id) else {
             return Ok(());
-        }
-        if progress.status == Status::AwaitingAck {
-            let result = self.control.submit(Command {
+        };
+        if self.active[index].progress.status == Status::AwaitingAck {
+            self.submit_and_reconcile(Command {
                 schema: control::SCHEMA,
                 context: id.context,
                 id: abort_request,
                 intent: Intent::Abort(id.request),
-            });
-            self.reconcile();
-            result?;
+            })?;
         } else {
-            self.finish(Status::Canceled);
+            self.finish(index, Status::Canceled);
         }
         Ok(())
     }
 
     /// Submit a non-file control command through the same serialized owner.
     pub fn submit(&mut self, command: Command) -> Result<(), control::Error> {
-        if matches!(command.intent, Intent::Transfer { .. } | Intent::Abort(_)) {
+        if matches!(
+            command.intent,
+            Intent::Transfer { .. } | Intent::NegotiateTransfer { .. } | Intent::Abort(_)
+        ) {
             return Err(control::Error::WrongTarget);
         }
+        self.submit_and_reconcile(command)
+    }
+
+    // Control can retire earlier negotiations during admission, even on error.
+    fn submit_and_reconcile(&mut self, command: Command) -> Result<(), control::Error> {
         let result = self.control.submit(command);
         self.reconcile();
         result
@@ -350,8 +391,28 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
         result
     }
 
+    /// Releases only the control receipt. For file completion use acknowledge_result.
     pub fn acknowledge_receipt(&mut self, id: ReceiptId) -> Result<(), control::Error> {
         self.control.acknowledge_receipt(id)
+    }
+
+    /// Shares the adapter sequence with updates. Even a rejected tree may
+    /// have retired deadlines before validation.
+    pub fn replace_tree(
+        &mut self,
+        context: Context,
+        sequence: u64,
+        rooms: &[control::Room],
+    ) -> Result<(), control::Error> {
+        let result = self.control.replace_tree(context, sequence, rooms);
+        self.reconcile();
+        result
+    }
+
+    /// Close capture immediately, before inspecting potentially revoked file access.
+    pub fn interrupt(&mut self) {
+        self.control.interrupt();
+        self.reconcile();
     }
 
     pub fn reconnect(
@@ -373,9 +434,10 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
         self.reconcile();
     }
 
-    fn current(&self, id: ReceiptId) -> Result<Progress, Error> {
-        self.progress
-            .filter(|progress| self.active.is_some() && progress.id == id)
+    fn current(&self, id: ReceiptId) -> Result<usize, Error> {
+        self.active
+            .iter()
+            .position(|a| a.progress.id == id)
             .ok_or(control::Error::Stale.into())
     }
 
@@ -405,60 +467,71 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
     }
 
     fn reconcile(&mut self) {
-        let (Some(active), Some(progress)) = (self.active, self.progress) else {
-            return;
-        };
-        let outcome = self
-            .control
-            .snapshot()
-            .view
-            .transfer
-            .filter(|receipt| receipt.identity() == progress.id)
-            .map(|receipt| receipt.outcome);
-        match outcome {
-            Some(Outcome::Pending | Outcome::Accepted) => {}
-            Some(Outcome::Aborted) => return self.finish(Status::Canceled),
-            Some(Outcome::Denied) => {
-                return self.finish(Status::Failed(control::Error::Denied.into()));
-            }
-            _ => return self.finish(Status::Uncertain),
-        }
-        if self.check_scope(active.offer.target).is_err() {
-            self.finish(Status::Canceled);
-        } else if let Err(error) = self.check_access(active.offer) {
-            // Retire local work immediately. Control may still receive the
-            // negotiation receipt or expire its own deadline.
-            self.finish(Status::Failed(error));
-        } else if outcome == Some(Outcome::Accepted) {
-            let now = self.clock.now_ms();
-            if progress.status == Status::AwaitingAck {
-                self.active = Some(Active {
-                    deadline: now.saturating_add(self.idle_ms.get()),
-                    ..active
-                });
-                self.progress = Some(Progress {
-                    status: Status::Transferring,
-                    ..progress
-                });
-            } else if now >= active.deadline {
-                self.finish(Status::Failed(Error::IdleTimeout));
+        let mut index = 0;
+        while index < self.active.len() {
+            if let Some(status) = self.reconcile_one(index) {
+                self.finish(index, status);
+            } else {
+                index += 1;
             }
         }
     }
 
-    fn finish(&mut self, status: Status) {
-        if let (Some(active), Some(progress)) = (self.active.take(), self.progress.as_mut()) {
-            progress.status = status;
-            if active.opened {
-                self.io.cleanup(progress.id);
+    fn reconcile_one(&mut self, index: usize) -> Option<Status> {
+        let Active {
+            offer,
+            progress,
+            deadline,
+            ..
+        } = self.active[index];
+        // Observe a terminal negotiation before the consumer can acknowledge it.
+        // Other requests may already have replaced the latest control view.
+        if progress.status == Status::AwaitingAck {
+            match self.control.transfer_outcome(progress.id) {
+                Some(Outcome::Pending) => {}
+                Some(Outcome::Accepted) => {
+                    let active = &mut self.active[index];
+                    active.progress.status = Status::Transferring;
+                    active.deadline = self.clock.now_ms().saturating_add(self.idle_ms.get());
+                }
+                Some(Outcome::Aborted) => return Some(Status::Canceled),
+                Some(Outcome::Denied) => {
+                    return Some(Status::Failed(control::Error::Denied.into()))
+                }
+                _ => return Some(Status::Uncertain),
             }
         }
+        if self.check_scope(offer.target).is_err() {
+            return Some(Status::Canceled);
+        }
+        if let Err(error) = self.check_access(offer) {
+            return Some(Status::Failed(error));
+        }
+        if progress.status == Status::Transferring && self.clock.now_ms() >= deadline {
+            return Some(Status::Failed(Error::IdleTimeout));
+        }
+        None
+    }
+
+    fn finish(&mut self, index: usize, status: Status) {
+        let active = self.active.remove(index);
+        let id = active.progress.id;
+        if active.progress.status == Status::AwaitingAck {
+            self.control.invalidate_transfer(id);
+        }
+        if active.opened {
+            self.io.cleanup(id);
+        }
+        self.terminal.push(Progress {
+            status,
+            ..active.progress
+        });
+        self.control.publish_file_results();
     }
 }
 
 impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Drop for Files<T, A, C, I> {
     fn drop(&mut self) {
-        self.finish(Status::Canceled);
-        self.control.close();
+        self.close();
     }
 }
