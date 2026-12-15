@@ -83,6 +83,11 @@ impl PeerFingerprint {
     pub fn new(verified_fingerprint: [u8; 32]) -> Self {
         Self(verified_fingerprint)
     }
+
+    /// Stable pin bytes for protected local storage. Keep out of diagnostics.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
 }
 
 /// Issued once per verified handshake. Numeric candidates can repeat across drivers.
@@ -218,8 +223,11 @@ pub enum FailureOrigin {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Incoming {
+    /// Legacy backend assertion without a setup token.
     Admitted,
     Synchronized(ChannelId),
+    /// Admission from the welcome decoder, scoped to its original setup.
+    WelcomeAdmitted(welcome::Admission),
     /// Synchronized placement and its complete tree share one sequence.
     Welcome(welcome::InitialView),
     Update(Update),
@@ -448,29 +456,35 @@ impl<R> Writes<R> {
         }
     }
 
-    fn accept(&mut self, update: Update) -> bool {
+    fn observe_placement(&mut self, channel: ChannelId) -> bool {
+        if self.channel == channel {
+            return false;
+        }
+        self.channel = channel;
+        self.awaiting_placement = None;
+        true
+    }
+
+    fn normalize(&mut self, update: Update) -> Option<Update> {
         let id = match update {
             Update::Placement(channel) => {
-                if self.channel != channel {
-                    self.channel = channel;
-                    self.awaiting_placement = None;
-                }
-                return true;
+                self.observe_placement(channel);
+                return Some(update);
             }
-            Update::Permissions(..) => return true,
+            Update::Permissions(..) => return Some(update),
             Update::Ack(id, _) => {
                 if let Some(write) = self
                     .pending
                     .iter_mut()
                     .find(|p| p.id == id && p.kind != Kind::Move)
                 {
-                    return !std::mem::replace(&mut write.responded, true);
+                    return (!std::mem::replace(&mut write.responded, true)).then_some(update);
                 }
                 id
             }
             Update::MoveConfirmed(id, _) | Update::MoveDenied(id, _) => id,
             // Device permissions, interruption and capture results are local.
-            _ => return false,
+            _ => return None,
         };
 
         if let Some(pending) = self
@@ -480,7 +494,15 @@ impl<R> Writes<R> {
         {
             pending.responded = true;
         } else if matches!(update, Update::Ack(_, true)) || self.awaiting_placement != Some(id) {
-            return false;
+            // The driver already verified this frame's scope and sequence.
+            // Discard the unmatched receipt, but a fresh change of room must
+            // still reach Control to revoke the previous room's capture.
+            if let Update::MoveConfirmed(_, channel) = update {
+                return self
+                    .observe_placement(channel)
+                    .then_some(Update::Placement(channel));
+            }
+            return None;
         }
         // After a positive ACK, Control can still require a paired placement
         // or a conflicting denial. Placement may also have arrived first.
@@ -490,7 +512,7 @@ impl<R> Writes<R> {
         if !matches!(update, Update::Ack(_, true)) {
             self.awaiting_placement = None;
         }
-        true
+        Some(update)
     }
 }
 
@@ -695,7 +717,10 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         audio: A,
         clock: K,
     ) -> Result<Control<&'a RefCell<Self>, A, K>, Error> {
-        let channel = driver.borrow_mut().placement(candidate)?;
+        let channel = driver
+            .try_borrow_mut()
+            .map_err(|_| Error::Busy)?
+            .placement(None, candidate)?;
         Control::ready(candidate, channel, keys, driver, audio, clock)
             .map_err(|rejected| rejected.error)
     }
@@ -707,10 +732,14 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         keys: &impl KeyPort,
         control: &mut Control<&RefCell<Self>, A, K>,
     ) -> Result<(), Error> {
-        if driver.borrow().owner != Some(control.snapshot().context) {
-            return Err(Error::Stale);
-        }
-        let placement = driver.borrow_mut().placement(candidate);
+        let previous = Some(control.snapshot().context);
+        let placement = {
+            let mut port = driver.try_borrow_mut().map_err(|_| Error::Busy)?;
+            if port.owner != previous {
+                return Err(Error::Stale);
+            }
+            port.placement(previous, candidate)
+        };
         if placement.is_err() && driver.borrow().terminal_failure(candidate) {
             control.close();
             return Err(Error::Closed);
@@ -718,8 +747,14 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         control.reconnect(candidate, placement?, keys)
     }
 
-    fn placement(&mut self, candidate: Context) -> Result<ChannelId, Error> {
-        if self.last != Some(candidate) {
+    fn placement(
+        &mut self,
+        previous: Option<Context>,
+        candidate: Context,
+    ) -> Result<ChannelId, Error> {
+        // A reconnect belongs to the prior Control even before the key lookup.
+        // Reject a second initial admission before it can expire that attempt.
+        if previous != self.owner || self.last != Some(candidate) {
             return Err(Error::Stale);
         }
         let State::AwaitingControl(channel, ..) = self.state else {
@@ -820,7 +855,9 @@ impl<B: Backend, C: Clock> Driver<B, C> {
                 Poll::Ready(Ok(frame)) if self.fresh_frame(&frame) => {
                     if Some(frame.context) == bound.or(self.last) {
                         match frame.incoming {
-                            Incoming::Admitted => queue.admitted = true,
+                            Incoming::Admitted | Incoming::WelcomeAdmitted(_) => {
+                                queue.admitted = true;
+                            }
                             Incoming::Update(Update::Lost) => {
                                 queue.dead.get_or_insert(Failure::Lost);
                             }
@@ -927,12 +964,14 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         if frame.sequence <= self.sequence {
             return false;
         }
-        // A welcome belongs only to its original setup, even during queue
-        // inspection. A retagged view must never advance the bound stream.
-        let Incoming::Welcome(view) = &frame.incoming else {
-            return true;
+        // Check both decoder outputs before queue inspection or sequencing.
+        // A matching token never authorizes a frame in the issued scope.
+        let token = match &frame.incoming {
+            Incoming::WelcomeAdmitted(admission) => admission.token,
+            Incoming::Welcome(view) => view.token,
+            _ => return true,
         };
-        self.setup_token == Some(view.token)
+        self.setup_token == Some(token)
             && self.last.is_some_and(|scope| {
                 frame.context == Context::new(scope.server, scope.identity, scope.epoch)
             })
@@ -1089,6 +1128,20 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         queue.failure()
     }
 
+    /// Cancel only an unbound setup attempt. A late UI cancellation cannot
+    /// disconnect a published session, even when passed its issued context.
+    /// Poll through Closing and once after cancellation for a retained denial.
+    /// Repeated calls never restart quit or extend the teardown deadline.
+    pub fn cancel_setup(&mut self, candidate: Context) -> Result<Phase, Failure> {
+        if self.last != Some(candidate)
+            || candidate != Context::new(candidate.server, candidate.identity, candidate.epoch)
+        {
+            return Err(Failure::Stale);
+        }
+        self.disconnect(candidate);
+        Ok(self.phase())
+    }
+
     /// Abandon an in-progress quit immediately. Use the candidate for a
     /// rejected handoff or the issued context for an established connection.
     /// This releases local resources without waiting for peer confirmation.
@@ -1105,7 +1158,10 @@ impl<B: Backend, C: Clock> Driver<B, C> {
                 Some(Event::Update(frame.sequence, Update::Lost)),
             )),
             (_, Incoming::Update(Update::Lost)) => Err(Failure::Lost),
-            (State::Authenticating(connection, auth), Incoming::Admitted) => Ok((
+            (
+                State::Authenticating(connection, auth),
+                Incoming::Admitted | Incoming::WelcomeAdmitted(_),
+            ) => Ok((
                 State::Synchronizing(connection, auth),
                 Some(Event::Admitted),
             )),
@@ -1122,8 +1178,8 @@ impl<B: Backend, C: Clock> Driver<B, C> {
             }
             (State::Ready(mut writes, connection), Incoming::Update(update)) => {
                 let event = writes
-                    .accept(update)
-                    .then_some(Event::Update(frame.sequence, update));
+                    .normalize(update)
+                    .map(|observed| Event::Update(frame.sequence, observed));
                 Ok((State::Ready(writes, connection), event))
             }
             (state, _) => Ok((state, None)),
@@ -1216,10 +1272,7 @@ impl<B: Backend, C: Clock> Transport for Driver<B, C> {
         request: &mut KeyRequest,
         channel: ChannelId,
     ) -> Result<(), Error> {
-        if previous.is_some() && previous != self.owner {
-            return Err(Error::Stale);
-        }
-        if self.placement(request.context)? != channel {
+        if self.placement(previous, request.context)? != channel {
             return Err(Error::WrongTarget);
         }
         request.token = Some(self.setup_token.ok_or(Error::Unverified)?);
@@ -1268,9 +1321,14 @@ impl<B: Backend, C: Clock> Transport for Driver<B, C> {
     }
 
     fn cancel_reconnect(&mut self, owner: Context) {
-        if self.owner == Some(owner) {
+        if self.owner == Some(owner) && !matches!(self.state, State::Ready(..)) {
             if let Some(candidate) = self.last.filter(|last| *last != owner) {
                 self.disconnect(candidate);
+            }
+            // A terminal denial permanently retires the driver. Keep the
+            // original owner for attribution through the last failure poll.
+            if self.terminal.is_none() {
+                self.owner = None;
             }
         }
     }

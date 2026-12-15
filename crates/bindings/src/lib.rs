@@ -13,9 +13,16 @@ use std::mem::{self, size_of};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::task::{Context as TaskContext, Poll, Waker};
-use ts6_session::control::{Control, Phase, HISTORY};
+use ts6_session::chat::Chat;
+use ts6_session::control::{Control, Intent, Phase, HISTORY};
 use ts6_session::ports::{AudioSource, Clock, KeyPort, Transport};
+use ts6_session::roster::Roster;
 use ts6_session::transport::{Backend, Driver};
+
+pub mod chat;
+#[cfg(feature = "native-audio")]
+mod duplex;
+pub mod roster;
 
 pub use ts6_session::control::{
     Batch, Change, Command, Context, Cursor, Error, Receipt, ReceiptId, Room, Snapshot, Update,
@@ -90,6 +97,8 @@ pub struct Session<T: Transport, A: AudioSource, C: Clock> {
 
 struct State<T: Transport, A: AudioSource, C: Clock> {
     owner: Owner<T, A, C>,
+    chat: Option<Box<Chat>>,
+    roster: Option<Roster>,
     subscribed: bool,
     resync_after_cancel: bool,
     waiter: Option<Waker>,
@@ -126,6 +135,8 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
         Self {
             state: Mutex::new(State {
                 owner,
+                chat: None,
+                roster: None,
                 subscribed: false,
                 resync_after_cancel: false,
                 waiter: None,
@@ -180,8 +191,14 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
     }
 
     /// Acceptance admits the command. Match the authoritative result by receipt identity.
+    /// With chat enabled, use [Self::send_chat] for all text sends.
     pub fn submit(&self, command: Command) -> Result<(), Error> {
-        self.change(|control| control.submit(command))
+        self.change_with_chat(|control, chat| {
+            if chat.is_some() && matches!(command.intent, Intent::Send { .. }) {
+                return Err(Error::Unsupported);
+            }
+            control.submit(command)
+        })
     }
 
     /// Pass the context captured at registration, even if the session reconnected.
@@ -206,7 +223,13 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
         channel: ts6_session::ChannelId,
         keys: &impl KeyPort,
     ) -> Result<(), Error> {
-        self.change(|control| control.reconnect(context, channel, keys))
+        self.change_with_chat(|control, chat| match chat {
+            Some(chat) => chat
+                .reconnect(control, context, channel, keys)
+                .map(|_| ())
+                .map_err(chat::control_error),
+            None => control.reconnect(context, channel, keys),
+        })
     }
 
     pub fn tick(&self) -> Result<(), Error> {
@@ -282,8 +305,13 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
                 unreachable!()
             };
             let waiter = state.waiter.take();
+            let chat = state.chat.take();
+            let roster = state.roster.take();
             drop(state);
-            Poll::Ready(self.finish_close(control, waiter))
+            drop(roster);
+            let snapshot = self.finish_close(control, waiter);
+            drop(chat);
+            Poll::Ready(snapshot)
         })
         .await
     }
@@ -325,27 +353,50 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
         self.state.lock().expect("session control owner panicked")
     }
 
-    fn change(
+    fn change<R>(
         &self,
-        apply: impl FnOnce(&mut Control<T, A, C>) -> Result<(), Error>,
-    ) -> Result<(), Error> {
+        apply: impl FnOnce(&mut Control<T, A, C>) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        self.change_with_chat(|control, _| apply(control))
+    }
+
+    fn change_with_chat<R, E: From<Error>>(
+        &self,
+        apply: impl FnOnce(&mut Control<T, A, C>, Option<&mut Chat>) -> Result<R, E>,
+    ) -> Result<R, E> {
         let (result, waiter, closed_control) = {
             let mut state = self.lock();
-            let Owner::Open(control) = &mut state.owner else {
-                return Err(Error::Closed);
+            let State {
+                owner,
+                chat,
+                roster,
+                ..
+            } = &mut *state;
+            let Owner::Open(control) = owner else {
+                return Err(Error::Closed.into());
             };
             let before = control.snapshot().cursor();
-            let result = apply(control);
+            let result = apply(control, chat.as_deref_mut());
             let after = control.snapshot();
+            // Both reconnect entry points publish the newly admitted context here.
+            if after.view.phase != Phase::Ready || after.context != before.context {
+                *roster = None;
+            }
             // A rejected operation may also retire the session during teardown.
             if after.view.phase == Phase::Closed {
                 let closed = Owner::Closed(Box::new(Recovery::read(control)));
-                let Owner::Open(control) = mem::replace(&mut state.owner, closed) else {
+                let Owner::Open(control) = mem::replace(owner, closed) else {
                     unreachable!()
                 };
-                (result, state.waiter.take(), Some(control))
+                let retired = (control, chat.take());
+                (result, state.waiter.take(), Some(retired))
             } else {
                 let waiter = if before != after.cursor() {
+                    // Even a rejected update can expire writes or change placement.
+                    if let Some(chat) = chat {
+                        chat.sync(control)
+                            .expect("chat follows the same control across reconnect");
+                    }
                     state.waiter.take()
                 } else {
                     None
@@ -362,7 +413,21 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
     }
 }
 
-impl<B: Backend, D: Clock, A: AudioSource, C: Clock> Session<&RefCell<Driver<B, D>>, A, C> {
+impl<'a, B: Backend, D: Clock, A: AudioSource, C: Clock> Session<&'a RefCell<Driver<B, D>>, A, C> {
+    /// Open only after the setup driver's Ready event. Release the poll borrow
+    /// first and retain the driver to drain quit or collect a rejected handoff.
+    /// Cancel an unbound attempt with [Driver::cancel_setup]. Once published,
+    /// use [Session::close] to revoke capture and close the session.
+    pub fn open_driver(
+        driver: &'a RefCell<Driver<B, D>>,
+        candidate: Context,
+        keys: &impl KeyPort,
+        audio: A,
+        clock: C,
+    ) -> Result<Self, Error> {
+        Driver::ready(driver, candidate, keys, audio, clock).map(Self::open)
+    }
+
     /// Bind the synchronized driver before publishing the new scope to subscribers.
     pub fn reconnect_driver(
         &self,
@@ -370,7 +435,13 @@ impl<B: Backend, D: Clock, A: AudioSource, C: Clock> Session<&RefCell<Driver<B, 
         candidate: Context,
         keys: &impl KeyPort,
     ) -> Result<(), Error> {
-        self.change(|control| Driver::reconnect(driver, candidate, keys, control))
+        self.change_with_chat(|control, chat| match chat {
+            Some(chat) => chat
+                .reconnect_driver(control, driver, candidate, keys)
+                .map(|_| ())
+                .map_err(chat::control_error),
+            None => Driver::reconnect(driver, candidate, keys, control),
+        })
     }
 }
 
@@ -395,11 +466,29 @@ impl<T: Transport, A: AudioSource, C: Clock> Subscriber<'_, T, A, C> {
     }
 
     /// Acknowledge a handled outcome, including one recovered after shutdown.
+    /// While open, this also releases the matching chat attempt, even for an
+    /// uncertain handoff with no control receipt.
     /// During teardown, retry [Error::Busy] once [Session::close] completes.
     pub fn acknowledge_receipt(&mut self, identity: ReceiptId) -> Result<(), Error> {
         let mut state = self.session.lock();
-        match &mut state.owner {
-            Owner::Open(control) => control.acknowledge_receipt(identity),
+        let State { owner, chat, .. } = &mut *state;
+        match owner {
+            Owner::Open(control) => {
+                let Some(chat) = chat else {
+                    return control.acknowledge_receipt(identity);
+                };
+                if chat
+                    .attempts()
+                    .any(|attempt| attempt.identity() == identity)
+                {
+                    chat.acknowledge_attempt(control, identity)
+                        .map_err(chat::control_error)?;
+                } else {
+                    control.acknowledge_receipt(identity)?;
+                }
+                // Every release can publish, including unrelated receipts.
+                chat.sync(control).map(|_| ()).map_err(chat::control_error)
+            }
             Owner::Closing { .. } => Err(Error::Busy),
             Owner::Closed(recovery) => recovery.acknowledge(identity),
         }

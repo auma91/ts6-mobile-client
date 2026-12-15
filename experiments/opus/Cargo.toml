@@ -14,3 +14,7 @@ path = "codec.rs"
 [dependencies]
 audiopus = { version = "=0.3.0-rc.0", features = ["coder"] }
 ts6-audio = { path = "../../crates/audio" }
+
+[dev-dependencies]
+ts6-bindings = { path = "../../crates/bindings", features = ["native-audio"] }
+ts6-session = { path = "../../crates/session", features = ["fixtures"] }

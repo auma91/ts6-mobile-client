@@ -145,12 +145,18 @@ impl FileIo for Port {
         Ok(io.access)
     }
 
-    fn open(&mut self, id: ReceiptId, approved: Offer) -> Result<(), IoError> {
+    fn open(
+        &mut self,
+        id: ReceiptId,
+        approved: Offer,
+        deadline: IoDeadline<'_>,
+    ) -> Result<(), IoError> {
         let mut io = self.0.borrow_mut();
         io.record(Callback::Open);
         assert_eq!(id.context, approved.target().context);
         assert_eq!(io.access.revision, approved.access().revision);
         assert!(io.staged.iter().all(|s| s.id != id));
+        deadline.check()?;
         io.staged.push(Staging {
             id,
             approved,
@@ -163,17 +169,23 @@ impl FileIo for Port {
         Ok(())
     }
 
-    fn read(&mut self, id: ReceiptId, buffer: &mut [u8]) -> Result<usize, IoError> {
+    fn read(
+        &mut self,
+        id: ReceiptId,
+        buffer: &mut [u8],
+        deadline: IoDeadline<'_>,
+    ) -> Result<usize, IoError> {
         let mut io = self.0.borrow_mut();
         io.record(Callback::Read);
         let io = &mut *io;
         let staged = io.staged.iter_mut().find(|s| s.id == id).ok_or(IoError)?;
         assert!((1..=CHUNK_BYTES).contains(&buffer.len()));
-        io.read_limit = io.read_limit.max(buffer.len());
         let remaining = &io.source[staged.cursor..];
         let count = buffer.len().min(remaining.len());
+        deadline.check()?;
         buffer[..count].copy_from_slice(&remaining[..count]);
         staged.cursor += count;
+        io.read_limit = io.read_limit.max(buffer.len());
         Ok(count)
     }
 
@@ -219,12 +231,9 @@ impl FileIo for Port {
 
     fn cleanup(&mut self, id: ReceiptId) {
         let mut io = self.0.borrow_mut();
-        let index = io
-            .staged
-            .iter()
-            .position(|s| s.id == id)
-            .expect("staging allocated on open");
-        io.staged.remove(index);
+        if let Some(index) = io.staged.iter().position(|s| s.id == id) {
+            io.staged.remove(index);
+        }
         io.cleanups.push(id);
     }
 }

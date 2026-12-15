@@ -374,6 +374,10 @@ fn failed_commit_reserves_the_restore_until_scoped_cleanup_succeeds() {
     store.migrate(|| panic!("already migrated")).unwrap();
     let recovery = store.pending_backup_cleanup().unwrap().clone();
     assert_eq!(recovery, reference);
+    assert_eq!(
+        store.checkpoint(id(7), |_| panic!()),
+        Err(crate::MetadataError::Busy)
+    );
 
     let other = Store::default().prepare_identity_restore(id(1)).unwrap();
     platform.calls.clear();

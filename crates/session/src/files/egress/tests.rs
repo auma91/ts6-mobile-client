@@ -33,7 +33,9 @@ enum Step {
     Poll,
     Write,
     AfterWrite,
+    PrepareOpen,
     Open,
+    PrepareRead,
     Read,
     PrepareStage,
     Stage,
@@ -60,6 +62,7 @@ struct Record {
     opens: Vec<Route>,
     writes: Vec<ReceiptId>,
     drops: Vec<ReceiptId>,
+    file_opens: Vec<ReceiptId>,
     reads: Vec<ReceiptId>,
     staged: Vec<ReceiptId>,
     published: Vec<ReceiptId>,
@@ -205,14 +208,27 @@ impl FileIo for Lab {
         })
     }
 
-    fn open(&mut self, id: ReceiptId, _: Offer) -> Result<(), IoError> {
+    fn open(&mut self, id: ReceiptId, _: Offer, deadline: IoDeadline<'_>) -> Result<(), IoError> {
+        {
+            let mut log = self.record();
+            assert!(log.writes.contains(&id) && !log.drops.contains(&id));
+            log.advance(Step::PrepareOpen, id.request);
+        }
+        deadline.check()?;
         let mut log = self.record();
+        log.file_opens.push(id);
         log.advance(Step::Open, id.request);
-        assert!(log.writes.contains(&id) && !log.drops.contains(&id));
         Ok(())
     }
 
-    fn read(&mut self, id: ReceiptId, _: &mut [u8]) -> Result<usize, IoError> {
+    fn read(
+        &mut self,
+        id: ReceiptId,
+        _: &mut [u8],
+        deadline: IoDeadline<'_>,
+    ) -> Result<usize, IoError> {
+        self.record().advance(Step::PrepareRead, id.request);
+        deadline.check()?;
         let mut log = self.record();
         log.reads.push(id);
         log.advance(Step::Read, id.request);
@@ -652,6 +668,18 @@ fn token_write_rechecks_the_earlier_deadline_inside_the_callback() {
 }
 
 #[test]
+fn receive_preparation_cannot_read_at_the_effective_deadline() {
+    for offset in [0, 1] {
+        check_preparation(Step::PrepareRead, Direction::Download, offset);
+    }
+}
+
+#[test]
+fn file_open_preparation_cannot_open_at_the_effective_deadline() {
+    check_preparation(Step::PrepareOpen, Direction::Download, 0);
+}
+
+#[test]
 fn data_preparation_cannot_send_at_the_effective_deadline() {
     check_preparation(Step::PrepareStage, Direction::Upload, 0);
 }
@@ -662,12 +690,12 @@ fn data_preparation_cannot_publish_at_the_effective_deadline() {
 }
 
 fn check_preparation(step: Step, direction: Direction, offset: u64) {
-    // Publication gets the renewed idle interval after a timely first chunk.
+    // The EOF read and publication get the renewed idle interval.
     let idle = if offset == 1 { 120 } else { 100 };
     for (absolute, boundary, error) in [
+        (50, 50, control::Error::Stale.into()),
         (200, idle, Error::IdleTimeout),
         (idle, idle, Error::IdleTimeout),
-        (50, 50, control::Error::Stale.into()),
     ] {
         let (mut files, lab) = client();
         let route = Route {
@@ -688,13 +716,25 @@ fn check_preparation(step: Step, direction: Direction, offset: u64) {
         let progress = files.progress().unwrap();
         assert_eq!(progress.bytes, offset);
         assert_eq!(progress.status, Status::Failed(error));
+        let (opens, reads) = {
+            let log = lab.record();
+            (log.file_opens.len(), log.reads.len() as u64)
+        };
+        let expected_reads =
+            offset + u64::from(matches!(step, Step::PrepareStage | Step::PreparePublish));
+        assert_eq!(
+            opens,
+            usize::from(step != Step::PrepareOpen),
+            "file opened at {boundary} ms"
+        );
+        assert_eq!(reads, expected_reads, "data received at {boundary} ms");
         let log = lab.record();
         assert!(log.expire.is_none());
         assert_eq!(log.staged.len() as u64, offset);
         assert!(log.published.is_empty());
         assert_eq!(log.cleaned, [route.id]);
         assert_eq!(log.drops, [route.id]);
-        assert!(log.registrations.is_empty());
+        assert!(log.registrations.is_empty() && log.tokens.is_empty());
     }
 }
 
@@ -827,6 +867,7 @@ fn parallel_reverse_acks_and_one_use_data_handoff() {
     assert!(matches!(files.poll_transfer(b.id), Poll::Ready(Err(_))));
     assert!(files.connect_transfer(b.id).is_err());
     assert!(files.approve_endpoint(b).is_err());
+    lab.record().now = b.deadline_ms - 1;
     files.pump(b.id, 0).unwrap();
     files.pump(b.id, 1).unwrap();
     assert_eq!(files.progress().unwrap().status, Status::Complete);
@@ -834,6 +875,9 @@ fn parallel_reverse_acks_and_one_use_data_handoff() {
     let log = lab.record();
     assert!(log.opens == [a, b]);
     assert_eq!(log.writes, [b.id]);
+    assert_eq!(log.file_opens, [b.id]);
+    assert_eq!(log.reads, [b.id, b.id]);
+    assert_eq!(log.cleaned, [b.id]);
     assert_eq!(log.drops, [a.id, b.id]);
     assert!(log.registrations.is_empty());
 }
