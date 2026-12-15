@@ -1,5 +1,6 @@
 """Verify the checked-in repository setup without a GitHub login or a model call."""
 
+from concurrent.futures import ThreadPoolExecutor
 from io import StringIO
 import json
 import os
@@ -178,28 +179,14 @@ sys.exit(17 if command == os.environ['TS6_TEST_FAIL'] else 0)
 """
     with TemporaryDirectory(dir=ROOT) as directory:
         fixture = Path(directory)
-        primary = fixture / "[TS6] checkout \u96ea"
-        runtime_bin = primary / ".tools/pstack/node_modules/.bin"
-        runtime_bin.mkdir(parents=True)
         (fixture / "T missing \u96ea" / ".tools/pstack/node_modules/.bin").mkdir(parents=True)
-        shims = fixture / "global shims"
-        shims.mkdir()
         script_path = fixture / "check-bootstrap.ps1"
         script_path.write_text(script, encoding="utf-8-sig")
         command_path = fixture / "mock-command.py"
         command_path.write_text(fake_command, encoding="utf-8")
-        trace = fixture / "trace.txt"
-        commands = {
-            **{command: shims / f"{command}.cmd" for command in ("git", "npm", "gh", "python")},
-            **{f"{tool}-global": shims / f"{tool}.cmd" for tool in ("codex", "bun")},
-            **{f"{tool}-local": runtime_bin / f"{tool}.cmd" for tool in ("codex", "bun")},
-        }
-        for command, path in commands.items():
-            path.write_text(f'@echo off\n"%TS6_TEST_PYTHON%" -I "%TS6_TEST_COMMAND%" {command} %*\n', encoding="ascii")
         env = {
             **os.environ, "TS6_TEST_PYTHON": sys.executable, "TS6_TEST_COMMAND": str(command_path),
-            "TS6_TEST_COMMON": str(primary / ".git"), "TS6_TEST_BIN": str(runtime_bin),
-            "TS6_TEST_SHIMS": str(shims), "TS6_TEST_TRACE": str(trace), "TS6_TEST_CODE_PAGE": "1252",
+            "TS6_TEST_CODE_PAGE": "1252",
             "TS6_TEST_CODEX_VERSION": "codex-cli 0.177.4", "TS6_TEST_BUN_VERSION": "1.4.5",
         }
         steps = "git npm codex-local bun-local gh python".split()
@@ -218,11 +205,31 @@ sys.exit(17 if command == os.environ['TS6_TEST_FAIL'] else 0)
             ("happy path CP437", "", 6, "", {"CODE_PAGE": "437"}),
         )
 
-        def run_case(name, fail, count, error, overrides):
+        def run_case(index, name, fail, count, error, overrides, missing=None):
+            # Each shell owns its console, command shims, working tree and trace.
+            root = fixture / str(index)
+            primary = root / "[TS6] checkout \u96ea"
+            runtime_bin = primary / ".tools/pstack/node_modules/.bin"
+            runtime_bin.mkdir(parents=True)
+            shims = root / "global shims"
+            shims.mkdir()
+            commands = {
+                **{command: shims / f"{command}.cmd" for command in ("git", "npm", "gh", "python")},
+                **{f"{tool}-global": shims / f"{tool}.cmd" for tool in ("codex", "bun")},
+                **{f"{tool}-local": runtime_bin / f"{tool}.cmd" for tool in ("codex", "bun")},
+            }
+            for command, path in commands.items():
+                if command != missing:
+                    path.write_text(f'@echo off\n"%TS6_TEST_PYTHON%" -I "%TS6_TEST_COMMAND%" {command} %*\n',
+                                    encoding="ascii")
+            trace = root / "trace.txt"
             trace.write_text("", encoding="ascii")
             result = subprocess.run(
                 ["powershell", "-NoProfile", "-NonInteractive", "-File", str(script_path)],
-                env={**env, "TS6_TEST_FAIL": fail, **{f"TS6_TEST_{key}": value for key, value in overrides.items()}},
+                env={**env, "TS6_TEST_FAIL": fail, "TS6_TEST_COMMON": str(primary / ".git"),
+                     "TS6_TEST_BIN": str(runtime_bin), "TS6_TEST_SHIMS": str(shims), "TS6_TEST_TRACE": str(trace),
+                     **{f"TS6_TEST_{key}": value for key, value in overrides.items()}},
+                creationflags=subprocess.CREATE_NO_WINDOW,
                 cwd=primary, capture_output=True, text=True, errors="replace",
             )
             calls = trace.read_text(encoding="ascii").splitlines()
@@ -230,17 +237,16 @@ sys.exit(17 if command == os.environ['TS6_TEST_FAIL'] else 0)
             check((result.returncode == 0) == (not error) and error in result.stderr,
                   f"{name} exited {result.returncode}: {result.stderr.strip() or result.stdout.strip()}")
 
-        for case in cases:
-            run_case(*case)
-        for command, count, error in (
+        missing_cases = (
             ("git", 0, "git"), ("npm", 1, "npm.cmd"), ("codex-local", 2, "Codex 0.177.4"),
             ("bun-local", 3, "Bun 1.4.5"), ("gh", 4, "gh"), ("python", 5, "python"),
-        ):
-            path = commands[command]
-            disabled = path.with_suffix(".disabled")
-            path.rename(disabled)
-            run_case(f"missing {command}", "", count, error, {})
-            disabled.rename(path)
+        )
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = [pool.submit(run_case, i, *case) for i, case in enumerate(cases)]
+            for i, (command, count, error) in enumerate(missing_cases, start=len(cases)):
+                futures.append(pool.submit(run_case, i, f"missing {command}", "", count, error, {}, command))
+            for future in futures:
+                future.result()
 
 
 def check_portable_bootstrap():
