@@ -177,10 +177,16 @@ impl FileIo for Port {
         Ok(count)
     }
 
-    fn stage(&mut self, id: ReceiptId, bytes: &[u8]) -> Result<(), IoError> {
+    fn stage(
+        &mut self,
+        id: ReceiptId,
+        bytes: &[u8],
+        deadline: IoDeadline<'_>,
+    ) -> Result<(), IoError> {
         let mut io = self.0.borrow_mut();
         io.record(Callback::Stage);
         let staged = io.staged.iter_mut().find(|s| s.id == id).ok_or(IoError)?;
+        deadline.check()?;
         staged.bytes.extend_from_slice(bytes);
         if io.fail_stage {
             return Err(IoError);
@@ -188,9 +194,13 @@ impl FileIo for Port {
         Ok(())
     }
 
-    fn publish(&mut self, id: ReceiptId, approved: Offer) -> Result<(), PublishError> {
+    fn publish(
+        &mut self,
+        id: ReceiptId,
+        approved: Offer,
+        deadline: IoDeadline<'_>,
+    ) -> Result<(), PublishError> {
         let mut io = self.0.borrow_mut();
-        io.record(Callback::Publish);
         let staged = io
             .staged
             .iter()
@@ -198,10 +208,12 @@ impl FileIo for Port {
             .expect("publication requires staging");
         assert_eq!((staged.id, staged.approved), (id, approved));
         assert_eq!(io.access.revision, approved.access().revision);
-        if io.publish_error == Some(PublishError::Failed) {
-            return Err(PublishError::Failed);
+        let bytes = staged.bytes.clone();
+        deadline.check().map_err(|_| PublishError::Expired)?;
+        if io.publish_error != Some(PublishError::Failed) {
+            io.published = Some((approved.target(), bytes));
         }
-        io.published = Some((approved.target(), staged.bytes.clone()));
+        io.record(Callback::Publish);
         io.publish_error.map_or(Ok(()), Err)
     }
 
