@@ -26,7 +26,7 @@ impl Backend for &Wire {
     type Connection = NonZeroU64;
     type Request = ();
 
-    fn resolve(&mut self, attempt: Attempt) -> Result<Attempt, Failure> {
+    fn resolve(&mut self, attempt: Attempt, _: u64) -> Result<Attempt, Failure> {
         Ok(attempt)
     }
 
