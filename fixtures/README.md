@@ -24,6 +24,39 @@ python scripts/check_contract.py --kotlinc "$studio\plugins\Kotlin\kotlinc\bin\k
 
 Treat compiler diagnostics as a failed check even if a DEX file exists. On the Windows test host, Build Tools 36.0.0 bundled D8 8.10.9-dev, which reported unsupported Kotlin 2.4 metadata. Android Studio's D8 9.6.0-alpha09 passed the fixture check. The experiment does not select an alpha dependency for the application.
 
+### Native Android replay on Windows
+
+Use the SDK path above and a disposable emulator containing only synthetic data. Install both Rust targets with `rustup target add aarch64-linux-android x86_64-linux-android`. The Windows experiment used NDK r30 and API 26 as the linker input.
+
+```powershell
+$llvm = "$sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\bin"
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "$llvm\aarch64-linux-android26-clang.cmd"
+$env:CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER = "$llvm\x86_64-linux-android26-clang.cmd"
+cargo test --workspace --all-features --release --locked --offline --no-run `
+    --target aarch64-linux-android --target x86_64-linux-android
+```
+
+The optional Python check deletes its temporary output. To retain a reader for Android Runtime (ART), rebuild with the same inputs and compare the SHA-256 printed by both commands.
+
+```powershell
+$out = New-Item -ItemType Directory -Path "target/reader-$([guid]::NewGuid().ToString('N'))"
+& "$studio\plugins\Kotlin\kotlinc\bin\kotlinc.bat" fixtures/ContractReader.kt -Werror -include-runtime -d "$out\reader.jar"
+if ($LASTEXITCODE -ne 0) { throw "Kotlin compilation failed" }
+$diagnostics = & java -cp "$studio\plugins\android\lib\r8.jar" com.android.tools.r8.D8 --release --min-api 26 `
+    --lib "$sdk\platforms\android-37.0\android.jar" --output "$out" "$out\reader.jar" 2>&1
+if ($LASTEXITCODE -ne 0 -or $diagnostics) { throw "D8 failed or emitted diagnostics $diagnostics" }
+& "$sdk\build-tools\36.0.0\dexdump.exe" -c "$out\classes.dex"
+if ($LASTEXITCODE -ne 0) { throw "DEX validation failed" }
+Get-FileHash "$out\classes.dex" | Format-List
+```
+
+1. Select the test emulator explicitly using `adb -s <emulator>` for each operation. Check `shell getprop ro.product.cpu.abilist` and `shell getprop ro.dalvik.vm.native.bridge`. Record translation separately from native hardware.
+2. For each supported ABI, push only the just-built test executables printed by Cargo into a fresh directory under `/data/local/tmp`. Set their mode to 555. Run each with `--test-threads=1 --show-output`. Require exit zero for the unit, replay and port suites.
+3. Compare the lines beginning with `TS6` and a tab against the Windows output of `cargo test --workspace --locked --offline -- --show-output`. Compare in order **within each version** since Cargo may run the binaries in different orders. Require 70 v1 and 78 v2 rows, including both passes.
+4. To test ART, retain the DEX from the reader build, put it at the test root with mode 444 and place the TSVs under `fixtures/`. From that root feed the Android rows without their leading `TS6` field and tab into `CLASSPATH=classes.dex dalvikvm ContractReaderKt`. Require both versions to pass. Replace the first `uncertain` outcome with `accepted` and require a nonzero exit with a snapshot mismatch. Discard the test emulator state.
+
+This tests the native Rust executables and the separate Kotlin reader. Generated bindings, app packaging, user interface, devices and live interoperability have their own gates.
+
 ## Version 1
 
 Run `cargo test --workspace --locked` from the repository root. The Rust test queues synthetic inputs through a mock transport and compares every public field after each step. Replay the same UTF-8 TSV vectors from Kotlin and later Swift. No password, live host, credentials or third-party code required.
@@ -54,7 +87,13 @@ This initial contract models state transitions. It cannot acquire a microphone, 
 | tick | Elapsed milliseconds | Unused |
 | interrupt, lost, close | Unused | Unused |
 
-Read the remaining fields as the immediate error and the resulting projection. Error zero means no immediate error. Stable codes 1–13 are defined by `control::Error`. Only Busy and NotReady are retryable. Each accepted write starts pending. A receipt records `epoch:request:channel:outcome`. An accepted acknowledgement confirms the operation at the adapter boundary. It does not prove recipient delivery. A message timeout or room change cancels queued channel text and leaves the prior destination visible with an uncertain outcome. A move timeout requires resynchronization. The five-second clock threshold is a synthetic contract parameter.
+Read the remaining fields as the immediate error and the resulting projection. Error zero means no immediate error. Stable codes 1–13 are defined by `control::Error`. Only Busy and NotReady are retryable. Each admitted write starts pending. A receipt records `epoch:request:channel:outcome`. An acknowledgement confirms the operation at the adapter boundary. Recipient delivery requires separate evidence.
+
+The v2 reader preserves the original serialized projection. Each synthetic press or picker action uses the capture generation at that row. Real callers must take `view.capture_generation` when the user acts and keep it with the command, even if submission is delayed. Refreshing the token at submission would allow a stale gesture to restart capture after an interruption or room change.
+
+For moves the positive v2 fixture result represents both the acknowledgement and confirmed placement in one update. When delivered separately, both must arrive before acceptance. A move timeout requires resynchronization. Messages and transfers have independent five-second synthetic deadlines. A missing acknowledgement yields an uncertain result and frees the queue slot without replaying the write.
+
+The three visible receipts show the latest operation of each kind. After resync, read `terminal_receipts(snapshot.cursor())` to recover earlier outcomes too. The single consumer copies these results and calls `acknowledge_receipt(receipt.identity())` only after handling each outcome. Identity includes the original context and request ID. New writes reserve space within a 64-receipt bound. Exhaustion returns Busy while safety controls remain available.
 
 The tree field holds comma-separated `channel:parent:locked:visible` entries. Parent zero denotes a root. Hidden occupancy uses `?`. The two permission characters describe talk and broadcast in order. `?` means unknown, `+` available, `!` denied and `x` unsupported. The three audio digits indicate OS permission, open microphone and deafen. Share uses the v1 encoding. A dash denotes an absent tree or receipt.
 
