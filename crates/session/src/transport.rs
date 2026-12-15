@@ -448,29 +448,35 @@ impl<R> Writes<R> {
         }
     }
 
-    fn accept(&mut self, update: Update) -> bool {
+    fn observe_placement(&mut self, channel: ChannelId) -> bool {
+        if self.channel == channel {
+            return false;
+        }
+        self.channel = channel;
+        self.awaiting_placement = None;
+        true
+    }
+
+    fn normalize(&mut self, update: Update) -> Option<Update> {
         let id = match update {
             Update::Placement(channel) => {
-                if self.channel != channel {
-                    self.channel = channel;
-                    self.awaiting_placement = None;
-                }
-                return true;
+                self.observe_placement(channel);
+                return Some(update);
             }
-            Update::Permissions(..) => return true,
+            Update::Permissions(..) => return Some(update),
             Update::Ack(id, _) => {
                 if let Some(write) = self
                     .pending
                     .iter_mut()
                     .find(|p| p.id == id && p.kind != Kind::Move)
                 {
-                    return !std::mem::replace(&mut write.responded, true);
+                    return (!std::mem::replace(&mut write.responded, true)).then_some(update);
                 }
                 id
             }
             Update::MoveConfirmed(id, _) | Update::MoveDenied(id, _) => id,
             // Device permissions, interruption and capture results are local.
-            _ => return false,
+            _ => return None,
         };
 
         if let Some(pending) = self
@@ -480,7 +486,15 @@ impl<R> Writes<R> {
         {
             pending.responded = true;
         } else if matches!(update, Update::Ack(_, true)) || self.awaiting_placement != Some(id) {
-            return false;
+            // The driver already verified this frame's scope and sequence.
+            // Discard the unmatched receipt, but a fresh change of room must
+            // still reach Control to revoke the previous room's capture.
+            if let Update::MoveConfirmed(_, channel) = update {
+                return self
+                    .observe_placement(channel)
+                    .then_some(Update::Placement(channel));
+            }
+            return None;
         }
         // After a positive ACK, Control can still require a paired placement
         // or a conflicting denial. Placement may also have arrived first.
@@ -490,7 +504,7 @@ impl<R> Writes<R> {
         if !matches!(update, Update::Ack(_, true)) {
             self.awaiting_placement = None;
         }
-        true
+        Some(update)
     }
 }
 
@@ -1122,8 +1136,8 @@ impl<B: Backend, C: Clock> Driver<B, C> {
             }
             (State::Ready(mut writes, connection), Incoming::Update(update)) => {
                 let event = writes
-                    .accept(update)
-                    .then_some(Event::Update(frame.sequence, update));
+                    .normalize(update)
+                    .map(|observed| Event::Update(frame.sequence, observed));
                 Ok((State::Ready(writes, connection), event))
             }
             (state, _) => Ok((state, None)),
