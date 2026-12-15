@@ -444,6 +444,7 @@ dependencies = [
  "eax",
  "getrandom",
  "p256",
+ "sha1",
  "sha2",
  "ts6-audio",
  "ts6-command-frames",
