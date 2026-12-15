@@ -40,7 +40,7 @@ impl std::fmt::Debug for OwnSlot {
 /// Keep until the driver's existing ready or reconnect call finishes.
 pub struct MuteBinding {
     setup: SetupToken,
-    own_slot: NonZeroU16,
+    own_slot: std::sync::Arc<OwnSlot>,
     sequence: NonZeroU64,
     candidate: Context,
 }
@@ -61,7 +61,7 @@ impl MuteBinding {
         Ok(Self {
             setup: view.token,
             sequence: NonZeroU64::new(driver.sequence).ok_or(Error::Sequence)?,
-            own_slot: view.mute_slot.take().ok_or(Error::Duplicate)?.0,
+            own_slot: view.mute_slot.take().ok_or(Error::Duplicate)?,
             candidate,
         })
     }
@@ -73,7 +73,8 @@ impl MuteBinding {
         driver: &Driver<B, C>,
         context: Context,
     ) -> Result<SelfMute, Error> {
-        if !matches!(&driver.state, State::Ready(writes, _) if writes.prefetched.is_empty()) {
+        if !matches!(&driver.state, State::Ready(writes, _) if !writes.admission_advanced && writes.prefetched.is_empty())
+        {
             return Err(Error::NotReady);
         }
         let MuteBinding {
@@ -124,7 +125,7 @@ pub struct Status {
 pub struct SelfMute {
     setup: SetupToken,
     context: Context,
-    own_slot: NonZeroU16,
+    own_slot: std::sync::Arc<OwnSlot>,
     live: Option<Live>,
 }
 
@@ -135,6 +136,14 @@ struct Live {
 }
 
 impl SelfMute {
+    /// Equality of setup, slot and sequence cannot distinguish two decoders.
+    pub fn belongs_to(&self, welcome: &super::Welcome) -> bool {
+        welcome
+            .mute_origin
+            .as_ref()
+            .is_some_and(|origin| std::sync::Arc::ptr_eq(origin, &self.own_slot))
+    }
+
     /// Last contiguous authenticated command. None after invalidation.
     pub fn last_sequence(&self) -> Option<NonZeroU64> {
         self.live.as_ref().map(|live| live.sequence)
@@ -203,7 +212,7 @@ impl SelfMute {
         if live.sequence.get().checked_add(1) != Some(sequence.get()) {
             return Err(Error::Sequence);
         }
-        if let Some(muted) = decode(bytes, self.own_slot)? {
+        if let Some(muted) = decode(bytes, self.own_slot.0)? {
             live.observed = Some(InputMuteObservation { sequence, muted });
         }
         live.sequence = sequence;

@@ -4,7 +4,15 @@ use ts6_session::transport::welcome::mute::MuteBinding;
 
 #[test]
 fn post_welcome_update_keeps_encrypted_transport_and_requires_own_flag() {
-    for case in ["own", "other", "withdraw", "early", "unexpected", "gap"] {
+    for case in [
+        "own",
+        "other",
+        "withdraw",
+        "early",
+        "unexpected",
+        "gap",
+        "second decoder",
+    ] {
         let wire = Wire::default();
         let queue = RefCell::new(VecDeque::new());
         let setup = Cell::new(None);
@@ -20,6 +28,27 @@ fn post_welcome_update_keeps_encrypted_transport_and_requires_own_flag() {
                 wire.reads.borrow_mut().push_back(packet(31, 6, &[0, 31]));
                 assert!(matches!(login.step(id(6)), Ok(Step::Progress)));
                 assert!(login.settled().unwrap());
+                if case == "second decoder" {
+                    let mut other = Welcome::with_members(auth.token());
+                    for (index, line) in [
+                        b"initserver aclid=8".as_slice(),
+                        ROOM,
+                        SELF,
+                        OTHER,
+                        b"channellistfinished",
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let step = other
+                            .receive_ordered(auth.token(), id(index as u64 + 1), line)
+                            .unwrap();
+                        if index == 4 {
+                            queue.borrow_mut().back_mut().unwrap().incoming =
+                                step.incoming().unwrap();
+                        }
+                    }
+                }
                 pending.set(Some(login.finish().unwrap()));
             }),
         });
@@ -32,10 +61,14 @@ fn post_welcome_update_keeps_encrypted_transport_and_requires_own_flag() {
             .bind(&driver.borrow(), ready.snapshot().context)
             .unwrap();
         let current = Cell::new(true);
-        let mut update = Pending::begin(pending.take().unwrap(), mute, || {
+        let update = Pending::begin(pending.take().unwrap(), mute, || {
             current.get().then(|| ready.snapshot())
-        })
-        .unwrap();
+        });
+        if case == "second decoder" {
+            assert!(matches!(update, Err(MuteError::Unsettled)));
+            continue;
+        }
+        let mut update = update.unwrap();
         let own = b"notifyclientupdated clid=7 client_input_muted=1";
         let before = wire.writes.borrow().len();
         match case {

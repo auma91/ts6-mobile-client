@@ -54,6 +54,9 @@ impl<P: Port, F: FnMut() -> Option<Snapshot>> Pending<P, F> {
     /// Supply the exact admitted continuation and the one-use slot from its
     /// Driver. No prior unobserved commands or pending login bytes.
     pub fn begin(owner: Continuation<P>, mute: SelfMute, mut current: F) -> Result<Self, Error> {
+        if !mute.belongs_to(&owner.welcome) {
+            return Err(Error::Unsettled);
+        }
         let mut active = (owner, mute);
         let snapshot = check(&active, &mut current)?;
         let (owner, mute) = &mut active;

@@ -428,6 +428,7 @@ struct Pending<R> {
 struct Writes<R> {
     // At most MAX_QUEUE_POLLS frames from the admission barrier.
     prefetched: VecDeque<Frame>,
+    admission_advanced: bool,
     last_id: u64,
     pending: Vec<Pending<R>>,
     // Only a change from the last wire placement can settle a move.
@@ -439,6 +440,7 @@ impl<R> Writes<R> {
     fn new(channel: ChannelId) -> Self {
         Self {
             prefetched: VecDeque::new(),
+            admission_advanced: false,
             last_id: 0,
             pending: Vec::new(),
             channel,
@@ -802,6 +804,9 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         let mut stale = false;
         let queue = self.inspect_queue(&mut connection, Some(issued), |frame| {
             if frame.context == candidate || frame.context == issued {
+                // A setup frame can be consumed without reaching the bound
+                // queue. Never certify an uninterrupted mute handoff after it.
+                writes.admission_advanced = true;
                 stale |= frame
                     .incoming
                     .placement()
