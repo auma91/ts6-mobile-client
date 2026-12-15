@@ -33,6 +33,7 @@ const ESCAPES: &[(char, char)] = &[
 
 /// Take the exact, authorized payload once during `Transport::enqueue` and
 /// pass an encoded command to a synchronous writer on the same connection.
+/// Encoding must succeed before the handoff is taken.
 /// Reserve capacity first. Supply live adapter placement, using `None` while
 /// a move is pending or placement is unknown. The writer must use the bytes
 /// within this call and leave completion to the normal Control receipt path.
@@ -59,8 +60,12 @@ pub fn write_channel_text(
     if channel.ok_or(control::Error::NotReady)? != target {
         return Err(control::Error::WrongTarget);
     }
-    let payload = payloads.take(command).ok_or(control::Error::Unverified)?;
-    let text = payload.text();
+    let (_, encoded) =
+        payloads.take_prepared(command, |payload| encode_channel_text(payload.text()))?;
+    write(encoded.as_bytes())
+}
+
+fn encode_channel_text(text: &str) -> Result<String, control::Error> {
     let mut encoded = String::with_capacity(SEND_PREFIX.len() + text.len());
     encoded.push_str(SEND_PREFIX);
     for ch in text.chars() {
@@ -73,7 +78,7 @@ pub fn write_channel_text(
             encoded.push(ch);
         }
     }
-    write(encoded.as_bytes())
+    Ok(encoded)
 }
 
 /// A complete, ordered notification from the authenticated connection.
@@ -108,6 +113,8 @@ pub enum Error {
 /// evidence, including a slot reused since the notification was received.
 /// If the notification claims an invoker UID, it must exactly match the
 /// authoritative `wire_uid` returned for that slot.
+/// An in-scope notification consumes its sequence even if decoding or sender
+/// validation fails. A gap clears membership before a lookup can run.
 pub fn receive_channel_text<'slots, T: Transport, A: AudioSource, C: Clock>(
     chat: &mut Chat,
     control: &Control<T, A, C>,
@@ -123,7 +130,9 @@ pub fn receive_channel_text<'slots, T: Transport, A: AudioSource, C: Clock>(
     if context != scope.boundary.context {
         return Err(Error::Chat(control::Error::Stale.into()));
     }
-    let channel = chat.check_scope(control, scope).map_err(Error::Chat)?;
+    let channel = chat
+        .begin_receive(control, scope, sequence)
+        .map_err(Error::Chat)?;
     let decoded = decode_notification(bytes)?;
     let sender = resolve(scope, sequence, decoded.slot).ok_or(Error::UnmappedSender)?;
     if decoded
@@ -133,9 +142,9 @@ pub fn receive_channel_text<'slots, T: Transport, A: AudioSource, C: Clock>(
     {
         return Err(Error::UnmappedSender);
     }
-    chat.receive(
-        control,
+    chat.project_incoming(
         scope,
+        channel,
         sequence,
         Incoming {
             sender: sender.chat_uid,
