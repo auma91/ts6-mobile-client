@@ -17,6 +17,7 @@ pub struct Admission<'a> {
     // Only this synchronous bind can install the tree for the issued context.
     pub(crate) initial: &'a mut InitialTree,
     pub(crate) token: Option<SetupToken>,
+    pub(crate) handle: NonZeroU64,
 }
 
 impl Admission<'_> {
@@ -82,7 +83,9 @@ pub trait KeyPort {
         Err(Failure::Authentication)
     }
 
-    /// Resolve only for the same connection that passed verification.
+    /// Resolve the registered handle for this verified connection immediately
+    /// before authentication and again before admission. Reject stale evidence
+    /// before accessing the platform. Never cache the first lookup as the second.
     fn unlock_for_connection(&self, _request: &KeyRequest) -> Result<NonZeroU64, Error> {
         Err(Error::Unverified)
     }

@@ -143,9 +143,11 @@ impl Backend for Rc<Lab> {
     fn authenticate(
         &mut self,
         _: &mut Lease,
-        context: Context,
-        token: SetupToken,
+        authentication: &Authentication,
     ) -> Result<(), Failure> {
+        let context = authentication.context();
+        let token = authentication.token();
+        assert_eq!(authentication.handle(), context.identity);
         assert!(self.identity.replace(Some(context)).is_none());
         self.setup.set(Some(token));
         if let Some(reason) = self.failure_on_auth.take() {
@@ -693,6 +695,7 @@ fn admission_cannot_bind_a_second_synchronized_driver_after_key_lookup() {
         issued: control.snapshot().context,
         token: first.borrow().setup_token,
         initial: &mut Default::default(),
+        handle: context().identity,
     };
     assert_eq!(second.borrow_mut().bind_scope(admission), Err(Error::Stale));
     assert_eq!(lab.registration.get(), None);
@@ -994,6 +997,10 @@ struct SlowKey<'a> {
 }
 
 impl KeyPort for SlowKey<'_> {
+    fn verify_peer(&self, _: SetupToken) -> Result<(), Failure> {
+        Ok(())
+    }
+
     fn unlock_for_connection(&self, request: &KeyRequest) -> Result<NonZeroU64, Error> {
         self.unlock_for_attempt(request.context())
     }
@@ -1007,6 +1014,49 @@ impl KeyPort for SlowKey<'_> {
         self.time.0.set(SETUP_TIMEOUT_MS);
         self.result
     }
+}
+
+#[test]
+fn lookup_at_the_setup_deadline_drops_the_connection_before_authentication() {
+    let (mut driver, lab, time) = start();
+    verify(&mut driver, &lab);
+    let slow = SlowKey {
+        time: &time,
+        candidate: context(),
+        result: Ok(context().identity),
+    };
+    assert_eq!(driver.authenticate(context(), &slow), Err(Failure::Timeout));
+    assert_eq!(driver.phase(), Phase::Closed);
+    assert_eq!(lab.identity.get(), None);
+    assert_eq!(lab.frame_polls.get(), 0);
+    assert_eq!(lab.quits.get(), 0);
+    assert_eq!(lab.live.get(), 0);
+}
+
+#[test]
+fn a_successful_lookup_of_another_handle_cannot_bind_the_authenticated_connection() {
+    struct OtherKey;
+    impl KeyPort for OtherKey {
+        fn unlock(&self, _: NonZeroU64, _: NonZeroU64) -> Result<NonZeroU64, Error> {
+            panic!("unscoped lookup")
+        }
+
+        fn unlock_for_connection(&self, request: &KeyRequest) -> Result<NonZeroU64, Error> {
+            assert_eq!(request.context(), context());
+            Ok(id(99))
+        }
+    }
+
+    let (driver, lab, time) = connected();
+    assert!(matches!(
+        Driver::ready(&driver, context(), &OtherKey, MockAudio::default(), time),
+        Err(Error::KeyUnavailable)
+    ));
+    assert_eq!(lab.registration.get(), None);
+    assert_eq!(lab.quits.get(), 1);
+    lab.drained.set(Some(Ok(())));
+    assert_eq!(driver.borrow_mut().poll(), None);
+    assert_eq!(lab.live.get(), 0);
 }
 
 #[test]
