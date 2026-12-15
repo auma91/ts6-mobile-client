@@ -566,6 +566,15 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         self.active_audio == Some(capture) && self.state.view.microphone_open
     }
 
+    /// Also verify that the endpoint belongs to this Control's audio source.
+    pub fn can_transmit_audio_from(
+        &self,
+        capture: AudioCapture,
+        owns_capture: impl FnOnce(&A) -> bool,
+    ) -> bool {
+        self.can_transmit_audio(capture) && owns_capture(&self.audio)
+    }
+
     /// Replace the receive route only for the current, confirmed room.
     pub fn start_playback(&mut self, cursor: Cursor) -> Result<A::Route, Error>
     where
