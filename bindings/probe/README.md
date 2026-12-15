@@ -1,0 +1,52 @@
+# Windows JVM binding experiment
+
+This isolated workspace exercises the real Rust session facade through generated Kotlin.
+Its fixture transport, keys and clock have no server or device access. Keep the probe,
+generated code and native libraries out of product builds. The application workspace
+has no dependency on this experiment.
+
+## Reproduce on Windows x86-64
+
+Use the repository Rust toolchain, Python 3.12 or newer, a JDK 21 on PATH and a
+trusted Gradle 9.9.4 distribution. The Kotlin compiler uses that distribution's
+library classpath. The verifier checks the compiler, standard library and coroutine
+archive digests. It does not authenticate the entire distribution.
+
+Use the [JNA 5.17.0 JVM jar](https://repo.maven.apache.org/maven2/net/java/dev/jna/jna/5.17.0/jna-5.17.0.jar)
+from Maven Central in a private ignored folder. The pinned SHA-256 is
+`b3a9408e7c51e08ef0e3bfcc08f443f6ec0f6191ba8cd7c18d53d2b22e5bdbc0`.
+Acquire the locked crates once. From the checkout root run the following in PowerShell
+with the local paths of your verified Gradle installation and jar.
+
+```powershell
+cargo fetch --locked --manifest-path bindings/probe/Cargo.toml
+python -B bindings/probe/verify.py --gradle-home $env:GRADLE_HOME --jna .audit/jvm/jna-5.17.0.jar
+```
+
+The verifier builds offline in a fresh temporary target, generates twice from the
+same DLL and requires byte equality. It compiles the result with the Kotlin test
+before running it on the JVM. Three Kotlin warnings in generated helpers were
+observed with this toolchain. A changed hash warrants investigation even if both
+runs agree.
+
+## Interpretation
+
+A Windows debug run produced Kotlin SHA-256
+`29c3f966e0b7cd8e3fe32f139ad7ee65eff9c20c73f8339eee31e5a71fbb7fd0`.
+10,000 ordered permission changes in 625 batches took 408 ms in one local sample.
+The timer includes publishing, reading and validating batches. It excludes startup
+and compilation. Do not infer mobile latency or memory budgets from that sample.
+
+Overflow must request resynchronization at revision 10101. Each of 100 cancelled
+waits must retire the native subscription and restore the Kotlin continuation count
+after resync. No cancelled read may resume normally. Closing during a wait must
+wake it, make subsequent writes fail and tolerate repeated shutdown and handle
+disposal. The counters cover probe instances, pending reads and generated
+continuations only. They do not constitute a complete heap leak check.
+
+Keep UniFFI 0.30.0 as the candidate for the next experiment. Check
+[UniFFI licensing](https://github.com/mozilla/uniffi-rs/blob/v0.30.0/LICENSE),
+[JNA licensing](https://github.com/java-native-access/jna/blob/5.17.0/LICENSE),
+transitive notices and generated output before any distribution. Android packaging,
+ARM64 and emulator loading, lifecycle cancellation, size and device measurements
+remain open under [issue #5](https://github.com/auma91/ts6-mobile-client/issues/5).
