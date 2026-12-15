@@ -223,8 +223,11 @@ pub enum FailureOrigin {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Incoming {
+    /// Legacy backend assertion without a setup token.
     Admitted,
     Synchronized(ChannelId),
+    /// Admission from the welcome decoder, scoped to its original setup.
+    WelcomeAdmitted(welcome::Admission),
     /// Synchronized placement and its complete tree share one sequence.
     Welcome(welcome::InitialView),
     Update(Update),
@@ -852,7 +855,9 @@ impl<B: Backend, C: Clock> Driver<B, C> {
                 Poll::Ready(Ok(frame)) if self.fresh_frame(&frame) => {
                     if Some(frame.context) == bound.or(self.last) {
                         match frame.incoming {
-                            Incoming::Admitted => queue.admitted = true,
+                            Incoming::Admitted | Incoming::WelcomeAdmitted(_) => {
+                                queue.admitted = true;
+                            }
                             Incoming::Update(Update::Lost) => {
                                 queue.dead.get_or_insert(Failure::Lost);
                             }
@@ -959,12 +964,14 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         if frame.sequence <= self.sequence {
             return false;
         }
-        // A welcome belongs only to its original setup, even during queue
-        // inspection. A retagged view must never advance the bound stream.
-        let Incoming::Welcome(view) = &frame.incoming else {
-            return true;
+        // Check both decoder outputs before queue inspection or sequencing.
+        // A matching token never authorizes a frame in the issued scope.
+        let token = match &frame.incoming {
+            Incoming::WelcomeAdmitted(admission) => admission.token,
+            Incoming::Welcome(view) => view.token,
+            _ => return true,
         };
-        self.setup_token == Some(view.token)
+        self.setup_token == Some(token)
             && self.last.is_some_and(|scope| {
                 frame.context == Context::new(scope.server, scope.identity, scope.epoch)
             })
@@ -1151,7 +1158,10 @@ impl<B: Backend, C: Clock> Driver<B, C> {
                 Some(Event::Update(frame.sequence, Update::Lost)),
             )),
             (_, Incoming::Update(Update::Lost)) => Err(Failure::Lost),
-            (State::Authenticating(connection, auth), Incoming::Admitted) => Ok((
+            (
+                State::Authenticating(connection, auth),
+                Incoming::Admitted | Incoming::WelcomeAdmitted(_),
+            ) => Ok((
                 State::Synchronizing(connection, auth),
                 Some(Event::Admitted),
             )),
