@@ -116,77 +116,124 @@ def check_launcher_path():
 def check_windows_bootstrap():
     if sys.platform != "win32":
         return
-    bootstrap = (ROOT / "docs/engineering-setup.md").read_text(encoding="utf-8").split("```powershell\n", 1)[1]
-    setup, install = bootstrap.split("\nnpm install", 1)
-    runtime_bin = install.split("\n", 1)[1].split("\n$env:Path", 1)[0]
-    script = r"""
-$ErrorActionPreference = 'Stop'
-function git {
-    & $env:TS6_TEST_PYTHON $env:TS6_TEST_GIT
-}
-$bootstrap = {
-""" + setup + "\n" + runtime_bin + r"""
-    $runtime, $runtimeBin
-}
-$original = [Console]::OutputEncoding
+    document = (ROOT / "docs/engineering-setup.md").read_text(encoding="utf-8")
+    bootstrap = document.split("```powershell\n", 1)[1].split("\n```", 1)[0]
+    script = """
+$env:Path = $env:TS6_TEST_SHIMS
+$originalPath = $env:Path
+$originalEncoding = [Console]::OutputEncoding
+$originalErrorAction = $ErrorActionPreference
+$codePage = [int]$env:TS6_TEST_CODE_PAGE
+[Console]::OutputEncoding = [System.Text.Encoding]::GetEncoding($codePage)
 try {
-    foreach ($codePage in 437, 1252) {
-        $legacy = [System.Text.Encoding]::GetEncoding($codePage)
-        [Console]::OutputEncoding = $legacy
-        $env:TS6_TEST_EXIT = '0'
-        $runtime, $runtimeBin = & $bootstrap
-        if ($runtime -cne (Join-Path (Split-Path -Parent $env:TS6_TEST_COMMON) '.tools/pstack')) {
-            throw "Bootstrap misdecoded the Git path under console code page $codePage"
-        }
-        if ($runtimeBin -cne $env:TS6_TEST_RUNTIME_BIN) {
-            throw "Bootstrap selected $runtimeBin instead of $env:TS6_TEST_RUNTIME_BIN"
-        }
-        if ([Console]::OutputEncoding.CodePage -ne $codePage) { throw 'Bootstrap changed the console encoding' }
-        $env:TS6_TEST_EXIT = '1'
-        try {
-            & $bootstrap
-            throw 'Bootstrap accepted a failing Git command'
-        } catch {
-            if ($_.Exception.Message -ne 'Run inside the Git checkout') { throw }
-        }
-        if ([Console]::OutputEncoding.CodePage -ne $codePage) { throw 'Bootstrap changed the console encoding after Git failed' }
-    }
-    $env:TS6_TEST_EXIT = '0'
-    $env:TS6_TEST_COMMON = $env:TS6_TEST_MISSING_COMMON
     try {
-        $null = & $bootstrap
-        throw 'Bootstrap accepted a missing runtime directory'
+        . {
+""" + bootstrap + """
+        }
     } catch {
-        if ($_.Exception.Message -ne 'Restore the pinned npm tools before updating PATH') { throw }
+        $failure = $_
     }
+    if ([Console]::OutputEncoding.CodePage -ne $codePage) { throw 'Bootstrap changed console encoding' }
+    if ($ErrorActionPreference -ne $originalErrorAction) { throw 'Bootstrap changed error handling' }
+    $expectedPath = if ($failure) { $originalPath } else { "$env:TS6_TEST_BIN;$originalPath" }
+    if ($env:Path -cne $expectedPath) { throw 'Bootstrap set an unexpected PATH' }
+    if ($failure) { throw $failure }
 } finally {
-    [Console]::OutputEncoding = $original
+    [Console]::OutputEncoding = $originalEncoding
 }
+"""
+    fake_command = """
+import os
+from pathlib import Path
+import sys
+
+command, *args = sys.argv[1:]
+with open(os.environ['TS6_TEST_TRACE'], 'a', encoding='ascii') as trace:
+    print(command, file=trace)
+if command == 'git':
+    assert args == ['rev-parse', '--path-format=absolute', '--git-common-dir'], args
+    sys.stdout.buffer.write(os.environ['TS6_TEST_COMMON'].encode('utf-8') + b'\\n')
+elif command == 'npm':
+    runtime = Path(os.environ['TS6_TEST_COMMON']).parent / '.tools/pstack'
+    assert args == ['install', '--prefix', str(runtime), '--no-save', '--package-lock=false',
+                    '@openai/codex@0.177.4', 'bun@1.4.5'], args
+elif command == 'python':
+    assert args == ['scripts/check_repository.py'], args
+else:
+    assert args == ['--version'], args
+    if command == 'codex-local':
+        print('synthetic Codex warning', file=sys.stderr)
+    print(os.environ['TS6_TEST_CODEX_VERSION'] if command == 'codex-local' else {
+        'bun-local': os.environ['TS6_TEST_BUN_VERSION'], 'gh': 'gh version 2.107.0',
+        'codex-global': 'codex-cli 0.177.4', 'bun-global': '1.4.5',
+    }[command])
+sys.exit(17 if command == os.environ['TS6_TEST_FAIL'] else 0)
 """
     with TemporaryDirectory(dir=ROOT) as directory:
         fixture = Path(directory)
         primary = fixture / "[TS6] checkout \u96ea"
-        runtime_bin = Path(".tools/pstack/node_modules/.bin")
-        for checkout in (primary, fixture / "T checkout \u96ea", fixture / "T missing \u96ea"):
-            (checkout / runtime_bin).mkdir(parents=True)
+        runtime_bin = primary / ".tools/pstack/node_modules/.bin"
+        runtime_bin.mkdir(parents=True)
+        (fixture / "T missing \u96ea" / ".tools/pstack/node_modules/.bin").mkdir(parents=True)
+        shims = fixture / "global shims"
+        shims.mkdir()
         script_path = fixture / "check-bootstrap.ps1"
         script_path.write_text(script, encoding="utf-8-sig")
-        git_path = fixture / "mock-git.py"
-        git_path.write_text(
-            "import os, sys\n"
-            "sys.stdout.buffer.write(os.environ['TS6_TEST_COMMON'].encode('utf-8') + b'\\n')\n"
-            "sys.exit(int(os.environ['TS6_TEST_EXIT']))\n", encoding="utf-8",
-        )
-        env = {
-            **os.environ, "TS6_TEST_PYTHON": sys.executable, "TS6_TEST_GIT": str(git_path),
-            "TS6_TEST_COMMON": str(primary / ".git"), "TS6_TEST_RUNTIME_BIN": str(primary / runtime_bin),
-            "TS6_TEST_MISSING_COMMON": str(fixture / "[TS6] missing \u96ea" / ".git"),
+        command_path = fixture / "mock-command.py"
+        command_path.write_text(fake_command, encoding="utf-8")
+        trace = fixture / "trace.txt"
+        commands = {
+            **{command: shims / f"{command}.cmd" for command in ("git", "npm", "gh", "python")},
+            **{f"{tool}-global": shims / f"{tool}.cmd" for tool in ("codex", "bun")},
+            **{f"{tool}-local": runtime_bin / f"{tool}.cmd" for tool in ("codex", "bun")},
         }
-        result = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-File", str(script_path)],
-            env=env, capture_output=True, text=True, errors="replace",
+        for command, path in commands.items():
+            path.write_text(f'@echo off\n"%TS6_TEST_PYTHON%" -I "%TS6_TEST_COMMAND%" {command} %*\n', encoding="ascii")
+        env = {
+            **os.environ, "TS6_TEST_PYTHON": sys.executable, "TS6_TEST_COMMAND": str(command_path),
+            "TS6_TEST_COMMON": str(primary / ".git"), "TS6_TEST_BIN": str(runtime_bin),
+            "TS6_TEST_SHIMS": str(shims), "TS6_TEST_TRACE": str(trace), "TS6_TEST_CODE_PAGE": "1252",
+            "TS6_TEST_CODEX_VERSION": "codex-cli 0.177.4", "TS6_TEST_BUN_VERSION": "1.4.5",
+        }
+        steps = "git npm codex-local bun-local gh python".split()
+        missing_common = fixture / "[TS6] missing \u96ea" / ".git"
+        cases = (
+            ("stale shims after failed install", "npm", 2, "npm install", {"CODEX_VERSION": "codex-cli 0.163.0"}),
+            ("Git failure", "git", 1, "Run inside the Git checkout", {"CODE_PAGE": "437"}),
+            ("missing runtime directory", "", 2, "Missing the local npm runtime directory", {"COMMON": str(missing_common)}),
+            ("Codex verification failure", "codex-local", 3, "Codex 0.177.4", {}),
+            ("Bun verification failure", "bun-local", 4, "Bun 1.4.5", {}),
+            ("wrong Codex version", "", 3, "Codex 0.177.4", {"CODEX_VERSION": "codex-cli 0.177.40"}),
+            ("wrong Bun version", "", 4, "Bun 1.4.5", {"BUN_VERSION": "1.4.50"}),
+            ("GitHub CLI failure", "gh", 5, "gh --version", {}),
+            ("repository verification failure", "python", 6, "scripts/check_repository.py", {}),
+            ("happy path CP1252", "", 6, "", {}),
+            ("happy path CP437", "", 6, "", {"CODE_PAGE": "437"}),
         )
-        check(result.returncode == 0, result.stderr.strip() or "Windows bootstrap failed")
+
+        def run_case(name, fail, count, error, overrides):
+            trace.write_text("", encoding="ascii")
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-File", str(script_path)],
+                env={**env, "TS6_TEST_FAIL": fail, **{f"TS6_TEST_{key}": value for key, value in overrides.items()}},
+                cwd=primary, capture_output=True, text=True, errors="replace",
+            )
+            calls = trace.read_text(encoding="ascii").splitlines()
+            check(calls == steps[:count], f"{name} ran {calls}, expected {steps[:count]}")
+            check((result.returncode == 0) == (not error) and error in result.stderr,
+                  f"{name} exited {result.returncode}: {result.stderr.strip() or result.stdout.strip()}")
+
+        for case in cases:
+            run_case(*case)
+        for command, count, error in (
+            ("git", 0, "git"), ("npm", 1, "npm.cmd"), ("codex-local", 2, "Codex 0.177.4"),
+            ("bun-local", 3, "Bun 1.4.5"), ("gh", 4, "gh"), ("python", 5, "python"),
+        ):
+            path = commands[command]
+            disabled = path.with_suffix(".disabled")
+            path.rename(disabled)
+            run_case(f"missing {command}", "", count, error, {})
+            disabled.rename(path)
 
 
 def check_launcher_preflight():
