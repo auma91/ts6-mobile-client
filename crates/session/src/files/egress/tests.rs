@@ -1191,14 +1191,16 @@ impl Backend for Lab {
             server: id(1),
             epoch: id(3),
             endpoint: endpoint(1),
+            fingerprint: transport::PeerFingerprint::new([1; 32]),
         }))
     }
     fn authenticate(
         &mut self,
         _: &mut (),
-        _: Context,
-        _: transport::SetupToken,
+        authentication: &transport::Authentication,
     ) -> Result<(), Failure> {
+        assert_eq!(authentication.context(), Context::new(id(1), id(2), id(3)));
+        assert_eq!(authentication.handle(), id(2));
         Ok(())
     }
     fn bind_context(&mut self, _: &mut (), _: Context) {}
@@ -1242,7 +1244,7 @@ fn driver_binds_before_send_and_cannot_retarget_a_cancelled_callback_or_ack() {
     );
     driver.approve(candidate, endpoint(1)).unwrap();
     assert_eq!(driver.poll(), Some((candidate, Event::Verified)));
-    driver.authenticate(candidate).unwrap();
+    driver.authenticate(candidate, &keys()).unwrap();
     let frame = |context, sequence, incoming| {
         lab.record().frame = Some(Frame {
             context,
