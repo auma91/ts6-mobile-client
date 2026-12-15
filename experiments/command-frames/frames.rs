@@ -1,5 +1,7 @@
-//! Isolated client-side framing for established, modern Command traffic.
+//! Established Command framing and a separate untrusted opening receiver.
 #![forbid(unsafe_code)]
+
+pub mod opening;
 
 use aes::Aes128;
 use eax::{
