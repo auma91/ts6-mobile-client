@@ -1,6 +1,6 @@
 //! Cooperative work on public, unauthenticated Init1 fields only.
 
-use super::{Challenge, Clock, Failure, Opening};
+use super::{Challenge, Clock, Failure, NonZeroU32, Opening};
 use std::task::Poll;
 
 mod arithmetic;
@@ -10,22 +10,23 @@ const MAX_ROUNDS_PER_POLL: u32 = 64;
 
 /// Single-owner computation. Drop it to cancel between slices.
 pub struct Puzzle<C> {
-    clock: C,
-    challenge: Option<Challenge>,
+    pending: Option<(C, Challenge)>,
+    revision: NonZeroU32,
     remaining: u32,
     squares: Squares,
 }
 
 /// One answer bound to its original inputs. Carries no proof of peer identity.
-pub struct SolvedChallenge {
-    challenge: Challenge,
-    answer: [u8; 64],
+pub struct SolvedChallenge<C> {
+    pub(super) clock: C,
+    pub(super) revision: NonZeroU32,
+    pub(super) challenge: Challenge,
+    pub(super) answer: [u8; 64],
 }
 
-impl SolvedChallenge {
-    /// Consume once in a later adapter. Recheck the connection and deadline
-    /// before use. Solving the puzzle grants no permission to send anything.
-    pub fn into_parts(self) -> (Challenge, [u8; 64]) {
+#[cfg(test)]
+impl<C> SolvedChallenge<C> {
+    pub(super) fn into_parts(self) -> (Challenge, [u8; 64]) {
         (self.challenge, self.answer)
     }
 }
@@ -48,10 +49,10 @@ impl<C: Clock> Opening<C> {
             return Err(Failure::Protocol);
         }
         Ok(Puzzle {
-            clock: self.clock,
+            revision: self.revision,
             remaining: challenge.level,
             squares: Squares::new(&challenge.x, &challenge.modulus),
-            challenge: Some(challenge),
+            pending: Some((self.clock, received)),
         })
     }
 }
@@ -59,11 +60,11 @@ impl<C: Clock> Opening<C> {
 impl<C: Clock> Puzzle<C> {
     /// Perform at most `min(budget, 64)` rounds. Poll again on a later owner
     /// turn after Pending. No waker or background work. Ready is terminal.
-    pub fn poll(&mut self, budget: u32) -> Poll<Result<SolvedChallenge, Failure>> {
-        let Some(challenge) = self.challenge.take() else {
+    pub fn poll(&mut self, budget: u32) -> Poll<Result<SolvedChallenge<C>, Failure>> {
+        let Some((clock, challenge)) = self.pending.take() else {
             return Poll::Ready(Err(Failure::InvalidState));
         };
-        if self.clock.now_ms() >= challenge.deadline_ms {
+        if clock.now_ms() >= challenge.deadline_ms {
             return Poll::Ready(Err(Failure::Timeout));
         }
         let rounds = budget.min(MAX_ROUNDS_PER_POLL).min(self.remaining);
@@ -71,16 +72,18 @@ impl<C: Clock> Puzzle<C> {
             self.squares.square();
         }
         self.remaining -= rounds;
-        if self.clock.now_ms() >= challenge.deadline_ms {
+        if clock.now_ms() >= challenge.deadline_ms {
             return Poll::Ready(Err(Failure::Timeout));
         }
         if self.remaining == 0 {
             Poll::Ready(Ok(SolvedChallenge {
+                clock,
+                revision: self.revision,
                 challenge,
                 answer: self.squares.answer(),
             }))
         } else {
-            self.challenge = Some(challenge);
+            self.pending = Some((clock, challenge));
             Poll::Pending
         }
     }
