@@ -463,6 +463,43 @@ fn cancels_pending_dns_with_the_same_plan_as_successful_resolution() {
 }
 
 #[test]
+fn first_close_request_must_cancel_pending_dns_by_the_resolution_limit() {
+    let policy = dns_policy();
+    let mut pending = started(Phase::Resolution);
+    pending.emit(EPOCH, Event::Acquire(TASK));
+    pending.emit(EPOCH, Event::Query(SRV));
+
+    for elapsed in [RESOLUTION_LIMIT_MS - 1, RESOLUTION_LIMIT_MS] {
+        let mut canceled = pending.clone();
+        canceled.advance(elapsed);
+        canceled.emit(EPOCH, Event::CloseRequested);
+        canceled.advance(CLOSE_LIMIT_MS);
+        canceled.emit(EPOCH, Event::CloseRequested);
+        canceled.emit(EPOCH, Event::Release(TASK));
+        canceled.emit(EPOCH, Event::Closed);
+        assert_eq!(canceled.check(&policy), Ok(()), "canceled at {elapsed} ms");
+    }
+
+    let mut tardy = pending.clone();
+    tardy.advance(RESOLUTION_LIMIT_MS + 1);
+    tardy.emit(EPOCH, Event::CloseRequested);
+    tardy.emit(EPOCH, Event::Release(TASK));
+    tardy.emit(EPOCH, Event::Closed);
+    assert_eq!(tardy.check(&policy), Err(Violation::Resolution));
+
+    pending.emit(EPOCH, Event::Query(HOST));
+    pending.emit(EPOCH, Event::Resolved(Resolution::Endpoint(server())));
+    pending.emit(EPOCH, Event::Release(TASK));
+    let mut handshaking = pending.clone();
+    handshaking.emit(EPOCH, Event::Checkpoint(Phase::Handshake));
+    for mut resolved in [pending, handshaking] {
+        resolved.advance(RESOLUTION_LIMIT_MS + 1);
+        close(&mut resolved);
+        assert_eq!(resolved.check(&policy), Ok(()));
+    }
+}
+
+#[test]
 fn only_authorized_metadata_can_enter() {
     let (mut trace, peer) = dialed();
     let policy = numeric_policy();
@@ -739,6 +776,12 @@ fn transfer_dial_and_token_are_one_shot_and_bound_to_the_socket() {
         Event::Grant(extra_key, 10),
         Violation::Grant,
     );
+    lost_session.emit(EPOCH, Event::CloseRequested);
+    rejects(&lost_session, &policy, Event::Closed, ResourceLeak);
+    lost_session.emit(EPOCH, Event::Release(FIRST_TRANSFER_SOCKET));
+    lost_session.emit(EPOCH, Event::Closed);
+    assert_eq!(lost_session.check(&policy), Ok(()));
+
     trace.emit(EPOCH, Event::DialTransfer(second_ticket, 2));
     trace.emit(EPOCH, Event::Acquire(second_socket));
 
@@ -849,6 +892,34 @@ fn admitted_close_requires_a_quit_attempt() {
         trace.emit(EPOCH, quit);
         rejects(&trace, &policy, quit, CloseOrder);
         trace.emit(EPOCH, Event::Release(SESSION_SOCKET));
+        trace.emit(EPOCH, Event::Closed);
+        assert_eq!(trace.check(&policy), Ok(()), "{phase:?}");
+    }
+}
+
+#[test]
+fn admitted_session_socket_lost_before_close_needs_no_quit() {
+    let policy = numeric_policy();
+    for phase in [Phase::Synchronization, Phase::Ready] {
+        let (mut trace, peer) = dialed();
+        admit(&mut trace, EPOCH, peer, phase);
+        trace.emit(EPOCH, Event::Release(SESSION_SOCKET));
+        rejects(&trace, &policy, Event::Send(peer), Trust);
+        rejects(
+            &trace,
+            &policy,
+            Event::Disclose(peer, Disclosure::Proof),
+            Trust,
+        );
+        rejects(
+            &trace,
+            &policy,
+            Event::Acquire(SESSION_SOCKET),
+            Violation::ResourceAccounting,
+        );
+
+        trace.emit(EPOCH, Event::CloseRequested);
+        rejects(&trace, &policy, Event::Quit(SESSION_SOCKET_ID), CloseOrder);
         trace.emit(EPOCH, Event::Closed);
         assert_eq!(trace.check(&policy), Ok(()), "{phase:?}");
     }

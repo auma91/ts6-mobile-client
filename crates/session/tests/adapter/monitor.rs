@@ -230,6 +230,7 @@ struct Attempt {
     transfers: HashMap<u64, Transfer>,
     resources: HashMap<Resource, ResourceState>,
     close_requested_at: Option<u64>,
+    quit_required: bool,
     quit: bool,
     closed: bool,
 }
@@ -249,6 +250,7 @@ impl Attempt {
             transfers: HashMap::new(),
             resources: HashMap::new(),
             close_requested_at: None,
+            quit_required: false,
             quit: false,
             closed: false,
         }
@@ -366,7 +368,16 @@ impl<'a> Monitor<'a> {
         }
         match event {
             Event::CloseRequested => {
-                attempt.close_requested_at.get_or_insert(at_ms);
+                if attempt.close_requested_at.is_none() {
+                    if attempt.phase == Phase::Resolution
+                        && attempt.resolved.is_none()
+                        && at_ms - attempt.began_at > RESOLUTION_LIMIT_MS
+                    {
+                        return Err(Violation::Resolution);
+                    }
+                    attempt.quit_required = attempt.phase.admitted() && attempt.session_open();
+                    attempt.close_requested_at = Some(at_ms);
+                }
             }
             Event::Quit(socket) => {
                 if attempt.closed {
@@ -376,7 +387,7 @@ impl<'a> Monitor<'a> {
                     return Err(Violation::CloseDeadline);
                 }
                 if attempt.quit
-                    || !attempt.phase.admitted()
+                    || !attempt.quit_required
                     || attempt.session_dial.map(|(_, id)| id) != Some(socket)
                     || !attempt.session_open()
                 {
@@ -395,7 +406,7 @@ impl<'a> Monitor<'a> {
                 {
                     return Err(Violation::ResourceLeak);
                 }
-                if attempt.phase.admitted() && !attempt.quit {
+                if attempt.quit_required && !attempt.quit {
                     return Err(Violation::CloseOrder);
                 }
                 attempt.closed = true;
