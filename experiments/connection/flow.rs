@@ -5,6 +5,7 @@ use crate::{AckConfig, Handoff, Inputs, Probe, Scope};
 use proof::ProofWait;
 use std::{
     net::{Ipv4Addr, SocketAddr},
+    ops::ControlFlow,
     task::Poll,
     time::Duration,
 };
@@ -103,11 +104,6 @@ impl PlatformDns for NoDns {
 
 type Sample<'a> = &'a dyn Fn() -> Option<ActiveSetup>;
 
-enum Advance<'a, C> {
-    Pending(State<'a, C>),
-    Staged(ProofWait<'a, C>),
-}
-
 enum State<'a, C> {
     Resolve,
     Approve(Resolver<NoDns, C>),
@@ -200,13 +196,20 @@ impl<'a, C: Clock + Clone + 'a> Flow<'a, C> {
     /// Advance at most one stage. Ready is terminal. Ok means only that a
     /// disposable proof passed local inspection. Trust remains unconfirmed.
     pub fn poll(&mut self) -> Poll<Result<(), FlowError>> {
-        self.poll_staged().map_ok(drop)
+        self.poll_with(|handoff, key, _| handoff.inspect_proof(key).map_err(Into::into))
     }
 
     /// Carry the original socket into an unsent, unconfirmed exchange.
     /// Preparing the packet grants no permission to send it. A caller that
-    /// only approved the opening must drop the result, as [Self::poll] does.
+    /// only approved the opening must drop the result or use [Self::poll].
     pub fn poll_staged(&mut self) -> Poll<Result<ProofWait<'a, C>, FlowError>> {
+        self.poll_with(ProofWait::stage)
+    }
+
+    fn poll_with<T>(
+        &mut self,
+        finish: impl FnOnce(Handoff<'a, C>, DisposableClientEk, &Config<'a>) -> Result<T, Cause>,
+    ) -> Poll<Result<T, FlowError>> {
         let stage = self.stage();
         match self.state {
             State::Cancelled(_) => {
@@ -227,7 +230,12 @@ impl<'a, C: Clock + Clone + 'a> Flow<'a, C> {
         // Take ownership once. Only a live Pending turn may reinstall state.
         let state = std::mem::replace(&mut self.state, State::Finished(stage, false));
         let result = self.check_live().and_then(|_| {
-            let result = self.advance(state);
+            let result = match state {
+                State::InspectProof(pair) => {
+                    finish(pair.0, pair.1, &self.config).map(ControlFlow::Break)
+                }
+                state => self.advance(state).map(ControlFlow::Continue),
+            };
             // Withdrawal also wins when the operation itself timed out.
             // Never turn a terminal protocol or policy error into a retry.
             match result {
@@ -236,11 +244,11 @@ impl<'a, C: Clock + Clone + 'a> Flow<'a, C> {
             }
         });
         match result {
-            Ok(Advance::Pending(next)) => {
+            Ok(ControlFlow::Continue(next)) => {
                 self.state = next;
                 Poll::Pending
             }
-            Ok(Advance::Staged(ready)) => Poll::Ready(Ok(ready)),
+            Ok(ControlFlow::Break(ready)) => Poll::Ready(Ok(ready)),
             Err(cause) => {
                 let error = FlowError { stage, cause };
                 self.state = State::Finished(stage, error.recoverable());
@@ -271,7 +279,7 @@ impl<'a, C: Clock + Clone + 'a> Flow<'a, C> {
         Ok(unix)
     }
 
-    fn advance(&self, state: State<'a, C>) -> Result<Advance<'a, C>, Cause> {
+    fn advance(&self, state: State<'a, C>) -> Result<State<'a, C>, Cause> {
         let attempt = self.attempt;
         let endpoint = self.config.endpoint;
         let next = match state {
@@ -345,11 +353,10 @@ impl<'a, C: Clock + Clone + 'a> Flow<'a, C> {
                 Poll::Pending => State::Agreement(pair),
                 Poll::Ready(handoff) => State::InspectProof(Box::new((handoff?, pair.1))),
             },
-            State::InspectProof(pair) => {
-                return ProofWait::stage(pair.0, pair.1, &self.config).map(Advance::Staged);
+            State::InspectProof(_) | State::Cancelled(_) | State::Finished(..) => {
+                return Err(Failure::InvalidState.into())
             }
-            State::Cancelled(_) | State::Finished(..) => return Err(Failure::InvalidState.into()),
         };
-        Ok(Advance::Pending(next))
+        Ok(next)
     }
 }

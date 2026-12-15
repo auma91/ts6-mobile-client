@@ -1,6 +1,11 @@
 //! One approved disposable proof and its session-key receipt.
 use super::{Cause, Config, Handoff, Scope};
-use std::{net::SocketAddr, task::Poll};
+use std::{
+    cell::{Cell, RefCell},
+    net::SocketAddr,
+    rc::Rc,
+    task::Poll,
+};
 use ts6_command_frames::{acks::CommandsWithAcks, clientek, opening::OpeningPositions};
 use ts6_peer_proof::{CandidateSession, DisposableClientEk};
 use ts6_session::{
@@ -16,7 +21,8 @@ type Activation<'a> = Box<dyn FnMut() -> Option<(Attempt, SocketAddr)> + 'a>;
 
 struct Active<'a, C> {
     proof: UdpProof<C, Activation<'a>>,
-    candidate: CandidateSession<'a>,
+    candidate: Rc<RefCell<CandidateSession<'a>>>,
+    failure: Rc<Cell<Option<ts6_peer_proof::Error>>>,
     scope: Scope,
     positions: OpeningPositions,
     offset: u64,
@@ -77,11 +83,24 @@ impl<'a, C: Clock> ProofWait<'a, C> {
         })?;
         let packet = packet.map_err(|_| Failure::Protocol)?;
         scope.check_socket(&mut handoff.socket)?;
-        let sample = config.active;
-        let activate: Activation<'a> = Box::new(move || {
-            let current = sample()?;
-            Some((current.attempt, current.endpoint))
-        });
+        // UDP calls activation after approval at each I/O boundary. Check
+        // the original candidate there, with one complete live sample for
+        // the route, monotonic deadline and license window.
+        let candidate = Rc::new(RefCell::new(candidate));
+        let failure = Rc::new(Cell::new(None));
+        let activate: Activation<'a> = {
+            let owner = Rc::clone(&candidate);
+            let failure = Rc::clone(&failure);
+            Box::new(
+                move || match owner.borrow_mut().recheck(scope.attempt, scope.endpoint) {
+                    Ok(()) => Some((scope.attempt, scope.endpoint)),
+                    Err(error) => {
+                        failure.set(Some(error));
+                        None
+                    }
+                },
+            )
+        };
         let proof = handoff
             .socket
             .into_proof(packet.as_bytes().to_vec(), activate)?;
@@ -89,6 +108,7 @@ impl<'a, C: Clock> ProofWait<'a, C> {
             active: Some(Active {
                 proof,
                 candidate,
+                failure,
                 scope,
                 positions,
                 offset,
@@ -111,12 +131,11 @@ impl<'a, C: Clock> ProofWait<'a, C> {
                 denied = Some(Cause::ApprovalDenied);
                 return false;
             }
-            if let Err(error) = active.candidate.recheck(id, peer) {
-                denied = Some(error.into());
-                return false;
-            }
             true
         });
+        if let Some(error) = active.failure.take() {
+            return Poll::Ready(Err(error.into()));
+        }
         if let Some(error) = denied {
             return Poll::Ready(Err(error));
         }
@@ -128,16 +147,22 @@ impl<'a, C: Clock> ProofWait<'a, C> {
             Poll::Ready(result) => result?,
         };
         let mut frames = None;
-        active
-            .candidate
-            .with_material(attempt, endpoint, |material| {
-                frames = Some(CommandsWithAcks::after_clientek(
-                    Zeroizing::new(*material.session_iv()),
-                    active.positions,
-                    &ack,
-                ));
-            })?;
-        if !approve(attempt, endpoint) {
+        // Completion drops UDP's activation closure. The last approval
+        // must run inside the candidate's final scope/window checks.
+        drop(active.proof);
+        let candidate = Rc::try_unwrap(active.candidate)
+            .map_err(|_| Failure::InvalidState)?
+            .into_inner();
+        let mut approved = false;
+        candidate.with_material(attempt, endpoint, |material| {
+            frames = Some(CommandsWithAcks::after_clientek(
+                Zeroizing::new(*material.session_iv()),
+                active.positions,
+                &ack,
+            ));
+            approved = approve(attempt, endpoint);
+        })?;
+        if !approved {
             return Poll::Ready(Err(Cause::ApprovalDenied));
         }
         socket.check_live(attempt, endpoint)?;
