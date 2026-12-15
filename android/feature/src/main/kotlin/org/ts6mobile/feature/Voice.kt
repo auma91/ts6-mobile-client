@@ -58,7 +58,8 @@ internal fun CallStrip(
     tight: Boolean = false,
 ) {
     val p = LocalPalette.current
-    Column(Modifier.background(p.rail).fillMaxWidth().padding(horizontal = 8.dp)) {
+    val sidePadding = if (compact && tight && call.share != null) 0.dp else 8.dp
+    Column(Modifier.background(p.rail).fillMaxWidth().padding(horizontal = sidePadding)) {
         if (compact) {
             CompactCallControls(room, call, expand, mic, stop, leave, tight)
         } else {
@@ -103,12 +104,15 @@ private fun CompactCallControls(
 ) {
     val p = LocalPalette.current
     val share = call.share
-    val statusStyle = MaterialTheme.typography.labelMedium.copy(lineHeight = TextUnit.Unspecified)
+    // At 200% type a third status line would displace the Send target in a tiny chat.
+    val compactShare = tight && share != null
+    val label = if (compactShare) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium
+    val statusStyle = label.copy(lineHeight = TextUnit.Unspecified)
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(
             Modifier.weight(1f).defaultMinSize(minHeight = 48.dp)
                 .clip(corners).clickable(role = Role.Button, onClickLabel = "Expand demo call", onClick = expand)
-                .padding(horizontal = 6.dp, vertical = 2.dp).semantics {
+                .padding(start = 6.dp, end = if (compactShare) 0.dp else 6.dp, top = 2.dp, bottom = 2.dp).semantics {
                     if (share != null) {
                         liveRegion = LiveRegionMode.Polite
                         stateDescription = "Demo sharing. Device audio ${if (share.audio) "on" else "off"}"
@@ -124,7 +128,7 @@ private fun CompactCallControls(
             } else {
                 Text(share.source.label, color = p.live, style = statusStyle)
             }
-            if (!tight) {
+            if (!tight || share != null) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         when {

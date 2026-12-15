@@ -15,8 +15,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertHeightIsAtLeast
@@ -32,6 +36,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -64,11 +69,11 @@ class ClientRecreationTest {
         compose.onNodeWithContentDescription("Back").performClick()
 
         compose.onNodeWithContentDescription("Northstar server, demo online").performClick()
-        compose.onNodeWithText("Campfire").performClick()
-        compose.onNodeWithText("Join muted").performClick()
+        compose.onNodeWithText("Campfire").performScrollTo().performClick()
+        compose.onNodeWithText("Join muted").performScrollTo().performClick()
         compose.onNodeWithContentDescription("Minimize demo call").performClick()
         compose.onNodeWithContentDescription("Messages").performClick()
-        compose.onNodeWithText("Mira").performClick()
+        compose.onNodeWithText("Mira").performScrollTo().performClick()
         val draft = compose.onNode(composer and hasText("Keep the lantern ready"))
         compose.onNode(composer).assertIsDisplayed().performTextInput("Keep the lantern ready")
         draft.assertIsDisplayed()
@@ -138,6 +143,33 @@ class ClientRecreationTest {
         compose.onNode(settingsResults).assertHeightIsAtLeast(48.dp)
         compose.onNode(darkAppearanceRadio).performScrollTo().assertIsDisplayed().assertIsSelected()
         finder.assertIsFocused().assertIsDisplayed()
+    }
+
+    @Test
+    fun focusedSettingsResultSurvivesBothSearchLayouts() {
+        val height = mutableStateOf(136.dp)
+        lateinit var mode: InputModeManager
+        compose.setContent {
+            mode = LocalInputModeManager.current
+            CompositionLocalProvider(LocalDensity provides Density(1f, fontScale = 1f)) {
+                ClientTheme(dark = true) {
+                    Box(Modifier.size(600.dp, height.value)) {
+                        Settings(
+                            query = "appearance", search = {}, appearance = Appearance.Dark, chooseAppearance = {},
+                            micAllowed = false, openMic = {}, openConnection = {}, openIdentity = {}, back = {},
+                        )
+                    }
+                }
+            }
+        }
+        compose.runOnIdle { assertTrue(mode.requestInputMode(InputMode.Keyboard)) }
+        val result = compose.onNode(darkAppearanceRadio)
+        result.performScrollTo().performSemanticsAction(SemanticsActions.RequestFocus)
+        result.assertIsFocused()
+        compose.runOnIdle { height.value = 160.dp }
+        result.assertIsFocused()
+        compose.runOnIdle { height.value = 136.dp }
+        result.assertIsFocused()
     }
 
     @Test
@@ -237,8 +269,8 @@ class ClientRecreationTest {
 
     private fun joinCampfireWithMic() {
         compose.onNodeWithContentDescription("Northstar server, demo online").performClick()
-        compose.onNodeWithText("Campfire").performClick()
-        compose.onNodeWithText("Join muted").performClick()
+        compose.onNodeWithText("Campfire").performScrollTo().performClick()
+        compose.onNodeWithText("Join muted").performScrollTo().performClick()
         compose.onNodeWithText("Unmute").performClick()
         compose.onNodeWithText("Allow demo microphone").performClick()
         compose.onNodeWithText("Done").performScrollTo().performClick()
