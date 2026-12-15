@@ -1,0 +1,174 @@
+//! One numeric preview through the socket-free Init1 opening. No peer trust.
+
+use std::{convert::Infallible, net::SocketAddr, task::Poll};
+use ts6_peer_proof::ActiveSetup;
+use ts6_session::{
+    ports::Clock,
+    transport::{
+        init1::{ClientBuild, Opening},
+        resolver::{Answer, DnsError, PlatformDns, Query, Resolver},
+        Attempt, Failure, SETUP_TIMEOUT_MS,
+    },
+};
+
+/// Independently configured for this server. The owner supplies the canonical
+/// TS3 public key and authorized root. This gate checks configuration only.
+pub struct Trust<'a> {
+    pub pin: &'a [u8],
+    pub authorized_root: &'a [u8; 32],
+}
+
+/// Bounded synchronous callbacks on the serialized setup owner.
+pub struct Config<'a> {
+    pub build: Option<&'a ClientBuild<'a>>,
+    pub trust: Option<Trust<'a>>,
+    /// Sample current scope and Unix time. Return None on cancellation,
+    /// withdrawal of consent or any change to the approved configuration.
+    pub active: &'a dyn Fn() -> Option<ActiveSetup>,
+    /// Independently verify authenticity and permission to use this exact build.
+    pub authorize_build: &'a dyn Fn(&ClientBuild<'_>) -> bool,
+    /// Require explicit consent for this attempt and exact numeric preview.
+    pub approve: &'a dyn Fn(Attempt, SocketAddr) -> bool,
+    /// Draw four fresh OS-random bytes for this opening or return None.
+    pub entropy: &'a dyn Fn() -> Option<[u8; 4]>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Cancelled,
+    MissingBuild,
+    BuildDenied,
+    TrustConfiguration,
+    ApprovalDenied,
+    EntropyUnavailable,
+    InvalidTime,
+    Transport(Failure),
+}
+
+struct NoDns;
+
+impl PlatformDns for NoDns {
+    type Handle = Infallible;
+
+    fn start(&mut self, _: &Query) -> Result<Self::Handle, DnsError> {
+        Err(DnsError)
+    }
+
+    fn poll(&mut self, handle: &mut Self::Handle) -> Poll<(Query, Answer)> {
+        match *handle {}
+    }
+
+    fn draw(&mut self, _: u32) -> u32 {
+        0
+    }
+}
+
+/// Drop to cancel. Never reuse an attempt, including after a failed opening.
+pub struct Direct<C> {
+    resolver: Resolver<NoDns, C>,
+    attempt: Attempt,
+    endpoint: SocketAddr,
+    clock: C,
+    deadline_ms: u64,
+}
+
+impl<C: Clock + Clone> Direct<C> {
+    /// Supply a literal or the host's selection after checking the complete
+    /// direct answer set. All clock clones must share one monotonic source.
+    pub fn preview(
+        attempt: Attempt,
+        endpoint: SocketAddr,
+        clock: C,
+        timeout_ms: u64,
+    ) -> Result<Self, Failure> {
+        let deadline_ms = clock
+            .now_ms()
+            .saturating_add(timeout_ms.min(SETUP_TIMEOUT_MS));
+        if endpoint.port() == 0
+            || matches!(endpoint, SocketAddr::V6(v6)
+                if v6.scope_id() != 0 || v6.flowinfo() != 0 || v6.ip().is_unicast_link_local())
+        {
+            return Err(Failure::Endpoint);
+        }
+        let endpoint = SocketAddr::new(endpoint.ip().to_canonical(), endpoint.port());
+        let mut resolver = Resolver::new(
+            attempt.server,
+            &endpoint.to_string(),
+            NoDns,
+            clock.clone(),
+            timeout_ms,
+        )?;
+        let mut lookup = resolver.resolve(attempt, deadline_ms)?;
+        let Poll::Ready(preview) = resolver.poll_resolution(&mut lookup) else {
+            return Err(Failure::Resolution);
+        };
+        if preview? != (attempt, endpoint) {
+            return Err(Failure::Endpoint);
+        }
+        Ok(Self {
+            resolver,
+            attempt,
+            endpoint,
+            clock,
+            deadline_ms,
+        })
+    }
+
+    pub fn endpoint(&self) -> SocketAddr {
+        self.endpoint
+    }
+
+    fn live(&self, config: &Config<'_>) -> Result<u32, Error> {
+        let current = (config.active)().ok_or(Error::Cancelled)?;
+        if current.attempt != self.attempt {
+            return Err(Error::Transport(Failure::Stale));
+        }
+        if current.endpoint != self.endpoint {
+            return Err(Error::Transport(Failure::Endpoint));
+        }
+        if self.clock.now_ms() >= self.deadline_ms {
+            return Err(Error::Transport(Failure::Timeout));
+        }
+        u32::try_from(current.unix_seconds).map_err(|_| Error::InvalidTime)
+    }
+
+    /// Consume this preview even on denial. The caller must discard the
+    /// returned codec immediately on withdrawal. No socket or send authority.
+    pub fn begin(mut self, config: Config<'_>) -> Result<Opening<C>, Error> {
+        self.live(&config)?;
+        let build = config.build.ok_or(Error::MissingBuild)?;
+        let authorized = (config.authorize_build)(build);
+        self.live(&config)?;
+        if !authorized {
+            return Err(Error::BuildDenied);
+        }
+        let trust = config.trust.as_ref().ok_or(Error::TrustConfiguration)?;
+        let validation = ts6_peer_proof::validate_trust_inputs(trust.pin, trust.authorized_root);
+        self.live(&config)?;
+        validation.map_err(|_| Error::TrustConfiguration)?;
+        let approved = (config.approve)(self.attempt, self.endpoint);
+        self.live(&config)?;
+        if !approved {
+            return Err(Error::ApprovalDenied);
+        }
+        let nonce = (config.entropy)();
+        let now = self.live(&config)?;
+        // The codec enforces the executable platform and confines fixtures
+        // to loopback while consuming this resolver's original deadline.
+        let opening = self.resolver.begin_init1(
+            self.attempt.epoch,
+            self.endpoint,
+            build,
+            now,
+            nonce.ok_or(Error::EntropyUnavailable)?,
+        );
+        self.live(&config)?;
+        opening.map_err(|failure| match failure {
+            Failure::InvalidState => Error::BuildDenied,
+            other => Error::Transport(other),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

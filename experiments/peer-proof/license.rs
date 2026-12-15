@@ -17,7 +17,7 @@ pub(super) struct LicenseKey {
     pub valid: Range<u64>,
 }
 
-fn decode(key: &[u8; 32]) -> Result<EdwardsPoint, Error> {
+pub(super) fn decode(key: &[u8; 32]) -> Result<EdwardsPoint, Error> {
     let encoded = CompressedEdwardsY(*key);
     let point = encoded.decompress().ok_or(Error::InvalidPoint)?;
     if point.compress() != encoded || point.is_identity() || !point.is_torsion_free() {

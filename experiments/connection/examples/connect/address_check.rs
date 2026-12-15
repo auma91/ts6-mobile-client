@@ -4,8 +4,10 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::{NonZeroU16, NonZeroU64},
     task::Poll,
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
+use ts6_connection_probe::direct::{Config, Direct, Error};
+use ts6_peer_proof::ActiveSetup;
 use ts6_session::transport::{
     resolver::{Answer, DnsError, PlatformDns, Query, Resolver, ServerAddress, MAX_ANSWERS},
     Attempt, SETUP_TIMEOUT_MS,
@@ -135,6 +137,11 @@ fn unsafe_ip(ip: IpAddr) -> bool {
 const MAX_REPLY: usize = 6 + MAX_ANSWERS * (3 + 45 + 1) + 2;
 
 pub(super) fn preview_answers(input: impl Read) -> Option<SocketAddr> {
+    let expected = select_answer(input)?;
+    preview(expected.to_string().parse().ok()?).filter(|actual| *actual == expected)
+}
+
+fn select_answer(input: impl Read) -> Option<SocketAddr> {
     let bytes = read_pipe(input, MAX_REPLY).ok()?;
     let reply = std::str::from_utf8(&bytes).ok()?;
     if reply.len() > MAX_REPLY {
@@ -157,8 +164,48 @@ pub(super) fn preview_answers(input: impl Read) -> Option<SocketAddr> {
         }
         first.get_or_insert(ip);
     }
-    let expected = SocketAddr::new(first?, port.get());
-    preview(expected.to_string().parse().ok()?).filter(|actual| *actual == expected)
+    Some(SocketAddr::new(first?, port.get()))
+}
+
+// The foreground owner has already checked the name and all record owners.
+// A numeric result supplies neither approval nor an authenticated build.
+// No caller-controlled metadata, stock credentials or fixture fallbacks.
+pub(super) fn prepare(input: impl Read, mut output: impl Write) -> u8 {
+    let Some(endpoint) = select_answer(input) else {
+        return 1;
+    };
+    let endpoint = SocketAddr::new(endpoint.ip().to_canonical(), endpoint.port());
+    let clock = Monotonic(Instant::now());
+    let Ok(preview) = Direct::preview(ATTEMPT, endpoint, clock, SETUP_TIMEOUT_MS) else {
+        return 1;
+    };
+    if preview.endpoint() != endpoint {
+        return 1;
+    }
+    let config = Config {
+        build: None,
+        trust: None,
+        active: &|| {
+            Some(ActiveSetup {
+                attempt: ATTEMPT,
+                endpoint,
+                unix_seconds: SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs(),
+            })
+        },
+        authorize_build: &|_| false,
+        approve: &|_, _| false,
+        entropy: &|| None,
+    };
+    if !matches!(preview.begin(config), Err(Error::MissingBuild)) {
+        return 1;
+    }
+    match writeln!(
+        output,
+        "Direct route resolved. Authorized host build required. No server traffic or login."
+    ) {
+        Ok(()) => 8,
+        Err(_) => 1,
+    }
 }
 
 struct NoDns;
@@ -204,6 +251,34 @@ fn preview(address: ServerAddress) -> Option<SocketAddr> {
 mod tests {
     use super::{preview_answers, run, MAX_ANSWERS, MAX_INPUT_BYTES, MAX_REPLY};
     use std::io::{self, Cursor, Read};
+
+    #[test]
+    fn direct_opening_reports_only_the_missing_host_build() {
+        for batch in [
+            "9987\n1 192.0.2.19\n.\n",
+            "9987\n28 ::ffff:192.0.2.19\n.\n",
+            "54001\n28 2001:db8::10\n1 192.0.2.19\n.\n",
+        ] {
+            let mut output = Vec::new();
+            assert_eq!(super::prepare(batch.as_bytes(), &mut output), 8);
+            assert_eq!(output, b"Direct route resolved. Authorized host build required. No server traffic or login.\n");
+        }
+    }
+
+    #[test]
+    fn direct_opening_rejects_unfinished_or_unsafe_batches_silently() {
+        for batch in [
+            "9987\n1 192.0.2.19\n",
+            "0\n1 192.0.2.19\n.\n",
+            "9987\n1 192.0.2.19\n28 ff02::1\n.\n",
+            "9987\n1 192.0.2.19\n.\ntrailing",
+            "unknown.example:9987",
+        ] {
+            let mut output = Vec::new();
+            assert_eq!(super::prepare(batch.as_bytes(), &mut output), 1);
+            assert!(output.is_empty());
+        }
+    }
 
     fn assert_report(input: impl Read, expected_code: u8, expected_message: &str) {
         let mut output = Vec::new();
