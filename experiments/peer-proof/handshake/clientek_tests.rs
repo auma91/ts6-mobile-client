@@ -95,24 +95,191 @@ fn decode(field: &str) -> Vec<u8> {
     result
 }
 
-fn issue(response: &mut Response<Time<'_>>) -> ([u8; 10], crate::VerifyingKey) {
+fn issue_fields<'a>(response: &'a mut Response<Time<'_>>) -> (&'a str, &'a str) {
     let (_, bytes) = response.first(attempt(), endpoint()).expect("issue");
     let marker = b"clientinitiv alpha=";
     let offset = bytes
         .windows(marker.len())
         .position(|window| window == marker)
         .expect("step 4 command");
-    let (alpha, omega) = std::str::from_utf8(&bytes[offset + marker.len()..])
+    std::str::from_utf8(&bytes[offset + marker.len()..])
         .expect("ASCII step 4")
         .strip_suffix(" ot=1 ip=")
         .expect("command suffix")
         .split_once(" omega=")
-        .expect("local omega");
+        .expect("local omega")
+}
+
+fn issue(response: &mut Response<Time<'_>>) -> ([u8; 10], crate::VerifyingKey) {
+    let (alpha, omega) = issue_fields(response);
     let alpha = decode(alpha);
     (
         alpha.as_slice().try_into().expect("alpha width"),
         parse_omega(&decode(omega)).expect("step 4 P-256 key"),
     )
+}
+
+fn level_fixture(time: &Cell<u64>, scalar: u16) -> (Response<Time<'_>>, DisposableClientEk) {
+    DisposableClientEk::prepare_fixture(solved(time), attempt(), endpoint(), |out| {
+        out.fill(0);
+        if out.len() == 32 {
+            out[30..].copy_from_slice(&scalar.to_be_bytes());
+        }
+        Some(())
+    })
+    .expect("synthetic step 4")
+}
+
+fn complete_level(
+    response: &Response<Time<'_>>,
+    key: DisposableClientEk,
+    target: u8,
+    expected: u64,
+) -> DisposableClientEk {
+    assert_eq!(key.fixture_offset(), None);
+    let origin = response.origin();
+    let mut work: crate::IdentityLevelWork = key.begin_identity_level(target).expect("target");
+    for _ in 0..expected / 64 {
+        assert!(work.poll(attempt(), endpoint(), &origin).is_pending());
+    }
+    let Poll::Ready(Ok(key)) = work.poll(attempt(), endpoint(), &origin) else {
+        panic!("expected completion on this turn");
+    };
+    assert_eq!(key.fixture_offset(), Some(expected));
+    assert!(matches!(
+        work.poll(attempt(), endpoint(), &origin),
+        Poll::Ready(Err(Error::Init1(Failure::InvalidState)))
+    ));
+    key
+}
+
+#[test]
+fn first_offsets_match_independent_public_identity_vectors() {
+    // Offline BigInt P-256 multiples of G, DER and standard Base64, then an
+    // independent SHA-1 implementation and per-byte bit-string reversal.
+    // 4G needs both sign pads. 43G needs a sign pad and a shortened Y.
+    let time = Cell::new(0);
+    for (scalar, offsets) in [
+        (4, [0, 2, 5, 13, 13, 13, 53, 90, 90]),
+        (12, [0, 2, 2, 9, 19, 77, 276, 518, 639]),
+        (43, [0, 0, 3, 3, 6, 6, 6, 6, 6]),
+        // Last trial of the first poll and first trial of the second.
+        (152, [0, 1, 6, 11, 11, 11, 63, 376, 376]),
+        (199, [0, 3, 4, 4, 64, 132, 207, 207, 207]),
+    ] {
+        for (target, offset) in offsets.into_iter().enumerate() {
+            let (mut response, key) = level_fixture(&time, scalar);
+            let (_, omega) = issue_fields(&mut response);
+            if scalar == 4 {
+                assert_eq!(
+                    omega,
+                    concat!(
+                        "ME0DAgcAAgEgAiEA4lNKNTLQj7ugLd5lnuYr0AMf4tt4VZbvUJMCRGsDCFIC",
+                        r"IQDg8VdaTGM8xxnf7l\/ahi12TvyWw\/MO4AVcQsI\/GE7Yxg=="
+                    )
+                );
+            }
+            let key = complete_level(&response, key, target as u8, offset);
+            assert!(matches!(
+                key.begin_identity_level(8),
+                Err(Error::Init1(Failure::InvalidState))
+            ));
+        }
+    }
+}
+
+#[test]
+fn os_key_search_matches_issued_omega_and_preserves_proof_inspection() {
+    use sha1::{Digest, Sha1};
+
+    let time = Cell::new(0);
+    let (mut response, key) = prepare(&time);
+    let omega = issue_fields(&mut response).1.replace("\\/", "/");
+    // Pick a reachable target for this random point without a probabilistic
+    // test failure. The first byte alone covers all supported targets.
+    let levels = (0..=128)
+        .map(|offset| Sha1::digest(format!("{omega}{offset}"))[0].trailing_zeros() as u8)
+        .collect::<Vec<_>>();
+    let target = *levels.iter().max().expect("nonempty");
+    let first = levels.iter().position(|&n| n == target).expect("reachable");
+    let key = complete_level(&response, key, target, first as u64);
+    let fixture = Fixture::signed(chain());
+    let agreed = candidate(response, &fixture, || Some(live()));
+    assert_eq!(key.inspect(agreed), Ok(()));
+}
+
+#[test]
+fn cancellation_and_scope_mismatches_permanently_discard_pending_work() {
+    let time = Cell::new(0);
+    for (active, destination, failure) in [
+        (newer_attempt(), endpoint(), Failure::Stale),
+        (attempt(), other_endpoint(), Failure::Endpoint),
+        (attempt(), endpoint(), Failure::InvalidState),
+    ] {
+        let (mut response, key) = level_fixture(&time, 4);
+        let (mut repeated, _) = level_fixture(&time, 4);
+        assert!(issue(&mut response) == issue(&mut repeated));
+        let origin = response.origin();
+        let mut work = key.begin_identity_level(8).expect("target");
+        assert!(work.poll(attempt(), endpoint(), &origin).is_pending());
+        let supplied = if failure == Failure::InvalidState {
+            repeated.origin()
+        } else {
+            response.origin()
+        };
+        assert!(matches!(
+            work.poll(active, destination, &supplied),
+            Poll::Ready(Err(Error::Init1(reason))) if reason == failure
+        ));
+        assert!(matches!(
+            work.poll(attempt(), endpoint(), &origin),
+            Poll::Ready(Err(Error::Init1(Failure::InvalidState)))
+        ));
+    }
+
+    for turns in [0, 1] {
+        let (mut response, key) = level_fixture(&time, 4);
+        issue(&mut response);
+        let origin = response.origin();
+        let mut work = key.begin_identity_level(8).expect("target");
+        for _ in 0..turns {
+            assert!(work.poll(attempt(), endpoint(), &origin).is_pending());
+        }
+        work.cancel();
+        work.cancel();
+        assert!(matches!(
+            work.poll(attempt(), endpoint(), &origin),
+            Poll::Ready(Err(Error::Init1(Failure::InvalidState)))
+        ));
+    }
+}
+
+#[test]
+fn unsupported_targets_and_exhaustion_never_return_a_key() {
+    let time = Cell::new(0);
+    for target in [9, u8::MAX] {
+        let (mut response, key) = level_fixture(&time, 4);
+        issue(&mut response);
+        assert!(matches!(
+            key.begin_identity_level(target),
+            Err(Error::Init1(Failure::InvalidState))
+        ));
+    }
+
+    // Independent vector for 4243G has no level-8 hit in 0..2048.
+    let (mut response, key) = level_fixture(&time, 4243);
+    issue(&mut response);
+    let origin = response.origin();
+    let mut work = key.begin_identity_level(8).expect("target");
+    for _ in 0..31 {
+        assert!(work.poll(attempt(), endpoint(), &origin).is_pending());
+    }
+    for _ in 0..2 {
+        assert!(matches!(
+            work.poll(attempt(), endpoint(), &origin),
+            Poll::Ready(Err(Error::Init1(Failure::InvalidState)))
+        ));
+    }
 }
 
 #[test]

@@ -149,10 +149,14 @@ cargo build --offline --locked -j2 --release --bin connect-live
 1. Independently verify permission, issuer authenticity and Windows version
    for the actual application. Obtain the canonical TS3 server public key
    and the authorized license root independently of the exchange. Use the
-   [eight ordered profile lines](profile.rs) with a single approved numeric
+   [ordered profile lines](profile.rs) with a single approved numeric
    destination, LF including the last line and no BOM. The revision is
    the opening wire revision. Keep the approved manifest private and outside
    source control. Never use stock metadata or the synthetic examples.
+   Version 1 requests no identity work beyond offset zero. For a minimum
+   identity level use `ts6-profile-v2` on the first line and append one
+   final `identity_level=8` line with the approved digit (0 through 8).
+   This changes the receipt. The target cannot change in response to traffic.
 2. Provision the approving operator's SHA-256 receipt in the trusted
    launcher's private process environment as `TS6_APPROVED_PROFILE_SHA256`
    (64 lowercase hex digits). It authenticates the exact configuration
@@ -170,6 +174,9 @@ cargo build --offline --locked -j2 --release --bin connect-live
    credential, nickname, saved identity or private key goes in this input.
 4. The [single owner](flow/foreground.rs) samples Unix time and OS entropy,
    adopts one fresh connected socket and keeps one monotonic setup budget.
+   After step 4 the IdentityLevel stage works on the same disposable key,
+   in batches of up to 64 offsets. It stops on cancellation, deadline,
+   changed origin or exhaustion. It cannot trigger a second login attempt.
    Approval covers hello, cookie, disposable step 4, protocol replays and
    pre-key ACKs. Stop the foreground process to cancel. Drop its result on
    interruption. Never detach it or leave it running after withdrawal.
@@ -314,7 +321,7 @@ check takes precedence when proof inspection reports an error at expiry.
 
 ## Evidence and limits
 
-The [lock](Cargo.lock) resolves 46 registry packages offline. Their checksums
+The [lock](Cargo.lock) resolves 47 registry packages offline. Their checksums
 match the union of the [command](../command-frames/Cargo.lock) and
 [proof](../peer-proof/Cargo.lock) lab locks. The synthetic wire builders
 follow the local [session example](../../crates/session/examples/init1_loopback.rs)
