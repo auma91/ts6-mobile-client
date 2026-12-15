@@ -6,7 +6,10 @@
 use std::num::NonZeroU64;
 
 pub mod control;
+pub mod files;
 pub mod ports;
+pub mod roster;
+pub mod transport;
 
 pub const SCHEMA: u32 = 1;
 pub type ChannelId = NonZeroU64;
