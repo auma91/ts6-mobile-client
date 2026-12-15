@@ -1,0 +1,1163 @@
+//! Offline control boundary. All calls are serialized by one owner.
+//! The transport and device ports run outside a real-time callback.
+use crate::ports::{AudioSource, Clock, KeyPort, Transport};
+use crate::{ChannelId, Event, RequestId, Session, Share};
+use std::collections::VecDeque;
+use std::num::NonZeroU64 as Id;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(any(test, feature = "fixtures"))]
+use crate::ports::mock::{FakeClock, MockAudio, MockTransport};
+
+pub const SCHEMA: u32 = 5;
+pub const HISTORY: usize = 64;
+/// Pending writes and source choices reserve capacity until their receipts are acknowledged.
+pub const RECEIPT_CAPACITY: usize = 64;
+pub const ACK_TIMEOUT_MS: u64 = 5_000;
+
+/// Obtain this token from the snapshot that prompted the capture action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureGeneration {
+    context: Context,
+    channel: Option<ChannelId>,
+    revision: u64,
+}
+
+/// A device registration's token. Capture and transmission must use the
+/// original token even after a new registration in the same context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioCapture {
+    context: Context,
+    generation: u64,
+}
+
+// Only uniqueness is shared across owners. Never wrap and reissue an old value.
+fn next_generation(last: &AtomicU64) -> Result<u64, Error> {
+    last.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        value.checked_add(1)
+    })
+    .map(|previous| previous + 1)
+    .map_err(|_| Error::Busy)
+}
+
+impl AudioCapture {
+    fn allocate(context: Context) -> Result<Self, Error> {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        Ok(Self {
+            context,
+            generation: next_generation(&LAST)?,
+        })
+    }
+}
+
+/// A candidate until admitted by `Control`. Copy the full snapshot context
+/// when creating commands or registering callbacks. Never retag delayed work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Context {
+    pub server: Id,
+    pub identity: Id,
+    pub epoch: Id,
+    instance: u64,
+}
+
+impl Context {
+    /// Describe the synchronized candidate for `Control::ready` or `Control::reconnect`.
+    pub const fn new(server: Id, identity: Id, epoch: Id) -> Self {
+        Self {
+            server,
+            identity,
+            epoch,
+            instance: 0,
+        }
+    }
+
+    fn admit(self, keys: &impl KeyPort, transport: &mut impl Transport) -> Result<Self, Error> {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        // The caller may have copied a previous snapshot, even from another owner.
+        let candidate = Self::new(self.server, self.identity, self.epoch);
+        let instance = keys
+            .unlock(self.server, self.identity)
+            .and_then(|_| next_generation(&LAST))
+            .inspect_err(|_| transport.disconnect(candidate))?;
+        Ok(Self {
+            instance,
+            ..candidate
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Server,
+    Channel(ChannelId),
+    Peer(Id), // An opaque reference to a stable UID, never a client slot.
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Intent {
+    Move(ChannelId),
+    Send { target: Target, draft: Id },
+    Transfer { channel: ChannelId, file: Id },
+    Abort(RequestId),
+    Press(CaptureGeneration),
+    Release,
+    Mute,
+    Deafen(bool),
+    ChooseSource(CaptureGeneration),
+    StopShare,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Command {
+    pub schema: u32,
+    pub context: Context,
+    pub id: RequestId,
+    pub intent: Intent,
+}
+
+/// These discriminants are the versioned public reason codes. No raw host strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum Error {
+    Schema = 1,
+    Stale = 2,
+    Closed = 3,
+    Duplicate = 4,
+    WrongTarget = 5,
+    Busy = 6,
+    Denied = 7,
+    Unsupported = 8,
+    Unverified = 9,
+    MicDenied = 10,
+    KeyUnavailable = 11,
+    InvalidTree = 12,
+    NotReady = 13,
+}
+impl Error {
+    pub fn retryable(self) -> bool {
+        matches!(self, Self::Busy | Self::NotReady)
+    }
+}
+
+/// Stable denial codes for a supported feature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum DenialReason {
+    InsufficientTalkPower = 1,
+    PermissionMissing = 2,
+}
+
+/// Stable, request-specific reasons supplied by the server for a denied move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum MoveDenial {
+    Full = 1,
+    PasswordRequired = 2,
+    PasswordRejected = 3,
+    PermissionMissing = 4,
+    Unspecified = 5,
+}
+
+/// Conditions for submitting a new move at the user's request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum MoveRetry {
+    WhenSpaceAvailable = 1,
+    WithPassword = 2,
+    AfterPermissionChange = 3,
+    Unknown = 4,
+}
+
+impl MoveDenial {
+    pub fn retry(self) -> MoveRetry {
+        match self {
+            Self::Full => MoveRetry::WhenSpaceAvailable,
+            Self::PasswordRequired | Self::PasswordRejected => MoveRetry::WithPassword,
+            Self::PermissionMissing => MoveRetry::AfterPermissionChange,
+            Self::Unspecified => MoveRetry::Unknown,
+        }
+    }
+}
+
+/// Stable codes for an unavailable feature path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum UnsupportedReason {
+    ServerFeatureUnavailable = 1,
+    IncompatibleCodec = 2,
+}
+
+/// Source of the determination for this feature in the current scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum Evidence {
+    Synthetic = 1,
+    ServerPermissions = 2,
+    Negotiation = 3,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Capability {
+    #[default]
+    Unknown,
+    Available(Evidence),
+    Denied(DenialReason, Evidence),
+    Unsupported(UnsupportedReason, Evidence),
+}
+impl Capability {
+    fn is_available(self) -> bool {
+        matches!(self, Self::Available(_))
+    }
+
+    fn same_availability_as(self, other: Self) -> bool {
+        std::mem::discriminant(&self) == std::mem::discriminant(&other)
+    }
+
+    fn require(self) -> Result<(), Error> {
+        match self {
+            Self::Unknown => Err(Error::Unverified),
+            Self::Denied(..) => Err(Error::Denied),
+            Self::Unsupported(..) => Err(Error::Unsupported),
+            Self::Available(_) => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Permissions {
+    pub talk: Capability,
+    pub broadcast: Capability,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Room {
+    pub id: ChannelId,
+    pub parent: Option<ChannelId>,
+    pub locked: bool,
+    /// None means unknown or hidden. Some(0) means confirmed empty.
+    pub visible: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Update {
+    Placement(ChannelId),
+    Permissions(ChannelId, Permissions),
+    MicPermission(bool),
+    /// Legacy acknowledgement with no request-specific reason.
+    Ack(RequestId, bool),
+    /// Authoritative placement bundled with a positive ACK for a move request.
+    MoveConfirmed(RequestId, ChannelId),
+    /// Legacy callback. True requires both picker consent and negotiated media startup.
+    /// False gives no reason.
+    BroadcastResult(RequestId, bool),
+    Interrupted,
+    Lost,
+    MoveDenied(RequestId, MoveDenial),
+    BroadcastCompleted(RequestId, BroadcastOutcome),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Pending,
+    Accepted,
+    Denied,
+    Uncertain,
+    /// Local transfer cleanup completed. Server completion and rollback remain unverified.
+    Aborted,
+    MoveDenied(MoveDenial),
+    Broadcast(BroadcastOutcome),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum BroadcastOutcome {
+    /// Both picker consent and negotiated media startup were confirmed.
+    Started = 1,
+    Canceled = 2,
+    Failed = 3,
+    /// A legacy callback said startup did not complete.
+    Unconfirmed = 4,
+    /// The source choice was invalidated before startup completed.
+    Interrupted = 5,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    pub command: Command,
+    pub outcome: Outcome,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReceiptId {
+    pub context: Context,
+    pub request: RequestId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BroadcastReceipt {
+    pub identity: ReceiptId,
+    pub outcome: BroadcastOutcome,
+}
+
+impl Receipt {
+    pub fn identity(self) -> ReceiptId {
+        ReceiptId {
+            context: self.command.context,
+            request: self.command.id,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Ready,
+    Reconnecting,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct View {
+    pub phase: Phase,
+    pub channel: Option<ChannelId>,
+    pub permissions: Permissions,
+    pub mic_allowed: bool,
+    pub microphone_open: bool,
+    pub deafened: bool,
+    pub share: Share,
+    pub capture_generation: CaptureGeneration,
+    pub movement: Option<Receipt>,
+    pub message: Option<Receipt>,
+    pub transfer: Option<Receipt>,
+    /// Latest reported broadcast outcome, independent of current capture state.
+    pub broadcast_result: Option<BroadcastReceipt>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub schema: u32,
+    pub context: Context,
+    pub revision: u64,
+    pub view: View,
+    pub tree_revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    pub schema: u32,
+    pub context: Context,
+    pub revision: u64,
+}
+impl Snapshot {
+    pub fn cursor(self) -> Cursor {
+        Cursor {
+            schema: self.schema,
+            context: self.context,
+            revision: self.revision,
+        }
+    }
+}
+
+/// A change replaces the small control view atomically. The tree is fetched by revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub view: View,
+    pub tree_revision: u64,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum Batch {
+    Delta {
+        from: Cursor,
+        to: Cursor,
+        changes: Vec<Change>,
+    },
+    Resync,
+}
+
+pub struct Control<T: Transport, A: AudioSource, C: Clock> {
+    state: Snapshot,
+    highest_attempted_epoch: Id,
+    room: Session,
+    history: VecDeque<Change>,
+    terminal: Vec<Receipt>,
+    pending_choice: Option<Command>,
+    tree: Vec<Room>,
+    last_id: u64,
+    sequence: u64,
+    message_deadline: Option<u64>,
+    transfer_deadline: Option<u64>,
+    move_deadline: Option<u64>,
+    move_acknowledged: bool,
+    transport: T,
+    audio: A,
+    active_audio: Option<AudioCapture>,
+    clock: C,
+}
+
+#[derive(Clone, Copy)]
+enum Write {
+    Move,
+    Message,
+    Transfer,
+}
+
+impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
+    /// Take ownership of synchronized transport at a confirmed placement.
+    /// On success, bind the adapter to the newly issued `snapshot().context`.
+    pub fn ready(
+        context: Context,
+        channel: ChannelId,
+        keys: &impl KeyPort,
+        mut transport: T,
+        mut audio: A,
+        clock: C,
+    ) -> Result<Self, Error> {
+        audio.stop_and_purge();
+        let context = context.admit(keys, &mut transport)?;
+        let mut room = Session::default();
+        room.apply(context.epoch.get(), Event::Ready(channel));
+        let view = View {
+            phase: Phase::Ready,
+            channel: Some(channel),
+            permissions: Permissions::default(),
+            mic_allowed: false,
+            microphone_open: false,
+            deafened: false,
+            share: Share::Off,
+            capture_generation: CaptureGeneration {
+                context,
+                channel: Some(channel),
+                revision: 1,
+            },
+            movement: None,
+            message: None,
+            transfer: None,
+            broadcast_result: None,
+        };
+        Ok(Self {
+            state: Snapshot {
+                schema: SCHEMA,
+                context,
+                revision: 1,
+                view,
+                tree_revision: 0,
+            },
+            highest_attempted_epoch: context.epoch,
+            room,
+            history: VecDeque::with_capacity(HISTORY),
+            terminal: Vec::with_capacity(RECEIPT_CAPACITY),
+            pending_choice: None,
+            tree: Vec::new(),
+            last_id: 0,
+            sequence: 0,
+            message_deadline: None,
+            transfer_deadline: None,
+            move_deadline: None,
+            move_acknowledged: false,
+            transport,
+            audio,
+            active_audio: None,
+            clock,
+        })
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.state
+    }
+
+    /// The sender must validate the frame's original token at transmission.
+    pub fn can_transmit_audio(&self, capture: AudioCapture) -> bool {
+        self.active_audio == Some(capture) && self.state.view.microphone_open
+    }
+
+    pub fn tree(&self, cursor: Cursor) -> Result<&[Room], Error> {
+        if cursor != self.state.cursor() {
+            return Err(Error::Stale);
+        }
+        Ok(&self.tree)
+    }
+
+    /// Recover terminal outcomes at the current snapshot, including earlier epochs.
+    pub fn terminal_receipts(&self, cursor: Cursor) -> Result<&[Receipt], Error> {
+        if cursor != self.state.cursor() {
+            return Err(Error::Stale);
+        }
+        Ok(&self.terminal)
+    }
+
+    /// The session's single consumer acknowledges an outcome after handling it.
+    pub fn acknowledge_receipt(&mut self, identity: ReceiptId) -> Result<(), Error> {
+        let index = self
+            .terminal
+            .iter()
+            .position(|receipt| receipt.identity() == identity)
+            .ok_or(Error::WrongTarget)?;
+        self.terminal.remove(index);
+        self.publish();
+        Ok(())
+    }
+
+    /// Each synchronized list is parent-first. Reject invalid lists atomically.
+    pub fn replace_tree(
+        &mut self,
+        context: Context,
+        sequence: u64,
+        rooms: &[Room],
+    ) -> Result<(), Error> {
+        self.check_event(context, sequence)?;
+        self.tick();
+        self.check_context(context)?;
+        if rooms.len() > 4096 {
+            return Err(Error::InvalidTree);
+        }
+        let mut known = std::collections::BTreeSet::new();
+        for row in rooms {
+            if row.parent.is_some_and(|p| !known.contains(&p)) || !known.insert(row.id) {
+                return Err(Error::InvalidTree);
+            }
+        }
+        if rooms != self.tree {
+            self.tree = rooms.to_vec();
+            self.state.tree_revision += 1;
+            self.publish();
+        }
+        Ok(())
+    }
+
+    pub fn next_batch(&self, after: Cursor, limit: usize) -> Batch {
+        let now = self.state.cursor();
+        if after.schema != SCHEMA
+            || after.context != now.context
+            || limit == 0
+            || after.revision > now.revision
+            || now.revision - after.revision > self.history.len() as u64
+        {
+            return Batch::Resync;
+        }
+        let skip = self.history.len() - (now.revision - after.revision) as usize;
+        let changes: Vec<_> = self
+            .history
+            .iter()
+            .skip(skip)
+            .take(limit.min(HISTORY))
+            .copied()
+            .collect();
+        let to = Cursor {
+            revision: after.revision + changes.len() as u64,
+            ..now
+        };
+        Batch::Delta {
+            from: after,
+            to,
+            changes,
+        }
+    }
+
+    fn publish(&mut self) {
+        self.state.revision += 1;
+        if self.history.len() == HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(Change {
+            view: self.state.view,
+            tree_revision: self.state.tree_revision,
+        });
+    }
+
+    fn publish_view(&mut self, before: View) {
+        let after = self.state.view;
+        let Permissions { talk, broadcast } = before.permissions;
+        if !talk.same_availability_as(after.permissions.talk)
+            || !broadcast.same_availability_as(after.permissions.broadcast)
+            || before.mic_allowed != after.mic_allowed
+            || before.deafened != after.deafened
+            || is_pending(before.movement) != is_pending(after.movement)
+            || before.share != after.share
+        {
+            self.invalidate_capture();
+        }
+        if self.state.view != before {
+            self.publish();
+        }
+    }
+
+    fn apply(&mut self, event: Event) {
+        let room = self.room.apply(self.state.context.epoch.get(), event);
+        let view = &mut self.state.view;
+        view.channel = room.channel;
+        view.microphone_open = room.microphone_open;
+        view.share = room.share;
+        // Callbacks retire the choice before applying the result to the room.
+        if self.pending_choice.is_some() && room.share == Share::Off {
+            self.finish_broadcast(BroadcastOutcome::Interrupted);
+        }
+        if matches!(
+            event,
+            Event::Ready(_)
+                | Event::Disconnected
+                | Event::RequestMove(..)
+                | Event::ServerMoved(_)
+                | Event::Mute
+                | Event::StopShare
+                | Event::Interrupted
+                | Event::BroadcastResult(_, false)
+        ) {
+            self.invalidate_capture();
+        }
+        if !room.microphone_open && self.active_audio.is_some() {
+            self.stop_audio();
+        }
+    }
+
+    fn stop_audio(&mut self) {
+        self.active_audio = None;
+        self.audio.stop_and_purge();
+    }
+
+    fn invalidate_capture(&mut self) {
+        self.state.view.capture_generation = CaptureGeneration {
+            context: self.state.context,
+            channel: self.state.view.channel,
+            revision: self.state.revision + 1,
+        };
+    }
+
+    fn check_context(&self, context: Context) -> Result<(), Error> {
+        if self.state.view.phase == Phase::Closed {
+            return Err(Error::Closed);
+        }
+        if context != self.state.context {
+            return Err(Error::Stale);
+        }
+        if self.state.view.phase != Phase::Ready {
+            return Err(Error::NotReady);
+        }
+        Ok(())
+    }
+
+    fn check_event(&mut self, context: Context, sequence: u64) -> Result<(), Error> {
+        self.check_context(context)?;
+        if sequence <= self.sequence {
+            return Err(Error::Duplicate);
+        }
+        // A rejected result must never become valid when a later request is admitted.
+        self.sequence = sequence;
+        Ok(())
+    }
+
+    /// An Ok result admits a command. Only a matching event confirms a write or startup.
+    pub fn submit(&mut self, command: Command) -> Result<(), Error> {
+        use Intent::*;
+        if command.schema != SCHEMA {
+            return Err(Error::Schema);
+        }
+        self.check_context(command.context)?;
+        let id = command.id;
+        let safety = matches!(command.intent, Mute | Release | StopShare | Deafen(true));
+        if !safety {
+            if id.get() <= self.last_id {
+                return Err(Error::Duplicate);
+            }
+            let view = self.state.view;
+            if matches!(command.intent, Move(channel) if Some(channel) != view.channel)
+                && !is_pending(view.movement)
+            {
+                // Silence the device before due work can call transport.
+                self.stop_audio();
+            }
+            self.tick();
+            self.check_context(command.context)?;
+        }
+        let before = self.state.view;
+        if let Press(generation) | ChooseSource(generation) = command.intent {
+            if generation != before.capture_generation {
+                return Err(Error::Stale);
+            }
+        }
+        let pending = Receipt {
+            command,
+            outcome: Outcome::Pending,
+        };
+        match command.intent {
+            Move(channel) => {
+                if Some(channel) == before.channel {
+                    return Err(Error::WrongTarget);
+                }
+                if is_pending(before.movement) {
+                    return Err(Error::Busy);
+                }
+                self.apply(Event::Interrupted);
+                if let Err(error) = self.enqueue_write(command) {
+                    self.publish_view(before);
+                    return Err(error);
+                }
+                self.cancel_channel_writes();
+                self.move_deadline = Some(self.ack_deadline());
+                self.move_acknowledged = false;
+                self.state.view.movement = Some(pending);
+                self.apply(Event::RequestMove(id, channel));
+            }
+            Send { target, .. } => {
+                if let Target::Channel(channel) = target {
+                    self.check_channel(channel)?;
+                }
+                if is_pending(before.message) {
+                    return Err(Error::Busy);
+                }
+                self.enqueue_write(command)?;
+                self.message_deadline = Some(self.ack_deadline());
+                self.state.view.message = Some(pending);
+            }
+            Transfer { channel, .. } => {
+                self.check_channel(channel)?;
+                if is_pending(before.transfer) {
+                    return Err(Error::Busy);
+                }
+                self.enqueue_write(command)?;
+                self.transfer_deadline = Some(self.ack_deadline());
+                self.state.view.transfer = Some(pending);
+            }
+            Abort(request) => {
+                if !matches_pending(before.transfer, request) {
+                    return Err(Error::WrongTarget);
+                }
+                self.cancel_write(Write::Transfer, Outcome::Aborted);
+            }
+            Press(_) => {
+                if is_pending(before.movement) || before.deafened {
+                    return Err(Error::NotReady);
+                }
+                if !before.mic_allowed {
+                    return Err(Error::MicDenied);
+                }
+                before.permissions.talk.require()?;
+                if !before.microphone_open {
+                    let capture = AudioCapture::allocate(command.context)?;
+                    if let Err(error) = self.audio.start(capture) {
+                        self.stop_audio();
+                        self.apply(Event::Mute);
+                        self.publish_view(before);
+                        return Err(error);
+                    }
+                    self.active_audio = Some(capture);
+                    self.apply(Event::OpenMicrophone);
+                }
+            }
+            Mute | Release => self.apply(Event::Mute),
+            Deafen(on) => {
+                self.state.view.deafened = on;
+                if on {
+                    self.apply(Event::Mute);
+                }
+            }
+            ChooseSource(_) => {
+                if is_pending(before.movement) || before.share != Share::Off {
+                    return Err(Error::Busy);
+                }
+                before.permissions.broadcast.require()?;
+                self.require_receipt_space()?;
+                self.apply(Event::ChooseSource(id));
+                debug_assert_eq!(self.state.view.share, Share::Choosing(id));
+                self.pending_choice = Some(command);
+            }
+            StopShare => self.apply(Event::StopShare),
+        }
+        self.last_id = self.last_id.max(id.get());
+        self.publish_view(before);
+        Ok(())
+    }
+
+    fn require_receipt_space(&self) -> Result<(), Error> {
+        let view = self.state.view;
+        let pending = [view.movement, view.message, view.transfer]
+            .into_iter()
+            .filter(|receipt| is_pending(*receipt))
+            .count()
+            + usize::from(self.pending_choice.is_some());
+        if self.terminal.len() + pending >= RECEIPT_CAPACITY {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
+    fn enqueue_write(&mut self, command: Command) -> Result<(), Error> {
+        self.require_receipt_space()?;
+        self.transport.enqueue(command)
+    }
+
+    fn finish_broadcast(&mut self, outcome: BroadcastOutcome) {
+        let command = self
+            .pending_choice
+            .take()
+            .expect("a broadcast outcome needs an admitted source choice");
+        let receipt = Receipt {
+            command,
+            outcome: Outcome::Broadcast(outcome),
+        };
+        debug_assert!(self.terminal.len() < RECEIPT_CAPACITY);
+        self.terminal.push(receipt);
+        self.state.view.broadcast_result = Some(BroadcastReceipt {
+            identity: receipt.identity(),
+            outcome,
+        });
+    }
+
+    fn ack_deadline(&self) -> u64 {
+        self.clock.now_ms().saturating_add(ACK_TIMEOUT_MS)
+    }
+
+    fn check_channel(&self, channel: Id) -> Result<(), Error> {
+        if self.state.view.channel != Some(channel) {
+            return Err(Error::WrongTarget);
+        }
+        if is_pending(self.state.view.movement) {
+            return Err(Error::NotReady);
+        }
+        Ok(())
+    }
+
+    fn cancel_channel_writes(&mut self) {
+        if self.state.view.message.is_some_and(|receipt| {
+            matches!(
+                receipt.command.intent,
+                Intent::Send {
+                    target: Target::Channel(_),
+                    ..
+                }
+            )
+        }) {
+            self.cancel_write(Write::Message, Outcome::Uncertain);
+        }
+        self.cancel_write(Write::Transfer, Outcome::Aborted);
+    }
+
+    fn cancel_write(&mut self, write: Write, outcome: Outcome) {
+        let receipt = match write {
+            Write::Move => self.state.view.movement,
+            Write::Message => self.state.view.message,
+            Write::Transfer => self.state.view.transfer,
+        };
+        if let Some(receipt) = receipt.filter(|r| r.outcome == Outcome::Pending) {
+            self.transport
+                .cancel(receipt.command.context, receipt.command.id);
+            self.finish_write(write, outcome);
+        }
+    }
+
+    fn finish_write(&mut self, write: Write, outcome: Outcome) {
+        let view = &mut self.state.view;
+        let (slot, deadline) = match write {
+            Write::Move => (&mut view.movement, &mut self.move_deadline),
+            Write::Message => (&mut view.message, &mut self.message_deadline),
+            Write::Transfer => (&mut view.transfer, &mut self.transfer_deadline),
+        };
+        let receipt = slot
+            .as_mut()
+            .expect("a terminal outcome needs an admitted write");
+        debug_assert_eq!(receipt.outcome, Outcome::Pending);
+        debug_assert!(self.terminal.len() < RECEIPT_CAPACITY);
+        receipt.outcome = outcome;
+        self.terminal.push(*receipt);
+        *deadline = None;
+    }
+
+    fn pending_move(&self) -> Option<(RequestId, ChannelId)> {
+        let receipt = self
+            .state
+            .view
+            .movement
+            .filter(|receipt| receipt.outcome == Outcome::Pending)?;
+        let Intent::Move(channel) = receipt.command.intent else {
+            unreachable!("the movement slot holds a move");
+        };
+        Some((receipt.command.id, channel))
+    }
+
+    fn place(&mut self, channel: ChannelId) {
+        if self.state.view.channel == Some(channel) {
+            return;
+        }
+        self.state.view.permissions = Permissions::default();
+        self.apply(Event::ServerMoved(channel));
+        self.cancel_channel_writes();
+
+        if let Some((_, target)) = self.pending_move() {
+            if target == channel {
+                if self.move_acknowledged {
+                    self.finish_write(Write::Move, Outcome::Accepted);
+                }
+            } else if self.move_acknowledged {
+                self.finish_write(Write::Move, Outcome::Uncertain);
+            } else {
+                self.cancel_write(Write::Move, Outcome::Uncertain);
+            }
+        }
+    }
+
+    fn acknowledge_move(&mut self, id: RequestId, target: ChannelId) -> Result<(), Error> {
+        if self.move_acknowledged {
+            return Err(Error::Duplicate);
+        }
+        self.transport.complete(self.state.context, id);
+        self.move_acknowledged = true;
+        if self.state.view.channel == Some(target) {
+            self.finish_write(Write::Move, Outcome::Accepted);
+        }
+        Ok(())
+    }
+
+    fn deny_move(&mut self, id: RequestId, target: ChannelId, reason: Option<MoveDenial>) {
+        if !self.move_acknowledged {
+            self.transport.complete(self.state.context, id);
+        }
+        if self.move_acknowledged || self.state.view.channel == Some(target) {
+            self.end(Phase::Reconnecting);
+        } else {
+            self.finish_write(
+                Write::Move,
+                reason.map_or(Outcome::Denied, Outcome::MoveDenied),
+            );
+            self.apply(Event::MoveResult(id, false));
+        }
+    }
+
+    /// Sequence is the adapter's ordered event ID within the current epoch.
+    /// An unmatched paired move result returns `WrongTarget` after applying placement.
+    pub fn update(&mut self, context: Context, sequence: u64, update: Update) -> Result<(), Error> {
+        self.check_event(context, sequence)?;
+        let view = self.state.view;
+        let closes_mic = match update {
+            Update::Placement(channel) | Update::MoveConfirmed(_, channel) => {
+                view.channel != Some(channel)
+            }
+            Update::Permissions(channel, permissions) => {
+                view.channel == Some(channel) && !permissions.talk.is_available()
+            }
+            Update::MicPermission(false) | Update::Interrupted | Update::Lost => true,
+            _ => false,
+        };
+        if closes_mic && self.active_audio.is_some() {
+            // Deadline retirement can call transport before this update changes the view.
+            self.stop_audio();
+        }
+        self.tick();
+        self.check_context(context)?;
+        let before = self.state.view;
+        match update {
+            Update::Placement(channel) => self.place(channel),
+            Update::Permissions(channel, permissions) => {
+                if before.channel != Some(channel) {
+                    return Err(Error::WrongTarget);
+                }
+                self.state.view.permissions = permissions;
+                if before.permissions.talk.is_available() && !permissions.talk.is_available() {
+                    self.apply(Event::Mute);
+                }
+                self.apply(Event::ShareAvailable(permissions.broadcast.is_available()));
+            }
+            Update::MicPermission(allowed) => {
+                self.state.view.mic_allowed = allowed;
+                if before.mic_allowed && !allowed {
+                    self.apply(Event::Mute);
+                }
+            }
+            Update::Ack(id, accepted) => {
+                let result = if accepted {
+                    Outcome::Accepted
+                } else {
+                    Outcome::Denied
+                };
+                if let Some((_, target)) = self.pending_move().filter(|(pending, _)| *pending == id)
+                {
+                    if accepted {
+                        self.acknowledge_move(id, target)?;
+                    } else {
+                        self.deny_move(id, target, None);
+                    }
+                } else if matches_pending(before.message, id) {
+                    self.finish_write(Write::Message, result);
+                    self.transport.complete(context, id);
+                } else if matches_pending(before.transfer, id) {
+                    self.finish_write(Write::Transfer, result);
+                    self.transport.complete(context, id);
+                } else {
+                    return Err(Error::WrongTarget);
+                }
+            }
+            Update::MoveDenied(id, reason) => {
+                let Some((_, target)) = self.pending_move().filter(|(pending, _)| *pending == id)
+                else {
+                    return Err(Error::WrongTarget);
+                };
+                self.deny_move(id, target, Some(reason));
+            }
+            Update::MoveConfirmed(id, channel) => {
+                let Some((_, target)) = self.pending_move().filter(|(pending, _)| *pending == id)
+                else {
+                    self.place(channel);
+                    self.publish_view(before);
+                    return Err(Error::WrongTarget);
+                };
+                if target != channel {
+                    self.end(Phase::Reconnecting);
+                } else {
+                    if !self.move_acknowledged {
+                        self.acknowledge_move(id, channel)?;
+                    }
+                    self.place(channel);
+                }
+            }
+            Update::BroadcastResult(id, _) | Update::BroadcastCompleted(id, _) => {
+                if before.share != Share::Choosing(id) {
+                    return Err(Error::WrongTarget);
+                }
+                let outcome = match update {
+                    Update::BroadcastCompleted(_, outcome) => outcome,
+                    Update::BroadcastResult(_, true) => BroadcastOutcome::Started,
+                    _ => BroadcastOutcome::Unconfirmed,
+                };
+                self.finish_broadcast(outcome);
+                self.apply(Event::BroadcastResult(
+                    id,
+                    outcome == BroadcastOutcome::Started,
+                ));
+            }
+            Update::Interrupted => self.apply(Event::Interrupted),
+            Update::Lost => self.end(Phase::Reconnecting),
+        }
+        self.publish_view(before);
+        Ok(())
+    }
+
+    /// One synchronous safety path for focus loss, lock and local revocation.
+    /// It never depends on network ordering or queue admission.
+    pub fn interrupt(&mut self) {
+        if self.state.view.phase != Phase::Closed {
+            self.apply(Event::Interrupted);
+            self.publish();
+        }
+    }
+
+    pub fn tick(&mut self) {
+        let now = self.clock.now_ms();
+        let mut writes = [
+            (self.message_deadline, Write::Message),
+            (self.transfer_deadline, Write::Transfer),
+            (self.move_deadline, Write::Move),
+        ];
+        // At the same deadline, retire data writes before move teardown.
+        writes.sort_by_key(|(deadline, _)| *deadline);
+        for (deadline, write) in writes {
+            if !deadline.is_some_and(|time| now >= time) {
+                continue;
+            }
+            if matches!(write, Write::Move) {
+                // Location is unknown. Resynchronize before accepting room-bound work.
+                self.finish_write(Write::Move, Outcome::Uncertain);
+                self.end(Phase::Reconnecting);
+                self.publish();
+                break;
+            }
+            self.cancel_write(write, Outcome::Uncertain);
+            self.publish();
+        }
+    }
+
+    fn end(&mut self, phase: Phase) {
+        self.apply(Event::Disconnected);
+        self.cancel_write(Write::Transfer, Outcome::Aborted);
+        self.cancel_write(Write::Message, Outcome::Uncertain);
+        if is_pending(self.state.view.movement) {
+            self.finish_write(Write::Move, Outcome::Uncertain);
+        }
+        self.move_acknowledged = false;
+        if self.state.view.phase == Phase::Ready {
+            self.transport.disconnect(self.state.context);
+        }
+        self.state.view.phase = phase;
+        self.state.view.permissions = Permissions::default();
+        self.state.view.mic_allowed = false;
+        self.tree.clear();
+        self.state.tree_revision = 0;
+        // Keep same-epoch deltas available through shutdown. Reconnect clears them.
+    }
+
+    /// Admit a synchronized transport context at an epoch newer than every prior attempt.
+    /// On success, bind new callbacks to the newly issued `snapshot().context`.
+    pub fn reconnect(
+        &mut self,
+        context: Context,
+        channel: ChannelId,
+        keys: &impl KeyPort,
+    ) -> Result<(), Error> {
+        let old = self.state.context;
+        if self.state.view.phase == Phase::Closed {
+            return Err(Error::Closed);
+        }
+        if self.state.view.phase != Phase::Reconnecting {
+            return Err(Error::NotReady);
+        }
+        if context.server != old.server
+            || context.identity != old.identity
+            || context.epoch <= self.highest_attempted_epoch
+        {
+            return Err(Error::Stale);
+        }
+        self.highest_attempted_epoch = context.epoch;
+        self.state.context = context.admit(keys, &mut self.transport)?;
+        self.sequence = 0;
+        self.last_id = 0;
+        self.history.clear();
+        self.state.view.phase = Phase::Ready;
+        self.apply(Event::Ready(channel));
+        self.publish();
+        Ok(())
+    }
+
+    pub fn close(&mut self) {
+        if self.state.view.phase != Phase::Closed {
+            self.stop_audio();
+            self.tick();
+            self.end(Phase::Closed);
+            self.publish();
+        }
+    }
+}
+impl<T: Transport, A: AudioSource, C: Clock> Drop for Control<T, A, C> {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[cfg(any(test, feature = "fixtures"))]
+impl Control<MockTransport, MockAudio, FakeClock> {
+    pub fn advance(&mut self, millis: u64) {
+        self.clock.advance(millis);
+        self.tick();
+    }
+
+    pub fn mock_transport(&self) -> &MockTransport {
+        &self.transport
+    }
+
+    pub fn mock_audio(&mut self) -> &mut MockAudio {
+        &mut self.audio
+    }
+
+    pub fn take_mock_sample(&mut self, capture: AudioCapture) -> Option<i16> {
+        if self.can_transmit_audio(capture) {
+            self.audio.take(capture)
+        } else {
+            None
+        }
+    }
+}
+
+fn is_pending(receipt: Option<Receipt>) -> bool {
+    receipt.is_some_and(|r| r.outcome == Outcome::Pending)
+}
+fn matches_pending(receipt: Option<Receipt>, id: RequestId) -> bool {
+    is_pending(receipt) && receipt.is_some_and(|r| r.command.id == id)
+}

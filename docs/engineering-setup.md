@@ -7,26 +7,64 @@ This repository uses [PStack v0.9.188](https://github.com/michael-denyer/pstack-
 Use Git for Windows with Git Bash, PowerShell, Node 24, Python 3.11 or later, and the official GitHub CLI. Use Codex CLI 0.177.4 for the verified dispatch behavior. The older 0.163.0 client here showed a stale model catalog. Run the following from the repository root in the primary checkout or a linked worktree. The launcher uses one ignored installation under the primary checkout.
 
 ```powershell
-$common = git rev-parse --path-format=absolute --git-common-dir
-if ($LASTEXITCODE) { throw 'Run inside the Git checkout' }
-$primary = Split-Path -Parent $common
-$runtime = Join-Path $primary '.tools/pstack'
-npm install --prefix "$runtime" --no-save --package-lock=false @openai/codex@0.177.4 bun@1.4.5
-$runtimeBin = (Resolve-Path (Join-Path $runtime 'node_modules/.bin')).Path
-$env:Path = "$runtimeBin;$env:Path"
-codex --version
-bun --version
-gh --version
-python scripts/check_repository.py
+& {
+    $ErrorActionPreference = 'Stop'
+    $savedConsoleEncoding = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        $common = git rev-parse --path-format=absolute --git-common-dir
+        if ($LASTEXITCODE -ne 0) { throw 'Run inside the Git checkout' }
+    } finally {
+        [Console]::OutputEncoding = $savedConsoleEncoding
+    }
+    $primary = Split-Path -LiteralPath $common
+    $runtime = Join-Path $primary '.tools/pstack'
+    npm.cmd install --prefix "$runtime" --no-save --package-lock=false @openai/codex@0.177.4 bun@1.4.5
+    if ($LASTEXITCODE -ne 0) { throw 'Local npm install failed' }
+
+    $runtimeBin = (Resolve-Path -LiteralPath (Join-Path $runtime 'node_modules/.bin') -ErrorAction SilentlyContinue).Path
+    if (!$runtimeBin) { throw 'Missing the local npm runtime directory' }
+    $codex = Join-Path $runtimeBin 'codex.cmd'
+    if (!(Test-Path -LiteralPath $codex -PathType Leaf)) { throw 'Missing the local Codex 0.177.4 shim' }
+    $codexVersion = & $codex --version
+    if ($LASTEXITCODE -ne 0 -or ($codexVersion -join "`n") -cne 'codex-cli 0.177.4') {
+        throw 'The local Codex 0.177.4 version check failed'
+    }
+    $bun = Join-Path $runtimeBin 'bun.cmd'
+    if (!(Test-Path -LiteralPath $bun -PathType Leaf)) { throw 'Missing the local Bun 1.4.5 shim' }
+    $bunVersion = & $bun --version
+    if ($LASTEXITCODE -ne 0 -or ($bunVersion -join "`n") -cne '1.4.5') {
+        throw 'The local Bun 1.4.5 version check failed'
+    }
+    $codexVersion
+    $bunVersion
+    gh --version
+    if ($LASTEXITCODE -ne 0) { throw 'gh --version failed' }
+    python scripts/check_repository.py
+    if ($LASTEXITCODE -ne 0) { throw 'scripts/check_repository.py failed' }
+
+    $env:Path = "$runtimeBin;$env:Path"
+}
 ```
 
-A portable GitHub CLI can go under `.tools/bin` in the primary checkout. Add that directory to this shell’s `PATH`. Use Git Bash for the PStack `show-me-your-work` shell helper and Node for the Codex mapping helpers. The Windows setup uses GitHub CLI 2.107.0. Restore GitHub and Codex sign-in for your own account through their official flows.
+Git emits the common-directory path as UTF-8. The snippet uses UTF-8 to capture that path and restores the shell’s console encoding even if Git fails. The `--prefix` flag applies to this install only. The version checks use the shims from that install, and the snippet adds their directory to this shell’s `PATH` after all checks pass. A portable GitHub CLI can go under `.tools/bin` in the primary checkout. Add that directory to this shell’s `PATH` before running the bootstrap. Use Git Bash for the PStack `show-me-your-work` shell helper and Node for the Codex mapping helpers. The Windows setup uses GitHub CLI 2.107.0. Restore GitHub and Codex sign-in for your own account through their official flows.
 
-Open the pinned Codex CLI at the primary checkout root. Trust the project after reviewing its config, then review and trust **Checking Sol routing** in `/hooks`. Exit the initial chat and run `python scripts/run_pstack.py --check`. The engineering launcher refuses to start when this checkout’s hook is missing, disabled, or untrusted.
+At the primary checkout root, open the pinned Codex CLI with `& '.\.tools\pstack\node_modules\.bin\codex.cmd'`. Trust the project after reviewing its config, then review and trust **Checking Sol routing** in `/hooks`. Exit the initial chat and run `python scripts/run_pstack.py --check`. The launcher distinguishes missing, disabled, and untrusted hooks from a mismatched source or an unverified app-server response. Diagnose a source mismatch or an unverified result before changing trust.
 
-For linked worktrees, Codex can report the primary checkout as the project hook source. Run launcher preflight at that trusted root. Before creating a scoped session in a linked worktree, verify its guard, role and configuration match the reviewed versions, and confirm the session uses the trusted guard. Stop on a mismatch. Keep the writer rooted in its own checkout with network access off and approvals disabled.
+From the trusted primary checkout, pass the assigned Windows worktree’s absolute path. Linked Sol writers default to High, and `--check` requires High in both checkouts.
 
-Start routine work with `python scripts/run_pstack.py`, complex engineering with `python scripts/run_pstack.py --high`, and a separate Astra session with `python scripts/run_pstack.py --principal`. The launcher selects OpenAI and applies the skill catalogue as a session override because Codex 0.177.4 ignores repo-layer skill selectors. The runtime caches the pinned PStack download outside the repo. Check that `/skills` includes `architect`, `swarm`, `arena`, `interrogate`, `show-me-your-work`, `tdd`, `blast-radius`, `benchmark-checklist`, and both verification helpers. Plain repo sessions keep the PStack bundle and native delegation disabled. Keep project scope and the repeatable completion check in the prompt.
+```powershell
+# Verify and start the default Windows Sol High writer.
+python scripts/run_pstack.py --check --worktree "C:\path\to\writer"
+python scripts/run_pstack.py --worktree "C:\path\to\writer"
+# Optional direct Astra High slot, only for a separately assigned complex implementation.
+python scripts/run_pstack.py --check --astra-code --worktree "C:\path\to\writer"
+python scripts/run_pstack.py --astra-code --worktree "C:\path\to\writer"
+```
+
+The launcher verifies the worktree’s Git registration and compares its Codex config, hook definition, guard script, Sol role, and plugin marketplace with the primary checkout. Only Git's LF and CRLF line endings may differ. It checks live hook trust from both roots. In the linked checkout, Codex can report the primary hook or the matching linked hook. Either source must be trusted. Any other source blocks the launch. The writer starts with the assigned worktree as its working directory, a workspace-write sandbox, network access off, and approvals disabled.
+
+For sessions in the primary checkout, use `python scripts/run_pstack.py` for Sol Medium, `python scripts/run_pstack.py --high` for Sol High, and `python scripts/run_pstack.py --principal` for a separate Astra principal. The launcher selects OpenAI and applies the skill catalogue as a session override because Codex 0.177.4 ignores repo-layer skill selectors. The runtime caches the pinned PStack download outside the repo. Check that `/skills` includes `architect`, `swarm`, `arena`, `interrogate`, `show-me-your-work`, `tdd`, `blast-radius`, `benchmark-checklist`, and both verification helpers. Plain repo sessions keep the PStack bundle and native delegation disabled. Keep project scope and the repeatable completion check in the prompt.
 
 Before handing Windows editing work to a worker, verify a read-only shell command and a scoped write in its checkout. On December 14, 2026, authenticated routing passed on the local CLI, but its native Windows sandbox could not provision a shell in the standalone process. Keep the sandbox in place. Verify command execution in a supported Windows Codex environment or the Mac checkout before running unattended writing jobs.
 
@@ -36,7 +74,7 @@ Before handing Windows editing work to a worker, verify a read-only shell comman
 
 The owner approved the full client baseline in the Astra planning session. The Windows host CLI verified **28/28 planned issues, 3 milestones, 25 sub-issues and 44 blocker links** on the [project](https://github.com/users/auma91/projects/4/views/1). The original setup issue is separate. The import is finished. Use the live board for all changes. Keep private originals and lab credentials local.
 
-The Windows host passed the Sol hook and model check. This does not prove a worker can execute a shell or write to an isolated worktree. Use the [Session 3 entry checks](sessions.md) before fan-out. Start from the approved planning branch and the work for [#3](https://github.com/auma91/ts6-mobile-client/issues/3). Check their actual merge status before selecting a base. Independent engineering reviews remain open.
+The Windows host passed the Sol hook and model check. This does not prove a worker can execute a shell or write to an isolated worktree. Use the [Session 3 entry checks](sessions.md) before fan-out. Use the Windows integration branch for development. Check outstanding findings in the relevant issues before relying on a change.
 
 ### Ongoing tracking
 
@@ -53,13 +91,25 @@ Work from an issue or the user’s explicit setup scope. Write the acceptance cr
 
 ## Worktrees and reviewed integration
 
-- One writer owns one branch, worktree, and file scope. The coordinator chooses a verified base SHA from `origin/master`, records ownership, and gives each worker its absolute path. Use `codex/issue-<number>-<lane>` for new agent branches. Confirm `git worktree list`, `git status --short --branch`, and `git rev-parse HEAD` before handing over the checkout.
+Apply the [Windows worker pool](pstack-routing.md#windows-worker-pool) before scheduling. The launcher sets the eight-thread override only for new principal sessions. The active coordinator can schedule across existing worktrees now. A direct Astra coding session requires a registered linked worktree and retains all writer restrictions. Its role cannot spawn subagents.
+
+- One writer owns one branch, worktree, and file scope. The coordinator chooses a verified base SHA from `origin/codex/windows-integration`, records ownership, and gives each worker its absolute path. Use `codex/issue-<number>-<lane>` for new agent branches. Confirm `git worktree list`, `git status --short --branch`, and `git rev-parse HEAD` before handing over the checkout.
 - Use Codex’s Worktree mode or create worktrees below `~/.codex/worktrees/<name>/ts6-mobile-client`. For a checkout created with `git worktree add`, link it to its Codex thread. Avoid parallel writes in the primary checkout and overlapping file assignments. Keep cross-worker interfaces and integration with the coordinator.
 - Workers use a workspace-write sandbox with network access off and approvals disabled. Start a separate scoped session rooted in a writer’s worktree when a parent session’s sandbox cannot write there. The coordinator handles authorized GitHub updates and integration outside worker sessions.
-- Review every worker diff. Integrate through a PR against `master`, with `Closes #N` only when the PR completes the issue. Start PRs as drafts. Record independent review and resolve its findings, then verify the merged result. Leave merge to the maintainer. Local agents keep their approved scope when a long run stops or needs new input.
+- Commit one coherent change at a time with an issue reference. Push the named branch. Review the exact diff independently, resolve findings and verify the revised commit. Keep working on other unblocked features during review. Use one PR per reviewable outcome when ready for protected integration. Continue Git work while reviews run.
+- Only the coordinator integrates. Fetch origin, verify a clean, current `codex/windows-integration` checkout and merge the reviewed SHA with `git merge --no-ff <sha>`. Check the combined diff and rerun applicable tests before `git push origin codex/windows-integration`. If the remote moves, reconcile and retest. Never force push or change protected `master`.
+- Record commit links, CI and acceptance evidence on the issue. The initial integration snapshot combines previously separate work for testing. Open findings still apply. A branch push alone never closes an issue or authorizes a release.
 - Before reusing or removing a worktree, confirm its writer has stopped and its changes are committed or otherwise preserved. Remove it with Git from the primary checkout after checking `git status`. Never force-update another worker’s branch or remove their uncommitted work.
 
-The `repository-setup` Actions check validates routing, the setup files, and the hook’s allow/deny behavior. The setup check runs on pull requests and pushes to `master` without GitHub Projects credentials. Add language-specific build, test, or lint gates when there is a real application target. The [verification skill](../.agents/skills/verify-ts6-setup/SKILL.md) explains what evidence to collect now.
+Pushes to `codex/windows-integration` and `master` run repository setup, Rust checks, synthetic interoperability and Android preview checks without project credentials. See the [verification skill](../.agents/skills/verify-ts6-setup/SKILL.md) for evidence.
+
+### Protected integration
+
+The Windows branch is a shared development build. The Windows coordinator owns a separate, serial merge path into `master`. Reuse existing drafts. Start with the baseline, then refresh dependent branches from the new master without rewriting history. Keep fixes in their own scope. When a change is already covered, compare the final trees and preserve any unique work before retiring a redundant draft.
+
+For each final head and base, check product acceptance and obtain one independent Sol High review alongside CI. Verify identities, routing, findings, resolved conversations and CI. A new head or base requires fresh evidence. Follow the [delivery procedure](delivery.md#merge-procedure) from a separately reviewed coordinator checkout. Never run a helper supplied by the change under review. Verify the helper independently before first use.
+
+Immediately promote and merge routine changes once verified. Only the coordinator may attest `ts6/independent-review` from real reports. Leave GitHub's per-PR auto-merge off so the coordinator can recheck the exact revisions. If any check fails, keep the affected change on hold and continue unrelated Git work. Verify the merge commit and master CI before updating the board. Publishing a release remains a separate owner decision.
 
 ## Credentials and recovery
 

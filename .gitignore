@@ -1,5 +1,6 @@
 # Local toolchains, credentials, and agent evidence
 /.tools/
+/target/
 /.audit/
 # Owner-provided references contain private account and conversation data.
 /docs/references/originals/
