@@ -79,7 +79,7 @@ fn self_must_enter_once_before_moving() {
     let Step::Complete(view) = decoder.receive(TOKEN, FINISH.as_bytes()).unwrap() else {
         panic!("missing view")
     };
-    assert_eq!(view.name(view.channel()), Some("Studio"));
+    assert_eq!(view.names[&view.channel].as_str(), "Studio");
 }
 
 #[test]
@@ -99,8 +99,8 @@ fn escaping_is_single_pass_and_other_clients_cannot_move_us() {
     let Step::Complete(view) = answer else {
         panic!("missing view")
     };
-    assert_eq!(view.name(view.channel), Some(r"雪 | A/B\s"));
-    assert_eq!(view.rooms().len(), 1);
+    assert_eq!(view.names[&view.channel].as_str(), r"雪 | A/B\s");
+    assert_eq!(view.rooms.len(), 1);
     terminal(&mut decoder, FINISH.as_bytes(), Error::Finished);
 }
 
@@ -195,7 +195,7 @@ fn deepest_permitted_tree_does_not_recurse() {
     let Step::Complete(view) = decoder.receive(TOKEN, FINISH.as_bytes()).unwrap() else {
         panic!("no view")
     };
-    assert_eq!(view.rooms().len(), MAX_CHANNELS);
-    assert_eq!(view.rooms()[0].id.get(), 1);
-    assert_eq!(view.rooms().last().unwrap().id.get(), MAX_CHANNELS as u64);
+    assert_eq!(view.rooms.len(), MAX_CHANNELS);
+    assert_eq!(view.rooms[0].id.get(), 1);
+    assert_eq!(view.rooms.last().unwrap().id.get(), MAX_CHANNELS as u64);
 }

@@ -42,38 +42,25 @@ pub enum Step {
 }
 
 impl Step {
-    /// Forward only these events through Backend::poll_frame. Keep the completed
-    /// tree with the same connection until the driver binds its issued context.
-    pub fn incoming(&self) -> Option<Incoming> {
+    /// Move the completed tree into the synchronization frame. Only successful
+    /// admission on the originating driver makes it visible to Control.
+    pub fn incoming(self) -> Option<Incoming> {
         match self {
             Self::Admitted => Some(Incoming::Admitted),
             Self::Collecting => None,
-            Self::Complete(view) => Some(Incoming::Synchronized(view.channel)),
+            Self::Complete(view) => Some(Incoming::Welcome(view)),
         }
     }
 }
 
 /// A complete parent-first tree. No password, server metadata or client names
 /// are retained. The channel display names use the roster's redacted Debug.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct InitialView {
-    channel: ChannelId,
-    rooms: Vec<Room>,
-    names: BTreeMap<ChannelId, DisplayName>,
-}
-
-impl InitialView {
-    pub fn channel(&self) -> ChannelId {
-        self.channel
-    }
-
-    pub fn rooms(&self) -> &[Room] {
-        &self.rooms
-    }
-
-    pub fn name(&self, channel: ChannelId) -> Option<&str> {
-        self.names.get(&channel).map(DisplayName::as_str)
-    }
+    pub(super) token: SetupToken,
+    pub(super) channel: ChannelId,
+    pub(super) rooms: Vec<Room>,
+    pub(super) names: BTreeMap<ChannelId, DisplayName>,
 }
 
 pub struct Welcome {
@@ -100,7 +87,7 @@ impl Welcome {
             return Err(Error::Stale);
         }
         let mut pending = self.pending.take().ok_or(Error::Finished)?;
-        let step = pending.apply(command)?;
+        let step = pending.apply(self.token, command)?;
         if !matches!(step, Step::Complete(_)) {
             self.pending = Some(pending);
         }
@@ -121,7 +108,7 @@ struct Pending {
 }
 
 impl Pending {
-    fn apply(&mut self, bytes: &[u8]) -> Result<Step, Error> {
+    fn apply(&mut self, token: SetupToken, bytes: &[u8]) -> Result<Step, Error> {
         if bytes.len() > MAX_COMMAND || bytes.len() > self.remaining {
             return Err(Error::Limit);
         }
@@ -147,7 +134,7 @@ impl Pending {
             return Ok(Step::Admitted);
         }
         if command == "channellistfinished" && body.trim().is_empty() {
-            return self.finish().map(Step::Complete);
+            return self.finish(token).map(Step::Complete);
         }
         for record in body.split('|') {
             let row = Fields::parse(record)?;
@@ -203,7 +190,7 @@ impl Pending {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<InitialView, Error> {
+    fn finish(&mut self, token: SetupToken) -> Result<InitialView, Error> {
         let channel = self.placement.ok_or(Error::MissingPlacement)?;
         if !self.names.contains_key(&channel) {
             return Err(Error::MissingPlacement);
@@ -224,6 +211,7 @@ impl Pending {
             return Err(Error::InvalidTree);
         }
         Ok(InitialView {
+            token,
             channel,
             rooms,
             names: std::mem::take(&mut self.names),

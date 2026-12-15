@@ -2,8 +2,9 @@
 //! The transport and device ports run outside a real-time callback.
 use crate::files::ApprovedTransfer;
 use crate::ports::{Admission, AudioSource, Clock, KeyPort, Transport};
+use crate::roster::DisplayName;
 use crate::{ChannelId, Event, RequestId, Session, Share};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU64 as Id;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -81,7 +82,7 @@ impl Context {
         channel: ChannelId,
         keys: &impl KeyPort,
         transport: &mut impl Transport,
-    ) -> Result<Self, Error> {
+    ) -> Result<(Self, InitialTree), Error> {
         static LAST: AtomicU64 = AtomicU64::new(0);
         // The caller may have copied a previous snapshot, even from another owner.
         let candidate = Self::new(self.server, self.identity, self.epoch);
@@ -93,12 +94,14 @@ impl Context {
                     instance,
                     ..candidate
                 };
+                let mut initial = InitialTree::default();
                 transport.bind_scope(Admission {
                     previous,
                     channel,
                     issued,
+                    initial: &mut initial,
                 })?;
-                Ok(issued)
+                Ok((issued, initial))
             });
         result.map_err(|error| {
             transport.disconnect(candidate);
@@ -284,6 +287,14 @@ pub struct Room {
     pub visible: Option<u32>,
 }
 
+/// Empty for ports that synchronize placement alone.
+#[derive(Default)]
+pub(crate) struct InitialTree {
+    pub sequence: u64,
+    pub rooms: Vec<Room>,
+    pub names: BTreeMap<ChannelId, DisplayName>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Update {
     Placement(ChannelId),
@@ -444,6 +455,7 @@ pub struct Control<T: Transport, A: AudioSource, C: Clock> {
     terminal: Vec<Receipt>,
     pending_choice: Option<Command>,
     tree: Vec<Room>,
+    names: BTreeMap<ChannelId, DisplayName>,
     last_id: u64,
     sequence: u64,
     message_deadline: Option<u64>,
@@ -481,7 +493,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         let admission = transport
             .check_attempt(None, context, channel)
             .and_then(|()| context.admit(None, channel, keys, &mut transport));
-        let context = match admission {
+        let (context, initial) = match admission {
             Ok(issued) => issued,
             Err(error) => return Err(ReadyError { error, transport }),
         };
@@ -511,16 +523,17 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                 context,
                 revision: 1,
                 view,
-                tree_revision: 0,
+                tree_revision: u64::from(!initial.rooms.is_empty()),
             },
             highest_attempted_epoch: context.epoch,
             room,
             history: VecDeque::with_capacity(HISTORY),
             terminal: Vec::with_capacity(RECEIPT_CAPACITY),
             pending_choice: None,
-            tree: Vec::new(),
+            tree: initial.rooms,
+            names: initial.names,
             last_id: 0,
-            sequence: 0,
+            sequence: initial.sequence,
             message_deadline: None,
             transfers: VecDeque::new(),
             move_deadline: None,
@@ -546,6 +559,12 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
             return Err(Error::Stale);
         }
         Ok(&self.tree)
+    }
+
+    /// Names are available only for the current confirmed, named tree.
+    pub fn room_name(&self, cursor: Cursor, channel: ChannelId) -> Result<Option<&str>, Error> {
+        self.tree(cursor)?;
+        Ok(self.names.get(&channel).map(DisplayName::as_str))
     }
 
     /// Recover terminal outcomes at the current snapshot, including earlier epochs.
@@ -587,8 +606,9 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                 return Err(Error::InvalidTree);
             }
         }
-        if rooms != self.tree {
+        if rooms != self.tree || !self.names.is_empty() {
             self.tree = rooms.to_vec();
+            self.names.clear();
             self.state.tree_revision += 1;
             self.publish();
         }
@@ -1233,6 +1253,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         self.state.view.permissions = Permissions::default();
         self.state.view.mic_allowed = false;
         self.tree.clear();
+        self.names.clear();
         self.state.tree_revision = 0;
         // Keep same-epoch deltas available through shutdown. Reconnect clears them.
     }
@@ -1258,7 +1279,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         {
             return Err(Error::Stale);
         }
-        let issued = self
+        let (issued, initial) = self
             .transport
             .check_attempt(Some(old), context, channel)
             .and_then(|()| {
@@ -1276,7 +1297,10 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                 }
             })?;
         self.state.context = issued;
-        self.sequence = 0;
+        self.sequence = initial.sequence;
+        self.state.tree_revision = u64::from(!initial.rooms.is_empty());
+        self.tree = initial.rooms;
+        self.names = initial.names;
         self.last_id = 0;
         self.history.clear();
         self.state.view.phase = Phase::Ready;
