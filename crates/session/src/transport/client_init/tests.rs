@@ -1,6 +1,4 @@
 use super::*;
-use crate::control::Context;
-use crate::transport::{init1::MobileOs, PeerFingerprint, SetupToken};
 use std::cell::{Cell, RefCell};
 use std::num::NonZeroU64;
 
@@ -8,7 +6,7 @@ fn id(value: u64) -> NonZeroU64 {
     NonZeroU64::new(value).unwrap()
 }
 
-fn setup() -> (Authentication, VerifiedPeer) {
+fn setup() -> (Authentication, SetupBinding) {
     let context = Context::new(id(1), id(2), id(3));
     let token = SetupToken::allocate().unwrap();
     (
@@ -21,7 +19,8 @@ fn setup() -> (Authentication, VerifiedPeer) {
             context,
             token,
             fingerprint: PeerFingerprint::new([5; 32]),
-        },
+        }
+        .client_init_binding(),
     )
 }
 
@@ -45,18 +44,20 @@ const PASSWORD_FIXTURE: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQ=";
 
 #[test]
 fn emits_the_exact_ordered_command_after_authorization() {
-    let (authentication, peer) = setup();
+    let (authentication, binding) = setup();
     let build = ClientBuild::new(MobileOs::Android, r"Fixture /a", &[255; 64], 7).unwrap();
     let events = RefCell::new(Vec::new());
     let hardware_id = r"test/app|slot \1";
     encode(
         &authentication,
-        &peer,
+        binding,
         &build,
         hardware_id,
         |evidence, candidate, hwid| {
             events.borrow_mut().push("authorize");
-            assert!(std::ptr::eq(evidence, &peer));
+            assert_eq!(evidence.context(), authentication.context());
+            assert!(evidence.matches(authentication.token()));
+            assert!(evidence.fingerprint() == PeerFingerprint::new([5; 32]));
             assert!(std::ptr::eq(candidate, &build));
             assert_eq!(hwid, hardware_id);
             true
@@ -100,12 +101,12 @@ fn emits_the_exact_ordered_command_after_authorization() {
 
 #[test]
 fn emits_empty_optional_fields_and_inactive_audio_for_ios() {
-    let (authentication, peer) = setup();
+    let (authentication, binding) = setup();
     let build = ClientBuild::new(MobileOs::Ios, "Fixture", &[1; 64], 1).unwrap();
     let observed = Cell::new(false);
     encode(
         &authentication,
-        &peer,
+        binding,
         &build,
         "ios-test",
         |_, _, _| true,
@@ -132,11 +133,11 @@ fn emits_empty_optional_fields_and_inactive_audio_for_ios() {
     assert!(observed.get());
 }
 
-fn reject_setup(authentication: &Authentication, peer: &VerifiedPeer) {
+fn reject_setup(authentication: &Authentication, binding: SetupBinding) {
     assert_eq!(
         encode(
             authentication,
-            peer,
+            binding,
             &build(),
             "fixture-hwid",
             |_, _, _| panic!("stale setup reached authorization"),
@@ -149,24 +150,24 @@ fn reject_setup(authentication: &Authentication, peer: &VerifiedPeer) {
 
 #[test]
 fn rejects_old_or_mismatched_setup_before_disclosure() {
-    let (authentication, mut peer) = setup();
-    let (_, another_peer) = setup();
-    assert_eq!(authentication.context(), another_peer.context());
-    reject_setup(&authentication, &another_peer);
+    let (authentication, mut binding) = setup();
+    let (_, another_binding) = setup();
+    assert_eq!(authentication.context(), another_binding.context());
+    reject_setup(&authentication, another_binding);
 
-    peer.context = Context::new(id(1), id(2), id(8));
-    assert!(peer.matches(authentication.token()));
-    reject_setup(&authentication, &peer);
+    binding.context = Context::new(id(1), id(2), id(8));
+    assert!(binding.matches(authentication.token()));
+    reject_setup(&authentication, binding);
 }
 
 #[test]
 fn policy_denial_requests_no_input_and_emits_nothing() {
-    let (authentication, peer) = setup();
+    let (authentication, binding) = setup();
     let called = Cell::new(false);
     assert_eq!(
         encode(
             &authentication,
-            &peer,
+            binding,
             &build(),
             "fixture-hwid",
             |_, _, _| {
@@ -183,16 +184,16 @@ fn policy_denial_requests_no_input_and_emits_nothing() {
 
 #[test]
 fn rejects_invalid_hardware_id_before_requesting_identity_input() {
-    let (authentication, peer) = setup();
     for (hardware_id, expected) in [
         ("", Error::InvalidInput),
         ("demo\r\nquit", Error::InvalidInput),
         (&"x".repeat(257), Error::Limit),
     ] {
+        let (authentication, binding) = setup();
         assert_eq!(
             encode(
                 &authentication,
-                &peer,
+                binding,
                 &build(),
                 hardware_id,
                 |_, _, _| panic!("invalid hardware ID reached policy"),
@@ -206,7 +207,6 @@ fn rejects_invalid_hardware_id_before_requesting_identity_input() {
 
 #[test]
 fn rejects_invalid_input_and_size_without_exposing_a_partial_command() {
-    let (authentication, peer) = setup();
     let long_name = "é".repeat(129);
     let long_metadata = "/".repeat(1025);
     let expanded = "/".repeat(1024);
@@ -236,10 +236,11 @@ fn rejects_invalid_input_and_size_without_exposing_a_partial_command() {
             Error::Limit,
         ),
     ] {
+        let (authentication, binding) = setup();
         assert_eq!(
             encode(
                 &authentication,
-                &peer,
+                binding,
                 &expanded_build,
                 &expanded_field,
                 |_, _, _| true,
@@ -271,11 +272,11 @@ fn only_accepts_the_transformed_wire_password_shape() {
 
 #[test]
 fn input_provider_failure_exposes_no_command() {
-    let (authentication, peer) = setup();
+    let (authentication, binding) = setup();
     assert_eq!(
         encode(
             &authentication,
-            &peer,
+            binding,
             &build(),
             "fixture-hwid",
             |_, _, _| true,
