@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import threading
 import time
 import tomllib
@@ -103,7 +104,7 @@ def matching_worktree_files(writer):
     return reviewed
 
 
-def session_flags(config):
+def session_flags(config, *, principal=False, astra_code=False):
     marketplace = json.loads((ROOT / ".agents/plugins/marketplace.json").read_text(encoding="utf-8"))
     plugin = f"pstack@{marketplace['name']}"
     entries = [
@@ -112,7 +113,9 @@ def session_flags(config):
     ]
     return [
         "--config", 'model_provider="openai"',
-        "--config", "agents.enabled=true",
+        "--config", "agents.enabled=false" if astra_code else "agents.enabled=true",
+        # The default checkout stays compatible with already running worktrees.
+        *(["--config", "agents.max_threads=8"] if principal and sys.platform == "win32" else []),
         "--config", f"plugins.{plugin}.enabled=true",
         "--config", "skills.config=[" + ",".join(entries) + "]",
     ]
@@ -171,7 +174,7 @@ def collect_preflight(stdout, cwd, trusted_sources, outcome):
         if pending:
             raise ValueError("Codex app server closed before completing preflight")
         status = hook_status(results["hooks/list"], cwd, trusted_sources)
-        available = {entry["model"] for entry in results["model/list"]}
+        available = {entry["model"]: entry.get("supportedReasoningEfforts") for entry in results["model/list"]}
     except Exception as error:
         outcome.set_exception(error)
     else:
@@ -225,15 +228,22 @@ def preflight(command, env, *, cwd=None, trusted_sources=None):
         ) from None
 
 
-def require_preflight(command, env, cwd, models, *, trusted_sources=None):
+def require_preflight(command, env, cwd, requirements, *, trusted_sources=None):
     status, available = preflight(command, env, cwd=cwd, trusted_sources=trusted_sources)
     if status == "source mismatch":
         raise SystemExit("Sol dispatch hook source mismatch. Run the launcher from the trusted primary checkout.")
     if status != "trusted":
         raise SystemExit(f"Sol dispatch hook is {status}. Check 'Checking Sol routing' in Codex /hooks for this checkout.")
-    for required in models:
-        if required not in available:
-            raise SystemExit(f"{required} is absent from the OpenAI model catalog for this session. PStack was not started.")
+    for model, effort in requirements.items():
+        if model not in available:
+            raise SystemExit(f"{model} is absent from the OpenAI model catalog for this session. PStack was not started.")
+        options = available[model]
+        if effort is not None and (not isinstance(options, list) or not any(
+            isinstance(option, dict) and option.get("reasoningEffort") == effort for option in options
+        )):
+            raise SystemExit(
+                f"{model} does not advertise {effort} reasoning effort in the OpenAI model catalog. PStack was not started."
+            )
 
 
 def main():
@@ -241,11 +251,18 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--high", action="store_true", help="Start a high-effort Sol engineering session")
     mode.add_argument("--principal", action="store_true", help="Start a separate GPT-6.3 Astra principal session")
-    parser.add_argument("--check", action="store_true", help="Check hook trust without starting a model session")
-    parser.add_argument("--worktree", type=Path, help="Use a registered linked checkout for a restricted Sol session")
+    mode.add_argument("--astra-code", action="store_true",
+                      help="Windows-only Astra High coding slot. Requires --worktree and disables delegation.")
+    parser.add_argument("--check", action="store_true",
+                        help="Check hook trust and model availability without starting a model session")
+    parser.add_argument("--worktree", type=Path, help="Use a registered linked checkout for a restricted writer")
     args = parser.parse_args()
+    if args.astra_code and sys.platform != "win32":
+        parser.error("--astra-code is only supported on Windows")
     if args.worktree and args.principal:
-        parser.error("--worktree is for Sol sessions")
+        parser.error("--worktree is for restricted writers")
+    if args.astra_code and not args.worktree:
+        parser.error("--astra-code requires a registered --worktree")
     writer = linked_worktree(args.worktree) if args.worktree else None
     reviewed = matching_worktree_files(writer) if writer else None
     runtime, env = launch_environment()
@@ -257,24 +274,29 @@ def main():
         or role["name"] != "ts6-sol" or "model_reasoning_effort" in role
     ):
         raise SystemExit("The project configuration and worker role must pin the same supported Sol model.")
-    scoped = runtime + session_flags(config)
-    model = "gpt-6.3-astra" if args.principal else sol
+    scoped = runtime + session_flags(config, principal=args.principal, astra_code=args.astra_code)
+    model = "gpt-6.3-astra" if args.principal or args.astra_code else sol
+    effort = "high" if args.high or args.principal or args.astra_code else "medium"
+    requirements = {sol: None, model: effort}
     preflight_command = runtime + ["--config", 'model_provider="openai"']
-    require_preflight(preflight_command, env, ROOT, dict.fromkeys((sol, model)))
+    require_preflight(preflight_command, env, ROOT, requirements)
     if writer:
         require_preflight(
-            preflight_command + WRITER_FLAGS, env, writer, (sol,), trusted_sources={ROOT / HOOKS, writer / HOOKS},
+            preflight_command + WRITER_FLAGS, env, writer, requirements,
+            trusted_sources={ROOT / HOOKS, writer / HOOKS},
         )
         if matching_worktree_files(writer) != reviewed:
             raise SystemExit("Reviewed worktree files changed during preflight. Retry from the primary checkout.")
     if args.check:
         checkout = "both checkouts" if writer else "this checkout"
-        print(f"Sol dispatch hook is trusted for {checkout} and {sol} is available.")
+        verified_model = f"{model} with High reasoning" if effort == "high" else model
+        print(f"Sol dispatch hook is trusted for {checkout} and {verified_model} is available.")
         return
     if writer is None and git_path(ROOT, "--git-common-dir") != ROOT / ".git":
         raise SystemExit("Start the linked writer with --worktree from the primary checkout.")
-    effort = "high" if args.high or args.principal else "medium"
-    command = scoped + ["--model", model, "--config", f'model_reasoning_effort="{effort}"']
+    # Keep the CLI selection and the app-server's effective config aligned.
+    command = scoped + ["--model", model, "--config", f'model="{model}"',
+                        "--config", f'model_reasoning_effort="{effort}"']
     if writer:
         command += WRITER_FLAGS
     raise SystemExit(subprocess.call(command, cwd=writer or ROOT, env=env))
