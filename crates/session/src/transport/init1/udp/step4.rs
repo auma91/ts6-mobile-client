@@ -5,7 +5,9 @@ use std::net::{SocketAddr, UdpSocket};
 use std::task::Poll;
 
 mod command;
-pub use command::{InitialCommandDeframer, UdpCommandHandoff, UdpCommandReceive};
+pub use command::{
+    InitialCommandDeframer, UdpCommandHandoff, UdpCommandReceive, UdpProof, UdpProofHandoff,
+};
 
 /// Owns the original socket while solving and sending step 4.
 /// Drop to cancel. All work runs on the serialized owner loop.
