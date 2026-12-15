@@ -217,12 +217,12 @@ impl Gate {
         matches!(self.state, State::Connected { .. })
     }
 
-    pub(super) fn expired(&self, now: u64) -> bool {
-        matches!(self.state, State::Spent)
-            || self
-                .response
-                .get()
-                .is_some_and(|r| now >= r.route.deadline_ms)
+    pub(super) fn deadline_ms(&self) -> Option<u64> {
+        // A consumed permit without a connection is already expired at any time.
+        if matches!(self.state, State::Spent) {
+            return Some(0);
+        }
+        self.response.get().map(|r| r.route.deadline_ms)
     }
 
     fn authorize_socket(
