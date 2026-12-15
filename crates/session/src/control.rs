@@ -866,6 +866,9 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                 }
                 self.apply(Event::Interrupted);
                 self.enqueue_write(enqueue, before)?;
+                // A pending move revokes room playback before cancellation
+                // callbacks or the caller can render the old route again.
+                self.audio.stop_playback();
                 self.cancel_channel_writes();
                 self.move_deadline = Some(self.ack_deadline());
                 self.move_acknowledged = false;
