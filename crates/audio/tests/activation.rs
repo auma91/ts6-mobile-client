@@ -298,3 +298,27 @@ fn fragmented_onset_allows_rounding_within_a_millisecond() {
         assert_eq!(sender.transmit_next(&owner, 40, |_, ts| ts), Some(20));
     }
 }
+
+#[test]
+fn fractional_callback_boundaries_cannot_compound_rounding() {
+    // Continuous input beginning half a millisecond after clock origin.
+    let (owner, mut input, mut sender) = armed(config(0));
+    assert_eq!(input.capture(&[1000; 12], 0), 0);
+    assert_eq!(input.capture(&[1000; 972], 0), 1);
+    assert_eq!(input.capture(&[1000; 936], 21), 1);
+    assert!(!sender.is_closed());
+    for _ in 0..2 {
+        assert!(sender.transmit_next(&owner, 45, |_, _| ()).is_some());
+    }
+}
+
+#[test]
+fn first_fragment_after_a_gap_retires_queued_audio_immediately() {
+    for count in [1, 480, 959] {
+        let (owner, mut input, mut sender) = armed(config(5));
+        assert_eq!(input.capture(&[1000; FRAME_SAMPLES], 0), 1);
+        assert_eq!(input.capture(&[1000; FRAME_SAMPLES][..count], 40), 0);
+        assert!(sender.is_closed());
+        assert_blocked(&owner, &mut sender, 50);
+    }
+}
