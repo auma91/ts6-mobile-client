@@ -3,12 +3,12 @@ name: ts6-progress
 description: Give the owner a compact, evidence-based TeamSpeak Mobile Client product update or recurring Session 3 digest. Use for product progress and roadmap check-ins. Keep engineering diagnostics for explicit technical requests.
 ---
 
-Keep the overview short enough to scan on a phone. Start with local time and **Current focus**. Lead with the Rust engine. Say what changed since the previous digest for server login, channel state, chat or voice, and what the owner can actually try. Distinguish offline behavior from a live server and report Android polish separately. If a decision is needed, lead with it. Put the deeper breakdown after the overview.
+Keep the overview short enough to scan on a phone. Start with local time and **Current focus**. Name the main product outcome, what changed since the previous digest and what the owner can try. If a decision is needed, lead with it. Put the deeper breakdown after the overview.
 
 ## Check before writing
 
 1. Compare the previous digest with the active implementation chat's latest public updates, the checkout, and the latest milestone evidence. Read only. A desktop status alone cannot tell whether a CLI session stopped. Ignore older checkpoints superseded by new evidence.
-2. Use [the project](https://github.com/users/auma91/projects/4) and linked issues, commits on `codex/windows-integration`, active worktrees and release evidence when accessible. Report the last verified state if one source is inaccessible. Never open secrets, run tests, change the board or steer the implementation session for a status check.
+2. Use [the project](https://github.com/users/auma91/projects/4) and linked issues, PRs and release evidence when accessible. Report the last verified state if one source is inaccessible. Never open secrets, run tests, change the board or steer the implementation session for a status check.
 3. Follow [the product scope](../../../docs/product.md) and [release criteria](../../../docs/verification.md) in the project. Treat an issue marked Done as evidence of its defined scope only. Local logic, a screen mockup, a green check or a merged change cannot establish real-world usability. Screen viewing and broadcasting need separate evidence. Keep TS3 compatibility distinct from TS6-only capabilities.
 4. Match active issues to recent coordinator updates, work in the corresponding checkouts and review results. Count each independent product outcome once. Two checkouts for the same Android preview are one workstream. A branch, an assignment or an unblocked issue alone does not prove work started.
 
