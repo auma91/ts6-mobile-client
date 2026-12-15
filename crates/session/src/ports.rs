@@ -1,5 +1,5 @@
 //! Host boundaries for the synchronous session contract. Mock ports never open devices.
-use crate::control::{AudioCapture, Command, Context, Error};
+use crate::control::{AudioCapture, Command, Context, Error, InitialTree};
 use crate::files::ApprovedTransfer;
 use crate::transport::{Failure, KeyRequest, SetupToken};
 use crate::{ChannelId, RequestId};
@@ -10,15 +10,17 @@ pub trait Clock {
 }
 
 /// A one-use binding issued by Control only after the attempt's key lookup.
-pub struct Admission {
+pub struct Admission<'a> {
     pub(crate) previous: Option<Context>,
     pub(crate) channel: ChannelId,
     pub(crate) issued: Context,
+    // Only this synchronous bind can install the tree for the issued context.
+    pub(crate) initial: &'a mut InitialTree,
     pub(crate) token: Option<SetupToken>,
     pub(crate) handle: NonZeroU64,
 }
 
-impl Admission {
+impl Admission<'_> {
     pub fn context(&self) -> Context {
         self.issued
     }

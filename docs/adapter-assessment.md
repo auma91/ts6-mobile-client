@@ -1,5 +1,7 @@
 # Alternative client adapter assessment
 
+The [Rust opening exchange](init1.md) tests the initial datagrams against a synthetic peer. The following restrictions on live paths remain in effect.
+
 The [first protocol assessment](protocol-provenance.md) blocked the ReSpeak pin.
 This follow-up applies [ADR 4](architecture.md#adr-4--direct-compatibility-with-a-replaceable-adapter)
 to an independently maintained Rust candidate. Keep both candidates out of the
