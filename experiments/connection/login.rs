@@ -188,27 +188,27 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
         let owner = RefCell::new(transport);
         let mut denied = None;
         let mut submission = None;
+        let sample = || {
+            let result = match owner.borrow_mut().at_boundary(binding) {
+                Ok(true) => guard.check(),
+                Ok(false) => Err(Error::Submission(Submission::Busy)),
+                Err(error) => Err(Error::Transport(error)),
+            };
+            match result {
+                Ok(()) => Some(guard.expected.binding.peer),
+                Err(error) => {
+                    denied = Some(error);
+                    None
+                }
+            }
+        };
         let result = client_init::encode(
             auth,
-            setup,
+            (setup, sample),
             build,
             hardware_id,
             authorize,
-            |auth| {
-                let mut reject = |error| {
-                    denied = Some(error);
-                    client_init::Error::Unauthorized
-                };
-                match owner.borrow_mut().at_boundary(binding) {
-                    Ok(true) => {}
-                    Ok(false) => return Err(reject(Error::Submission(Submission::Busy))),
-                    Err(error) => return Err(reject(Error::Transport(error))),
-                }
-                guard.check().map_err(&mut reject)?;
-                let input = provide(auth);
-                guard.check().map_err(reject)?;
-                input
-            },
+            provide,
             |command| {
                 submission = Some(owner.borrow_mut().submit(binding, command.as_bytes()));
             },

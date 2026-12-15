@@ -54,6 +54,7 @@ impl ClientPlatform {
 /// correctly sized signature alone provides neither. No fallback or defaults.
 pub struct ClientBuild<'a> {
     platform: ClientPlatform,
+    loopback_fixture: bool,
     version: &'a str,
     signature: &'a [u8; 64],
     revision: NonZeroU32,
@@ -76,11 +77,30 @@ impl<'a> ClientBuild<'a> {
         }
         Ok(Self {
             platform,
+            loopback_fixture: false,
             version,
             signature,
             revision: NonZeroU32::new(revision).ok_or(Failure::InvalidState)?,
         })
     }
+
+    /// Synthetic mobile vectors only. Never eligible for a non-loopback peer,
+    /// even when the platform happens to match the executable.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub fn loopback_fixture(
+        platform: ClientPlatform,
+        version: &'a str,
+        signature: &'a [u8],
+        revision: u32,
+    ) -> Result<Self, Failure> {
+        if !matches!(platform, ClientPlatform::Android | ClientPlatform::Ios) {
+            return Err(Failure::InvalidState);
+        }
+        let mut build = Self::new(platform, version, signature, revision)?;
+        build.loopback_fixture = true;
+        Ok(build)
+    }
+
     pub fn platform(&self) -> ClientPlatform {
         self.platform
     }
@@ -88,8 +108,10 @@ impl<'a> ClientBuild<'a> {
     /// Only an approved loopback route may carry a foreign fixture platform.
     /// Matching the executable target grants no build or peer authorization.
     pub(super) fn matches_platform(&self, endpoint: SocketAddr) -> bool {
-        endpoint.ip().is_loopback()
-            || ClientPlatform::for_target(std::env::consts::OS) == Some(self.platform)
+        if self.loopback_fixture {
+            return endpoint.ip().is_loopback();
+        }
+        ClientPlatform::for_target(std::env::consts::OS) == Some(self.platform)
     }
 
     pub fn version(&self) -> &str {
@@ -146,14 +168,17 @@ impl<C: Clock> Opening<C> {
         build: &ClientBuild<'_>,
         unix_seconds: u32,
         nonce: [u8; 4],
-    ) -> Self {
+    ) -> Result<Self, Failure> {
+        if !build.matches_platform(endpoint) {
+            return Err(Failure::InvalidState);
+        }
         let mut bytes = [0; 38];
         bytes[..13].copy_from_slice(CLIENT_HEADER);
         bytes[13..17].copy_from_slice(&build.revision.get().to_be_bytes());
         // Byte 17 is the initial step (0). The last eight hello bytes are reserved.
         bytes[18..22].copy_from_slice(&unix_seconds.to_be_bytes());
         bytes[22..26].copy_from_slice(&nonce);
-        Self {
+        Ok(Self {
             clock,
             revision: build.revision,
             attempt,
@@ -163,7 +188,7 @@ impl<C: Clock> Opening<C> {
             state: State::Hello,
             received: None,
             bytes,
-        }
+        })
     }
 
     fn now(&mut self) -> Result<u64, Failure> {

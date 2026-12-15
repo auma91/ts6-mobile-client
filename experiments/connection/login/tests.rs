@@ -102,7 +102,7 @@ fn binding() -> Binding {
 }
 
 fn build() -> ClientBuild<'static> {
-    ClientBuild::new(MobileOs::Android, "Synthetic", &[42; 64], 1).unwrap()
+    ClientBuild::loopback_fixture(MobileOs::Android, "Synthetic", &[42; 64], 1).unwrap()
 }
 
 fn input(auth: &Authentication) -> Result<ClientInput<'static>, client_init::Error> {
@@ -457,7 +457,8 @@ fn with_verified_peer(peer: SocketAddr, run: impl FnOnce(SetupBinding, &Authenti
 
 #[test]
 fn direct_encoder_checks_the_driver_route_before_requesting_input() {
-    with_verified_peer(([192, 0, 2, 1], 9987).into(), |setup, auth| {
+    let peer = ([192, 0, 2, 1], 9987).into();
+    with_verified_peer(peer, |setup, auth| {
         let foreign = if cfg!(target_os = "android") {
             ClientPlatform::Windows
         } else {
@@ -467,7 +468,7 @@ fn direct_encoder_checks_the_driver_route_before_requesting_input() {
         assert_eq!(
             client_init::encode(
                 auth,
-                setup,
+                (setup, || Some(peer)),
                 &build,
                 "test",
                 |_, _, _| panic!("foreign platform reached policy"),
@@ -583,7 +584,15 @@ fn occupied_or_expired_transport_blocks_input_even_with_matching_caller_evidence
 #[test]
 fn resamples_after_policy_before_disclosure_and_after_input_before_submission() {
     for case in [
-        "deny", "pin", "route", "identity", "cancel", "expire", "late",
+        "deny",
+        "pin",
+        "route",
+        "identity",
+        "cancel",
+        "expire",
+        "late",
+        "late port",
+        "late pin",
     ] {
         check(|setup, auth| {
             let wire = Wire::default();
@@ -609,8 +618,19 @@ fn resamples_after_policy_before_disclosure_and_after_input_before_submission() 
                     true
                 },
                 |auth| {
-                    assert_eq!(case, "late");
-                    current.set(None);
+                    let mut live = current.get().unwrap();
+                    match case {
+                        "late" => current.set(None),
+                        "late port" => {
+                            live.binding.peer.set_port(9988);
+                            wire.live.set(Some(live));
+                        }
+                        "late pin" => {
+                            live.fingerprint = PeerFingerprint::new([6; 32]);
+                            current.set(Some(live));
+                        }
+                        _ => panic!("invalid setup reached input"),
+                    }
                     input(auth)
                 },
             );
@@ -618,6 +638,7 @@ fn resamples_after_policy_before_disclosure_and_after_input_before_submission() 
                 "deny" => Error::Encode(client_init::Error::Unauthorized),
                 "expire" => Error::Expired,
                 "cancel" | "late" => Error::Cancelled,
+                "late port" => Error::Transport(established::Error::Stale),
                 _ => Error::Stale,
             };
             assert_eq!(result.err(), Some(expected));

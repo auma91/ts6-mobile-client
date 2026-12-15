@@ -17,7 +17,8 @@ pub const NOW: u64 = 0x50e2_2700 + 50;
 pub const PIN_SEED: u8 = 41;
 
 pub fn build() -> ClientBuild<'static> {
-    ClientBuild::new(MobileOs::Android, "Synthetic probe", &[42; 64], 81).expect("test descriptor")
+    ClientBuild::loopback_fixture(MobileOs::Android, "Synthetic probe", &[42; 64], 81)
+        .expect("test descriptor")
 }
 
 pub fn cookie(nonce: [u8; 4]) -> Vec<u8> {
