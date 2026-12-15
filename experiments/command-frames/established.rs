@@ -21,10 +21,13 @@ pub struct Binding {
 
 /// One exclusive nonblocking datagram path. Sample the current binding and
 /// monotonic time afresh, returning None on cancellation or loss of authority.
+/// Both I/O methods must honor the supplied exclusive monotonic cutoff.
+/// Recheck it after callbacks immediately before the syscall, including
+/// for ACKs. It can be earlier than the session or disconnect deadline.
 pub trait Port {
     fn sample(&mut self) -> Option<(Binding, Duration)>;
-    fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)>;
-    fn send_to(&mut self, bytes: &[u8], peer: SocketAddr) -> io::Result<usize>;
+    fn recv_from(&mut self, buf: &mut [u8], cutoff: Duration) -> io::Result<(usize, SocketAddr)>;
+    fn send_to(&mut self, bytes: &[u8], peer: SocketAddr, cutoff: Duration) -> io::Result<usize>;
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -248,8 +251,8 @@ impl<P: Port> Established<P> {
                 .frames
                 .seal_disconnect()
                 .map_err(|_| Error::Framing)?;
-            active.check()?;
-            if !send(&mut active.port, active.binding.peer, &quit)? {
+            let cutoff = active.check()?;
+            if !send(&mut active.port, active.binding.peer, &quit, cutoff)? {
                 return Err(Error::Io);
             }
             Ok(())
@@ -343,7 +346,7 @@ impl<P: Port> Active<P> {
         // Drain queued input one turn at a time before issuing a new packet.
         // One extra byte distinguishes a truncated oversized datagram.
         let mut buf = [0; DATAGRAM_LIMIT + 1];
-        let received = self.port.recv_from(&mut buf);
+        let received = self.port.recv_from(&mut buf, self.cutoff());
         if let Err(error) = self.check() {
             // Only closing can retain a denial from a receive that began
             // in budget. Authenticate that one packet without another I/O,
@@ -438,9 +441,9 @@ impl<P: Port> Active<P> {
 
     fn send_reply(&mut self) -> Result<Step, Error> {
         let mut reply = self.reply.take().ok_or(Error::Framing)?;
-        self.check()?;
+        let cutoff = self.check()?;
         if self.now >= reply.writes.due {
-            let result = send(&mut self.port, self.binding.peer, &reply.ack);
+            let result = send(&mut self.port, self.binding.peer, &reply.ack, cutoff);
             self.check()?;
             let sent = result?;
             reply.writes.record(self.now, sent)?;
@@ -472,10 +475,12 @@ impl<P: Port> Active<P> {
         if self.now < packet.writes.due {
             return Ok(Step::IdleUntil(packet.writes.due.min(self.cutoff())));
         }
+        let cutoff = self.cutoff();
         let result = send(
             &mut self.port,
             self.binding.peer,
             &self.frames.pending()[index],
+            cutoff,
         );
         self.check()?;
         let sent = result?;
@@ -498,10 +503,15 @@ impl<P: Port> Active<P> {
     }
 }
 
-fn send(port: &mut impl Port, peer: SocketAddr, packet: &Datagram) -> Result<bool, Error> {
+fn send(
+    port: &mut impl Port,
+    peer: SocketAddr,
+    packet: &Datagram,
+    cutoff: Duration,
+) -> Result<bool, Error> {
     use io::ErrorKind::{Interrupted, WouldBlock};
     let bytes = packet.as_bytes();
-    match port.send_to(bytes, peer) {
+    match port.send_to(bytes, peer, cutoff) {
         Ok(n) if n == bytes.len() => Ok(true),
         Err(e) if matches!(e.kind(), WouldBlock | Interrupted) => Ok(false),
         _ => Err(Error::Io),
