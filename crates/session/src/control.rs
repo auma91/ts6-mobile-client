@@ -657,10 +657,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                     return Err(Error::Busy);
                 }
                 self.apply(Event::Interrupted);
-                if let Err(error) = self.enqueue_write(command) {
-                    self.publish_view(before);
-                    return Err(error);
-                }
+                self.enqueue_write(command, before)?;
                 self.cancel_channel_writes();
                 self.move_deadline = Some(self.ack_deadline());
                 self.move_acknowledged = false;
@@ -674,7 +671,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                 if is_pending(before.message) {
                     return Err(Error::Busy);
                 }
-                self.enqueue_write(command)?;
+                self.enqueue_write(command, before)?;
                 self.message_deadline = Some(self.ack_deadline());
                 self.state.view.message = Some(pending);
             }
@@ -683,7 +680,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                 if is_pending(before.transfer) {
                     return Err(Error::Busy);
                 }
-                self.enqueue_write(command)?;
+                self.enqueue_write(command, before)?;
                 self.transfer_deadline = Some(self.ack_deadline());
                 self.state.view.transfer = Some(pending);
             }
@@ -750,9 +747,17 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         Ok(())
     }
 
-    fn enqueue_write(&mut self, command: Command) -> Result<(), Error> {
-        self.require_receipt_space()?;
-        self.transport.enqueue(command)
+    fn enqueue_write(&mut self, command: Command, before: View) -> Result<(), Error> {
+        self.require_receipt_space()
+            .and_then(|()| self.transport.enqueue(command))
+            .inspect_err(|error| {
+                // A closed send is synchronous link loss. No later poll is required.
+                if *error == Error::Closed {
+                    self.end(Phase::Reconnecting);
+                }
+                // A rejected move may already have interrupted capture.
+                self.publish_view(before);
+            })
     }
 
     fn finish_broadcast(&mut self, outcome: BroadcastOutcome) {

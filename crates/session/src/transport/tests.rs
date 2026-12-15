@@ -1,6 +1,10 @@
 use super::*;
-use crate::control::{Control, Outcome, Target, ACK_TIMEOUT_MS};
+use crate::control::{
+    AudioCapture, Capability, Control, Evidence, MoveDenial, Outcome, Permissions,
+    Phase as ControlPhase, Target, ACK_TIMEOUT_MS,
+};
 use crate::ports::mock::{MockAudio, MockKey};
+use crate::ports::AudioSource;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -483,25 +487,302 @@ fn transport_failure_releases_all_requests_and_sockets_without_replay() {
     assert_eq!(lab.quits.get(), 0);
 }
 
-#[test]
-fn control_retires_real_operations_on_placement_timeout_and_close() {
-    let (mut driver, lab, time) = start();
-    ready(&mut driver, &lab);
-    let driver = RefCell::new(driver);
-    let keys = MockKey {
+fn keys() -> MockKey {
+    MockKey {
         server: context().server,
         identity: context().identity,
         locked: false,
-    };
-    let mut control = Control::ready(
+    }
+}
+
+fn connected() -> (RefCell<TestDriver>, Rc<Lab>, Time) {
+    let (mut driver, lab, time) = start();
+    ready(&mut driver, &lab);
+    (RefCell::new(driver), lab, time)
+}
+
+fn client(
+    driver: &RefCell<TestDriver>,
+    time: Time,
+) -> Control<&RefCell<TestDriver>, MockAudio, Time> {
+    Control::ready(
         context(),
         id(4),
-        &keys,
-        &driver,
+        &keys(),
+        driver,
         MockAudio::default(),
-        time.clone(),
+        time,
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn dispatch(
+    driver: &RefCell<TestDriver>,
+    lab: &Lab,
+    control: &mut Control<&RefCell<TestDriver>, impl AudioSource, Time>,
+    sequence: u64,
+    update: Update,
+) {
+    let scope = control.snapshot().context;
+    frame(lab, scope, sequence, Incoming::Update(update));
+    let event = driver.borrow_mut().poll();
+    let Some((epoch, Event::Update(seq, received))) = event else {
+        panic!("expected {update:?} at {sequence}, got {event:?}");
+    };
+    assert_eq!((epoch, seq, received), (scope, sequence, update));
+    control.update(epoch, seq, received).unwrap();
+}
+
+#[test]
+fn duplicate_placement_keeps_move_correlated_until_a_decisive_result() {
+    use Update::*;
+    let ack = Ack(id(1), true);
+    let confirm = MoveConfirmed(id(1), id(5));
+    let origin = Placement(id(4));
+    let target = Placement(id(5));
+    let conflict = Placement(id(6));
+    let deny = MoveDenied(id(1), MoveDenial::Full);
+    for (updates, channel, outcome) in [
+        ([ack, origin, confirm], Some(id(5)), Outcome::Accepted),
+        ([origin, ack, target], Some(id(5)), Outcome::Accepted),
+        ([target, target, ack], Some(id(5)), Outcome::Accepted),
+        ([ack, origin, conflict], Some(id(6)), Outcome::Uncertain),
+        (
+            [ack, origin, MoveConfirmed(id(1), id(6))],
+            None,
+            Outcome::Uncertain,
+        ),
+        ([origin, origin, conflict], Some(id(6)), Outcome::Uncertain),
+        ([ack, origin, deny], None, Outcome::Uncertain),
+        (
+            [target, target, Ack(id(1), false)],
+            None,
+            Outcome::Uncertain,
+        ),
+        (
+            [origin, origin, deny],
+            Some(id(4)),
+            Outcome::MoveDenied(MoveDenial::Full),
+        ),
+    ] {
+        let (driver, lab, time) = connected();
+        let mut control = client(&driver, time.clone());
+        control.submit(command(1, Intent::Move(id(5)))).unwrap();
+        for (sequence, update) in (3..).zip(updates) {
+            dispatch(&driver, &lab, &mut control, sequence, update);
+        }
+        let after = control.snapshot();
+        assert_eq!(after.view.channel, channel, "{updates:?}");
+        assert_eq!(after.view.movement.unwrap().outcome, outcome, "{updates:?}");
+        assert_eq!(
+            after.view.phase,
+            if channel.is_some() {
+                ControlPhase::Ready
+            } else {
+                ControlPhase::Reconnecting
+            }
+        );
+        assert_eq!(control.terminal_receipts(after.cursor()).unwrap().len(), 1);
+        assert_eq!(lab.live.get(), 1);
+        for (sequence, late) in (6..).zip([ack, MoveConfirmed(id(1), id(7)), deny]) {
+            frame(&lab, context(), sequence, Incoming::Update(late));
+            assert_eq!(driver.borrow_mut().poll(), None);
+        }
+        time.0.set(ACK_TIMEOUT_MS);
+        control.tick();
+        assert_eq!(control.snapshot(), after);
+    }
+}
+
+#[test]
+fn each_confirmed_room_becomes_the_origin_for_the_next_move() {
+    let (driver, lab, time) = connected();
+    let mut control = client(&driver, time);
+    for (request, origin, target) in [(1, 4, 5), (2, 5, 6)] {
+        let movement = command(request, Intent::Move(id(target)));
+        control.submit(movement).unwrap();
+        assert_eq!(lab.sent.take(), Some(movement));
+        let seq = request * 4;
+        let ack = Update::Ack(movement.id, true);
+        dispatch(&driver, &lab, &mut control, seq, ack);
+        assert_eq!(lab.live.get(), 1);
+        frame(&lab, context(), seq + 1, Incoming::Update(ack));
+        assert_eq!(driver.borrow_mut().poll(), None);
+        let duplicate = Update::Placement(id(origin));
+        dispatch(&driver, &lab, &mut control, seq + 2, duplicate);
+        let confirm = Update::MoveConfirmed(movement.id, id(target));
+        dispatch(&driver, &lab, &mut control, seq + 3, confirm);
+        assert_eq!(control.snapshot().view.channel, Some(id(target)));
+    }
+}
+
+impl AudioSource for &RefCell<MockAudio> {
+    fn start(&mut self, capture: AudioCapture) -> Result<(), Error> {
+        self.borrow_mut().start(capture)
+    }
+
+    fn stop_and_purge(&mut self) {
+        self.borrow_mut().stop_and_purge();
+    }
+}
+
+#[test]
+fn closed_send_revokes_capture_before_submit_returns() {
+    let (driver, lab, time) = connected();
+    let audio = RefCell::new(MockAudio::default());
+    let mut control =
+        Control::ready(context(), id(4), &keys(), &driver, &audio, time.clone()).unwrap();
+    let available = Capability::Available(Evidence::Synthetic);
+    let permissions = Update::Permissions(
+        id(4),
+        Permissions {
+            talk: available,
+            broadcast: available,
+        },
+    );
+    dispatch(&driver, &lab, &mut control, 3, permissions);
+    control
+        .update(context(), 4, Update::MicPermission(true))
+        .unwrap();
+    let generation = control.snapshot().view.capture_generation;
+    control
+        .submit(command(1, Intent::Press(generation)))
+        .unwrap();
+    let token = audio.borrow().registration().unwrap();
+    assert!(audio.borrow_mut().capture(token, 42));
+    control
+        .submit(command(2, Intent::ChooseSource(generation)))
+        .unwrap();
+    control
+        .update(context(), 5, Update::BroadcastResult(id(2), true))
+        .unwrap();
+    lab.reject.set(Some(Error::Busy));
+    assert_eq!(control.submit(send(3)), Err(Error::Busy));
+    assert!(control.can_transmit_audio(token));
+    let before = control.snapshot();
+    assert_eq!(before.view.share, crate::Share::Live);
+    lab.reject.set(Some(Error::Closed));
+    assert_eq!(control.submit(send(3)), Err(Error::Closed));
+    assert!(!control.can_transmit_audio(token));
+    assert_eq!(audio.borrow().registration(), None);
+    assert_eq!(audio.borrow_mut().take(token), None);
+    assert!(!audio.borrow_mut().capture(token, 43));
+    let after = control.snapshot();
+    assert_eq!(after.revision, before.revision + 1);
+    assert_eq!(after.view.phase, ControlPhase::Reconnecting);
+    assert_eq!(after.view.channel, None);
+    assert_eq!(after.view.share, crate::Share::Off);
+    assert!(!after.view.microphone_open);
+    assert_ne!(
+        after.view.capture_generation,
+        before.view.capture_generation
+    );
+    assert_eq!(after.view.message, None);
+    assert_eq!(lab.live.get(), 0);
+    assert_eq!(lab.quits.get(), 0);
+    assert_eq!(driver.borrow().phase(), Phase::Closed);
+    time.0.set(ACK_TIMEOUT_MS);
+    control.tick();
+    assert_eq!(control.snapshot(), after);
+
+    let next = Context {
+        epoch: id(4),
+        ..context()
+    };
+    assert_eq!(lab.identity.take(), Some(context()));
+    start_next(&mut driver.borrow_mut(), &lab, context(), next);
+    control.reconnect(next, id(4), &keys()).unwrap();
+    dispatch(&driver, &lab, &mut control, 3, permissions);
+    control
+        .update(next, 4, Update::MicPermission(true))
+        .unwrap();
+    let press = Intent::Press(control.snapshot().view.capture_generation);
+    control
+        .submit(Command {
+            context: next,
+            ..command(1, press)
+        })
+        .unwrap();
+    let fresh = audio.borrow().registration().unwrap();
+    assert!(!control.can_transmit_audio(token));
+    assert_eq!(
+        control.submit(command(4, Intent::Release)),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        control.update(context(), 6, Update::Lost),
+        Err(Error::Stale)
+    );
+    frame(&lab, context(), 6, Incoming::Update(Update::Lost));
+    assert_eq!(driver.borrow_mut().poll(), None);
+    assert_eq!(driver.borrow().phase(), Phase::Ready);
+    assert!(control.can_transmit_audio(fresh));
+    control
+        .submit(Command {
+            context: next,
+            ..command(2, Intent::Release)
+        })
+        .unwrap();
+    assert!(!control.can_transmit_audio(fresh));
+}
+
+#[test]
+fn loss_on_a_second_write_retires_only_admitted_work_and_respects_deadlines() {
+    let message = Intent::Send {
+        target: Target::Server,
+        draft: id(7),
+    };
+    let movement = Intent::Move(id(5));
+    for (first, second) in [(message, movement), (movement, message)] {
+        for now in [ACK_TIMEOUT_MS - 1, ACK_TIMEOUT_MS] {
+            let (driver, lab, time) = connected();
+            let mut control = client(&driver, time.clone());
+            let admitted = command(1, first);
+            control.submit(admitted).unwrap();
+            assert_eq!(lab.sent.take(), Some(admitted));
+            if first == movement {
+                let ack = Update::Ack(admitted.id, true);
+                dispatch(&driver, &lab, &mut control, 3, ack);
+            }
+            time.0.set(now);
+            control.submit(command(2, Intent::Release)).unwrap();
+            assert!(control
+                .terminal_receipts(control.snapshot().cursor())
+                .unwrap()
+                .is_empty());
+            lab.reject.set(Some(Error::Closed));
+            let result = control.submit(command(3, second));
+            if now == ACK_TIMEOUT_MS && first == movement {
+                // The expired move forces resynchronization before another send.
+                assert_eq!(result, Err(Error::NotReady));
+                assert_eq!(lab.reject.get(), Some(Error::Closed));
+                assert_eq!(lab.quits.get(), 1);
+                time.0.set(lab.deadline.get());
+                assert_eq!(driver.borrow_mut().poll(), None);
+            } else {
+                assert_eq!(result, Err(Error::Closed));
+                assert_eq!(lab.reject.get(), None);
+                assert_eq!(lab.quits.get(), 0);
+            }
+            assert_eq!(driver.borrow().phase(), Phase::Closed);
+            assert_eq!(lab.live.get(), 0);
+            let after = control.snapshot();
+            assert_eq!(after.view.phase, ControlPhase::Reconnecting);
+            let receipts = control.terminal_receipts(after.cursor()).unwrap();
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].command, admitted);
+            assert_eq!(receipts[0].outcome, Outcome::Uncertain);
+            time.0.set(ACK_TIMEOUT_MS * 2);
+            control.tick();
+            assert_eq!(control.snapshot(), after);
+        }
+    }
+}
+
+#[test]
+fn control_retires_real_operations_on_placement_timeout_and_close() {
+    let (driver, lab, time) = connected();
+    let mut control = client(&driver, time.clone());
     control.submit(send(1)).unwrap();
     assert_eq!(lab.sent.take(), Some(send(1)));
     time.0.set(ACK_TIMEOUT_MS);
@@ -523,12 +804,7 @@ fn control_retires_real_operations_on_placement_timeout_and_close() {
     );
     assert_eq!(driver.borrow_mut().poll(), None);
     for (seq, update) in [(4, Update::Ack(id(3), true)), (5, Update::Placement(id(5)))] {
-        frame(&lab, context(), seq, Incoming::Update(update));
-        let event = driver.borrow_mut().poll();
-        let Some((scope, Event::Update(sequence, update))) = event else {
-            panic!("missing update")
-        };
-        control.update(scope, sequence, update).unwrap();
+        dispatch(&driver, &lab, &mut control, seq, update);
         assert_eq!(lab.live.get(), 1);
     }
     let view = control.snapshot().view;
@@ -579,6 +855,24 @@ fn backpressure_is_recoverable_but_a_closed_send_drops_the_connection_and_siblin
     assert_eq!(driver.phase(), Phase::Closed);
 }
 
+fn start_next(driver: &mut TestDriver, lab: &Lab, previous: Context, current: Context) {
+    driver.start(current, None).unwrap();
+    let tag = Attempt::from(current);
+    lab.resolved.set(Some(Ok((tag, address()))));
+    assert_eq!(driver.poll(), Some((current, Event::Resolved(address()))));
+    assert_eq!(driver.approve(previous, address()), Err(Failure::Stale));
+    driver.approve(current, address()).unwrap();
+    lab.peer.set(Some(Ok(proof(tag, address()))));
+    assert_eq!(driver.poll(), Some((current, Event::Verified)));
+    assert_eq!(driver.authenticate(previous), Err(Failure::Stale));
+    driver.authenticate(current).unwrap();
+    assert_eq!(lab.identity.take(), Some(current));
+    frame(lab, current, 1, Incoming::Admitted);
+    assert_eq!(driver.poll(), Some((current, Event::Admitted)));
+    frame(lab, current, 2, Incoming::Synchronized(id(4)));
+    assert_eq!(driver.poll(), Some((current, Event::Ready(id(4)))));
+}
+
 #[test]
 fn thirty_owner_attempts_reusing_ids_isolate_responses_and_quit_failures() {
     let lab = Rc::new(Lab::default());
@@ -589,21 +883,7 @@ fn thirty_owner_attempts_reusing_ids_isolate_responses_and_quit_failures() {
             epoch: id(3 + cycle),
             ..context()
         };
-        driver.start(current, None).unwrap();
-        let tag = Attempt::from(current);
-        lab.resolved.set(Some(Ok((tag, address()))));
-        assert_eq!(driver.poll(), Some((current, Event::Resolved(address()))));
-        assert_eq!(driver.approve(previous, address()), Err(Failure::Stale));
-        driver.approve(current, address()).unwrap();
-        lab.peer.set(Some(Ok(proof(tag, address()))));
-        assert_eq!(driver.poll(), Some((current, Event::Verified)));
-        assert_eq!(driver.authenticate(previous), Err(Failure::Stale));
-        driver.authenticate(current).unwrap();
-        assert_eq!(lab.identity.take(), Some(current));
-        frame(&lab, current, 1, Incoming::Admitted);
-        assert_eq!(driver.poll(), Some((current, Event::Admitted)));
-        frame(&lab, current, 2, Incoming::Synchronized(id(4)));
-        assert_eq!(driver.poll(), Some((current, Event::Ready(id(4)))));
+        start_next(&mut driver, &lab, previous, current);
         driver
             .enqueue(Command {
                 context: current,
@@ -666,16 +946,8 @@ fn invalid_and_failed_resolution_never_acquire() {
 
 #[test]
 fn link_loss_invalidates_before_control_receives_the_ordered_update() {
-    let (mut driver, lab, time) = start();
-    ready(&mut driver, &lab);
-    let driver = RefCell::new(driver);
-    let keys = MockKey {
-        server: context().server,
-        identity: context().identity,
-        locked: false,
-    };
-    let mut control =
-        Control::ready(context(), id(4), &keys, &driver, MockAudio::default(), time).unwrap();
+    let (driver, lab, time) = connected();
+    let mut control = client(&driver, time);
     control.submit(send(1)).unwrap();
     frame(&lab, context(), 3, Incoming::Update(Update::Lost));
     let event = driver.borrow_mut().poll();
