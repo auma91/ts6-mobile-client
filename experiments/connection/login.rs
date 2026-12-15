@@ -103,13 +103,36 @@ impl<A: FnMut() -> Option<Current>> Guard<A> {
 
 /// Keep the decoder alive through Driver admission and membership publication.
 /// Invalidate its member view at origin on any intervening gap or change.
-/// Continue on this same transport, including any outstanding retransmissions.
+/// For channel text, drain through [Login::step] until [Login::settled]
+/// before finishing. Transfer only after independent Driver admission.
 pub struct Continuation<P> {
-    pub transport: Established<P>,
-    pub binding: Binding,
-    pub token: SetupToken,
-    pub welcome: Welcome,
-    pub last_sequence: u64,
+    transport: Established<P>,
+    binding: Binding,
+    token: SetupToken,
+    welcome: Welcome,
+    last_sequence: u64,
+}
+
+impl<P> Continuation<P> {
+    pub fn last_sequence(&self) -> u64 {
+        self.last_sequence
+    }
+
+    pub fn invalidate_member_view(&mut self, source: SetupToken) {
+        self.welcome.invalidate_member_view(source);
+    }
+
+    pub(crate) fn into_channel_parts(
+        self,
+        setup: SetupToken,
+        binding: Binding,
+    ) -> Result<(Established<P>, Welcome, NonZeroU64), established::Error> {
+        if self.token != setup || self.binding != binding {
+            return Err(established::Error::Stale);
+        }
+        let sequence = NonZeroU64::new(self.last_sequence).ok_or(established::Error::Stale)?;
+        Ok((self.transport, self.welcome, sequence))
+    }
 }
 
 /// One serialized owner. Drop to cancel immediately, including between turns.
@@ -329,6 +352,21 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
     /// Drain any prefix or blocked ACK on its original sequence before transfer.
     pub fn input_pending(&self) -> bool {
         self.pending_sequence.is_some()
+    }
+
+    /// Check for a complete tree with all clientinit receipts and no held input.
+    /// While false, keep driving `step` on the original sequence, routing any
+    /// intervening commands normally. A transport receipt consumes no sequence.
+    pub fn settled(&mut self) -> Result<bool, Error> {
+        let mut active = self.active.take().ok_or(Error::Closed)?;
+        self.guard.check()?;
+        let settled = active
+            .transport
+            .at_boundary(active.binding)
+            .map_err(Error::Transport)?;
+        self.guard.check()?;
+        self.active = Some(active);
+        Ok(self.tree_complete && settled)
     }
 
     /// Transfer after the tree even if no membership evidence is available.

@@ -35,6 +35,7 @@ pub enum Error {
     ClockReversed,
     Expired,
     RetryLimit,
+    Unsettled,
     UnsentAck,
     PrematureResponse,
     Io,
@@ -169,6 +170,34 @@ impl<P: Port> Established<P> {
                 && active.reply.is_none()
                 && active.frames.at_command_boundary())
         })
+    }
+
+    /// At a settled boundary, install an adapter around the same exclusive
+    /// port. Check both sides of the move without reading or writing a packet.
+    /// The adapter must retain the original port and clock.
+    pub fn wrap_port<Q: Port, T>(
+        mut self,
+        binding: Binding,
+        wrap: impl FnOnce(P) -> Result<(Q, T), Error>,
+    ) -> Result<(Established<Q>, T), Error> {
+        if !self.at_boundary(binding)? {
+            return Err(Error::Unsettled);
+        }
+        let active = self.0.ok_or(Error::Closed)?;
+        let (port, evidence) = wrap(active.port)?;
+        let mut next = Active {
+            port,
+            binding: active.binding,
+            deadline: active.deadline,
+            now: active.now,
+            frames: active.frames,
+            flight: active.flight,
+            wrote_command: active.wrote_command,
+            reply: active.reply,
+            duplicates_left: active.duplicates_left,
+        };
+        next.check()?;
+        Ok((Established(Some(next)), evidence))
     }
 
     /// An unfinished prefix or held reply must drain before a later event

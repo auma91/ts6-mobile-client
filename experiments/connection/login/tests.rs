@@ -1,4 +1,5 @@
 use super::*;
+use crate::channel::{self, Channel, ChannelPort, Ingress, Registration, Route};
 use aes::Aes128;
 use eax::{
     aead::{consts::U8, AeadInPlace, KeyInit},
@@ -7,8 +8,10 @@ use eax::{
 use std::{cell::Cell, collections::VecDeque, io, net::SocketAddr, task::Poll};
 use ts6_command_frames::{acks::CommandsWithAcks, Position};
 use ts6_session::{
-    control::{AudioCapture, Command, Error as ControlError},
+    chat::{Chat, Membership, Payloads},
+    control::{AudioCapture, Capability, Command, Error as ControlError, Evidence, Target, Update},
     ports::{AudioSource, Clock, KeyPort},
+    roster::{MemberId, Roster},
     transport::{
         init1::MobileOs, Attempt, AuthenticatedPeer, Backend, Driver, Event, Failure,
         FailureOrigin, Incoming, KeyRequest, VerifiedPeer,
@@ -116,10 +119,32 @@ fn input(auth: &Authentication) -> Result<ClientInput<'static>, client_init::Err
 #[derive(Default)]
 struct Wire {
     live: Cell<Option<Current>>,
+    route: Cell<Option<Route>>,
+    withdraw_route: Cell<bool>,
+    sequence: Cell<Option<NonZeroU64>>,
     reads: RefCell<VecDeque<Vec<u8>>>,
     writes: RefCell<Vec<Vec<u8>>>,
     cancel_on_receive: Cell<bool>,
     block_write: Cell<Option<usize>>,
+}
+
+impl ChannelPort for &Wire {
+    fn route(&mut self) -> Option<Route> {
+        if self.withdraw_route.get() {
+            self.route.take()
+        } else {
+            self.route.get()
+        }
+    }
+
+    fn ingress(&mut self) -> Option<Ingress> {
+        Some(Ingress {
+            route: self.route.get()?,
+            sequence: self.sequence.get()?,
+            chat_sequence: id(2),
+            stamp: None,
+        })
+    }
 }
 
 impl Wire {
@@ -228,17 +253,24 @@ impl AudioSource for Fixed {
     fn stop_and_purge(&mut self) {}
 }
 
+struct Bridge<'a> {
+    wire: &'a Wire,
+    issued: Cell<Option<Context>>,
+    channel: RefCell<Option<Channel<&'a Wire>>>,
+}
+
 // Use the real Driver to issue opaque evidence even for identical candidates.
 struct Lab<'a, F> {
     setup: &'a Cell<Option<SetupBinding>>,
     frames: &'a RefCell<VecDeque<Frame>>,
+    bridge: Option<&'a Bridge<'a>>,
     run: Option<F>,
 }
 
 impl<F: FnOnce(SetupBinding, &Authentication)> Backend for Lab<'_, F> {
     type Resolution = Attempt;
     type Connection = ();
-    type Request = ();
+    type Request = channel::Request;
 
     fn resolve(&mut self, attempt: Attempt, _: u64) -> Result<Attempt, Failure> {
         Ok(attempt)
@@ -270,7 +302,11 @@ impl<F: FnOnce(SetupBinding, &Authentication)> Backend for Lab<'_, F> {
         Ok(())
     }
 
-    fn bind_context(&mut self, _: &mut (), _: Context) {}
+    fn bind_context(&mut self, _: &mut (), issued: Context) {
+        if let Some(bridge) = self.bridge {
+            bridge.issued.set(Some(issued));
+        }
+    }
 
     fn poll_frame(&mut self, _: &mut ()) -> Poll<Result<Frame, (FailureOrigin, Failure)>> {
         self.frames
@@ -279,8 +315,14 @@ impl<F: FnOnce(SetupBinding, &Authentication)> Backend for Lab<'_, F> {
             .map_or(Poll::Pending, |frame| Poll::Ready(Ok(frame)))
     }
 
-    fn send(&mut self, _: &mut (), _: Command) -> Result<(), ControlError> {
-        Err(ControlError::Unsupported)
+    fn send(&mut self, _: &mut (), command: Command) -> Result<channel::Request, ControlError> {
+        let bridge = self.bridge.ok_or(ControlError::Unsupported)?;
+        bridge
+            .channel
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .send(command, bridge.wire.route.get())
     }
 
     fn quit(&mut self, _: &mut (), _: u64) -> Result<(), Failure> {
@@ -290,6 +332,22 @@ impl<F: FnOnce(SetupBinding, &Authentication)> Backend for Lab<'_, F> {
     fn poll_quit(&mut self, _: &mut ()) -> Poll<Result<(), Failure>> {
         Poll::Ready(Ok(()))
     }
+}
+
+fn start<F: FnOnce(SetupBinding, &Authentication)>(
+    lab: Lab<'_, F>,
+) -> (Driver<Lab<'_, F>, Fixed>, Keys) {
+    let setup = lab.setup;
+    let mut driver = Driver::new(lab, Fixed);
+    driver.start(context(), None).unwrap();
+    assert!(matches!(driver.poll(), Some((_, Event::Resolved(_)))));
+    driver.approve(context(), binding().peer).unwrap();
+    assert!(matches!(driver.poll(), Some((_, Event::Verified))));
+    let mut peer = driver.take_verified_peer(context()).unwrap();
+    setup.set(peer.take_client_init_binding());
+    let keys = Keys(peer);
+    driver.authenticate(context(), &keys).unwrap();
+    (driver, keys)
 }
 
 fn authenticated(
@@ -302,19 +360,12 @@ fn authenticated(
     let lab = Lab {
         setup: &setup,
         frames: &queue,
+        bridge: None,
         run: Some(|setup, auth: &Authentication| {
             members.set(run(setup, auth, &mut queue.borrow_mut()));
         }),
     };
-    let mut driver = Driver::new(lab, Fixed);
-    driver.start(context(), None).unwrap();
-    assert!(matches!(driver.poll(), Some((_, Event::Resolved(_)))));
-    driver.approve(context(), binding().peer).unwrap();
-    assert!(matches!(driver.poll(), Some((_, Event::Verified))));
-    let mut peer = driver.take_verified_peer(context()).unwrap();
-    setup.set(peer.take_client_init_binding());
-    let keys = Keys(peer);
-    driver.authenticate(context(), &keys).unwrap();
+    let (mut driver, keys) = start(lab);
     if queue.borrow().is_empty() {
         assert!(driver.poll().is_none());
         return;
@@ -668,6 +719,242 @@ fn through_tree(
         }
     }
     assert_eq!(queue.len(), 2);
+}
+
+#[test]
+fn public_handoff_preserves_welcome_receipts_and_encrypted_channel_positions() {
+    handoff("send", None);
+}
+
+#[test]
+fn handoff_rejects_stale_evidence_and_unsettled_login_without_io() {
+    use established::Error::{Cancelled, ClockReversed, Expired, Stale, Unsettled};
+    for (case, error) in [
+        ("setup", Stale),
+        ("route setup", Stale),
+        ("session", Stale),
+        ("peer", Stale),
+        ("candidate", Stale),
+        ("route", Cancelled),
+        ("withdraw", Cancelled),
+        ("clock", ClockReversed),
+        ("deadline", Expired),
+        ("outstanding", Unsettled),
+    ] {
+        handoff(case, Some(error));
+    }
+}
+
+#[test]
+fn post_tree_member_boundary_remains_the_channel_sequence_floor() {
+    handoff("sequence", None);
+}
+
+struct PendingChannel<'a> {
+    registration: Registration,
+    continuation: Continuation<&'a Wire>,
+    members: members::Completed,
+    route_token: SetupToken,
+}
+
+fn prepare_channel<'a>(
+    case: &str,
+    wire: &'a Wire,
+    setup: SetupBinding,
+    auth: &Authentication,
+    queue: &mut VecDeque<Frame>,
+) -> PendingChannel<'a> {
+    let mut registered = binding();
+    if case == "session" {
+        registered.session += 1;
+    }
+    let mut registration = Registration::new(auth, registered).unwrap();
+    let mut route_token = auth.token();
+    if matches!(case, "setup" | "route setup") {
+        // Same candidate and binding. In the first case even the route and
+        // registration agree with each other, but belong to another login.
+        check(|_, other| {
+            route_token = other.token();
+            if case == "setup" {
+                registration = Registration::new(other, registered).unwrap();
+            }
+        });
+    }
+    assert_eq!(registration.reserve_code().unwrap().get(), 1);
+    let mut login = wire.login(setup, auth);
+    through_tree(wire, &mut login, queue);
+    assert!(!login.settled().unwrap());
+    let members = login.complete_member_view(auth.token(), id(6)).unwrap();
+    if case != "outstanding" {
+        // Only the real clientinit receipt settles the batch. A guessed
+        // ACK for the next send consumes its position even on a miss.
+        for (position, target) in [(31, 32), (32, 31)] {
+            wire.reads
+                .borrow_mut()
+                .push_back(packet(position, 6, &[0, target]));
+            assert!(matches!(login.step(id(7)), Ok(Step::Progress)));
+            assert_eq!(login.settled().unwrap(), target == 31);
+        }
+    }
+    let continuation = login.finish().unwrap();
+    assert_eq!(continuation.last_sequence(), 6);
+    PendingChannel {
+        registration,
+        continuation,
+        members,
+        route_token,
+    }
+}
+
+fn handoff(case: &str, rejection: Option<established::Error>) {
+    let wire = Wire::default();
+    let bridge = Bridge {
+        wire: &wire,
+        issued: Cell::new(None),
+        channel: RefCell::new(None),
+    };
+    let setup = Cell::new(None);
+    let queue = RefCell::new(VecDeque::new());
+    let pending = Cell::new(None);
+    let (mut driver, keys) = start(Lab {
+        setup: &setup,
+        frames: &queue,
+        bridge: Some(&bridge),
+        run: Some(|setup, auth: &Authentication| {
+            pending.set(Some(prepare_channel(
+                case,
+                &wire,
+                setup,
+                auth,
+                &mut queue.borrow_mut(),
+            )));
+        }),
+    });
+    assert!(matches!(driver.poll(), Some((_, Event::Admitted))));
+    assert!(matches!(driver.poll(), Some((_, Event::Ready(room))) if room == id(4)));
+    let driver = RefCell::new(driver);
+    let PendingChannel {
+        registration,
+        continuation,
+        members,
+        route_token,
+    } = pending.take().unwrap();
+    let ready =
+        Driver::ready_with_members(&driver, context(), &keys, Fixed, Fixed, Some(members)).unwrap();
+    let mut control = ready.control;
+    let payloads = Payloads::default();
+    let mut chat = Chat::new(&control, payloads.clone());
+    let scope = chat.sync(&control).unwrap();
+    chat.replace_membership(
+        &control,
+        scope,
+        id(1),
+        Membership {
+            local: id(7),
+            peers: &[],
+            send_server: Capability::Unknown,
+            send_channel: Capability::Available(Evidence::Synthetic),
+        },
+    )
+    .unwrap();
+    let mut issued = bridge.issued.get().unwrap();
+    wire.route
+        .set(Route::capture(route_token, &mut chat, &control));
+    let mut live = wire.live.get().unwrap();
+    match case {
+        "peer" => live.binding.peer.set_port(9988),
+        "clock" => live.now = Duration::ZERO,
+        "deadline" => live.now = END,
+        "candidate" => issued = context(),
+        "route" => wire.route.set(None),
+        "withdraw" => wire.withdraw_route.set(true),
+        _ => {}
+    }
+    wire.live.set(Some(live));
+    // A transfer must not drain queued ingress or retry a setup write.
+    wire.sequence.set(Some(id(7)));
+    wire.command(0, INIT);
+    let result = registration.continue_login(issued, payloads, continuation);
+    assert_eq!(wire.reads.borrow().len(), 1);
+    assert_eq!(wire.writes.borrow().len(), 6);
+    if let Some(error) = rejection {
+        assert_eq!(result.err(), Some(error), "{case}");
+        return;
+    }
+    let mut channel = result.unwrap();
+    let stamp = ready
+        .members
+        .unwrap()
+        .publish(
+            &driver,
+            &control,
+            &mut Roster::new(&control),
+            MemberId(id(7)),
+            |uid| match uid {
+                "self" => Some(MemberId(id(7))),
+                "peer" => Some(MemberId(id(8))),
+                _ => None,
+            },
+        )
+        .unwrap();
+    assert_eq!(stamp.sequence, id(6));
+    // Exact welcome retries get their original ACK without another command.
+    assert!(matches!(channel.step(), Ok(channel::Step::Progress)));
+    assert_eq!(wire.writes.borrow()[6], wire.writes.borrow()[1]);
+    assert!(matches!(channel.step(), Ok(channel::Step::IdleUntil(END))));
+    if case == "sequence" {
+        wire.sequence.set(Some(id(6)));
+        wire.command(5, b"error id=0 msg=ok return_code=2");
+        assert_eq!(channel.step().err(), Some(established::Error::Stale));
+        assert_eq!(channel.step().err(), Some(established::Error::Closed));
+        return;
+    }
+
+    bridge.channel.replace(Some(channel));
+    let draft = chat
+        .draft(&control, scope, Target::Channel(id(4)), "next")
+        .unwrap();
+    chat.send(&mut control, draft, id(11)).unwrap();
+    let mut channel = bridge.channel.take().unwrap();
+    assert!(matches!(channel.step(), Ok(channel::Step::Progress)));
+    assert_eq!(
+        client_command(&wire.writes.borrow()[7], 32),
+        b"sendtextmessage targetmode=2 msg=next return_code=2"
+    );
+    for (position, wake) in [(31, Duration::from_millis(251)), (33, END)] {
+        wire.reads
+            .borrow_mut()
+            .push_back(packet(position, 6, &[0, 32]));
+        assert!(matches!(channel.step(), Ok(channel::Step::Progress)));
+        assert!(matches!(channel.step(), Ok(channel::Step::IdleUntil(t)) if t == wake));
+    }
+    wire.command(5, b"error id=0 msg=ok return_code=2");
+    let channel::Step::Outcome(frame) = channel.step().unwrap() else {
+        panic!("missing authenticated channel outcome")
+    };
+    assert_eq!(&wire.writes.borrow()[8][8..13], &[0, 36, 0, 1, 6]);
+    assert_eq!((frame.context, frame.sequence), (issued, 7));
+    queue.borrow_mut().push_back(frame);
+    assert!(matches!(driver.borrow_mut().poll(),
+        Some((ctx, Event::Update(7, Update::Ack(request, true)))) if ctx == issued && request == id(11)));
+}
+
+#[test]
+fn unfinished_prefix_after_tree_blocks_even_an_acknowledged_login() {
+    check(|setup, auth| {
+        let wire = Wire::default();
+        let mut login = wire.login(setup, auth);
+        through_tree(&wire, &mut login, &mut VecDeque::new());
+        wire.reads.borrow_mut().push_back(packet(31, 6, &[0, 31]));
+        assert!(matches!(login.step(id(6)), Ok(Step::Progress)));
+        assert!(login.settled().unwrap());
+        wire.reads
+            .borrow_mut()
+            .push_back(packet(36, 0x32, b"notifyclient"));
+        assert!(matches!(login.step(id(6)), Ok(Step::Progress)));
+        assert!(!login.settled().unwrap());
+        assert_eq!(login.finish().err(), Some(Error::InputPending));
+    });
 }
 
 #[test]
