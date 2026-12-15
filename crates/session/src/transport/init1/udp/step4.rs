@@ -50,6 +50,12 @@ pub struct UdpIssuedResponse<C> {
 }
 
 impl<C> UdpIssuedResponse<C> {
+    /// The response issued on this socket, independent of address reuse.
+    pub fn origin(&self) -> Result<crate::transport::init1::ResponseOrigin, Failure> {
+        let issued = self.active.as_ref().ok_or(Failure::InvalidState)?;
+        Ok(issued.live.response.origin())
+    }
+
     pub fn local_addr(&self) -> Result<SocketAddr, Failure> {
         self.active
             .as_ref()

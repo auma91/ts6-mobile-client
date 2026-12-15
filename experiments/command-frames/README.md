@@ -1,21 +1,22 @@
 # Command frames for issue #10
 
 This nonshipping Rust experiment lives in its own Cargo workspace with publishing
-disabled. It has two independent entry points and no sockets or handshake.
+disabled. It has separate opening and established phases and no sockets or handshake.
 The caller selects the phase before processing any packet. Never try one path
 after the other fails.
 
 ## Before establishment
 
-Use [`opening::OpeningReceiver`](opening.rs) once for the first server Command
-after issuing Init1 step 4. Supply the known first packet ID and two explicit
-16-byte public placeholders (AES-128 key and nonce). Both stay fixed across
-all fragments. There is no packet-ID XOR, generation derivation, default
-material or outbound operation in this mode.
+Use [`opening::OpeningReceiver`](opening.rs) for receive-only framing or
+`opening::OpeningWithAcks` for the same receiver with packet acknowledgements.
+Choose once for the first server Command after issuing Init1 step 4. Supply the
+known first Command ID and two explicit 16-byte public dummy values (AES-128
+key and nonce). Both stay fixed across all fragments and ACKs. There is no
+packet-ID XOR, generation derivation or default material in this mode.
 
 **Anyone can read, forge or replay these bytes.** A matching EAX tag conveys
 no authenticity. Never use this result to identify a peer, establish trust,
-release client identity or authorize a response. Keep it out of logs.
+release client identity or authorize an application response. Keep it out of logs.
 
 - Pass whole server datagrams to `receive` from the same live attempt and source.
   Each must be 12–500 bytes including the eight-byte tag, three-byte header
@@ -49,8 +50,33 @@ release client identity or authorize a response. Keep it out of logs.
   timeout, truncation or a source or attempt change, discard the receiver.
   `finish(self)` reports `Incomplete` if nothing was delivered, including an
   empty input. Never reset a prefix or start another receiver mid-stream.
-  **ACK handling is outstanding.** No ACK is generated for accepted or
-  retransmitted packets. Delivery under loss and live peer behavior are unverified.
+
+### Optional pre-key ACKs
+
+`OpeningWithAcks::new` takes the first server Command ID, first unused client
+ACK ID, client ID, dummy key and dummy nonce in that order. The caller owns the
+attempt and supplies all three IDs independently. Never pass session secrets.
+
+- `receive` returns an event and a borrowed ACK datagram together. Send its
+  exact bytes promptly to the original endpoint before processing more input.
+  The lab sends nothing itself. Abandon the attempt if sending fails.
+- Each newly accepted packet (`Pending` or `Complete`) consumes one ACK ID
+  modulo 65,536, independent of Command rollover. The 15 wire bytes are the
+  eight-byte EAX tag, five clear bytes of AAD (big-endian u16 ACK ID,
+  big-endian u16 client ID and type `0x06` without NewProtocol), then two
+  ciphertext bytes. The only plaintext is the accepted Command packet ID
+  as a big-endian u16. No caller-supplied payload can be sealed.
+- An ACK records packet acceptance only. The receiver checks the available
+  envelope prefix on every fragment, allowing an unfinished name, field or
+  UTF-8 value. A later fragment can still invalidate the command. No error
+  returns an ACK. A gap or bad tag at the next ID consumes no ACK ID.
+  A conflict or terminal failure discards the cache.
+- The receiver caches at most 34 ACKs (510 wire bytes). An exact retry returns
+  `Retransmission` and the original ACK without advancing either counter or
+  delivering another command. Keep the receiver available for a lost final
+  ACK only within the original pre-key attempt, retry budget and deadline.
+  Drop it on cancellation, expiry, endpoint change or transition to protected
+  traffic. Never route protected packets here or fall back after a tag error.
 
 ## Established session contract
 
@@ -108,6 +134,51 @@ reserves its full capacity before copying plaintext to avoid reallocations.
 The digest output is cleared after splitting. This does
 not guarantee erasure of compiler copies, library internals or caller buffers.
 
+### Optional established ACKs
+
+Choose [`acks::CommandsWithAcks`](acks.rs) at establishment to give one owner
+all four packet streams. Its constructor takes the fresh session IV, client ID,
+then the first unused positions for inbound Command, outbound Command, inbound
+ACK and outbound ACK, in that order. Each position has its own generation and
+ID. Never reuse a session IV, guess positions, carry over a dummy key or retry
+with the opening receiver. The wrapper keeps its `CommandFrames` private.
+
+**An ACK covers one transport packet only.** It conveys no application
+receipt, server admission, authorization or proof of identity. A later fragment
+can still invalidate an assembly. Never infer success from an empty retry list.
+
+- Pass server Commands to `receive`. Every accepted fragment returns a borrowed
+  ACK with `Pending` or `Complete(Plaintext)`. Send those bytes promptly to the
+  same endpoint. The last 135 accepted datagrams and their ACKs are cached in
+  arrival order. An exact repeat returns `Retransmission` with the original ACK,
+  even after delivery, without advancing a position or refreshing the entry.
+  Changed copies, evicted packets, gaps and invalid input get no ACK.
+- `seal_command` lends one ordered batch of up to 135 datagrams. Send all of
+  them before processing input. A second batch is blocked until all fragments
+  are acknowledged. `pending()` lends only the outstanding datagrams, with
+  original bytes and order intact. Never reseal a retry.
+- Pass server ACKs to `receive_ack`. Only the exact next ACK position with
+  the correct header, size and session tag can advance. A `Matched(id)` removes
+  just that Command packet. Targets may arrive in any order within the batch.
+  A fresh ACK for an absent or already retired target yields `Unmatched` and
+  consumes its ACK position so a replay cannot match a later send. Stale ACKs,
+  including repeats, and forged or out-of-order ACKs remove nothing.
+- Exhaustion never wraps the generation. The owner preflights enough positions
+  for one inbound ACK per outgoing fragment. If an unmatched ACK makes the
+  remaining batch impossible to acknowledge, or a server prefix leaves no
+  ACK position for its end, the session fails. Terminal failure clears both
+  windows. `finish(self)` also reports an outstanding batch as `AcksPending`.
+
+This lab requires contiguous packet IDs within each stream. It never skips a
+lost ACK or queues later packets. Recover a gap only by presenting the missing
+packet and subsequent packets in order. A peer that responds to a retry with
+a new ACK ID cannot repair that gap. The two-byte target carries no Command
+generation. Replay protection relies on the ACK's own authenticated position
+and one outstanding batch. A newly issued ACK for an ancient target cannot be
+distinguished from a fresh ACK for a reused ID. Abandon the session on such
+ambiguity, failed sends, expired deadlines, exhausted retry budgets or endpoint
+changes. The caller bounds time and retries, including replies to duplicates.
+
 ## Established wire assumptions
 
 Integers are big-endian. The entire datagram is limited to 500 bytes and consists
@@ -124,7 +195,13 @@ last packets of a fragmented command set `0x10`, giving `0x32`. Each packet
 authenticates its own complete header. All other flag combinations, including
 compression, are unsupported. There is no decompressor.
 
-Hash the direction byte, unflagged packet type `0x02`, generation (u32) and IV
+Regular Command ACKs use the same directional headers with their own packet
+ID and type `0x06` without flags. The only plaintext is the acknowledged
+Command packet ID (u16). The complete ACK occupies 13 bytes from the server
+or 15 bytes from the client.
+
+Hash the direction byte, unflagged type (`0x02` for Command or `0x06` for ACK),
+that type's generation (u32) and IV
 in sequence with SHA-256. XOR the two packet ID bytes into the first two bytes
 of the first 16 digest bytes to form the AES-128 key. The last 16 digest bytes
 are the nonce.
@@ -134,13 +211,19 @@ are the nonce.
 The coordinator checked both the public pre-key mode and established framing against HoneyBBQ
 [`@honeybbq/teamspeak` at `bbf22d8bc5323c33399cc71fb2e076588b757323`](https://github.com/HoneyBBQ/teamspeak-js/tree/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client)
 in `crypto/crypt.ts`, `crypto/eax.ts`, `transport/packet.ts` and
-`transport/handler.ts`. See the [MIT notice](../../third-party/HoneyBBQ/LICENSE).
+`transport/handler.ts`. The coordinator traced regular Command ACKs through
+`#handleCommandWindowAndAck`, `#sendAck` and `applyProtocolFlags` in
+[handler.ts](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/transport/handler.ts)
+and the type and header layout in
+[packet.ts](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/transport/packet.ts).
+Exact cached retries and the strict in-order window are local lab choices.
+See the [MIT notice](../../third-party/HoneyBBQ/LICENSE).
 The Rust implementation uses the supplied protocol description and RustCrypto.
 All 20 registry versions and checksums in the offline lock match the
 [dependency inventory](../../docs/protocol-dependencies.csv). Distribution
 and integration remain outside this experiment.
 
-The fixed test vectors were calculated separately offline with Node's built-in
+The original test vectors were calculated separately offline with Node's built-in
 crypto primitives. The calculation used AES-CBC for CMAC and AES-CTR
 for the payload. EAX uses CMAC over a 16-byte domain block ending in 0, 1 or 2
 followed by the nonce, header or ciphertext respectively. The nonce MAC starts
@@ -148,12 +231,18 @@ CTR. The first eight bytes of the XOR of the three MACs form the tag.
 The [opening vectors](opening/tests.rs) use synthetic key bytes 0 through 15 and
 nonce bytes 16 through 31. They frame ASCII `initivexpand2 l=AQ==` at ID
 `0x1234` and split it after `initivexp` across IDs 65535 and 0. The field
-is a framing fixture only. Established vectors additionally use SHA-256.
+is a framing fixture only. The fixed ACK vectors use a separate offline
+JavaScript AES-CMAC and CTR calculation checked against the single opening
+vector. They use the same dummy values, client ID `0x5678` and ACK ID `0xabcd`
+for Command `0x1234`. The three-fragment case starts at ACK ID 65535 and
+Command ID 65534. Established vectors additionally use SHA-256.
 The synthetic IV is the byte sequence 0 through 63. The first pair uses generation
 `0x01020304`, packet ID `0x1234`, client ID `0x5678` and ASCII
 `synthetic command`. Fragment tests use the lab's existing cipher with synthetic
 headers and payloads, including a 4,096-byte command crossing ID rollover in
-both directions. Tests need only Cargo and cached dependencies.
+both directions. [Established ACK tests](ack_tests.rs) construct synthetic
+wire images separately from the lab's derivation and header encoder using
+the same RustCrypto primitives. Tests need only Cargo and cached dependencies.
 
 Run from this directory with the registry packages available locally.
 
@@ -164,5 +253,5 @@ cargo clippy --offline --locked --all-targets -j2 -- -D warnings
 ```
 
 These synthetic checks establish no peer identity, authorization, handshake
-correctness or live interoperability. There is no field decoder, ACK handling,
-loss recovery, rate limiting or session lifecycle integration.
+correctness or live interoperability. There is no field decoder, retry
+scheduler, rate limiting or session lifecycle integration.

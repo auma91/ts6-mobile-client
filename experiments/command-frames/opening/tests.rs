@@ -10,6 +10,10 @@ fn receiver(first_id: u16) -> OpeningReceiver {
     OpeningReceiver::new(first_id, KEY, NONCE)
 }
 
+fn with_acks(first_id: u16, first_ack_id: u16) -> OpeningWithAcks {
+    OpeningWithAcks::new(first_id, first_ack_id, 0x5678, KEY, NONCE)
+}
+
 fn packet(id: u16, flags: u8, payload: &[u8]) -> Vec<u8> {
     let [hi, lo] = id.to_be_bytes();
     let header = [hi, lo, flags];
@@ -95,6 +99,12 @@ fn wrong_placeholders_and_protected_frames_never_trigger_fallback() {
     let protected = [tag.as_slice(), &header, &body].concat();
     let mut rx = receiver(7);
     assert_eq!(rx.receive(&protected).err(), Some(OpeningError::InvalidTag));
+    let mut ack_rx = with_acks(7, 9);
+    assert_eq!(
+        ack_rx.receive(&protected).err(),
+        Some(OpeningError::InvalidTag)
+    );
+    assert!(ack_rx.acks.is_empty());
     delivered(&mut rx, &wire, COMMAND);
     assert!(established.receive(&protected).unwrap().unwrap().as_bytes() == COMMAND);
 }
@@ -320,4 +330,161 @@ fn end_of_input_requires_delivery_even_if_the_prefix_looks_complete() {
     pending(&mut rx, &packet(0, 0x32, COMMAND));
     pending(&mut rx, &packet(1, 0x22, b" beta=x"));
     assert_eq!(rx.finish(), Err(OpeningError::Incomplete));
+}
+
+#[test]
+fn single_ack_matches_independent_vector_and_survives_loss() {
+    let mut rx = with_acks(0x1234, 0xabcd);
+    let wire = packet(0x1234, 0x22, COMMAND);
+    let expected = b"\x3e\x5d\xb1\x20\xa8\x53\x5c\x79\xab\xcd\x56\x78\x06\x9c\x27";
+    let (OpeningEvent::Complete(command), ack) = rx.receive(&wire).unwrap() else {
+        panic!("missing opening command");
+    };
+    assert!(command.as_bytes() == COMMAND);
+    assert_eq!(ack.as_bytes(), expected);
+    assert_eq!(
+        rx.receive(&packet(0x1235, 0x22, COMMAND)).err(),
+        Some(OpeningError::Delivered)
+    );
+    let (event, ack) = rx.receive(&wire).unwrap();
+    assert!(matches!(event, OpeningEvent::Retransmission));
+    assert_eq!(ack.as_bytes(), expected);
+    assert_eq!(rx.acks.len(), 1);
+    rx.finish().unwrap();
+
+    // Changing only the client ID changes the associated data and tag.
+    let mut other = OpeningWithAcks::new(0x1234, 0xabcd, 0, KEY, NONCE);
+    let (_, other_ack) = other.receive(&wire).unwrap();
+    assert_eq!(&other_ack.as_bytes()[10..12], &[0, 0]);
+    assert_ne!(&other_ack.as_bytes()[..TAG_LEN], &expected[..TAG_LEN]);
+}
+
+#[test]
+fn ack_and_command_ids_wrap_independently_without_advancing_on_errors_or_retries() {
+    let mut rx = with_acks(65534, 65535);
+    let first = packet(65534, 0x32, b"initivexpand2 l=");
+    let middle = packet(65535, 0x22, b"AQ");
+    let last = packet(0, 0x32, b"==");
+    let first_ack = b"\x3b\x85\xc5\xdc\x23\xb8\x1e\xd8\xff\xff\x56\x78\x06\x71\xed";
+    let middle_ack = b"\xc3\x91\x97\xcf\xe2\x28\xb9\x3f\x00\x00\x56\x78\x06\x71\xec";
+    let last_ack = b"\x83\x68\x66\x51\xe2\x51\x20\x20\x00\x01\x56\x78\x06\x8e\x13";
+
+    let (event, ack) = rx.receive(&first).unwrap();
+    assert!(matches!(event, OpeningEvent::Pending));
+    assert_eq!(ack.as_bytes(), first_ack);
+    assert_eq!(
+        rx.receive(&last).err(),
+        Some(OpeningError::UnexpectedPacketId)
+    );
+    for index in [0, 11] {
+        let mut changed = middle.clone();
+        changed[index] ^= 1;
+        assert_eq!(rx.receive(&changed).err(), Some(OpeningError::InvalidTag));
+    }
+    let (event, ack) = rx.receive(&first).unwrap();
+    assert!(matches!(event, OpeningEvent::Retransmission));
+    assert_eq!(ack.as_bytes(), first_ack);
+    let (event, ack) = rx.receive(&middle).unwrap();
+    assert!(matches!(event, OpeningEvent::Pending));
+    assert_eq!(ack.as_bytes(), middle_ack);
+    let (OpeningEvent::Complete(command), ack) = rx.receive(&last).unwrap() else {
+        panic!("missing opening command");
+    };
+    assert!(command.as_bytes() == COMMAND);
+    assert_eq!(ack.as_bytes(), last_ack);
+    for (wire, expected) in [
+        (&last, last_ack),
+        (&first, first_ack),
+        (&middle, middle_ack),
+    ] {
+        let (event, ack) = rx.receive(wire).unwrap();
+        assert!(matches!(event, OpeningEvent::Retransmission));
+        assert_eq!(ack.as_bytes(), expected);
+    }
+    assert_eq!(rx.acks.len(), 3);
+    rx.finish().unwrap();
+}
+
+#[test]
+fn ack_cache_holds_one_entry_per_packet_through_the_limit() {
+    for final_flag in [0x22, 0x32] {
+        let mut rx = with_acks(0, 7);
+        rx.receive(&packet(0, 0x32, COMMAND)).unwrap();
+        for i in 1..MAX_PACKETS - 1 {
+            let wire = packet(i as u16, 0x22, b"A");
+            let (_, ack) = rx.receive(&wire).unwrap();
+            let original = ack.as_bytes().to_vec();
+            let (event, retry) = rx.receive(&wire).unwrap();
+            assert!(matches!(event, OpeningEvent::Retransmission));
+            assert_eq!(retry.as_bytes(), original);
+            assert_eq!(rx.acks.len(), i + 1);
+        }
+        let last = packet((MAX_PACKETS - 1) as u16, final_flag, b"A");
+        if final_flag == 0x22 {
+            assert_eq!(rx.receive(&last).err(), Some(OpeningError::LimitExceeded));
+            assert!(rx.acks.is_empty());
+        } else {
+            assert!(matches!(
+                rx.receive(&last),
+                Ok((OpeningEvent::Complete(_), _))
+            ));
+            assert_eq!(rx.acks.len(), MAX_PACKETS);
+            rx.finish().unwrap();
+        }
+    }
+}
+
+#[test]
+fn malformed_or_conflicting_input_closes_the_ack_path() {
+    let first = packet(7, 0x32, b"initivexpand2 l=");
+    for (wire, error) in [
+        (packet(8, 0x32, b""), OpeningError::InvalidLength),
+        (packet(8, 6, b"AQ=="), OpeningError::UnsupportedHeader),
+        (packet(8, 0x32, b"AQ== flag"), OpeningError::InvalidEnvelope),
+        (packet(8, 0x22, b"a|b"), OpeningError::InvalidEnvelope),
+        (packet(8, 0x22, b"\xff"), OpeningError::InvalidEnvelope),
+        (packet(8, 0x22, b"a  b="), OpeningError::InvalidEnvelope),
+        (packet(8, 0x22, b"a B"), OpeningError::InvalidEnvelope),
+        (packet(7, 0x32, COMMAND), OpeningError::ConflictingReplay),
+    ] {
+        let mut rx = with_acks(7, 20);
+        rx.receive(&first).unwrap();
+        assert_eq!(rx.receive(&wire).err(), Some(error));
+        assert!(rx.acks.is_empty());
+        assert_eq!(rx.receive(&first).err(), Some(OpeningError::Failed));
+        assert_eq!(rx.finish(), Err(OpeningError::Failed));
+    }
+
+    let mut rx = with_acks(7, 20);
+    let single = packet(7, 0x22, COMMAND);
+    rx.receive(&single).unwrap();
+    let mut changed = single.clone();
+    changed[0] ^= 1;
+    assert_eq!(
+        rx.receive(&changed).err(),
+        Some(OpeningError::ConflictingReplay)
+    );
+    assert_eq!(rx.receive(&single).err(), Some(OpeningError::Failed));
+}
+
+#[test]
+fn only_a_partial_value_may_split_a_utf8_scalar() {
+    let command = b"initivexpand2 l=\xe8\x88\xb9";
+    for split in command.len() - 2..command.len() {
+        let mut rx = with_acks(7, 20);
+        let first = packet(7, 0x32, &command[..split]);
+        let last = packet(8, 0x32, &command[split..]);
+        assert!(matches!(rx.receive(&first), Ok((OpeningEvent::Pending, _))));
+        assert!(matches!(
+            rx.receive(&last),
+            Ok((OpeningEvent::Complete(_), _))
+        ));
+    }
+    for prefix in [&b"initivexpand2 \xe8"[..], b"initivexpand2 l=\n\xe8"] {
+        let mut rx = with_acks(7, 20);
+        assert_eq!(
+            rx.receive(&packet(7, 0x32, prefix)).err(),
+            Some(OpeningError::InvalidEnvelope)
+        );
+    }
 }

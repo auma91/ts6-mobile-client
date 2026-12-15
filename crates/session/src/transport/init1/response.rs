@@ -7,6 +7,18 @@ use super::{
 };
 
 mod expansion;
+use std::sync::Arc;
+
+/// Opaque identity of one step-4 response, even if a faulty provider
+/// repeats every public input. This conveys no peer authentication.
+#[derive(Clone)]
+pub struct ResponseOrigin(Arc<()>);
+
+impl ResponseOrigin {
+    pub fn matches(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 
 /// The provider must securely generate a disposable P-256 point per connection,
 /// validate it, and draw ten independent fresh random bytes. Never supply a
@@ -37,12 +49,13 @@ enum State {
 
 /// One cached datagram. Drop on cancellation or connection change.
 pub struct Response<C> {
+    origin: ResponseOrigin,
     clock: C,
     attempt: Attempt,
     endpoint: SocketAddr,
     deadline_ms: u64,
     state: State,
-    alpha: [u8; 10],
+    public: DisposablePublic,
     packet: Vec<u8>,
 }
 
@@ -99,14 +112,21 @@ impl<C: Clock> SolvedChallenge<C> {
             return Err(Failure::Timeout);
         }
         Ok(Response {
+            origin: ResponseOrigin(Arc::new(())),
             clock: self.clock,
             attempt: c.attempt,
             endpoint: c.endpoint,
             deadline_ms: c.deadline_ms,
             state: State::Ready,
-            alpha: public.alpha,
+            public,
             packet,
         })
+    }
+}
+
+impl<C> Response<C> {
+    pub fn origin(&self) -> ResponseOrigin {
+        self.origin.clone()
     }
 }
 
