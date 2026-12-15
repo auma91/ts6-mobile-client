@@ -46,9 +46,24 @@ wake it, make subsequent writes fail and tolerate repeated shutdown and handle
 disposal. The counters cover probe instances, pending reads and generated
 continuations only. They do not constitute a complete heap leak check.
 
-Keep UniFFI 0.30.0 as the candidate for the next experiment. Check
-[UniFFI licensing](https://github.com/mozilla/uniffi-rs/blob/v0.30.0/LICENSE),
+## Decision for Kotlin
+
+Use UniFFI 0.30.0 for the next Kotlin integration. The generated interface
+preserves ordering and supports cancellation and explicit disposal across
+the boundary. There was no need for a separate C interface in this experiment.
+
+On Windows integration revisions c788095 (JVM) and 0086012 (Android), both
+Android ABIs produced the same Kotlin digest as the JVM. The repeated JVM
+sample took 359 ms for the ordered batches. The [Android debug
+probe](../android/README.md) packaged ARM64 and x86_64 libraries and passed
+the ELF and APK alignment checks. Its 3,281,368-byte APK includes the test
+harness. Three complete instrumented runs on an API 37 x86_64 emulator with
+4 KB pages took 1,417, 1,313 and 1,422 ms. Each run passed ordered delivery,
+resync, cancellation and shutdown checks. These timings cover different work
+from the JVM sample.
+
+Check [UniFFI licensing](https://github.com/mozilla/uniffi-rs/blob/v0.30.0/LICENSE),
 [JNA licensing](https://github.com/java-native-access/jna/blob/5.17.0/LICENSE),
-transitive notices and generated output before any distribution. Android packaging,
-ARM64 and emulator loading, lifecycle cancellation, size and device measurements
-remain open under [issue #5](https://github.com/auma91/ts6-mobile-client/issues/5).
+transitive notices and generated output before distribution. Physical ARM64,
+16 KB runtime, lifecycle and memory measurements remain open. See
+[issue #5](https://github.com/auma91/ts6-mobile-client/issues/5).

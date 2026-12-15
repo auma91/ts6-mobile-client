@@ -67,7 +67,7 @@ impl Recovery {
 
 /// Owns synchronized session control and serializes native and host operations.
 /// Ordinary control operations serialize synchronous ports and must not be
-/// reentered. Shutdown owns the ports exclusively outside the session lock.
+/// reentered. Explicit shutdown runs teardown outside the session lock.
 pub struct Session<T: Transport, A: AudioSource, C: Clock> {
     state: Mutex<State<T, A, C>>,
 }
@@ -292,24 +292,35 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
         &self,
         apply: impl FnOnce(&mut Control<T, A, C>) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let (result, waiter) = {
+        let (result, waiter, closed_control) = {
             let mut state = self.lock();
             let Owner::Open(control) = &mut state.owner else {
                 return Err(Error::Closed);
             };
             let before = control.snapshot().cursor();
             let result = apply(control);
-            // Even a rejected operation may publish a deadline or safety change.
-            let waiter = if before != control.snapshot().cursor() {
-                state.waiter.take()
+            let after = control.snapshot();
+            // A rejected operation may also retire the session during teardown.
+            if after.view.phase == Phase::Closed {
+                let closed = Owner::Closed(Box::new(Recovery::read(control)));
+                let Owner::Open(control) = mem::replace(&mut state.owner, closed) else {
+                    unreachable!()
+                };
+                (result, state.waiter.take(), Some(control))
             } else {
-                None
-            };
-            (result, waiter)
+                let waiter = if before != after.cursor() {
+                    state.waiter.take()
+                } else {
+                    None
+                };
+                (result, waiter, None)
+            }
         };
         if let Some(waiter) = waiter {
             waiter.wake();
         }
+        // As in explicit close, a destructor can wait for a host to observe shutdown.
+        drop(closed_control);
         result
     }
 }
@@ -335,6 +346,8 @@ impl<T: Transport, A: AudioSource, C: Clock> Subscriber<'_, T, A, C> {
     /// Wait for ordered changes from an epoch-scoped cursor.
     /// A zero limit, invalid cursor, expired history or canceled wait requests
     /// resynchronization. A positive limit is capped by count and payload bytes.
+    /// On shutdown, [Error::Closed] ends the wait. Use [Session::recover] for
+    /// the final snapshot and receipts once the session has closed.
     pub fn next_batch(&mut self, after: Cursor, limit: usize) -> NextBatch<'_, T, A, C> {
         NextBatch {
             session: self.session,
