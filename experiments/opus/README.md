@@ -74,7 +74,8 @@ parent evidence for the fixture.
 `receive_room_packet` admits the fixture to the room worker. `play_room_due`
 decodes with the same bounded per-speaker bank used by the room playout test
 and queues PCM for the playback callback. The callback samples must match
-an independent local decoder. On roster refresh, the test checks silence
+an independent local decoder. The worker stops playback before publishing
+the replacement roster. Immediately after publication the test checks silence
 from the retired callback with a partially rendered frame, rejects a packet
 from the retired route and checks that the fresh callback stays silent at
 the old queued frame's deadline. The fresh route then plays a new burst

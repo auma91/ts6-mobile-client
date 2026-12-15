@@ -284,13 +284,15 @@ fn muted_join_plays_local_opus_and_roster_refresh_retires_stale_audio() {
         .iter()
         .any(|sample| sample.unsigned_abs() > 100));
 
-    // Retire both the callback's remaining PCM and the queued encoded frame.
+    // Retire the old route before replacing its authority. A callback may
+    // run immediately after roster publication, before the next worker turn.
+    worker.stop(first_due);
     let (listener_local, fresh_stamp, fresh_scope) = bind_roster(&listener, LISTENER, 2);
-    assert_ne!(fresh_scope, listener_scope);
-    assert!(listener.sync_room_playback(&mut worker, first_due).is_err());
     partial.fill(1);
     assert_eq!(old_output.render(&mut partial), 0);
     assert_eq!(partial, [0; FRAME_SAMPLES / 2]);
+    assert_ne!(fresh_scope, listener_scope);
+    assert!(listener.sync_room_playback(&mut worker, first_due).is_err());
 
     let fresh_ingress = FixtureIngress {
         origin: PacketOrigin {
