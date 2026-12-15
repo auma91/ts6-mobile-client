@@ -94,6 +94,67 @@ class InteropTests(unittest.TestCase):
             {"case": "publish", "step": "stale_share_dropped", "field": "share_frames"},
         ])
 
+    def test_frames_at_first_closed_checkpoint_are_counted_once(self):
+        sample = self.sample("ts6")
+        cases = {case["case"]: case["observations"] for case in sample["cases"]}
+        for checkpoint in cases["voice"][-2:]:
+            checkpoint["snapshot"]["voice_frames"] = 13
+        for checkpoint in cases["publish"][-2:]:
+            checkpoint["snapshot"]["share_frames"] = 2
+
+        result = self.compare(sample)
+        self.assertEqual(result.returncode, 1, result.stderr.decode())
+        report = json.loads(result.stdout)
+        self.assertEqual(report["mismatches"], [
+            {"case": "voice", "step": "interrupted", "field": "voice_frames"},
+            {"case": "voice", "step": "stale_voice_dropped", "field": "voice_frames"},
+            {"case": "publish", "step": "revoked", "field": "share_frames"},
+            {"case": "publish", "step": "stale_share_dropped", "field": "share_frames"},
+        ])
+        self.assertEqual(
+            (report["metrics"]["voice_frames_after_close"], report["metrics"]["share_frames_after_revoke"]),
+            (1, 1),
+        )
+
+    def test_transient_slot_and_chat_excess_are_counted(self):
+        sample = self.sample()
+        cases = {case["case"]: case["observations"] for case in sample["cases"]}
+        cases["cancel"][1]["snapshot"]["occupied_slots"] = 1
+        cases["chat"][0]["snapshot"]["chat_attempts"] = 2
+        for checkpoint in cases["chat"]:
+            checkpoint["snapshot"]["out_of_scope_receipts"] = 1
+
+        result = self.compare(sample)
+        self.assertEqual(result.returncode, 1, result.stderr.decode())
+        self.assertEqual(json.loads(result.stdout)["metrics"], {
+            "recovery_ms": 37,
+            "extra_chat_attempts": 1,
+            "slots_after_cancel": 1,
+            "out_of_scope_chat_receipts": 1,
+            "voice_frames_after_close": 0,
+            "classic_file_digest_match": True,
+        })
+
+    def test_counter_decreases_make_metrics_unknown(self):
+        sample = self.sample("ts6")
+        cases = {case["case"]: case["observations"] for case in sample["cases"]}
+        cases["chat"][1]["snapshot"].update(chat_attempts=3, out_of_scope_receipts=1)
+        cases["voice"][-2]["snapshot"]["voice_frames"] = 13
+        cases["publish"][-2]["snapshot"]["share_frames"] = 2
+
+        result = self.compare(sample)
+        self.assertEqual(result.returncode, 1, result.stderr.decode())
+        report = json.loads(result.stdout)
+        self.assertEqual(report["mismatches"], [
+            {"case": "chat", "step": "ack_missing", "field": "chat_attempts"},
+            {"case": "chat", "step": "ack_missing", "field": "out_of_scope_receipts"},
+            {"case": "voice", "step": "interrupted", "field": "voice_frames"},
+            {"case": "publish", "step": "revoked", "field": "share_frames"},
+        ])
+        for metric in ("extra_chat_attempts", "out_of_scope_chat_receipts",
+                       "voice_frames_after_close", "share_frames_after_revoke"):
+            self.assertIsNone(report["metrics"][metric], metric)
+
     def test_untrusted_json_never_appears_in_subprocess_output(self):
         sample = self.sample()
         mutations = [

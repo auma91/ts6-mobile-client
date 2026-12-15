@@ -59,4 +59,13 @@ The producer should translate engine snapshots, mock transport counters and inde
 
 The comparator does not drive a session, infer permissions, implement faults or read raw operational data. Producers should run the scripted stimuli on an isolated mock or an expressly authorized test adapter and export only the reduced observations. The current timing windows are for deterministic control of the mock clock. Future live runs need independently reviewed live timing windows and evidence, even when they reuse this observation shape.
 
-The reader rejects duplicate JSON keys, unknown or missing fields, case or step substitutions, out-of-order timestamps, unsupported enum values and files larger than 256 KiB. Integers are bounded nonnegative counters or times through 3,600,000. Reports include restored-link-to-ready time when the recovered snapshot matches, additional write attempts after an uncertain send, voice frames after interruption, occupied slots after cancel, out-of-scope receipts, classic file digest equality and, on TS6, share frames after revoke. Counters use the scripted checkpoints, and any counter reset that changes an expected snapshot produces a mismatch. These values describe the supplied trace and provide no device or network measurements by themselves.
+The reader rejects duplicate JSON keys, unknown or missing fields, case or step substitutions, out-of-order timestamps, unsupported enum values and files larger than 256 KiB. Integers are bounded nonnegative counters or times through 3,600,000. Reports include restored-link-to-ready time when the recovered snapshot matches and classic file digest equality.
+
+The violation metrics use observations at the scripted checkpoints.
+
+- `voice_frames_after_close` counts increases after `ptt_active`, including the first interrupted checkpoint. `share_frames_after_revoke` counts increases after `publishing`, including the first revoked checkpoint, on TS6.
+- `extra_chat_attempts` sums attempts above the scripted allowance in each checkpoint interval. The first two intervals allow one submission each. The final interval allows zero. A missing attempt in one interval cannot offset an excess in another.
+- `out_of_scope_chat_receipts` counts receipts from the start of the chat case through its final checkpoint.
+- `slots_after_cancel` is the highest occupancy observed at `cancelled` or `late_setup_ignored`. Occupancy is measured at each checkpoint and can decrease.
+
+Voice frames, share frames, chat attempts and out-of-scope receipts are cumulative from zero within their respective cases. A decrease at any checkpoint makes the corresponding metric `null` because its total is unknown. Snapshot and timing mismatches are still reported by checkpoint. A zero metric describes the supplied samples. Resets or occupancy changes entirely between checkpoints may go unseen.

@@ -163,30 +163,51 @@ def validate_trace(trace, plans):
             previous_ms = observed_ms
 
 
+def counter_increments(values):
+    previous = 0
+    increments = []
+    for value in values:
+        if value < previous:
+            return None
+        increments.append(value - previous)
+        previous = value
+    return increments
+
+
 def metrics_for(plans, cases):
     steps = {case["case"]: {obs["step"]: obs for obs in case["observations"]} for case in cases}
-    session = next(plan for plan in plans if plan["case"] == "session")
-    stimulus = next(step for step in session["steps"] if step["step"] == "recovered")
+    plan_steps = {plan["case"]: plan["steps"] for plan in plans}
+    stimulus = next(step for step in plan_steps["session"] if step["step"] == "recovered")
     recovered = steps["session"]["recovered"]
     recovery_ms = recovered["observed_ms"] - stimulus["at_ms"]
 
-    def counter_delta(case, start, end, field):
-        first = steps[case][start]["snapshot"][field]
-        last = steps[case][end]["snapshot"][field]
-        return max(0, last - first)
+    def observed_increments(case, field):
+        return counter_increments(obs["snapshot"][field] for obs in steps[case].values())
+
+    def counter_total(case, field, after=None):
+        increments = observed_increments(case, field)
+        if increments is None:
+            return None
+        start = 0 if after is None else list(steps[case]).index(after) + 1
+        return sum(increments[start:])
+
+    chat_attempts = observed_increments("chat", "chat_attempts")
+    extra_chat_attempts = None
+    if chat_attempts is not None:
+        chat_budget = counter_increments(step["expect"]["chat_attempts"] for step in plan_steps["chat"])
+        extra_chat_attempts = sum(max(0, actual - allowed) for actual, allowed in zip(chat_attempts, chat_budget))
 
     metrics = {
         "recovery_ms": recovery_ms if recovery_ms >= 0 and recovered["snapshot"] == stimulus["expect"] else None,
-        "extra_chat_attempts": counter_delta("chat", "ack_missing", "no_replay", "chat_attempts"),
-        "voice_frames_after_close": counter_delta("voice", "interrupted", "stale_voice_dropped", "voice_frames"),
-        "slots_after_cancel": steps["cancel"]["late_setup_ignored"]["snapshot"]["occupied_slots"],
-        "out_of_scope_chat_receipts": steps["chat"]["no_replay"]["snapshot"]["out_of_scope_receipts"],
+        "extra_chat_attempts": extra_chat_attempts,
+        "voice_frames_after_close": counter_total("voice", "voice_frames", after="ptt_active"),
+        "slots_after_cancel": max(steps["cancel"][step]["snapshot"]["occupied_slots"]
+                                  for step in ("cancelled", "late_setup_ignored")),
+        "out_of_scope_chat_receipts": counter_total("chat", "out_of_scope_receipts"),
         "classic_file_digest_match": steps["files"]["retried"]["snapshot"]["file_matches"],
     }
     if "publish" in steps:
-        metrics["share_frames_after_revoke"] = counter_delta(
-            "publish", "revoked", "stale_share_dropped", "share_frames",
-        )
+        metrics["share_frames_after_revoke"] = counter_total("publish", "share_frames", after="publishing")
     return metrics
 
 
