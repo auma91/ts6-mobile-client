@@ -3,7 +3,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use super::*;
 use crate::{Bookmark, KeyPort, LegacyRecords, PeerFingerprint, ProfileDestructionPort, Scope};
 use crate::{MigrationError, SessionRetirementPort};
-use ts6_session::control::{Context, Error};
+use ts6_session::control::Error;
 
 fn id(value: u64) -> Id {
     Id::new(value).unwrap()
@@ -165,11 +165,40 @@ fn unlocked_profile(store: &mut Store) -> (Scope, PeerFingerprint) {
     let scope = Scope::new(id(1), id(2));
     let peer = PeerFingerprint::new([3; 32]);
     store.register_profile(scope.identity, id(4)).unwrap();
-    store.confirm_peer(scope, None, peer).unwrap();
+    store
+        .confirm_peer(store.prepare_peer(scope, peer).unwrap())
+        .unwrap();
     store
         .unlock_profile(scope, Some(peer), &Keys(id(4)))
         .unwrap();
     (scope, peer)
+}
+
+#[test]
+fn first_use_review_does_not_follow_a_reused_or_restored_slot() {
+    for restore in [false, true] {
+        let mut store = Store::default();
+        let scope = Scope::new(id(1), id(2));
+        let peer = PeerFingerprint::new([3; 32]);
+        store.register_profile(scope.identity, id(4)).unwrap();
+        let review = store.prepare_peer(scope, peer).unwrap();
+        let deletion = store.prepare_profile_deletion(scope.identity).unwrap();
+        let mut platform = Platform::default();
+        store
+            .confirm_profile_deletion(&deletion, &mut Sessions(true), &mut platform)
+            .unwrap();
+        if restore {
+            let reference = store.prepare_identity_restore(scope.identity).unwrap();
+            platform.selected = Some(reference.clone());
+            platform.artifact = Some(9);
+            platform.restored_handle = Some(id(4));
+            store.confirm_backup(&reference, &mut platform).unwrap();
+        } else {
+            store.register_profile(scope.identity, id(4)).unwrap();
+        }
+        assert_eq!(store.confirm_peer(review), Err(StoreError::TrustConflict));
+        assert!(store.pinned_peer(scope).unwrap().is_none());
+    }
 }
 
 #[test]
@@ -218,13 +247,14 @@ fn portable_round_trip_preserves_identity_and_isolates_profile_data_and_unlocks(
     assert_eq!(platform.material, [(original.clone(), 9), (new_profile, 9)]);
     assert!(store.pinned_peer(target).unwrap().is_none());
     assert!(store.bookmark(target, id(5)).unwrap().is_none());
-    store.confirm_peer(target, None, peer).unwrap();
-    let attempt = Context::new(target.server, target.identity, id(8));
+    store
+        .confirm_peer(store.prepare_peer(target, peer).unwrap())
+        .unwrap();
     assert_eq!(
         store
-            .connection_keys(attempt, Some(peer), &Keys(id(7)))
-            .unlock_for_attempt(attempt),
-        Err(Error::KeyUnavailable)
+            .connection_profile(target, peer)
+            .map(|profile| profile.instance.handle()),
+        Err(StoreError::ProfileLocked)
     );
     assert_eq!(
         store.record_recent(target, Some(peer)),
@@ -238,11 +268,10 @@ fn portable_round_trip_preserves_identity_and_isolates_profile_data_and_unlocks(
     assert!(store.bookmark(source, id(5)).unwrap().is_some());
     store.record_recent(source, Some(peer)).unwrap();
     assert_eq!(store.recents(source.identity).unwrap(), [source.server]);
-    let attempt = Context::new(source.server, source.identity, id(8));
     assert_eq!(
         store
-            .connection_keys(attempt, Some(peer), &Keys(id(4)))
-            .unlock_for_attempt(attempt),
+            .connection_profile(source, peer)
+            .map(|profile| profile.instance.handle()),
         Ok(id(4))
     );
 

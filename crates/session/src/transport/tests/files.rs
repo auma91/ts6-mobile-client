@@ -258,6 +258,10 @@ struct AttemptKey {
 }
 
 impl KeyPort for AttemptKey {
+    fn unlock_for_connection(&self, request: &KeyRequest) -> Result<NonZeroU64, Error> {
+        self.unlock_for_attempt(request.context())
+    }
+
     fn unlock(&self, _: NonZeroU64, _: NonZeroU64) -> Result<NonZeroU64, Error> {
         panic!("an unscoped lookup cannot authorize a handoff")
     }
