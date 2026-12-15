@@ -34,9 +34,9 @@ fn receive(
         server: NonZeroU64::new(23).unwrap(),
         epoch: NonZeroU64::new(9).unwrap(),
     };
-    let source = ([192, 0, 2, 77], 9987).into();
-    let build = ClientBuild::new(MobileOs::Android, "Fixture", &[7; 64], 1)?;
-    let mut opening = Opening::new(time.clone(), attempt, source, 500, &build, 1, [2; 4]);
+    let source = ([127, 0, 0, 1], 9987).into();
+    let build = ClientBuild::loopback_fixture(MobileOs::Android, "Fixture", &[7; 64], 1)?;
+    let mut opening = Opening::new(time.clone(), attempt, source, 500, &build, 1, [2; 4])?;
     opening.outbound()?.unwrap();
     let mut cookie = SERVER_HEADER.to_vec();
     cookie.push(1);
@@ -97,7 +97,7 @@ fn reject_retagging_or_replacing_received_fields_at_handoff() {
 #[test]
 fn no_puzzle_before_receiving_a_challenge() {
     let (_, c) = receive(&Time::default(), small(7), small(5), 2).unwrap();
-    let build = ClientBuild::new(MobileOs::Android, "Fixture", &[7; 64], 1).unwrap();
+    let build = ClientBuild::loopback_fixture(MobileOs::Android, "Fixture", &[7; 64], 1).unwrap();
     let fresh = Opening::new(
         Time::default(),
         c.attempt,
@@ -106,7 +106,8 @@ fn no_puzzle_before_receiving_a_challenge() {
         &build,
         1,
         [2; 4],
-    );
+    )
+    .unwrap();
     assert!(matches!(fresh.into_puzzle(c), Err(Failure::InvalidState)));
 }
 
@@ -131,7 +132,7 @@ fn zero_level_preserves_unreduced_input_and_binding_once() {
     let (c, answer) = finish(&mut puzzle, 0);
     assert_eq!(c.attempt.server.get(), 23);
     assert_eq!(c.attempt.epoch.get(), 9);
-    assert_eq!(c.endpoint, SocketAddr::from(([192, 0, 2, 77], 9987)));
+    assert_eq!(c.endpoint, SocketAddr::from(([127, 0, 0, 1], 9987)));
     assert_eq!(c.deadline_ms, 500);
     assert_eq!(c.x, [0xff; 64]);
     assert_eq!(c.modulus, small(1));

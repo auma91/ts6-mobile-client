@@ -13,8 +13,9 @@ use ts6_session::{
     ports::{AudioSource, Clock, KeyPort},
     roster::{MemberId, Roster},
     transport::{
-        init1::MobileOs, Attempt, AuthenticatedPeer, Backend, Driver, Event, Failure,
-        FailureOrigin, Incoming, KeyRequest, VerifiedPeer,
+        init1::{ClientPlatform, MobileOs},
+        Attempt, AuthenticatedPeer, Backend, Driver, Event, Failure, FailureOrigin, Incoming,
+        KeyRequest, VerifiedPeer,
     },
 };
 
@@ -78,6 +79,7 @@ fn assert_client_init(bytes: &[u8]) {
     let body = client_command(bytes, START.packet_id);
     let command = std::str::from_utf8(&body).unwrap();
     assert!(command.starts_with(r"clientinit client_nickname=Synthetic\stest "));
+    assert!(command.contains(" client_platform=Android "));
     assert!(command.contains(" client_input_hardware=0 "));
     assert!(command.contains(" client_key_offset=17 "));
     assert!(command.ends_with(" hwid=test"));
@@ -95,12 +97,12 @@ fn binding() -> Binding {
     Binding {
         session: 19,
         epoch: 3,
-        peer: ([192, 0, 2, 1], 9987).into(),
+        peer: ([127, 0, 0, 1], 9987).into(),
     }
 }
 
 fn build() -> ClientBuild<'static> {
-    ClientBuild::new(MobileOs::Android, "Synthetic", &[42; 64], 1).unwrap()
+    ClientBuild::loopback_fixture(MobileOs::Android, "Synthetic", &[42; 64], 1).unwrap()
 }
 
 fn input(auth: &Authentication) -> Result<ClientInput<'static>, client_init::Error> {
@@ -149,8 +151,17 @@ impl ChannelPort for &Wire {
 
 impl Wire {
     fn session(&self, setup: SetupBinding, auth: &Authentication) -> Session<&Self> {
+        self.session_for(setup, auth, binding())
+    }
+
+    fn session_for(
+        &self,
+        setup: SetupBinding,
+        auth: &Authentication,
+        binding: Binding,
+    ) -> Session<&Self> {
         self.live.set(Some(Current {
-            binding: binding(),
+            binding,
             context: context(),
             token: auth.token(),
             fingerprint: PeerFingerprint::new([5; 32]),
@@ -158,8 +169,8 @@ impl Wire {
         }));
         Session {
             setup,
-            transport: Established::new(frames(), binding(), END, self).unwrap(),
-            binding: binding(),
+            transport: Established::new(frames(), binding, END, self).unwrap(),
+            binding,
             deadline: END,
         }
     }
@@ -261,6 +272,7 @@ struct Bridge<'a> {
 
 // Use the real Driver to issue opaque evidence even for identical candidates.
 struct Lab<'a, F> {
+    peer: SocketAddr,
     setup: &'a Cell<Option<SetupBinding>>,
     frames: &'a RefCell<VecDeque<Frame>>,
     bridge: Option<&'a Bridge<'a>>,
@@ -280,11 +292,11 @@ impl<F: FnOnce(SetupBinding, &Authentication)> Backend for Lab<'_, F> {
         &mut self,
         op: &mut Attempt,
     ) -> Poll<Result<(Attempt, SocketAddr), Failure>> {
-        Poll::Ready(Ok((*op, binding().peer)))
+        Poll::Ready(Ok((*op, self.peer)))
     }
 
     fn acquire(&mut self, epoch: NonZeroU64, endpoint: SocketAddr) -> Result<(), Failure> {
-        assert_eq!((epoch, endpoint), (context().epoch, binding().peer));
+        assert_eq!((epoch, endpoint), (context().epoch, self.peer));
         Ok(())
     }
 
@@ -292,7 +304,7 @@ impl<F: FnOnce(SetupBinding, &Authentication)> Backend for Lab<'_, F> {
         Poll::Ready(Ok(AuthenticatedPeer {
             epoch: context().epoch,
             server: context().server,
-            endpoint: binding().peer,
+            endpoint: self.peer,
             fingerprint: PeerFingerprint::new([5; 32]),
         }))
     }
@@ -338,10 +350,11 @@ fn start<F: FnOnce(SetupBinding, &Authentication)>(
     lab: Lab<'_, F>,
 ) -> (Driver<Lab<'_, F>, Fixed>, Keys) {
     let setup = lab.setup;
+    let peer = lab.peer;
     let mut driver = Driver::new(lab, Fixed);
     driver.start(context(), None).unwrap();
     assert!(matches!(driver.poll(), Some((_, Event::Resolved(_)))));
-    driver.approve(context(), binding().peer).unwrap();
+    driver.approve(context(), peer).unwrap();
     assert!(matches!(driver.poll(), Some((_, Event::Verified))));
     let mut peer = driver.take_verified_peer(context()).unwrap();
     setup.set(peer.take_client_init_binding());
@@ -358,6 +371,7 @@ fn authenticated(
     let queue = RefCell::new(VecDeque::new());
     let members = Cell::new(None);
     let lab = Lab {
+        peer: binding().peer,
         setup: &setup,
         frames: &queue,
         bridge: None,
@@ -390,6 +404,100 @@ fn check(run: impl FnOnce(SetupBinding, &Authentication)) {
         run(setup, auth);
         None
     });
+}
+
+#[test]
+fn non_loopback_platform_mismatch_blocks_policy_and_input() {
+    let remote = Binding {
+        peer: ([192, 0, 2, 1], 9987).into(),
+        ..binding()
+    };
+    for (platform, matches_host) in [
+        (ClientPlatform::Windows, cfg!(target_os = "windows")),
+        (ClientPlatform::Android, cfg!(target_os = "android")),
+        (ClientPlatform::Ios, cfg!(target_os = "ios")),
+    ] {
+        let wire = Wire::default();
+        let policy = Cell::new(false);
+        with_verified_peer(remote.peer, |setup, auth| {
+            let build = ClientBuild::new(platform, "Synthetic", &[42; 64], 1).unwrap();
+            let result = Login::start(
+                wire.session_for(setup, auth, remote),
+                auth,
+                &build,
+                "test",
+                || wire.live.get(),
+                |_, _, _| {
+                    policy.set(true);
+                    false
+                },
+                |_| panic!("unapproved build reached input"),
+            );
+            assert_eq!(
+                result.err(),
+                Some(Error::Encode(client_init::Error::Unauthorized))
+            );
+        });
+        assert_eq!(policy.get(), matches_host);
+        assert!(wire.writes.borrow().is_empty());
+    }
+}
+
+fn with_verified_peer(peer: SocketAddr, run: impl FnOnce(SetupBinding, &Authentication)) {
+    let setup = Cell::new(None);
+    let queue = RefCell::new(VecDeque::new());
+    start(Lab {
+        peer,
+        setup: &setup,
+        frames: &queue,
+        bridge: None,
+        run: Some(run),
+    });
+}
+
+#[test]
+fn direct_encoder_checks_the_driver_route_before_requesting_input() {
+    let peer = ([192, 0, 2, 1], 9987).into();
+    with_verified_peer(peer, |setup, auth| {
+        let foreign = if cfg!(target_os = "android") {
+            ClientPlatform::Windows
+        } else {
+            ClientPlatform::Android
+        };
+        let build = ClientBuild::new(foreign, "Synthetic", &[42; 64], 1).unwrap();
+        assert_eq!(
+            client_init::encode(
+                auth,
+                (setup, || Some(peer)),
+                &build,
+                "test",
+                |_, _, _| panic!("foreign platform reached policy"),
+                |_| panic!("foreign platform reached input"),
+                |_| panic!("foreign platform emitted a command"),
+            ),
+            Err(client_init::Error::Unauthorized)
+        );
+    });
+}
+
+#[test]
+fn matching_loopback_port_and_current_cannot_retarget_a_verified_peer() {
+    for peer in [([192, 0, 2, 1], 9987).into(), ([127, 0, 0, 1], 9988).into()] {
+        with_verified_peer(peer, |setup, auth| {
+            let wire = Wire::default();
+            let result = Login::start(
+                wire.session(setup, auth),
+                auth,
+                &build(),
+                "test",
+                || wire.live.get(),
+                |_, _, _| panic!("retargeted setup reached policy"),
+                |_| panic!("retargeted setup reached input"),
+            );
+            assert_eq!(result.err(), Some(Error::Stale));
+            assert!(wire.writes.borrow().is_empty());
+        });
+    }
 }
 
 #[test]
@@ -476,7 +584,15 @@ fn occupied_or_expired_transport_blocks_input_even_with_matching_caller_evidence
 #[test]
 fn resamples_after_policy_before_disclosure_and_after_input_before_submission() {
     for case in [
-        "deny", "pin", "route", "identity", "cancel", "expire", "late",
+        "deny",
+        "pin",
+        "route",
+        "identity",
+        "cancel",
+        "expire",
+        "late",
+        "late port",
+        "late pin",
     ] {
         check(|setup, auth| {
             let wire = Wire::default();
@@ -502,8 +618,19 @@ fn resamples_after_policy_before_disclosure_and_after_input_before_submission() 
                     true
                 },
                 |auth| {
-                    assert_eq!(case, "late");
-                    current.set(None);
+                    let mut live = current.get().unwrap();
+                    match case {
+                        "late" => current.set(None),
+                        "late port" => {
+                            live.binding.peer.set_port(9988);
+                            wire.live.set(Some(live));
+                        }
+                        "late pin" => {
+                            live.fingerprint = PeerFingerprint::new([6; 32]);
+                            current.set(Some(live));
+                        }
+                        _ => panic!("invalid setup reached input"),
+                    }
                     input(auth)
                 },
             );
@@ -511,6 +638,7 @@ fn resamples_after_policy_before_disclosure_and_after_input_before_submission() 
                 "deny" => Error::Encode(client_init::Error::Unauthorized),
                 "expire" => Error::Expired,
                 "cancel" | "late" => Error::Cancelled,
+                "late port" => Error::Transport(established::Error::Stale),
                 _ => Error::Stale,
             };
             assert_eq!(result.err(), Some(expected));
@@ -722,6 +850,84 @@ fn through_tree(
 }
 
 #[test]
+fn settled_login_shows_observations_without_certifying_a_roster() {
+    check(|setup, auth| {
+        let wire = Wire::default();
+        let mut login = wire.login(setup, auth);
+        through_tree(&wire, &mut login, &mut VecDeque::new());
+        let local = MemberId(id(7));
+        assert!(login
+            .observed_occupants(local, |_| panic!("unsettled"))
+            .unwrap()
+            .is_none());
+        wire.reads.borrow_mut().push_back(packet(31, 6, &[0, 31]));
+        assert!(matches!(login.step(id(6)), Ok(Step::Progress)));
+        let sample = login
+            .observed_occupants(local, |uid| match uid {
+                "self" => Some(local),
+                "peer" => Some(MemberId(id(8))),
+                _ => None,
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(sample.channel, id(4));
+        assert_eq!(sample.sequence, id(5));
+        assert_eq!(sample.occupants.len(), 2);
+        assert_eq!(sample.occupants.iter().filter(|x| x.is_local).count(), 1);
+        login.invalidate_member_view(auth.token());
+        assert!(login
+            .observed_occupants(local, |_| panic!("revoked"))
+            .unwrap()
+            .is_none());
+        assert_eq!(login.finish().unwrap().last_sequence(), 5);
+    });
+}
+
+#[test]
+fn command_gap_suppresses_observations_without_consuming_the_missing_command() {
+    check(|setup, auth| {
+        let wire = Wire::default();
+        let mut login = wire.login(setup, auth);
+        through_tree(&wire, &mut login, &mut VecDeque::new());
+        wire.reads.borrow_mut().push_back(packet(31, 6, &[0, 31]));
+        assert!(matches!(login.step(id(6)), Ok(Step::Progress)));
+        let local = MemberId(id(7));
+        let lookup = |uid: &str| match uid {
+            "self" => Some(local),
+            "peer" => Some(MemberId(id(8))),
+            _ => None,
+        };
+        let writes = wire.writes.borrow().len();
+
+        // ACK positions are independent of the regular command stream.
+        wire.reads.borrow_mut().push_back(packet(33, 6, &[0, 31]));
+        assert!(matches!(login.step(id(6)), Ok(Step::Progress)));
+        let before = login.observed_occupants(local, lookup).unwrap().unwrap();
+        assert_eq!(before.occupants.len(), 2);
+
+        // Packet 36 contains a departure. Packet 37 arrives first.
+        let withheld = packet(36, 0x22, b"notifyclientleftview clid=8");
+        wire.command(6, NEW_ENTRY);
+        assert!(matches!(login.step(id(6)), Ok(Step::Progress)));
+        assert!(login.settled().unwrap());
+        assert!(login.observed_occupants(local, lookup).unwrap().is_none());
+        assert!(matches!(login.step(id(6)), Ok(Step::IdleUntil(END))));
+        assert!(login
+            .observed_occupants(local, |_| panic!("gap"))
+            .unwrap()
+            .is_none());
+        assert_eq!(wire.writes.borrow().len(), writes);
+
+        wire.reads.borrow_mut().push_back(withheld);
+        assert!(matches!(login.step(id(6)), Ok(Step::Collecting)));
+        wire.command(6, NEW_ENTRY);
+        assert!(matches!(login.step(id(7)), Ok(Step::Collecting)));
+        assert_eq!(wire.writes.borrow().len(), writes + 2);
+        assert_eq!(login.finish().unwrap().last_sequence(), 7);
+    });
+}
+
+#[test]
 fn public_handoff_preserves_welcome_receipts_and_encrypted_channel_positions() {
     handoff("send", None, None);
 }
@@ -851,6 +1057,7 @@ fn handoff(case: &str, rejection: Option<established::Error>, change: Option<&[u
     let queue = RefCell::new(VecDeque::new());
     let pending = Cell::new(None);
     let (mut driver, keys) = start(Lab {
+        peer: binding().peer,
         setup: &setup,
         frames: &queue,
         bridge: Some(&bridge),

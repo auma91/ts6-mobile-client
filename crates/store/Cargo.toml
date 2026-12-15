@@ -7,3 +7,6 @@ publish = false
 
 [dependencies]
 ts6-session = { path = "../session" }
+
+[dev-dependencies]
+ts6-session = { path = "../session", features = ["fixtures"] }
