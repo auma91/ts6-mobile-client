@@ -43,7 +43,11 @@ pub trait Transport {
     /// Only Files can authorize a directed negotiation. Adapters which
     /// enforce consent at the wire boundary reject raw file commands.
     fn enqueue_transfer(&mut self, approved: ApprovedTransfer) -> Result<(), Error> {
-        self.enqueue(approved.command())
+        let command = approved.command();
+        if approved.into_negotiation().is_some() {
+            return Err(Error::Unsupported);
+        }
+        self.enqueue(command)
     }
     /// Retire only the matching request after its normalized acknowledgement.
     fn complete(&mut self, context: Context, id: RequestId);
