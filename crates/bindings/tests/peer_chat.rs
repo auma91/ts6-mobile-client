@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use ts6_bindings::chat::{
     Error as ChatError, Incoming, Membership, Message, Payloads, Peer, Scope,
 };
-use ts6_bindings::{Command, Context, Error, ReceiptId, Session, Update};
+use ts6_bindings::{Command, Context, Error, ReceiptId, Session, Update, SCHEMA};
 use ts6_session::chat::Payload;
 use ts6_session::control::{Capability, Control, Evidence, Intent, Outcome, Target};
 use ts6_session::ports::mock::{FakeClock, MockAudio, MockKey};
@@ -12,6 +12,8 @@ use ts6_session::ports::Transport;
 const ALICE: Id = Id::new(7).unwrap();
 const BOB: Id = Id::new(8).unwrap();
 const ROOM: Id = Id::new(4).unwrap();
+const NEXT_ROOM: Id = Id::new(5).unwrap();
+const ALLOW: Capability = Capability::Available(Evidence::Synthetic);
 
 #[derive(Default)]
 struct Wire {
@@ -21,6 +23,9 @@ struct Wire {
 
 impl Transport for &Wire {
     fn enqueue(&mut self, command: Command) -> Result<(), Error> {
+        if matches!(command.intent, Intent::Move(_)) {
+            return Ok(());
+        }
         let payload = self.payloads.take(command).expect("exact staged payload");
         self.sent.lock().unwrap().push(payload);
         Ok(())
@@ -80,6 +85,17 @@ fn open<'a>(wire: &'a Wire, keys: &MockKey) -> PeerSession<'a> {
 }
 
 fn register(session: &PeerSession<'_>, local: Id, remote: Id) -> Scope {
+    register_membership(session, 1, local, remote, ROOM, Capability::Unknown)
+}
+
+fn register_membership(
+    session: &PeerSession<'_>,
+    sequence: u64,
+    local: Id,
+    remote: Id,
+    remote_room: Id,
+    send_channel: Capability,
+) -> Scope {
     let scope = session
         .chat_view(session.snapshot().cursor())
         .unwrap()
@@ -87,16 +103,16 @@ fn register(session: &PeerSession<'_>, local: Id, remote: Id) -> Scope {
     session
         .replace_chat_membership(
             scope,
-            id(1),
+            id(sequence),
             Membership {
                 local,
                 peers: &[Peer {
                     uid: remote,
-                    channel: Some(ROOM),
-                    send_private: Capability::Available(Evidence::Synthetic),
+                    channel: Some(remote_room),
+                    send_private: ALLOW,
                 }],
                 send_server: Capability::Unknown,
-                send_channel: Capability::Unknown,
+                send_channel,
             },
         )
         .unwrap();
@@ -104,15 +120,43 @@ fn register(session: &PeerSession<'_>, local: Id, remote: Id) -> Scope {
 }
 
 fn send(session: &PeerSession<'_>, scope: Scope, to: Id, text: &str, request: u64) -> ReceiptId {
-    let draft = session.draft_chat(scope, Target::Peer(to), text).unwrap();
+    send_to(session, scope, Target::Peer(to), text, request)
+}
+
+fn send_to(
+    session: &PeerSession<'_>,
+    scope: Scope,
+    target: Target,
+    text: &str,
+    request: u64,
+) -> ReceiptId {
+    let draft = session.draft_chat(scope, target, text).unwrap();
     session.send_chat(draft, id(request)).unwrap()
 }
 
 fn assert_private(message: &Message, context: Context, sequence: u64, sender: Id, text: &str) {
+    assert_message(
+        message,
+        context,
+        sequence,
+        sender,
+        Target::Peer(sender),
+        text,
+    );
+}
+
+fn assert_message(
+    message: &Message,
+    context: Context,
+    sequence: u64,
+    sender: Id,
+    conversation: Target,
+    text: &str,
+) {
     assert_eq!(message.context, context);
     assert_eq!(message.sequence, id(sequence));
     assert_eq!(message.sender, sender);
-    assert_eq!(message.conversation, Target::Peer(sender));
+    assert_eq!(message.conversation, conversation);
     assert_eq!(message.text, text);
     assert_eq!(message.echo, None);
 }
@@ -196,4 +240,133 @@ fn private_chat_between_session_owners_does_not_replay_after_lost_ack() {
     assert_eq!(bob_view.attempts[1].receipt.outcome, Outcome::Accepted);
     assert_eq!(alice_wire.sent.lock().unwrap().len(), 1);
     assert_eq!(bob_wire.sent.lock().unwrap().len(), 2);
+}
+
+fn confirm_move(session: &PeerSession<'_>, channel: Id, request: u64, sequence: u64) {
+    let context = session.snapshot().context;
+    session
+        .submit(Command {
+            schema: SCHEMA,
+            context,
+            id: id(request),
+            intent: Intent::Move(channel),
+        })
+        .unwrap();
+    session
+        .update(
+            context,
+            sequence,
+            Update::MoveConfirmed(id(request), channel),
+        )
+        .unwrap();
+    let view = session.snapshot().view;
+    assert_eq!(view.channel, Some(channel));
+    assert_eq!(view.movement.unwrap().outcome, Outcome::Accepted);
+}
+
+#[test]
+fn channel_chat_between_session_owners_rejects_delivery_across_a_move() {
+    let alice_wire = Wire::default();
+    let bob_wire = Wire::default();
+    let alice_keys = MockKey {
+        server: id(1),
+        identity: id(2),
+        locked: false,
+    };
+    let bob_keys = MockKey {
+        identity: id(3),
+        ..alice_keys
+    };
+    let alice = open(&alice_wire, &alice_keys);
+    let bob = open(&bob_wire, &bob_keys);
+    let alice_context = alice.snapshot().context;
+    let bob_context = bob.snapshot().context;
+    let alice_scope = register_membership(&alice, 1, ALICE, BOB, ROOM, ALLOW);
+    let bob_scope = register_membership(&bob, 1, BOB, ALICE, ROOM, ALLOW);
+    let old_room = Target::Channel(ROOM);
+    let new_room = Target::Channel(NEXT_ROOM);
+
+    let alice_text = "Alice in the first room";
+    let bob_text = "Bob in the first room";
+    let sent = send_to(&alice, alice_scope, old_room, alice_text, 1);
+    alice_wire.deliver(0, ALICE, &bob, bob_scope, 2).unwrap();
+    alice
+        .update(sent.context, 1, Update::Ack(sent.request, true))
+        .unwrap();
+    let sent = send_to(&bob, bob_scope, old_room, bob_text, 1);
+    bob_wire.deliver(0, BOB, &alice, alice_scope, 2).unwrap();
+    bob.update(sent.context, 1, Update::Ack(sent.request, true))
+        .unwrap();
+
+    let delayed = send_to(&bob, bob_scope, old_room, "Delayed from the first room", 2);
+    bob.update(delayed.context, 2, Update::Ack(delayed.request, true))
+        .unwrap();
+    confirm_move(&alice, NEXT_ROOM, 2, 2);
+    let alice_moved = register_membership(&alice, 3, ALICE, BOB, ROOM, ALLOW);
+    let bob_stayed = register_membership(&bob, 3, BOB, ALICE, NEXT_ROOM, ALLOW);
+    assert_ne!(alice_moved, alice_scope);
+
+    // A delayed callback keeps its original scope and must leave sequence 4 free.
+    assert_eq!(
+        bob_wire.deliver(1, BOB, &alice, alice_scope, 4),
+        Err(ChatError::Control(Error::Stale))
+    );
+    assert_eq!(
+        bob_wire.deliver(1, BOB, &alice, alice_moved, 4),
+        Err(ChatError::Control(Error::WrongTarget))
+    );
+    // Bob is still in the target room, but his fresh membership places Alice elsewhere.
+    assert_eq!(
+        alice_wire.deliver(0, ALICE, &bob, bob_stayed, 4),
+        Err(ChatError::Control(Error::WrongTarget))
+    );
+
+    confirm_move(&bob, NEXT_ROOM, 3, 3);
+    let alice_together = register_membership(&alice, 5, ALICE, BOB, NEXT_ROOM, ALLOW);
+    let bob_together = register_membership(&bob, 5, BOB, ALICE, NEXT_ROOM, ALLOW);
+    let alice_fresh = "Alice in the next room";
+    let bob_fresh = "Bob in the next room";
+    send_to(&alice, alice_together, new_room, alice_fresh, 3);
+    alice_wire.deliver(1, ALICE, &bob, bob_together, 6).unwrap();
+    send_to(&bob, bob_together, new_room, bob_fresh, 4);
+    bob_wire.deliver(2, BOB, &alice, alice_together, 6).unwrap();
+
+    let alice_view = alice.chat_view(alice.snapshot().cursor()).unwrap();
+    assert_eq!(alice_view.messages.len(), 2);
+    assert_message(
+        &alice_view.messages[0],
+        alice_context,
+        2,
+        BOB,
+        old_room,
+        bob_text,
+    );
+    assert_message(
+        &alice_view.messages[1],
+        alice_context,
+        6,
+        BOB,
+        new_room,
+        bob_fresh,
+    );
+    let bob_view = bob.chat_view(bob.snapshot().cursor()).unwrap();
+    assert_eq!(bob_view.messages.len(), 2);
+    assert_message(
+        &bob_view.messages[0],
+        bob_context,
+        2,
+        ALICE,
+        old_room,
+        alice_text,
+    );
+    assert_message(
+        &bob_view.messages[1],
+        bob_context,
+        6,
+        ALICE,
+        new_room,
+        alice_fresh,
+    );
+    assert_eq!(alice_wire.sent.lock().unwrap().len(), 2);
+    assert_eq!(bob_wire.sent.lock().unwrap().len(), 3);
 }
