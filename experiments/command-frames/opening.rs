@@ -166,7 +166,7 @@ fn single_envelope(bytes: &[u8], preceding: &[Datagram]) -> bool {
         }
         let rest = &bytes[offset..];
         if let Some(space) = rest.iter().position(|&b| b == b' ') {
-            if is_name(&rest[..space]) {
+            if is_name(&rest[..space]) && !completes_beta(&bytes[..offset], &rest[..space]) {
                 return false;
             }
         }
@@ -180,6 +180,30 @@ fn single_envelope(bytes: &[u8], preceding: &[Datagram]) -> bool {
                 .chars()
                 .any(|c| c == '|' || c.is_whitespace() || c.is_control())
     })
+}
+
+// A 54-byte beta needs exactly 72 unpadded Base64 characters. A split
+// inside that field cannot follow a complete expansion. Keep rejecting
+// ambiguous suffixes in variable-length fields and after complete beta.
+fn completes_beta(prefix: &[u8], suffix: &[u8]) -> bool {
+    let Some(value) = prefix
+        .rsplit(|&b| b == b' ')
+        .next()
+        .and_then(|s| s.strip_prefix(b"beta="))
+    else {
+        return false;
+    };
+    let mut bytes = value.iter().chain(suffix).copied();
+    let mut count = 0;
+    while let Some(b) = bytes.next() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => {}
+            b'\\' if bytes.next() == Some(b'/') => {}
+            _ => return false,
+        }
+        count += 1;
+    }
+    count == 72
 }
 
 fn is_name(bytes: &[u8]) -> bool {
