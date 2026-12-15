@@ -1,5 +1,8 @@
 use crate::{
-    ring::Ring, AudioCapture, AudioSource, PcmFrame, FRAME_SAMPLES, RING_FRAMES, SAMPLE_RATE_HZ,
+    activation::{Decision, Gate},
+    ring::Ring,
+    AudioCapture, AudioSource, PcmFrame, VoiceActivation, FRAME_SAMPLES, RING_FRAMES,
+    SAMPLE_RATE_HZ,
 };
 use std::sync::{Arc, Mutex, PoisonError};
 use ts6_session::{
@@ -25,6 +28,7 @@ pub struct CaptureRegistrations(Handoff);
 pub struct CaptureCallback {
     ring: Arc<Ring>,
     registration: AudioCapture,
+    activation: Option<Gate>,
     pending: PcmFrame,
     pending_samples: usize,
     first_sample_ms: u64,
@@ -62,6 +66,7 @@ impl AudioSource for CaptureSource {
             CaptureCallback {
                 ring: Arc::clone(&ring),
                 registration,
+                activation: None,
                 pending: [0; FRAME_SAMPLES],
                 pending_samples: 0,
                 first_sample_ms: 0,
@@ -95,10 +100,25 @@ impl Drop for CaptureSource {
 }
 
 impl CaptureRegistrations {
-    /// Claim one callback and one sender after the session accepts a fresh
+    /// Claim one PTT callback and one sender after the session accepts a fresh
     /// press. This control-plane handoff may take a lock.
     pub fn take(&mut self) -> Option<(CaptureCallback, CaptureSender)> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// Arm voice activation on a fresh, session-authorized registration.
+    /// No audio is published before onset. Silence after onset, tail expiry
+    /// or overflow retires both endpoints and invalidates queued PCM.
+    /// Once open, frame starts must be 20 ms apart (±1 ms for rounding).
+    /// Release the old registration through the session and press again to
+    /// rearm, switch modes or change settings. Discard old device PCM.
+    pub fn take_voice_activation(
+        &mut self,
+        settings: VoiceActivation,
+    ) -> Option<(CaptureCallback, CaptureSender)> {
+        let (mut callback, sender) = self.take()?;
+        callback.activation = Some(Gate::new(settings));
+        Some((callback, sender))
     }
 }
 
@@ -110,12 +130,24 @@ impl CaptureCallback {
     /// Copy device PCM. Timestamp the slice's first sample on the sender's
     /// monotonic clock, in milliseconds. Return complete frames published.
     pub fn capture(&mut self, mut pcm: &[i16], first_sample_ms: u64) -> usize {
+        if let Some(gate) = &mut self.activation {
+            if !pcm.is_empty()
+                && !gate.begin_slice(first_sample_ms, self.pending_samples, pcm.len())
+            {
+                self.ring.close();
+                return 0;
+            }
+        }
         let mut copied = 0;
         let mut published = 0;
         while !pcm.is_empty() && self.ring.is_open() {
             if self.pending_samples == 0 {
-                self.first_sample_ms =
-                    first_sample_ms.saturating_add((copied / (SAMPLE_RATE_HZ / 1_000)) as u64);
+                self.first_sample_ms = match &self.activation {
+                    Some(gate) => gate.frame_start(),
+                    None => {
+                        first_sample_ms.saturating_add((copied / (SAMPLE_RATE_HZ / 1_000)) as u64)
+                    }
+                };
             }
             let count = (FRAME_SAMPLES - self.pending_samples).min(pcm.len());
             let end = self.pending_samples + count;
@@ -124,9 +156,28 @@ impl CaptureCallback {
             copied += count;
             pcm = &pcm[count..];
             if end == FRAME_SAMPLES {
-                published += usize::from(self.ring.push(&self.pending, self.first_sample_ms));
+                published += usize::from(self.publish_frame());
                 self.pending_samples = 0;
             }
+        }
+        published
+    }
+
+    fn publish_frame(&mut self) -> bool {
+        // Decide even when full so that a closing frame revokes the backlog.
+        if let Some(gate) = &mut self.activation {
+            match gate.decide(&self.pending) {
+                Decision::Wait => return false,
+                Decision::Close => {
+                    self.ring.close();
+                    return false;
+                }
+                Decision::Publish => {}
+            }
+        }
+        let published = self.ring.push(&self.pending, self.first_sample_ms);
+        if !published && self.activation.is_some() {
+            self.ring.close();
         }
         published
     }
@@ -139,9 +190,15 @@ impl Drop for CaptureCallback {
 }
 
 impl CaptureSender {
+    /// Terminal for this registration. On local closure the owner must
+    /// release the still-current session capture before arming another.
+    pub fn is_closed(&self) -> bool {
+        !self.ring.is_open()
+    }
+
     /// Invoke a synchronous send on the serialized session owner. The closure
     /// performs the actual send. A deferred transport must revalidate the
-    /// original registration again at its final send boundary.
+    /// original registration and ring liveness at its final send boundary.
     pub fn transmit_next<T: Transport, C: Clock, R>(
         &mut self,
         session: &Control<T, CaptureSource, C>,
@@ -162,7 +219,7 @@ impl CaptureSender {
                 self.expired_frames = self.expired_frames.saturating_add(1);
                 continue;
             }
-            if self.ring.is_open() && session.can_transmit_audio(self.registration) {
+            if session.can_transmit_audio(self.registration) && self.ring.is_open() {
                 return Some(send(&pcm, timestamp));
             }
             break;
