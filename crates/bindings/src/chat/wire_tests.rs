@@ -293,10 +293,11 @@ impl<'port, 'wire> Client<'port, 'wire> {
         sequence: u64,
         bytes: &'static [u8],
     ) -> RosterChannelNotification<'static> {
+        let route = self.session.channel_text_route().unwrap();
         RosterChannelNotification::at_ingress(
             AuthenticatedNotification {
-                context: self.session.snapshot().context,
-                scope: self.view().scope,
+                context: route.context(),
+                scope: route.scope(),
                 sequence: id(sequence),
                 bytes,
             },
@@ -412,6 +413,10 @@ fn native_channel_text_writes_correlates_and_receives_without_an_echo() {
         .unwrap();
 
     let cursor = client.session.snapshot().cursor();
+    let route = client.session.channel_text_route().unwrap();
+    assert_eq!(route.context(), origin.1);
+    assert_eq!(route.channel(), ROOM);
+    assert!(route.can_send());
     client
         .session
         .receive_roster_channel_text(client.notice(stamp, 2, PEER_NOTICE))
@@ -467,6 +472,7 @@ fn native_channel_text_keeps_original_evidence_across_loss_and_slot_reuse() {
     let old_origin = wire.origin.get().unwrap();
     client.update(4, Update::Lost);
     assert_eq!(client.session.snapshot().view.phase, Phase::Reconnecting);
+    assert!(client.session.channel_text_route().is_none());
     assert_eq!(
         client.session.receive_roster_channel_text(during_loss),
         Err(ChannelTextError::Chat(ControlError::Stale.into()))
@@ -480,6 +486,9 @@ fn native_channel_text_keeps_original_evidence_across_loss_and_slot_reuse() {
         .unwrap();
     let fresh = client.session.snapshot().cursor();
     assert_ne!(fresh.context, old_origin.1);
+    let route = client.session.channel_text_route().unwrap();
+    assert_eq!(route.context(), fresh.context);
+    assert!(!route.can_send());
     assert!(client
         .session
         .roster_snapshot(fresh)

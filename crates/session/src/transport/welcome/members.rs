@@ -196,8 +196,54 @@ fn valid_field(field: &str) -> bool {
     true
 }
 
-// After tree publication a local move would invalidate the placement already
-// queued for Driver. Only a fully parsed, exclusively remote batch is safe.
+// Validate user UIDs without publishing a slot binding. Only these escapes
+// decode to non-whitespace, non-control characters in an identifier.
+fn entry_uid(raw: &str) -> Result<String, WelcomeError> {
+    if raw.is_empty() || raw.chars().any(char::is_whitespace) {
+        return Err(WelcomeError::Malformed);
+    }
+    let mut uid = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        uid.push(match ch {
+            '\\' => match chars.next() {
+                Some('p') => '|',
+                Some(c @ ('/' | '\\')) => c,
+                _ => return Err(WelcomeError::Malformed),
+            },
+            c => c,
+        });
+    }
+    Ok(uid)
+}
+
+// An optional entry can lack display fields. Its target still has to be
+// unambiguous before we keep the placement already queued for Driver.
+fn check_entry_targets(command: &[u8], local: Option<NonZeroU16>) -> Result<(), WelcomeError> {
+    if command.len() > MAX_COMMAND {
+        return Err(WelcomeError::Limit);
+    }
+    let local = local.ok_or(WelcomeError::Unexpected)?;
+    let body = std::str::from_utf8(&command[ENTER.len()..])
+        .map_err(|_| WelcomeError::Malformed)?
+        .trim_ascii();
+    // A bare notification has no target and only invalidates the optional view.
+    if body.is_empty() {
+        return Ok(());
+    }
+    for (index, record) in body.split('|').enumerate() {
+        if index >= MAX_MEMBERS {
+            return Err(WelcomeError::Limit);
+        }
+        if Fields::parse(record)?.client("clid")? == local {
+            return Err(WelcomeError::Unexpected);
+        }
+    }
+    Ok(())
+}
+
+// After tree publication only a fully parsed, exclusively remote batch can
+// preserve the placement already queued for Driver.
 fn remote_change(bytes: &[u8], local: NonZeroU16) -> Result<(), WelcomeError> {
     if bytes.len() > MAX_COMMAND {
         return Err(WelcomeError::Limit);
@@ -207,18 +253,24 @@ fn remote_change(bytes: &[u8], local: NonZeroU16) -> Result<(), WelcomeError> {
         return Err(WelcomeError::Malformed);
     }
     let (name, body) = text.split_once(' ').ok_or(WelcomeError::Malformed)?;
+    let name = name.as_bytes();
     let mut slots = BTreeSet::new();
+    let mut uids = BTreeSet::new();
     for record in body.split('|') {
+        if name == ENTER && slots.len() >= MAX_MEMBERS {
+            return Err(WelcomeError::Limit);
+        }
+        // Enter-view rows permit bare optional keys as empty values.
         if !record
             .split(' ')
-            .all(|field| field.contains('=') && valid_field(field))
+            .all(|field| (name == ENTER || field.contains('=')) && valid_field(field))
         {
             return Err(WelcomeError::Malformed);
         }
         let row = Fields::parse(record)?;
         let slot = row.client("clid")?;
         if slot == local {
-            return Err(if name == "notifyclientleftview" {
+            return Err(if name == b"notifyclientleftview" {
                 WelcomeError::SelfLeft
             } else {
                 WelcomeError::Unexpected
@@ -227,10 +279,31 @@ fn remote_change(bytes: &[u8], local: NonZeroU16) -> Result<(), WelcomeError> {
         if !slots.insert(slot) {
             return Err(WelcomeError::Malformed);
         }
-        if name == "notifyclientmoved" {
-            row.channel("ctid")?;
-        } else {
-            row.number_or_zero("ctid")?;
+        match name {
+            ENTER => {
+                super::decode_name(row.get("client_nickname")?)?;
+                match row.get("client_type")? {
+                    "0" => {
+                        row.channel("ctid")?;
+                        let uid = entry_uid(row.get("client_unique_identifier")?)?;
+                        if !uids.insert(uid) {
+                            return Err(WelcomeError::Malformed);
+                        }
+                    }
+                    // Query slots can have channel zero and no user UID.
+                    "1" => {
+                        row.number("ctid")?;
+                    }
+                    _ => return Err(WelcomeError::Malformed),
+                }
+            }
+            b"notifyclientmoved" => {
+                row.channel("ctid")?;
+            }
+            b"notifyclientleftview" => {
+                row.number_or_zero("ctid")?;
+            }
+            _ => return Err(WelcomeError::Unexpected),
         }
         row.number_or_zero("cfid")?;
         row.number_or_zero("reasonid")?;
@@ -261,7 +334,7 @@ impl Welcome {
     /// Assign each command its original sequence on the setup connection.
     /// Use this sequence when queueing any resulting `Step::incoming`.
     /// Until the independent boundary, post-tree entries extend the batch.
-    /// Remote moves and departures revoke only the optional member view.
+    /// Remote moves, departures and later entries revoke only the optional view.
     pub fn receive_ordered(
         &mut self,
         source: SetupToken,
@@ -275,13 +348,15 @@ impl Welcome {
             if members.tree_finished {
                 let name = command_name(command);
                 if !members.boundary_seen && name == ENTER {
+                    check_entry_targets(command, members.local_slot)
+                        .inspect_err(|_| members.invalidate())?;
                     members.observe(sequence, command);
                     return Ok(Step::Collecting);
                 }
                 members.invalidate();
-                if !members.boundary_seen
-                    && matches!(name, b"notifyclientmoved" | b"notifyclientleftview")
-                {
+                // A completed member view can go stale while login drains its
+                // final receipt. Only a proven remote change preserves placement.
+                if matches!(name, ENTER | b"notifyclientmoved" | b"notifyclientleftview") {
                     remote_change(command, members.local_slot.ok_or(WelcomeError::Unexpected)?)?;
                     return Ok(Step::Collecting);
                 }
