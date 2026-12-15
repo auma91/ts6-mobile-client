@@ -1,7 +1,5 @@
-use super::{Clock, Cursor, Error, Owner, Phase, Session, Transport};
-use ts6_audio::{
-    playback, CaptureSender, CaptureSource, PcmFrame, PlaybackCallback, PlaybackWriter,
-};
+use super::{Clock, Cursor, Error, Owner, Session, Transport};
+use ts6_audio::{CaptureSender, CaptureSource, PcmFrame, PlaybackCallback, PlaybackWriter};
 
 impl<T: Transport, C: Clock> Session<T, CaptureSource, C> {
     /// Send at most one fresh frame at the synchronous transport boundary.
@@ -30,21 +28,9 @@ impl<T: Transport, C: Clock> Session<T, CaptureSource, C> {
         cursor: Cursor,
     ) -> Result<(PlaybackWriter, PlaybackCallback), Error> {
         let mut state = self.lock();
-        let Owner::Open(control) = &state.owner else {
+        let Owner::Open(control) = &mut state.owner else {
             return Err(Error::Closed);
         };
-        let snapshot = control.snapshot();
-        if snapshot.cursor() != cursor {
-            return Err(Error::Stale);
-        }
-        if snapshot.view.phase != Phase::Ready || snapshot.view.channel.is_none() {
-            return Err(Error::NotReady);
-        }
-        if snapshot.view.deafened {
-            return Err(Error::Denied);
-        }
-        let (writer, callback) = playback();
-        state.playback = Some(writer.guard());
-        Ok((writer, callback))
+        control.start_playback(cursor)
     }
 }

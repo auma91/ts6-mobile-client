@@ -15,7 +15,7 @@ pub struct PlaybackWriter(Arc<Route>);
 /// A session owner can revoke playback without borrowing the playout worker.
 /// Dropping this guard permanently silences this route, including partial PCM.
 #[must_use]
-pub struct PlaybackGuard(Arc<Route>);
+pub(crate) struct PlaybackGuard(Arc<Route>);
 
 impl Drop for PlaybackGuard {
     fn drop(&mut self) {
@@ -55,7 +55,7 @@ pub fn playback() -> (PlaybackWriter, PlaybackCallback) {
 impl PlaybackWriter {
     /// Keep the guard until the session or route is retired. Dropping any
     /// guard or endpoint closes the same ring, even during a concurrent push.
-    pub fn guard(&self) -> PlaybackGuard {
+    pub(crate) fn guard(&self) -> PlaybackGuard {
         PlaybackGuard(Arc::clone(&self.0))
     }
 
