@@ -206,8 +206,16 @@ impl Drop for CaptureCallback {
 }
 
 impl CaptureSender {
-    pub(crate) fn registration(&self) -> AudioCapture {
-        self.registration
+    pub(crate) fn can_transmit(
+        &self,
+        session: &Control<impl Transport, CaptureSource, impl Clock>,
+    ) -> bool {
+        session.can_transmit_audio_from(self.registration, |source| {
+            source
+                .active
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &self.ring))
+        }) && !self.is_closed()
     }
 
     /// Terminal for this registration. On local closure the owner must
@@ -218,14 +226,14 @@ impl CaptureSender {
 
     /// Invoke a synchronous send on the serialized session owner. The closure
     /// performs the actual send. A deferred transport must revalidate the
-    /// original registration and ring liveness at its final send boundary.
+    /// original registration, ring ownership and liveness at its final send boundary.
     pub fn transmit_next<T: Transport, C: Clock, R>(
         &mut self,
         session: &Control<T, CaptureSource, C>,
         now_ms: u64,
         send: impl FnOnce(&PcmFrame, u64) -> R,
     ) -> Option<R> {
-        if !session.can_transmit_audio(self.registration) {
+        if !self.can_transmit(session) {
             return None;
         }
         let mut pcm = [0; FRAME_SAMPLES];
@@ -239,7 +247,7 @@ impl CaptureSender {
                 self.expired_frames = self.expired_frames.saturating_add(1);
                 continue;
             }
-            if session.can_transmit_audio(self.registration) && self.ring.is_open() {
+            if self.can_transmit(session) {
                 return Some(send(&pcm, timestamp));
             }
             break;

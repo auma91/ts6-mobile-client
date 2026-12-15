@@ -22,7 +22,7 @@ use ts6_session::{
     control::{Capability, Control, Evidence, Intent, Outcome, Permissions},
     ports::{
         mock::{FakeClock, MockKey, MockTransport},
-        Clock,
+        AudioSource, Clock,
     },
 };
 
@@ -477,6 +477,48 @@ fn burst_end_requires_the_current_capture_registration() {
             expected
         );
     }
+}
+
+#[test]
+fn reusing_a_capture_token_on_another_ring_cannot_send() {
+    let (session, mut registrations) = endpoint();
+    let local = local_slot(&session, 7);
+    observe(&session, 1, local, PEER);
+    press(&session);
+    let scope = session.room_scope(local).unwrap();
+    let (input, original_sender) = registrations.take().unwrap();
+    let token = input.registration();
+    drop(input);
+    assert!(original_sender.is_closed());
+    assert!(session.snapshot().view.microphone_open);
+
+    let (mut replacement_source, mut replacement_registrations) = capture_source();
+    replacement_source.start(token).unwrap();
+    let (mut replacement_input, mut replacement_sender) = replacement_registrations.take().unwrap();
+    assert!(!replacement_sender.is_closed());
+    assert_eq!(replacement_input.capture(&[17; FRAME_SAMPLES], 0), 1);
+    assert_eq!(replacement_input.capture(&[18; FRAME_SAMPLES], 20), 1);
+
+    let end =
+        session.transmit_room_end((local, scope), &replacement_sender, 0x1234, <[u8]>::to_vec);
+    let mut encoded = false;
+    let speech = session.transmit_room_next(
+        (local, scope),
+        &mut replacement_sender,
+        &TestClock(Cell::new(20)),
+        0x1235,
+        |pcm, opus| {
+            encoded = true;
+            opus[0] = pcm[0] as u8;
+            Some(1)
+        },
+        <[u8]>::to_vec,
+    );
+    let sample = session.transmit_next(&mut replacement_sender, 20, |pcm, _| pcm[0]);
+    assert_eq!(
+        (end, encoded, speech, sample),
+        (Ok(None), false, Ok(None), None)
+    );
 }
 
 #[test]
