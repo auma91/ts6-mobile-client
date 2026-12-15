@@ -96,6 +96,7 @@ pub struct VerifiedPeer {
     context: Context,
     fingerprint: PeerFingerprint,
     token: SetupToken,
+    client_init_taken: bool,
 }
 
 impl VerifiedPeer {
@@ -1045,6 +1046,7 @@ impl<B: Backend, C: Clock> Driver<B, C> {
                             context,
                             fingerprint: peer.fingerprint,
                             token,
+                            client_init_taken: false,
                         };
                         return Ok((
                             State::Verified(connection, Some(evidence)),

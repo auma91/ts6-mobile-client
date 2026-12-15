@@ -52,12 +52,17 @@ impl SetupBinding {
 impl VerifiedPeer {
     /// Capture the serializer binding before giving the peer evidence to the
     /// key port. Keep the binding on this exact pending connection.
-    pub fn client_init_binding(&self) -> SetupBinding {
-        SetupBinding {
+    /// Only the first call on this verified handshake can issue a binding.
+    pub fn take_client_init_binding(&mut self) -> Option<SetupBinding> {
+        if self.client_init_taken {
+            return None;
+        }
+        self.client_init_taken = true;
+        Some(SetupBinding {
             context: self.context(),
             token: self.token,
             fingerprint: self.fingerprint(),
-        }
+        })
     }
 }
 
