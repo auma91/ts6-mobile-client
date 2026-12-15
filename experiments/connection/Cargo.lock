@@ -424,10 +424,13 @@ dependencies = [
  "aes",
  "curve25519-dalek",
  "eax",
+ "getrandom",
  "p256",
+ "sha2",
  "ts6-command-frames",
  "ts6-peer-proof",
  "ts6-session",
+ "zeroize",
 ]
 
 [[package]]

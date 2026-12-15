@@ -135,6 +135,62 @@ separately with synthetic setup evidence. Compare welcome, own placement,
 visible occupants, mute at entry and acknowledged disconnect individually.
 An update after welcome cannot demonstrate muted entry or slot removal.
 
+## Foreground Windows opening
+
+Build the separate [connect-live executable](src/bin/connect-live.rs) in
+a controlled checkout. This experimental binary **can send real UDP**.
+Keep the example, the PowerShell DNS preflight and the shipping runtime
+separate. None launches this executable.
+
+```powershell
+cargo build --offline --locked -j2 --release --bin connect-live
+```
+
+1. Independently verify permission, issuer authenticity and Windows version
+   for the actual application. Obtain the canonical TS3 server public key
+   and the authorized license root independently of the exchange. Use the
+   [eight ordered profile lines](profile.rs) with a single approved numeric
+   destination, LF including the last line and no BOM. The revision is
+   the opening wire revision. Keep the approved manifest private and outside
+   source control. Never use stock metadata or the synthetic examples.
+2. Provision the approving operator's SHA-256 receipt in the trusted
+   launcher's private process environment as `TS6_APPROVED_PROFILE_SHA256`
+   (64 lowercase hex digits). It authenticates the exact configuration
+   **only by comparison with an independently trusted value**. A hash cannot
+   validate an issuer. Never compute the receipt from the incoming pipe.
+   An untrusted environment or a missing approval precludes a live attempt.
+3. Only after explicit consent for this exchange, run the foreground binary
+   once with the sole argument `--approved-opening`. Supply a private
+   redirected stdin stream. Send the complete approved address batch
+   described above (maximum 16 answers through the final dot and LF), then
+   the exact manifest bytes (maximum 1024) and EOF. A preapproved literal
+   uses one record. For DNS the owner must first validate every owner,
+   type and answer on the approved direct lookup. The original port and
+   first address must match the profile exactly. No alternate route,
+   credential, nickname, saved identity or private key goes in this input.
+4. The [single owner](flow/foreground.rs) samples Unix time and OS entropy,
+   adopts one fresh connected socket and keeps one monotonic setup budget.
+   Approval covers hello, cookie, disposable step 4, protocol replays and
+   pre-key ACKs. Stop the foreground process to cancel. Drop its result on
+   interruption. Never detach it or leave it running after withdrawal.
+   The library caller can withdraw at a turn boundary. There is no automatic
+   retry. Stdin can block before setup begins.
+
+Output contains fixed stages and failure categories. Exits 1 and 2 mean
+invocation or framing failed, 8 and 9 mean missing approval or rejected
+profile, 10 through 13 mean route, configuration, socket or setup failure.
+Exit 14 closes after local proof inspection with **possession unconfirmed**.
+There is no authenticated success exit. A matching signature covers a
+replayable license. No client proof, login or application data follows.
+
+The public [pre-key framing values](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/crypto/crypt.ts#L42-L44)
+and [initial counters](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/transport/handler.ts#L856)
+are protocol parameters observed in the [MIT-licensed reference](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/LICENSE).
+They provide no authentication. The coordinator can run the Windows-only
+synthetic check with `cargo test --locked --offline --lib same_port_through_ack_and_local_proof_only -- --ignored`.
+It exercises the profile through both fragment ACKs and socket closure
+on IPv4 loopback. It cannot demonstrate a real login.
+
 ## Coordinator example
 
 Only the coordinator with explicit IPv4 loopback consent should run the

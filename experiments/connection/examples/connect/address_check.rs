@@ -2,14 +2,14 @@ use std::{
     convert::Infallible,
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    num::{NonZeroU16, NonZeroU64},
+    num::NonZeroU64,
     task::Poll,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use ts6_connection_probe::direct::{valid_answer, Config, Direct, Error};
+use ts6_connection_probe::direct::{self, Config, Direct, Error};
 use ts6_peer_proof::ActiveSetup;
 use ts6_session::transport::{
-    resolver::{Answer, DnsError, PlatformDns, Query, Resolver, ServerAddress, MAX_ANSWERS},
+    resolver::{Answer, DnsError, PlatformDns, Query, Resolver, ServerAddress},
     Attempt, SETUP_TIMEOUT_MS,
 };
 
@@ -90,7 +90,7 @@ fn check(input: impl Read) -> Check {
     let address = match text.parse::<ServerAddress>() {
         Ok(address) => address,
         // The parser uses the same error for unsafe literals and bad syntax.
-        Err(_) if ip.is_some_and(unsafe_ip) && parse_port(port).is_some() => {
+        Err(_) if ip.is_some_and(unsafe_ip) && direct::parse_port(port).is_some() => {
             return Check::UnsafeAddress
         }
         Err(_) => return Check::InvalidAddress,
@@ -120,21 +120,10 @@ fn numeric_host(host: &str) -> Option<IpAddr> {
     host.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
 }
 
-fn parse_port(port: &str) -> Option<NonZeroU16> {
-    if port.len() > 5 || !port.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    port.parse().ok()
-}
-
 fn unsafe_ip(ip: IpAddr) -> bool {
     let ip = ip.to_canonical();
     ip.is_unspecified() || ip.is_multicast() || ip == Ipv4Addr::BROADCAST
 }
-
-// One port line, at most 16 typed IP lines and a final dot line. Never
-// preview a valid prefix if a later record is unsafe or the pipe was cut.
-const MAX_REPLY: usize = 6 + MAX_ANSWERS * (3 + 45 + 1) + 2;
 
 pub(super) fn preview_answers(input: impl Read) -> Option<SocketAddr> {
     let expected = select_answer(input)?;
@@ -142,29 +131,7 @@ pub(super) fn preview_answers(input: impl Read) -> Option<SocketAddr> {
 }
 
 fn select_answer(input: impl Read) -> Option<SocketAddr> {
-    let bytes = read_pipe(input, MAX_REPLY).ok()?;
-    let reply = std::str::from_utf8(&bytes).ok()?;
-    if reply.len() > MAX_REPLY {
-        return None;
-    }
-    let (port, records) = reply.strip_suffix("\n.\n")?.split_once('\n')?;
-    let port = parse_port(port)?;
-    let mut first = None;
-    for (index, line) in records.split('\n').enumerate() {
-        if index >= MAX_ANSWERS {
-            return None;
-        }
-        let ip = match line.split_once(' ')? {
-            ("1", ip) => IpAddr::V4(ip.parse().ok()?),
-            ("28", ip) => IpAddr::V6(ip.parse().ok()?),
-            _ => return None,
-        };
-        if !valid_answer(ip) {
-            return None;
-        }
-        first.get_or_insert(ip);
-    }
-    Some(SocketAddr::new(first?, port.get()))
+    direct::select_answer(&read_pipe(input, direct::MAX_REPLY).ok()?)
 }
 
 // The foreground owner has already checked the name and all record owners.
@@ -249,8 +216,10 @@ fn preview(address: ServerAddress) -> Option<SocketAddr> {
 
 #[cfg(test)]
 mod tests {
-    use super::{preview_answers, run, MAX_ANSWERS, MAX_INPUT_BYTES, MAX_REPLY};
+    use super::{preview_answers, run, MAX_INPUT_BYTES};
     use std::io::{self, Cursor, Read};
+    use ts6_connection_probe::direct::MAX_REPLY;
+    use ts6_session::transport::resolver::MAX_ANSWERS;
 
     #[test]
     fn direct_opening_reports_only_the_missing_host_build() {

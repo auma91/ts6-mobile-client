@@ -1,0 +1,128 @@
+use super::*;
+use crate::tests::support::{challenge, cookie, frames_with, omega, point, NOW, PIN_SEED};
+use sha2::{Digest, Sha256};
+use std::{cell::Cell, num::NonZeroU64, time::Duration};
+
+const ATTEMPT: Attempt = Attempt {
+    server: NonZeroU64::MIN,
+    epoch: NonZeroU64::MIN,
+};
+
+fn fixture(port: u16) -> Profile {
+    fn hex(bytes: &[u8]) -> String {
+        use std::fmt::Write;
+        bytes.iter().fold(String::new(), |mut s, b| {
+            write!(&mut s, "{b:02x}").unwrap();
+            s
+        })
+    }
+    let manifest = format!(
+        "ts6-profile-v1\nendpoint=127.0.0.1:{port}\nos=Windows\nversion=Synthetic probe\nrevision=81\nsignature={}\npin={}\nauthorized_root={}\n",
+        "2a".repeat(64), hex(&omega(PIN_SEED)), hex(&point(7)));
+    // Test-only receipt for the ephemeral local port. No external inputs.
+    Profile::parse(
+        manifest.as_bytes(),
+        &Sha256::digest(manifest.as_bytes()).into(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn route_drift_invalid_tail_and_withdrawal_prevent_binding() {
+    let profile = fixture(12345);
+    for bad in [
+        "12344\n1 127.0.0.1\n.\n",
+        "12345\n1 127.0.0.2\n1 127.0.0.1\n.\n",
+        "12345\n1 127.0.0.1\n1 224.0.0.1\n.\n",
+    ] {
+        assert_eq!(
+            run(
+                &profile,
+                bad.as_bytes(),
+                ATTEMPT,
+                &|_, _| panic!(),
+                &mut |_| panic!()
+            ),
+            Stop::Route
+        );
+    }
+    let consent = Cell::new(true);
+    assert_eq!(
+        run(
+            &profile,
+            b"12345\n1 127.0.0.1\n.\n",
+            ATTEMPT,
+            &|_, _| consent.get(),
+            &mut |stage| if stage == Stage::Bind {
+                consent.set(false)
+            }
+        ),
+        Stop::Configuration(direct::Error::Cancelled)
+    );
+}
+
+#[test]
+#[ignore = "coordinator only, opens IPv4 loopback sockets"]
+fn same_port_through_ack_and_local_proof_only() {
+    let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    let profile = fixture(addr.port());
+    let batch = format!("{}\n1 127.0.0.1\n.\n", addr.port());
+    let peer = std::thread::spawn(move || {
+        let mut buf = [0; 1024];
+        let (len, from) = server.recv_from(&mut buf).unwrap();
+        assert!(from.ip().is_loopback());
+        assert_eq!(len, 34);
+        assert_eq!(&buf[13..17], &81u32.to_be_bytes());
+        assert_eq!(buf[17], 0);
+        let answer = cookie(buf[22..26].try_into().unwrap());
+        server.send_to(&answer, from).unwrap();
+        for step in [2, 4] {
+            let (len, source) = server.recv_from(&mut buf).unwrap();
+            assert_eq!(source, from);
+            assert!(len > 17);
+            assert_eq!(buf[17], step);
+            if step == 2 {
+                server.send_to(&challenge(), from).unwrap();
+            } else {
+                assert!(buf[314..len].starts_with(b"clientinitiv alpha="));
+            }
+        }
+        for (id, frame) in frames_with(0, br"c:\windows\syste", br"m\firewall32.cpl")
+            .iter()
+            .enumerate()
+        {
+            server.send_to(frame, from).unwrap();
+            assert_eq!(server.recv_from(&mut buf).unwrap(), (15, from));
+            assert_eq!(&buf[8..13], &[0, id as u8, 0, 0, 6]);
+        }
+        from
+    });
+    let mut stages = vec![];
+    let result = open(
+        &profile,
+        batch.as_bytes(),
+        ATTEMPT,
+        &|id, route| id == ATTEMPT && route == addr,
+        &mut |stage| stages.push(stage),
+        &|| Some(NOW),
+    );
+    let client = peer.join().unwrap();
+    assert_eq!(result, Ok(()));
+    assert_eq!(
+        stages,
+        [
+            Stage::Resolve,
+            Stage::Approve,
+            Stage::Bind,
+            Stage::Opening,
+            Stage::Step4,
+            Stage::Agreement,
+            Stage::InspectProof
+        ]
+    );
+    assert!(UdpSocket::bind(client).is_ok());
+}

@@ -80,6 +80,46 @@ where
 }
 
 #[test]
+fn connected_peer_is_checked_again_after_deframing_and_during_handoff() {
+    for change_before_ack in [false, true] {
+        let mut fixture = Fixture::connected();
+        let io = fixture.io.clone();
+        let mut active = receiving_ack(&mut fixture, |_| {
+            if change_before_ack {
+                io.borrow_mut().peer = Some(WRONG_PORT);
+            }
+            Ok((Some(vec![42]), Some(FINAL_ACK)))
+        });
+        fixture.queue(challenge(), ENDPOINT);
+        assert!(
+            CommandReceive::poll(&mut active, ATTEMPT, ENDPOINT, unexpected_callback).is_pending()
+        );
+        assert_eq!(fixture.io.borrow().sends[2], fixture.io.borrow().sends[3]);
+        fixture.queue(vec![1], ENDPOINT);
+        if change_before_ack {
+            assert!(matches!(
+                CommandReceive::poll(&mut active, ATTEMPT, ENDPOINT, unexpected_callback),
+                Poll::Ready(Err(Failure::Endpoint))
+            ));
+            assert_eq!(fixture.io.borrow().sends.len(), 4);
+        } else {
+            let Poll::Ready(Ok((held, ()))) =
+                CommandReceive::poll(&mut active, ATTEMPT, ENDPOINT, |_, _, _, _| Ok(()))
+            else {
+                panic!("expected handoff after connected ACK")
+            };
+            assert_eq!(fixture.io.borrow().sends[4], (FINAL_ACK.to_vec(), ENDPOINT));
+            fixture.io.borrow_mut().peer = None;
+            assert_eq!(
+                CommandSocket::check_live(&mut Some(held), ATTEMPT, ENDPOINT),
+                Err(Failure::Endpoint)
+            );
+        }
+        assert!(fixture.io.borrow().dropped);
+    }
+}
+
+#[test]
 fn acknowledges_fragments_and_exact_retransmits_with_one_send_per_turn() {
     let mut fixture = Fixture::new();
     let mut active = receiving_ack(&mut fixture, |packet| match packet {
