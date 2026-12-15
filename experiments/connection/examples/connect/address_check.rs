@@ -50,28 +50,42 @@ pub(super) fn run(input: impl Read, mut output: impl Write) -> u8 {
     }
 }
 
-fn check(input: impl Read) -> Check {
+pub(super) enum InputError {
+    Read,
+    Invalid,
+}
+
+pub(super) fn read_address(input: impl Read) -> Result<String, InputError> {
     let mut bytes = Vec::with_capacity(MAX_INPUT_BYTES + 1);
     if input
         .take((MAX_INPUT_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .is_err()
     {
-        return Check::InputFailed;
+        return Err(InputError::Read);
     }
     if bytes.len() > MAX_INPUT_BYTES {
-        return Check::InvalidAddress;
+        return Err(InputError::Invalid);
     }
     let Ok(text) = std::str::from_utf8(&bytes) else {
-        return Check::InvalidAddress;
+        return Err(InputError::Invalid);
     };
     let text = text
         .strip_suffix("\r\n")
         .or_else(|| text.strip_suffix('\n'))
         .unwrap_or(text);
     if text.len() > MAX_ADDRESS_BYTES {
-        return Check::InvalidAddress;
+        return Err(InputError::Invalid);
     }
+    Ok(text.to_owned())
+}
+
+fn check(input: impl Read) -> Check {
+    let text = match read_address(input) {
+        Ok(text) => text,
+        Err(InputError::Read) => return Check::InputFailed,
+        Err(InputError::Invalid) => return Check::InvalidAddress,
+    };
     let Some((host, port)) = text.rsplit_once(':') else {
         return Check::InvalidAddress;
     };
@@ -86,12 +100,18 @@ fn check(input: impl Read) -> Check {
         return Check::InvalidAddress;
     };
     match ip {
-        Some(ip) => preview(address, SocketAddr::new(ip, port.get())),
+        Some(ip) => {
+            let expected = SocketAddr::new(ip, port.get());
+            match preview(address, Monotonic(Instant::now()), SETUP_TIMEOUT_MS) {
+                Some(actual) if actual == expected => Check::NumericPreview,
+                _ => Check::PreviewFailed,
+            }
+        }
         None => Check::NeedsPlatformDns,
     }
 }
 
-fn numeric_host(host: &str) -> Option<IpAddr> {
+pub(super) fn numeric_host(host: &str) -> Option<IpAddr> {
     if let Some(ip) = host
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
@@ -107,12 +127,12 @@ fn valid_port(port: &str) -> bool {
         && port.parse::<NonZeroU16>().is_ok()
 }
 
-fn unsafe_ip(ip: IpAddr) -> bool {
+pub(super) fn unsafe_ip(ip: IpAddr) -> bool {
     let ip = ip.to_canonical();
     ip.is_unspecified() || ip.is_multicast() || ip == Ipv4Addr::BROADCAST
 }
 
-struct NoDns;
+pub(super) struct NoDns;
 
 impl PlatformDns for NoDns {
     type Handle = Infallible;
@@ -130,25 +150,22 @@ impl PlatformDns for NoDns {
     }
 }
 
-fn preview(address: ServerAddress, expected: SocketAddr) -> Check {
-    let attempt = Attempt {
-        server: NonZeroU64::MIN,
-        epoch: NonZeroU64::MIN,
-    };
-    let mut resolver = Resolver::from_address(
-        attempt.server,
-        address,
-        NoDns,
-        Monotonic(Instant::now()),
-        SETUP_TIMEOUT_MS,
-    );
-    let Ok(mut resolution) = resolver.resolve(attempt, SETUP_TIMEOUT_MS) else {
-        return Check::PreviewFailed;
-    };
-    if resolver.poll_resolution(&mut resolution) == Poll::Ready(Ok((attempt, expected))) {
-        Check::NumericPreview
-    } else {
-        Check::PreviewFailed
+// Each invocation runs exactly one isolated preview.
+pub(super) const ATTEMPT: Attempt = Attempt {
+    server: NonZeroU64::MIN,
+    epoch: NonZeroU64::MIN,
+};
+
+pub(super) fn preview(
+    address: ServerAddress,
+    clock: impl ts6_session::ports::Clock,
+    deadline: u64,
+) -> Option<SocketAddr> {
+    let mut resolver = Resolver::from_address(ATTEMPT.server, address, NoDns, clock, deadline);
+    let mut resolution = resolver.resolve(ATTEMPT, deadline).ok()?;
+    match resolver.poll_resolution(&mut resolution) {
+        Poll::Ready(Ok((ATTEMPT, endpoint))) => Some(endpoint),
+        _ => None,
     }
 }
 

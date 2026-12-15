@@ -20,7 +20,7 @@ Run the socket-free check from the repository root with a synthetic address.
 `[IPv6]:port` on stdin, followed by EOF. The address is limited to 260 bytes,
 with an optional final LF or CRLF. The port must be explicit and between 1
 and 65535. The check accepts only the address and rejects URLs, userinfo and
-extra lines. Other modes never read stdin. The check reads no configuration
+extra lines. Loopback modes never read stdin. The check reads no configuration
 from files or environment variables and emits only fixed messages.
 
 | Exit | Address check result |
@@ -33,6 +33,47 @@ from files or environment variables and emits only fixed messages.
 
 The check makes no DNS queries and opens no sockets. It establishes no trust,
 does not log in and leaves the connection gated pending approval.
+
+## Windows direct name preview
+
+`--resolve-address` is a separate, nonshipping opt-in that **can send a DNS
+query**. Cargo's offline mode does not prevent this. Use only on an approved
+Windows DNS path. Supply just one ASCII name with at least two labels and an
+explicit port through a private stdin pipe, with the same limits and EOF as
+the offline check. A final root dot is optional. Keep real addresses out of
+command lines, history, files and logs. Never include identity or login data.
+
+The [preview](examples/connect/resolve.rs) rejects literals, single labels,
+missing ports and extra arguments before platform setup. It submits a single
+`PlatformDns` host request. The shared resolver starts names with SRV even
+with an explicit port, so the preview uses its numeric path only. It checks
+the complete address set, preserves the first address and supplied port,
+then discards the preview. It never approves a route, contacts the server,
+establishes trust or starts login. Reports contain only fixed text.
+
+The [Windows provider](examples/connect/windows_dns.rs) checks the system
+PowerShell and DnsClient manifest paths against the kernel's system root.
+It prepares one hidden, noninteractive process without profiles or inherited
+environment. The fixed script receives only the root-qualified name on stdin.
+It requests A and AAAA through `Resolve-DnsName -DnsOnly -NoHostsFile`.
+Only exact-owner address answers pass. Aliases, malformed or excess records,
+missing platform support and process errors fail closed. There is no SRV,
+nickname, TSDNS, search suffix or alternate resolver path.
+
+The owner polls for exit before reading a bounded reply. Dropping the
+operation kills and reaps an unfinished helper. One five-second deadline
+covers preparation through numeric validation. Process creation and cleanup
+are synchronous OS operations and can delay return beyond that deadline.
+Exit 0 means a preview succeeded, 2 means invalid input or usage, 4 means
+timeout and 1 covers other failures, including unsupported platforms.
+
+**Live Windows verification is pending.** The tests use synthetic answers and
+a controlled clock. They launch no helper. Before relying on this path,
+verify system directory resolution, module loading, DNS policy and actual
+egress on an authorized Windows machine, including alias rejection, absence
+of suffix or fallback queries, output privacy and cancellation with no
+surviving helper. The probe cannot control OS DNS caching, system logging or
+upstream recursion. Server traffic requires separate approval and evidence.
 
 ## Coordinator example
 
@@ -179,6 +220,7 @@ cargo clippy --offline --locked -j2 --all-targets -- -D warnings
 cargo build --offline --locked -j2 --example connect
 cargo test --offline --locked -j2 --all-targets --no-run
 cargo test --offline --locked -j2 --lib
+cargo test --offline --locked -j2 --example connect -- --skip connection_modes
 ```
 
 The [socket-free owner tests](flow_tests.rs) stop before socket acquisition
