@@ -84,6 +84,16 @@ def matches(value, pattern):
     return type(value) is str and pattern.fullmatch(value) is not None
 
 
+def matches_version(value, pattern):
+    if not matches(value, pattern):
+        return False
+    release = re.split(r"[-+]", value, maxsplit=1)[0]
+    parts = [int(part) for part in release.split(".")]
+    # Qualifiers and extra components can leave an IPv4 address in the numeric release.
+    return not any(all(part <= 255 for part in parts[start:start + 4])
+                   for start in range(len(parts) - 3))
+
+
 def identifier(value):
     return type(value) is int and 1 <= value <= 999_999_999
 
@@ -128,13 +138,13 @@ def validate_plan(plan):
 
 def validate_server(server):
     fields(server, {"cell", "build", "os", "os_build", "configuration", "codec", "storage"})
-    require(server["cell"] in MATRIX and matches(server["build"], VERSION))
+    require(server["cell"] in MATRIX and matches_version(server["build"], VERSION))
     generation, deployment = server["cell"].split("-", 1)
     require(server["build"].startswith(generation[2:] + "."))
     if server["os"] is None:
         require(deployment == "hosted" and server["os_build"] is None)
     else:
-        require(server["os"] in SERVER_OS and matches(server["os_build"], OS_BUILD))
+        require(server["os"] in SERVER_OS and matches_version(server["os_build"], OS_BUILD))
     require(identifier(server["configuration"]) and server["codec"] in CODECS)
     require(server["storage"] in ("none", "classic", "community", "both"))
 
@@ -142,7 +152,7 @@ def validate_server(server):
 def validate_endpoint(endpoint, mobile):
     keys = {"build", "os", "os_build", "abi", "device"}
     fields(endpoint, keys | {"revision"} if mobile else keys)
-    require(matches(endpoint["build"], VERSION) and matches(endpoint["os_build"], OS_BUILD))
+    require(matches_version(endpoint["build"], VERSION) and matches_version(endpoint["os_build"], OS_BUILD))
     require(endpoint["os"] in (MOBILE_OS if mobile else DESKTOP_OS))
     require(endpoint["abi"] in ABI and identifier(endpoint["device"]))
     if mobile:
@@ -201,7 +211,8 @@ def validate_verified_context(pair, operation):
     elif dependency == "account":
         require(pair["service"] == "myteamspeak")
     elif dependency == "two_servers":
-        require(len(pair["servers"]) == 2 and pair["servers"][0] != pair["servers"][1])
+        servers = pair["servers"]
+        require(len(servers) == 2 and servers[0]["configuration"] != servers[1]["configuration"])
 
 
 def validate_evidence(document, plan, operations):
@@ -230,15 +241,17 @@ def validate_evidence(document, plan, operations):
         require(stock_control or pair["mobile"] is not None)
         key = (pair_id, name, case, direction)
         require(key not in results)
-        status = result["status"]
-        require(not stock_control or status != "verified_mobile_adaptation")
+        status, reason = result["status"], result["reason"]
+        require(not stock_control or status not in ("unimplemented", "verified_mobile_adaptation"))
         roles = plan["roles"][operation["roles"]][case]
-        validate_observation(status, result["evidence"], result["reason"], roles, operation["path"] == "local")
+        validate_observation(status, result["evidence"], reason, roles, operation["path"] == "local")
         results[key] = status
+        cites_stock = status == "unsupported_external" and reason["alternative"] == "stock_control"
+        require(not stock_control or not cites_stock)
         if status in VERIFIED:
             validate_verified_context(pair, operation)
-            if not stock_control:
-                controls.append((pair_id, name, case, directions[0]))
+        if not stock_control and (status in VERIFIED or cites_stock):
+            controls.append((pair_id, name, case, directions[0]))
 
     require(all(results.get(control) == "verified_equivalent" for control in controls))
 
