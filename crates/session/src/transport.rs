@@ -17,6 +17,8 @@ use std::net::SocketAddr;
 use std::num::{NonZeroU16, NonZeroU64};
 use std::task::Poll;
 
+pub mod resolver;
+
 #[cfg(test)]
 mod tests;
 
