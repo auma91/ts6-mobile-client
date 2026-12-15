@@ -486,17 +486,18 @@ fn occupancy_conflict_hides_membership_and_preserves_confirmed_local_placement()
     f.replace(2, &[member(1, 10)]).unwrap();
 
     f.control(3, ControlUpdate::Placement(id(20)));
+    assert!(f.snapshot().rooms.is_none());
     let moved = Update::Moved {
         member: member_id(1),
         from: id(10),
         to: id(20),
     };
-    assert_eq!(f.apply(3, moved), Err(Error::InvalidMember));
+    assert_eq!(f.apply(3, moved), Err(Error::Resync));
     let view = f.snapshot();
     assert_eq!(view.channel, id(20));
-    assert_eq!(view.rooms, Some(rooms.as_slice()));
+    assert!(view.rooms.is_none());
     assert!(view.membership.is_none());
-    assert_eq!(f.replace(4, &[member(1, 20)]), Err(Error::InvalidMember));
+    assert_eq!(f.replace(4, &[member(1, 20)]), Err(Error::Resync));
 
     rooms[1].visible = Some(1);
     f.tree(4, &rooms).unwrap();
