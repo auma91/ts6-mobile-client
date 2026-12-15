@@ -1,6 +1,7 @@
 //! Concurrent classic channel transfers over opaque handles and injected I/O.
 //! Drive control events and deadlines through `Files` while it owns the session.
-//! A positive control acknowledgement permits data I/O. Publication completes it.
+//! Classic sockets additionally require the one-use [egress] handoff after
+//! acknowledgement. Publication completes the transfer.
 //! On a control revision change or resync, read `Files::terminal_results` at the
 //! current cursor. Acknowledge negotiation receipts and file results separately.
 
@@ -10,6 +11,8 @@ use crate::control::{
 use crate::ports::{AudioSource, Clock, KeyPort, Transport};
 use crate::{ChannelId, RequestId};
 use std::num::NonZeroU64 as Id;
+
+pub mod egress;
 
 #[cfg(test)]
 mod tests;
@@ -79,13 +82,21 @@ impl Offer {
     }
 }
 
-/// A single negotiation validated by Files::approve. The backend receives
-/// only the wire command, never the picker handle or the rest of the offer.
-pub struct ApprovedTransfer(Command);
+/// A single negotiation validated by Files::approve. The backend never
+/// receives the picker handle or the rest of the offer.
+pub struct ApprovedTransfer {
+    command: Command,
+    negotiation: Option<egress::Negotiation>,
+}
 
 impl ApprovedTransfer {
     pub fn command(&self) -> Command {
-        self.0
+        self.command
+    }
+
+    /// Only classic socket transfers carry a one-use backend callback.
+    pub fn into_negotiation(self) -> Option<egress::Negotiation> {
+        self.negotiation
     }
 }
 
@@ -95,22 +106,59 @@ pub struct IoError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PublishError {
     Failed,
+    /// The final deadline check prevented publication. Nothing was committed.
+    Expired,
     Uncertain,
+}
+
+/// Exclusive limit for one stage or publish call on the Files monotonic clock.
+/// Progress can renew the idle limit but never extend the approved route.
+pub struct IoDeadline<'a> {
+    clock: &'a dyn Clock,
+    deadline_ms: u64,
+}
+
+impl IoDeadline<'_> {
+    pub fn deadline_ms(&self) -> u64 {
+        self.deadline_ms
+    }
+
+    /// Sample the session clock after preparation, immediately before each effect.
+    pub fn check(&self) -> Result<(), IoError> {
+        if self.clock.now_ms() >= self.deadline_ms {
+            return Err(IoError);
+        }
+        Ok(())
+    }
 }
 
 /// Synchronous, bounded port. Keep staged bytes private and bind resources to
 /// the original receipt, handles and revision. Calls for different receipts may
-/// interleave. An open or write may fail partway.
+/// interleave. An open or write may fail partway. Never dial or write tokens
+/// here. Use only the data stream already bound to this receipt by [egress].
+/// Check its deadline at the actual point of I/O, including publication.
 pub trait FileIo {
     fn inspect(&self, target: Target) -> Result<Access, IoError>;
     /// Open the approved source revision and prepare private staging.
     fn open(&mut self, id: ReceiptId, approved: Offer) -> Result<(), IoError>;
     /// Return zero only at EOF. The session supplies at most CHUNK_BYTES.
     fn read(&mut self, id: ReceiptId, buffer: &mut [u8]) -> Result<usize, IoError>;
-    fn stage(&mut self, id: ReceiptId, bytes: &[u8]) -> Result<(), IoError>;
+    /// Call [IoDeadline::check] immediately before writing or sending bytes.
+    fn stage(
+        &mut self,
+        id: ReceiptId,
+        bytes: &[u8],
+        deadline: IoDeadline<'_>,
+    ) -> Result<(), IoError>;
     /// Recheck the approved revision and atomically publish staged data to the
-    /// approved destination. A known failure leaves the destination untouched.
-    fn publish(&mut self, id: ReceiptId, approved: Offer) -> Result<(), PublishError>;
+    /// approved destination. If [IoDeadline::check] fails just before commit,
+    /// return [PublishError::Expired]. A known failure leaves the destination untouched.
+    fn publish(
+        &mut self,
+        id: ReceiptId,
+        approved: Offer,
+        deadline: IoDeadline<'_>,
+    ) -> Result<(), PublishError>;
     /// Release handles and discard unpublished staging, including after a
     /// partial open or failed publish. Preserve any already published data.
     fn cleanup(&mut self, id: ReceiptId);
@@ -140,6 +188,12 @@ impl From<IoError> for Error {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     AwaitingAck,
+    /// The backend accepted the request. Only explicit local consent can authorize its route.
+    AwaitingEndpointApproval,
+    /// The exact route is approved but no connection has been attempted.
+    EndpointApproved,
+    /// Connection setup is pending. File data is still gated.
+    Connecting,
     Transferring,
     Complete,
     /// Local work was canceled. This makes no claim about remote rollback.
@@ -156,12 +210,34 @@ pub struct Progress {
     pub status: Status,
 }
 
-#[derive(Clone, Copy)]
 struct Active {
     progress: Progress,
     offer: Offer,
     opened: bool,
-    deadline: u64,
+    idle_deadline: Option<u64>,
+    gate: Option<egress::Gate>,
+}
+
+impl Active {
+    fn start_data(&mut self, now: u64, idle_ms: Id) {
+        self.progress.status = Status::Transferring;
+        self.idle_deadline = Some(now.saturating_add(idle_ms.get()));
+    }
+
+    fn deadline(&self) -> Option<(u64, Error)> {
+        let idle = self.idle_deadline.map(|ms| (ms, Error::IdleTimeout));
+        let absolute = self
+            .gate
+            .as_ref()
+            .and_then(egress::Gate::deadline_ms)
+            .map(|ms| (ms, control::Error::Stale.into()));
+        idle.into_iter().chain(absolute).min_by_key(|(ms, _)| *ms)
+    }
+
+    fn expiry(&self, now: u64) -> Option<Error> {
+        let (ms, error) = self.deadline()?;
+        (now >= ms).then_some(error)
+    }
 }
 
 /// Each admission reserves a file result slot through explicit acknowledgement,
@@ -171,19 +247,21 @@ pub struct Files<T: Transport, A: AudioSource, C: Clock, I: FileIo> {
     io: I,
     clock: C,
     idle_ms: Id,
+    port: Option<Box<dyn egress::Port>>,
     active: Vec<Active>,
     terminal: Vec<Progress>,
 }
 
 impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
-    /// Install before submitting file commands. Supply a monotonic clock for
-    /// the data phase and the host's idle budget in milliseconds.
+    /// Offline I/O only. For classic sockets use [Files::with_egress].
+    /// Supply a monotonic clock and the host's idle budget in milliseconds.
     pub fn new(control: Control<T, A, C>, io: I, clock: C, idle_ms: Id) -> Self {
         Self {
             control,
             io,
             clock,
             idle_ms,
+            port: None,
             active: Vec::new(),
             terminal: Vec::with_capacity(control::RECEIPT_CAPACITY),
         }
@@ -250,6 +328,27 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
     /// A full result journal returns Busy until the consumer frees a slot.
     pub fn approve(&mut self, offer: Offer, request: RequestId) -> Result<ReceiptId, Error> {
         self.tick();
+        let result = self.admit(offer, request);
+        self.expire_due();
+        result
+    }
+
+    // Admission requires the entire offer, including the displayed quota.
+    // Once admitted, reservations may change the available quota.
+    fn check_offer(&self, offer: Offer) -> Result<(), Error> {
+        if offer.cursor != self.control.snapshot().cursor() {
+            return Err(control::Error::Stale.into());
+        }
+        self.check_scope(offer.target)?;
+        let access = self.io.inspect(offer.target)?;
+        access.check()?;
+        if access != offer.access {
+            return Err(control::Error::Stale.into());
+        }
+        Ok(())
+    }
+
+    fn admit(&mut self, offer: Offer, request: RequestId) -> Result<ReceiptId, Error> {
         let Target {
             context,
             channel,
@@ -263,47 +362,78 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
         {
             return Err(control::Error::Busy.into());
         }
-        if offer.cursor != self.control.snapshot().cursor() {
-            return Err(control::Error::Stale.into());
-        }
-        self.check_scope(offer.target)?;
-        let access = self.io.inspect(offer.target)?;
-        access.check()?;
-        if access != offer.access {
-            return Err(control::Error::Stale.into());
-        }
-        let approved = ApprovedTransfer(Command {
+        self.check_offer(offer)?;
+        let command = Command {
             schema: control::SCHEMA,
             context,
             id: request,
             intent: Intent::NegotiateTransfer {
                 direction: selection.direction,
-                bytes: access.bytes,
+                bytes: offer.access.bytes,
                 channel,
                 file: selection.file,
             },
-        });
-        let result = self.control.submit_transfer(approved);
-        self.reconcile();
-        result?;
+        };
         let id = ReceiptId { context, request };
+        let (gate, negotiation) = match self.port.as_deref_mut() {
+            Some(port) => {
+                let (gate, negotiation) = egress::Gate::register(port, id)?;
+                (Some(gate), Some(negotiation))
+            }
+            None => (None, None),
+        };
+        let approved = ApprovedTransfer {
+            command,
+            negotiation,
+        };
+        if let Err(error) = self.submit_offer(offer, approved) {
+            if let (Some(gate), Some(port)) = (gate, self.port.as_deref_mut()) {
+                gate.retire(port);
+            }
+            self.reconcile();
+            return Err(error);
+        }
         self.active.push(Active {
             progress: Progress {
                 id,
                 bytes: 0,
-                total: access.bytes,
+                total: offer.access.bytes,
                 status: Status::AwaitingAck,
             },
             offer,
             opened: false,
-            deadline: 0,
+            idle_deadline: None,
+            gate,
         });
+        // An accepted send owns a receipt even if the callback invalidated it.
+        self.reconcile();
         Ok(id)
+    }
+
+    fn submit_offer(&mut self, offer: Offer, approved: ApprovedTransfer) -> Result<(), Error> {
+        if approved.negotiation.is_some() {
+            // Registration can change the selected source or rights.
+            self.check_offer(offer)?;
+        }
+        // Inspection itself can make older requests due. Run their cancellation
+        // callbacks here so a changed cursor invalidates consent before enqueue.
+        self.control.tick();
+        if self.control.snapshot().cursor() != offer.cursor {
+            return Err(control::Error::Stale.into());
+        }
+        self.control.submit_transfer(approved, offer.cursor)?;
+        Ok(())
     }
 
     /// Copy at most one chunk, or check EOF and publish. Use the original
     /// receipt and expected offset. Operational failures appear in progress.
     pub fn pump(&mut self, id: ReceiptId, offset: u64) -> Result<(), Error> {
+        let result = self.pump_one(id, offset);
+        self.expire_due();
+        result
+    }
+
+    fn pump_one(&mut self, id: ReceiptId, offset: u64) -> Result<(), Error> {
         let index = self.current(id)?;
         if offset != self.active[index].progress.bytes {
             return Err(control::Error::Stale.into());
@@ -312,7 +442,10 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
         let Ok(index) = self.current(id) else {
             return Ok(());
         };
-        if self.active[index].progress.status == Status::AwaitingAck {
+        let active = &self.active[index];
+        if active.progress.status != Status::Transferring
+            || active.gate.as_ref().is_some_and(|gate| !gate.connected())
+        {
             return Err(control::Error::NotReady.into());
         }
         match self.pump_chunk(index) {
@@ -320,15 +453,30 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
             Ok(Some(status)) => self.finish(index, status),
             Err(error) => self.finish(index, Status::Failed(error)),
         }
-        self.expire_idle();
         Ok(())
     }
 
-    fn check_idle(&self, deadline: u64) -> Result<u64, Error> {
+    fn check_deadline(&self, index: usize) -> Result<u64, Error> {
         let now = self.clock.now_ms();
-        if now >= deadline {
-            return Err(Error::IdleTimeout);
+        if let Some(error) = self.active[index].expiry(now) {
+            return Err(error);
         }
+        Ok(now)
+    }
+
+    fn check_data_io(&self, index: usize, at_eof: bool) -> Result<u64, Error> {
+        let active = &self.active[index];
+        if active.gate.is_some() {
+            self.check_access(active.offer)?;
+            return self.check_deadline(index);
+        }
+        let now = self.check_deadline(index)?;
+        if !at_eof {
+            return Ok(now);
+        }
+        let access = self.check_access(active.offer);
+        let now = self.check_deadline(index)?;
+        access?;
         Ok(now)
     }
 
@@ -337,39 +485,47 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
             progress,
             offer,
             opened,
-            deadline,
+            ..
         } = self.active[index];
         let id = progress.id;
-        self.check_idle(deadline)?;
         if !opened {
+            self.check_data_io(index, false)?;
             self.active[index].opened = true;
-            let result = self.io.open(id, offer);
-            self.check_idle(deadline)?;
-            result?;
+            if let Err(error) = self.io.open(id, offer) {
+                self.check_deadline(index)?;
+                return Err(error.into());
+            }
         }
         let remaining = progress.total - progress.bytes;
         let mut buffer = [0; CHUNK_BYTES];
         let limit = remaining.clamp(1, CHUNK_BYTES as u64) as usize;
+        // A sibling callback or this transfer's open may have consumed the budget.
+        self.check_data_io(index, false)?;
         let read = self.io.read(id, &mut buffer[..limit]);
-        self.check_idle(deadline)?;
+        self.check_data_io(index, matches!(read, Ok(0)) && remaining == 0)?;
+        let (deadline_ms, expiry) = self.active[index]
+            .deadline()
+            .ok_or(control::Error::NotReady)?;
+        let deadline = IoDeadline {
+            clock: &self.clock,
+            deadline_ms,
+        };
         match read? {
             0 if remaining == 0 => {
-                let access = self.check_access(offer);
-                self.check_idle(deadline)?;
-                access?;
                 // Once publication starts, a timeout cannot imply rollback.
-                match self.io.publish(id, offer) {
-                    Ok(()) if self.check_idle(deadline).is_ok() => Ok(Some(Status::Complete)),
+                match self.io.publish(id, offer, deadline) {
+                    Ok(()) if self.check_deadline(index).is_ok() => Ok(Some(Status::Complete)),
                     Ok(()) | Err(PublishError::Uncertain) => Ok(Some(Status::Uncertain)),
+                    Err(PublishError::Expired) => Err(expiry),
                     Err(PublishError::Failed) => Err(Error::Io),
                 }
             }
             0 => Err(Error::Size),
             count if remaining > 0 && count <= limit => {
-                let staged = self.io.stage(id, &buffer[..count]);
-                let now = self.check_idle(deadline)?;
+                let staged = self.io.stage(id, &buffer[..count], deadline);
+                let now = self.check_data_io(index, false)?;
                 staged?;
-                self.active[index].deadline = now.saturating_add(self.idle_ms.get());
+                self.active[index].idle_deadline = Some(now.saturating_add(self.idle_ms.get()));
                 self.active[index].progress.bytes += count as u64;
                 Ok(None)
             }
@@ -394,6 +550,7 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
             })?;
         } else {
             self.finish(index, Status::Canceled);
+            self.expire_due();
         }
         Ok(())
     }
@@ -498,7 +655,10 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
     fn check_access(&self, offer: Offer) -> Result<(), Error> {
         let access = self.io.inspect(offer.target)?;
         access.check()?;
-        if access.revision != offer.access.revision || access.bytes != offer.access.bytes {
+        if access.revision != offer.access.revision
+            || access.bytes != offer.access.bytes
+            || access.permission != offer.access.permission
+        {
             return Err(control::Error::Stale.into());
         }
         Ok(())
@@ -514,23 +674,34 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
                 index += 1;
             }
         }
-        self.expire_idle();
+        self.expire_due();
     }
 
-    // Inspection or cleanup of a later sibling can exhaust an earlier budget.
-    // Each pass removes a receipt, so even cascading cleanup is bounded.
-    fn expire_idle(&mut self) {
+    // Inspecting or releasing a later entry may expire an earlier one.
+    // Resample after each removal since cleanup itself can consume time.
+    fn expire_due(&mut self) {
         loop {
             let now = self.clock.now_ms();
-            let Some(index) = self
+            let Some((index, error)) = self
                 .active
                 .iter()
-                .position(|a| a.progress.status == Status::Transferring && now >= a.deadline)
+                .enumerate()
+                .find_map(|(i, active)| active.expiry(now).map(|error| (i, error)))
             else {
                 break;
             };
-            self.finish(index, Status::Failed(Error::IdleTimeout));
+            self.finish(index, Status::Failed(error));
         }
+    }
+
+    // Other transfers' callbacks and the port itself may advance the clock
+    // or invalidate access during a serialized turn. Retire before returning.
+    fn revalidate(&mut self, index: usize) -> Result<(), Error> {
+        if let Some(status) = self.reconcile_one(index, self.clock.now_ms()) {
+            self.finish(index, status);
+            return Err(control::Error::Stale.into());
+        }
+        Ok(())
     }
 
     fn reconcile_one(&mut self, index: usize, now: u64) -> Option<Status> {
@@ -544,8 +715,14 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
                 Some(Outcome::Pending) => {}
                 Some(Outcome::Accepted) => {
                     let active = &mut self.active[index];
-                    active.progress.status = Status::Transferring;
-                    active.deadline = now.saturating_add(self.idle_ms.get());
+                    if let Err(error) = active.check_response() {
+                        return Some(Status::Failed(error));
+                    }
+                    if active.gate.is_some() {
+                        active.progress.status = Status::AwaitingEndpointApproval;
+                    } else {
+                        active.start_data(now, self.idle_ms);
+                    }
                 }
                 Some(Outcome::Aborted) => return Some(Status::Canceled),
                 Some(Outcome::Denied) => {
@@ -560,7 +737,10 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
         if let Err(error) = self.check_access(offer) {
             return Some(Status::Failed(error));
         }
-        None
+        // Offline transfers keep their idle sweep after all siblings are inspected.
+        let active = &self.active[index];
+        active.gate.as_ref()?;
+        active.expiry(self.clock.now_ms()).map(Status::Failed)
     }
 
     fn finish(&mut self, index: usize, status: Status) {
@@ -568,6 +748,9 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
         let id = active.progress.id;
         if active.progress.status == Status::AwaitingAck {
             self.control.invalidate_transfer(id);
+        }
+        if let (Some(gate), Some(port)) = (active.gate, self.port.as_deref_mut()) {
+            gate.retire(port);
         }
         if active.opened {
             self.io.cleanup(id);
