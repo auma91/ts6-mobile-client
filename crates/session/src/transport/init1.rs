@@ -29,16 +29,32 @@ const MAX_LEVEL: u32 = 4_000_000;
 const RETRY_MS: u64 = 1_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MobileOs {
+pub enum ClientPlatform {
     Android,
     Ios,
+    Windows,
+}
+
+// Keep existing mobile callers and synthetic vectors source-compatible.
+pub use ClientPlatform as MobileOs;
+
+impl ClientPlatform {
+    fn for_target(os: &str) -> Option<Self> {
+        match os {
+            "android" => Some(Self::Android),
+            "ios" => Some(Self::Ios),
+            "windows" => Some(Self::Windows),
+            _ => None,
+        }
+    }
 }
 
 /// Structurally checked build metadata, distinct from a user's identity.
 /// The caller must establish authorization and authenticity separately. A
 /// correctly sized signature alone provides neither. No fallback or defaults.
 pub struct ClientBuild<'a> {
-    platform: MobileOs,
+    platform: ClientPlatform,
+    loopback_fixture: bool,
     version: &'a str,
     signature: &'a [u8; 64],
     revision: NonZeroU32,
@@ -46,7 +62,7 @@ pub struct ClientBuild<'a> {
 
 impl<'a> ClientBuild<'a> {
     pub fn new(
-        platform: MobileOs,
+        platform: ClientPlatform,
         version: &'a str,
         signature: &'a [u8],
         revision: u32,
@@ -61,14 +77,43 @@ impl<'a> ClientBuild<'a> {
         }
         Ok(Self {
             platform,
+            loopback_fixture: false,
             version,
             signature,
             revision: NonZeroU32::new(revision).ok_or(Failure::InvalidState)?,
         })
     }
-    pub fn platform(&self) -> MobileOs {
+
+    /// Synthetic mobile vectors only. Never eligible for a non-loopback peer,
+    /// even when the platform happens to match the executable.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub fn loopback_fixture(
+        platform: ClientPlatform,
+        version: &'a str,
+        signature: &'a [u8],
+        revision: u32,
+    ) -> Result<Self, Failure> {
+        if !matches!(platform, ClientPlatform::Android | ClientPlatform::Ios) {
+            return Err(Failure::InvalidState);
+        }
+        let mut build = Self::new(platform, version, signature, revision)?;
+        build.loopback_fixture = true;
+        Ok(build)
+    }
+
+    pub fn platform(&self) -> ClientPlatform {
         self.platform
     }
+
+    /// Only an approved loopback route may carry a foreign fixture platform.
+    /// Matching the executable target grants no build or peer authorization.
+    pub(super) fn matches_platform(&self, endpoint: SocketAddr) -> bool {
+        if self.loopback_fixture {
+            return endpoint.ip().is_loopback();
+        }
+        ClientPlatform::for_target(std::env::consts::OS) == Some(self.platform)
+    }
+
     pub fn version(&self) -> &str {
         self.version
     }
@@ -123,14 +168,17 @@ impl<C: Clock> Opening<C> {
         build: &ClientBuild<'_>,
         unix_seconds: u32,
         nonce: [u8; 4],
-    ) -> Self {
+    ) -> Result<Self, Failure> {
+        if !build.matches_platform(endpoint) {
+            return Err(Failure::InvalidState);
+        }
         let mut bytes = [0; 38];
         bytes[..13].copy_from_slice(CLIENT_HEADER);
         bytes[13..17].copy_from_slice(&build.revision.get().to_be_bytes());
         // Byte 17 is the initial step (0). The last eight hello bytes are reserved.
         bytes[18..22].copy_from_slice(&unix_seconds.to_be_bytes());
         bytes[22..26].copy_from_slice(&nonce);
-        Self {
+        Ok(Self {
             clock,
             revision: build.revision,
             attempt,
@@ -140,7 +188,7 @@ impl<C: Clock> Opening<C> {
             state: State::Hello,
             received: None,
             bytes,
-        }
+        })
     }
 
     fn now(&mut self) -> Result<u64, Failure> {

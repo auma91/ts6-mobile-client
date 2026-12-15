@@ -7,3 +7,7 @@ publish = false
 
 [features]
 fixtures = []
+
+[[example]]
+name = "init1_loopback"
+required-features = ["fixtures"]

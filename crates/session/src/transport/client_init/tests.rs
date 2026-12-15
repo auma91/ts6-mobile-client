@@ -1,4 +1,5 @@
 use super::*;
+use crate::transport::init1::MobileOs;
 use std::cell::{Cell, RefCell};
 use std::num::NonZeroU64;
 
@@ -7,6 +8,14 @@ fn id(value: u64) -> NonZeroU64 {
 }
 
 fn setup() -> (Authentication, SetupBinding) {
+    setup_for(loopback().unwrap())
+}
+
+fn loopback() -> Option<SocketAddr> {
+    Some(([127, 0, 0, 1], 9987).into())
+}
+
+fn setup_for(endpoint: SocketAddr) -> (Authentication, SetupBinding) {
     let context = Context::new(id(1), id(2), id(3));
     let token = SetupToken::allocate().unwrap();
     (
@@ -17,6 +26,7 @@ fn setup() -> (Authentication, SetupBinding) {
         },
         VerifiedPeer {
             context,
+            endpoint,
             token,
             fingerprint: PeerFingerprint::new([5; 32]),
             client_init_taken: false,
@@ -26,8 +36,17 @@ fn setup() -> (Authentication, SetupBinding) {
     )
 }
 
+fn sample(auth: &Authentication, endpoint: SocketAddr) -> LiveSetup {
+    LiveSetup {
+        context: auth.context(),
+        token: auth.token(),
+        fingerprint: PeerFingerprint::new([5; 32]),
+        endpoint,
+    }
+}
+
 fn build() -> ClientBuild<'static> {
-    ClientBuild::new(MobileOs::Android, "Test 0.0", &[1; 64], 7).unwrap()
+    ClientBuild::loopback_fixture(MobileOs::Android, "Test 0.0", &[1; 64], 7).unwrap()
 }
 
 fn input(nickname: &str) -> ClientInput<'_> {
@@ -45,14 +64,187 @@ fn input(nickname: &str) -> ClientInput<'_> {
 const PASSWORD_FIXTURE: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQ=";
 
 #[test]
+fn ordinary_build_never_discloses_a_foreign_platform_even_on_loopback() {
+    for (platform, matches_host) in [
+        (ClientPlatform::Windows, cfg!(target_os = "windows")),
+        (ClientPlatform::Android, cfg!(target_os = "android")),
+        (ClientPlatform::Ios, cfg!(target_os = "ios")),
+    ] {
+        if matches_host {
+            continue;
+        }
+        let build = ClientBuild::new(platform, "Test 0.0", &[1; 64], 7).unwrap();
+        for remote in [
+            loopback().unwrap(),
+            ([192, 0, 2, 1], 9987).into(),
+            ([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1], 9987).into(),
+        ] {
+            let (authentication, binding) = setup_for(remote);
+            assert_eq!(
+                encode(
+                    &authentication,
+                    (binding, || Some(sample(&authentication, remote))),
+                    &build,
+                    "fixture-hwid",
+                    |_, _, _| panic!("mismatch reached policy"),
+                    |_| panic!("mismatch requested input"),
+                    |_| panic!("mismatch exposed a command"),
+                ),
+                Err(Error::Unauthorized)
+            );
+        }
+    }
+}
+
+#[test]
+fn fixture_cannot_be_used_on_a_verified_remote_route() {
+    let peer = ([192, 0, 2, 1], 9987).into();
+    let (authentication, binding) = setup_for(peer);
+    assert_eq!(
+        encode(
+            &authentication,
+            (binding, || Some(sample(&authentication, peer))),
+            &build(),
+            "fixture-hwid",
+            |_, _, _| panic!("fixture reached remote policy"),
+            |_| panic!("fixture requested input"),
+            |_| panic!("fixture emitted a remote command"),
+        ),
+        Err(Error::Unauthorized)
+    );
+}
+
+#[test]
+fn same_address_trust_changes_prevent_command_disclosure() {
+    for change in ["pin", "token", "context"] {
+        for at_last_sample in [false, true] {
+            let (authentication, binding) = setup();
+            let initial = sample(&authentication, loopback().unwrap());
+            let mut replacement = initial;
+            match change {
+                "pin" => replacement.fingerprint = PeerFingerprint::new([6; 32]),
+                "token" => replacement.token = SetupToken::allocate().unwrap(),
+                _ => replacement.context = Context::new(id(1), id(2), id(8)),
+            }
+            let current = Cell::new(initial);
+            let reads = Cell::new(0);
+            let result = encode(
+                &authentication,
+                (binding, || {
+                    reads.set(reads.get() + 1);
+                    if at_last_sample && reads.get() == 4 {
+                        current.set(replacement);
+                    }
+                    Some(current.get())
+                }),
+                &build(),
+                "fixture-hwid",
+                |_, _, _| true,
+                |_| {
+                    if !at_last_sample {
+                        current.set(replacement);
+                    }
+                    Ok(input("fixture"))
+                },
+                |_| panic!("released command after setup changed"),
+            );
+            assert_eq!(result, Err(Error::StaleSetup));
+            assert_eq!(reads.get(), if at_last_sample { 4 } else { 3 });
+        }
+    }
+}
+
+#[test]
+fn route_loss_or_change_blocks_the_next_disclosure() {
+    let wrong_port = Some(([127, 0, 0, 1], 9988).into());
+    let remote = Some(([192, 0, 2, 1], 9987).into());
+    for changed in [None, wrong_port, remote] {
+        for stage in ["before policy", "during policy", "during input"] {
+            let (authentication, binding) = setup();
+            let live = Cell::new(if stage == "before policy" {
+                changed
+            } else {
+                loopback()
+            });
+            let calls = Cell::new(0);
+            let result = encode(
+                &authentication,
+                (binding, || {
+                    live.get().map(|peer| sample(&authentication, peer))
+                }),
+                &build(),
+                "fixture-hwid",
+                |setup, _, _| {
+                    assert!(setup.matches_endpoint(live.get().unwrap()));
+                    calls.set(1);
+                    if stage == "during policy" {
+                        live.set(changed);
+                    }
+                    true
+                },
+                |_| {
+                    calls.set(2);
+                    live.set(changed);
+                    Ok(input("test"))
+                },
+                |_| panic!("stale route received the command"),
+            );
+            assert_eq!(result, Err(Error::StaleSetup));
+            assert_eq!(
+                calls.get(),
+                match stage {
+                    "before policy" => 0,
+                    "during policy" => 1,
+                    _ => 2,
+                }
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(target_os = "windows")]
+fn windows_descriptor_uses_the_explicit_build_and_still_requires_a_matching_pin() {
+    let build = ClientBuild::new(ClientPlatform::Windows, "Test 0.0", &[1; 64], 7).unwrap();
+    for pin in [PeerFingerprint::new([6; 32]), PeerFingerprint::new([5; 32])] {
+        let peer = ([192, 0, 2, 1], 9987).into();
+        let (authentication, binding) = setup_for(peer);
+        let matches_pin = binding.fingerprint() == pin;
+        let result = encode(
+            &authentication,
+            (binding, || Some(sample(&authentication, peer))),
+            &build,
+            "fixture-hwid",
+            |setup, candidate, _| {
+                assert!(std::ptr::eq(candidate, &build));
+                setup.fingerprint() == pin
+            },
+            |_| {
+                assert!(matches_pin);
+                Ok(input("test"))
+            },
+            |command| {
+                assert!(matches_pin);
+                assert!(command.contains(r" client_version=Test\s0.0 client_platform=Windows "));
+                assert!(
+                    command.contains(&format!(" client_version_sign={}AQ== ", "AQEB".repeat(21)))
+                );
+            },
+        );
+        assert_eq!(result, matches_pin.then_some(()).ok_or(Error::Unauthorized));
+    }
+}
+
+#[test]
 fn emits_the_exact_ordered_command_after_authorization() {
     let (authentication, binding) = setup();
-    let build = ClientBuild::new(MobileOs::Android, r"Fixture /a", &[255; 64], 7).unwrap();
+    let build =
+        ClientBuild::loopback_fixture(MobileOs::Android, r"Fixture /a", &[255; 64], 7).unwrap();
     let events = RefCell::new(Vec::new());
     let hardware_id = r"test/app|slot \1";
     encode(
         &authentication,
-        binding,
+        (binding, || loopback().map(|peer| sample(&authentication, peer))),
         &build,
         hardware_id,
         |evidence, candidate, hwid| {
@@ -104,11 +296,11 @@ fn emits_the_exact_ordered_command_after_authorization() {
 #[test]
 fn emits_empty_optional_fields_and_inactive_audio_for_ios() {
     let (authentication, binding) = setup();
-    let build = ClientBuild::new(MobileOs::Ios, "Fixture", &[1; 64], 1).unwrap();
+    let build = ClientBuild::loopback_fixture(MobileOs::Ios, "Fixture", &[1; 64], 1).unwrap();
     let observed = Cell::new(false);
     encode(
         &authentication,
-        binding,
+        (binding, || loopback().map(|peer| sample(&authentication, peer))),
         &build,
         "ios-test",
         |_, _, _| true,
@@ -139,7 +331,7 @@ fn reject_setup(authentication: &Authentication, binding: SetupBinding) {
     assert_eq!(
         encode(
             authentication,
-            binding,
+            (binding, || panic!("stale setup sampled")),
             &build(),
             "fixture-hwid",
             |_, _, _| panic!("stale setup reached authorization"),
@@ -169,7 +361,8 @@ fn policy_denial_requests_no_input_and_emits_nothing() {
     assert_eq!(
         encode(
             &authentication,
-            binding,
+            (binding, || loopback()
+                .map(|peer| sample(&authentication, peer))),
             &build(),
             "fixture-hwid",
             |_, _, _| {
@@ -195,7 +388,8 @@ fn rejects_invalid_hardware_id_before_requesting_identity_input() {
         assert_eq!(
             encode(
                 &authentication,
-                binding,
+                (binding, || loopback()
+                    .map(|peer| sample(&authentication, peer))),
                 &build(),
                 hardware_id,
                 |_, _, _| panic!("invalid hardware ID reached policy"),
@@ -214,7 +408,7 @@ fn rejects_invalid_input_and_size_without_exposing_a_partial_command() {
     let expanded = "/".repeat(1024);
     let expanded_field = "/".repeat(256);
     let expanded_build =
-        ClientBuild::new(MobileOs::Android, &expanded_field, &[255; 64], 7).unwrap();
+        ClientBuild::loopback_fixture(MobileOs::Android, &expanded_field, &[255; 64], 7).unwrap();
 
     for (data, expected) in [
         (input(" \t "), Error::InvalidInput),
@@ -242,7 +436,8 @@ fn rejects_invalid_input_and_size_without_exposing_a_partial_command() {
         assert_eq!(
             encode(
                 &authentication,
-                binding,
+                (binding, || loopback()
+                    .map(|peer| sample(&authentication, peer))),
                 &expanded_build,
                 &expanded_field,
                 |_, _, _| true,
@@ -278,7 +473,8 @@ fn input_provider_failure_exposes_no_command() {
     assert_eq!(
         encode(
             &authentication,
-            binding,
+            (binding, || loopback()
+                .map(|peer| sample(&authentication, peer))),
             &build(),
             "fixture-hwid",
             |_, _, _| true,
