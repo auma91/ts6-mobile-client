@@ -1,15 +1,50 @@
 //! Host boundaries for the synchronous session contract. Mock ports never open devices.
 use crate::control::{AudioCapture, Command, Context, Error};
-use crate::RequestId;
+use crate::files::ApprovedTransfer;
+use crate::{ChannelId, RequestId};
 use std::num::NonZeroU64;
 
 pub trait Clock {
     fn now_ms(&self) -> u64;
 }
 
+/// A one-use binding issued by Control only after the attempt's key lookup.
+pub struct Admission {
+    pub(crate) previous: Option<Context>,
+    pub(crate) channel: ChannelId,
+    pub(crate) issued: Context,
+}
+
+impl Admission {
+    pub fn context(&self) -> Context {
+        self.issued
+    }
+}
+
 pub trait Transport {
+    /// Scoped adapters verify ownership and synchronized placement before
+    /// Control consumes the epoch or attempts to unlock the identity.
+    fn check_attempt(
+        &mut self,
+        _previous: Option<Context>,
+        _candidate: Context,
+        _channel: ChannelId,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+    /// Install the new callback scope before Control can publish Ready.
+    /// Ports without callback registration need no handoff.
+    fn bind_scope(&mut self, _admission: Admission) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Admission only. The adapter must correlate completion independently.
     fn enqueue(&mut self, command: Command) -> Result<(), Error>;
+    /// Only Files can authorize a directed negotiation. Adapters which
+    /// enforce consent at the wire boundary reject raw file commands.
+    fn enqueue_transfer(&mut self, approved: ApprovedTransfer) -> Result<(), Error> {
+        self.enqueue(approved.command())
+    }
     /// Retire only the matching request after its normalized acknowledgement.
     fn complete(&mut self, context: Context, id: RequestId);
     /// Retire matching local work. Server completion and rollback remain unverified.
@@ -21,6 +56,12 @@ pub trait Transport {
 pub trait KeyPort {
     /// Resolve an opaque handle for this pair. Never export key material.
     fn unlock(&self, server: NonZeroU64, identity: NonZeroU64) -> Result<NonZeroU64, Error>;
+
+    /// Resolve a handle for a connection attempt. Ports carrying attempt evidence
+    /// can enforce the full context. Pair-based ports use the default lookup.
+    fn unlock_for_attempt(&self, context: Context) -> Result<NonZeroU64, Error> {
+        self.unlock(context.server, context.identity)
+    }
 }
 
 pub trait AudioSource {
