@@ -13,7 +13,7 @@ FIXTURES = ROOT / "fixtures"
 def verify_inputs():
     manifest = (FIXTURES / "session.sha256").read_text(encoding="utf-8").splitlines()
     paths = sorted(FIXTURES.glob("session-v*.tsv"))
-    if [p.name for p in paths] != ["session-v1.tsv", "session-v2.tsv", "session-v3.tsv"]:
+    if [p.name for p in paths] != [f"session-v{version}.tsv" for version in range(1, 5)]:
         raise SystemExit("Unexpected fixture set")
     hashes = []
     for path in paths:
@@ -104,6 +104,8 @@ def check_kotlin_rejections(command, trace):
         ("false intermediate outcome", ack,
          f"{snapshot}\t{expiry.replace('8:1:10:uncertain', '8:1:10:accepted')}|{acceptance}"),
         ("stale callback admitted", "\tdropped\t-", "\tqueued\t-"),
+        ("corrupted snapshot capability evidence", "\t+:2,+:3\t", "\t+:1,+:3\t"),
+        ("corrupted delta capability evidence", "~+:2,+:3~", "~+:1,+:3~"),
     ]
     for label, original, replacement in corruptions:
         corrupted = trace.replace(original, replacement, 1)

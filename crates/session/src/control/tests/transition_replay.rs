@@ -1,9 +1,10 @@
 use super::*;
 use std::collections::BTreeMap;
 
-const VECTORS: &str = include_str!("../../../../../fixtures/session-v3.tsv");
+const V3: &str = include_str!("../../../../../fixtures/session-v3.tsv");
+const V4: &str = include_str!("../../../../../fixtures/session-v4.tsv");
 
-fn drain(client: &Client, mut cursor: Cursor) -> String {
+fn drain(client: &Client, mut cursor: Cursor, projection: PermissionProjection) -> String {
     let final_state = client.snapshot();
     if cursor.context != final_state.context {
         assert_eq!(client.next_batch(cursor, 1), Batch::Resync);
@@ -25,7 +26,7 @@ fn drain(client: &Client, mut cursor: Cursor) -> String {
             assert_eq!(change.view, final_state.view);
             assert_eq!(change.tree_revision, final_state.tree_revision);
         }
-        let fields = project(change.view, change.tree_revision);
+        let fields = project(change.view, change.tree_revision, projection);
         deltas.push(format!("{}~{}", to.revision, fields.join("~")));
         cursor = to;
     }
@@ -43,6 +44,32 @@ fn drain(client: &Client, mut cursor: Cursor) -> String {
     } else {
         deltas.join("|")
     }
+}
+
+fn capability_update(channel: ChannelId, scenario: u64) -> Update {
+    use Capability::{Available, Denied, Unsupported};
+    use DenialReason::{InsufficientTalkPower, PermissionMissing};
+    use Evidence::{Negotiation, ServerPermissions, Synthetic};
+    use UnsupportedReason::ServerFeatureUnavailable;
+
+    let (talk, broadcast) = match scenario {
+        0 => (
+            Denied(InsufficientTalkPower, ServerPermissions),
+            Unsupported(ServerFeatureUnavailable, Negotiation),
+        ),
+        1 => (Available(Synthetic), Available(Negotiation)),
+        2 => (Available(ServerPermissions), Available(Negotiation)),
+        3 => (
+            Denied(InsufficientTalkPower, ServerPermissions),
+            Denied(PermissionMissing, ServerPermissions),
+        ),
+        4 => (
+            Denied(PermissionMissing, ServerPermissions),
+            Denied(PermissionMissing, ServerPermissions),
+        ),
+        _ => panic!("unknown capability scenario {scenario}"),
+    };
+    Update::Permissions(channel, Permissions { talk, broadcast })
 }
 
 struct Replay {
@@ -69,6 +96,11 @@ impl Replay {
                 context(epoch),
                 client.sequence + 1,
                 Update::Placement(id(a)),
+            ),
+            "capabilities" => client.update(
+                context(epoch),
+                client.sequence + 1,
+                capability_update(id(a), b),
             ),
             "press" => {
                 let context = context(epoch);
@@ -106,10 +138,10 @@ impl Replay {
     }
 }
 
-fn replay() -> Vec<String> {
+fn replay(version: u8, vectors: &str, projection: PermissionProjection) -> Vec<String> {
     let mut replay = Replay::new();
     let mut trace = Vec::new();
-    for (index, row) in VECTORS.lines().skip(1).enumerate() {
+    for (index, row) in vectors.lines().skip(1).enumerate() {
         let f: Vec<_> = row.split('\t').collect();
         assert_eq!(f.len(), 19);
         let number = |column: usize| f[column].parse::<u64>().unwrap();
@@ -123,11 +155,11 @@ fn replay() -> Vec<String> {
         };
         let (error, probe) =
             result.map_or_else(|error| (error as u16, "-".into()), |probe| (0, probe));
-        let snapshot = encode(&replay.client, error);
-        let deltas = drain(&replay.client, cursor);
+        let snapshot = encode(&replay.client, error, projection);
+        let deltas = drain(&replay.client, cursor, projection);
         let actual = format!("{snapshot}\t{probe}\t{deltas}");
         assert_eq!(actual, f[4..].join("\t"), "line {} {action}", index + 2);
-        println!("TS6\t3\t{actual}");
+        println!("TS6\t{version}\t{actual}");
         trace.push(actual);
     }
     assert!(replay.client.transport.queued.is_empty());
@@ -136,9 +168,16 @@ fn replay() -> Vec<String> {
 
 #[test]
 fn replay_v3_checks_ordered_transitions_and_callback_registrations() {
-    let first = replay();
+    let first = replay(3, V3, PermissionProjection::Legacy);
     assert_eq!(first.len(), 50);
-    assert_eq!(first, replay());
+    assert_eq!(first, replay(3, V3, PermissionProjection::Legacy));
+}
+
+#[test]
+fn replay_v4_checks_capability_reasons_and_evidence() {
+    let first = replay(4, V4, PermissionProjection::WithEvidence);
+    assert_eq!(first.len(), 24);
+    assert_eq!(first, replay(4, V4, PermissionProjection::WithEvidence));
 }
 
 #[test]
@@ -152,7 +191,14 @@ fn replay_v3_idempotent_press_preserves_registration_and_samples() {
     let before = replay.client.snapshot();
     replay.apply(7, "press", 2, 0).unwrap();
     assert_eq!(replay.client.snapshot(), before);
-    assert_eq!(drain(&replay.client, before.cursor()), "-");
+    assert_eq!(
+        drain(
+            &replay.client,
+            before.cursor(),
+            PermissionProjection::Legacy
+        ),
+        "-"
+    );
     assert_eq!(replay.registrations.len(), 1);
     assert_eq!(replay.apply(7, "take", 1, 0).unwrap(), "42");
     assert_eq!(replay.apply(7, "sample", 1, 43).unwrap(), "queued");
