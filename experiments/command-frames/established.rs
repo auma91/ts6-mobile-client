@@ -171,6 +171,14 @@ impl<P: Port> Established<P> {
         })
     }
 
+    /// An unfinished prefix or held reply must drain before a later event
+    /// can certify membership. Outbound ACKs for the request may still arrive.
+    pub fn input_pending(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|active| active.reply.is_some() || !active.frames.at_command_boundary())
+    }
+
     /// For strictly ordered request/response phases only. Reject even the
     /// first authenticated response fragment before a full initial write.
     /// This is local ordering evidence only, never proof of peer acceptance.
