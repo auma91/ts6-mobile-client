@@ -401,6 +401,21 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         });
     }
 
+    fn publish_view(&mut self, before: View) {
+        let after = self.state.view;
+        if before.permissions != after.permissions
+            || before.mic_allowed != after.mic_allowed
+            || before.deafened != after.deafened
+            || is_pending(before.movement) != is_pending(after.movement)
+            || before.share != after.share
+        {
+            self.invalidate_capture();
+        }
+        if self.state.view != before {
+            self.publish();
+        }
+    }
+
     fn apply(&mut self, event: Event) {
         let room = self.room.apply(self.state.context.epoch.get(), event);
         let view = &mut self.state.view;
@@ -446,14 +461,19 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         Ok(())
     }
 
-    fn check_event(&mut self, context: Context, sequence: u64) -> Result<(), Error> {
+    fn check_event(&mut self, context: Context, sequence: u64) -> Result<u64, Error> {
         self.check_context(context)?;
         if sequence <= self.sequence {
             return Err(Error::Duplicate);
         }
         // A rejected result must never become valid when a later request is admitted.
         self.sequence = sequence;
-        Ok(())
+        let now = self.clock.now_ms();
+        if self.expire_move(now) {
+            self.publish();
+            return Err(Error::NotReady);
+        }
+        Ok(now)
     }
 
     /// An Ok result admits a command. Only a matching event confirms a write.
@@ -463,14 +483,22 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
             return Err(Error::Schema);
         }
         self.check_context(command.context)?;
+        let id = command.id;
+        let mut before = self.state.view;
         let safety = matches!(command.intent, Mute | Release | StopShare | Deafen(true));
-        // Privacy actions close capture without waiting on transport work.
-        if !safety {
+        if matches!(command.intent, Move(channel) if Some(channel) != before.channel)
+            && id.get() > self.last_id
+            && !is_pending(before.movement)
+        {
+            // Close capture before a due cancellation or move admission calls transport.
+            self.apply(Event::Interrupted);
+            self.expire_data_writes(self.clock.now_ms());
+        } else if !safety {
+            // Privacy actions close capture without waiting on transport work.
             self.tick();
             self.check_context(command.context)?;
+            before = self.state.view;
         }
-        let id = command.id;
-        let before = self.state.view;
         if let Press(generation) | ChooseSource(generation) = command.intent {
             if generation != before.capture_generation {
                 return Err(Error::Stale);
@@ -491,7 +519,10 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                 if is_pending(before.movement) {
                     return Err(Error::Busy);
                 }
-                self.enqueue_write(command)?;
+                if let Err(error) = self.enqueue_write(command) {
+                    self.publish_view(before);
+                    return Err(error);
+                }
                 self.cancel_channel_writes();
                 self.move_deadline = Some(self.ack_deadline());
                 self.move_acknowledged = false;
@@ -554,9 +585,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
             StopShare => self.apply(Event::StopShare),
         }
         self.last_id = self.last_id.max(id.get());
-        if self.state.view != before {
-            self.publish();
-        }
+        self.publish_view(before);
         Ok(())
     }
 
@@ -643,13 +672,15 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         Some((receipt.command.id, channel))
     }
 
-    fn place(&mut self, channel: ChannelId) {
+    fn place(&mut self, channel: ChannelId, now: u64) {
         if self.state.view.channel == Some(channel) {
+            self.expire_data_writes(now);
             return;
         }
-        self.cancel_channel_writes();
         self.state.view.permissions = Permissions::default();
         self.apply(Event::ServerMoved(channel));
+        self.expire_data_writes(now);
+        self.cancel_channel_writes();
 
         if let Some((_, target)) = self.pending_move() {
             if target == channel {
@@ -696,19 +727,14 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
 
     /// Sequence is the adapter's ordered event ID within the current epoch.
     pub fn update(&mut self, context: Context, sequence: u64, update: Update) -> Result<(), Error> {
-        self.check_event(context, sequence)?;
-        let now = self.clock.now_ms();
-        if matches!(
-            update,
-            Update::Ack(..) | Update::Placement(_) | Update::MoveConfirmed(..)
-        ) {
+        let now = self.check_event(context, sequence)?;
+        if matches!(update, Update::Ack(..) | Update::MoveConfirmed(..)) {
             // A result can reach the session before the owner's scheduled tick.
             self.tick_at(now);
-            self.check_context(context)?;
         }
         let before = self.state.view;
         match update {
-            Update::Placement(channel) => self.place(channel),
+            Update::Placement(channel) => self.place(channel, now),
             Update::Permissions(channel, permissions) => {
                 if before.channel != Some(channel) {
                     return Err(Error::WrongTarget);
@@ -718,11 +744,6 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                     && permissions.talk != Capability::Available
                 {
                     self.apply(Event::Mute);
-                }
-                if before.permissions.broadcast == Capability::Available
-                    && permissions.broadcast != Capability::Available
-                {
-                    self.invalidate_capture();
                 }
                 self.apply(Event::ShareAvailable(
                     permissions.broadcast == Capability::Available,
@@ -764,7 +785,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                     if !self.move_acknowledged {
                         self.acknowledge_move(id, channel, true, now)?;
                     }
-                    self.place(channel);
+                    self.place(channel, now);
                 }
             }
             Update::BroadcastResult(id, accepted) => {
@@ -776,9 +797,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
             Update::Interrupted => self.apply(Event::Interrupted),
             Update::Lost => self.end(Phase::Reconnecting, now),
         }
-        if self.state.view != before {
-            self.publish();
-        }
+        self.publish_view(before);
         Ok(())
     }
 
@@ -797,10 +816,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
 
     fn tick_at(&mut self, now: u64) {
         let before = self.state.view;
-        if self.move_deadline.is_some_and(|time| now >= time) {
-            // Location is unknown. Resynchronize before accepting room-bound work.
-            self.end(Phase::Reconnecting, now);
-        } else {
+        if !self.expire_move(now) {
             self.expire_data_writes(now);
         }
         if self.state.view != before {
@@ -808,12 +824,27 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         }
     }
 
-    fn expire_data_writes(&mut self, now: u64) {
-        if self.message_deadline.is_some_and(|time| now >= time) {
-            self.cancel_write(Write::Message, Outcome::Uncertain);
+    fn expire_move(&mut self, now: u64) -> bool {
+        if self.move_deadline.is_some_and(|time| now >= time) {
+            // Location is unknown. Resynchronize before accepting room-bound work.
+            self.end(Phase::Reconnecting, now);
+            true
+        } else {
+            false
         }
-        if self.transfer_deadline.is_some_and(|time| now >= time) {
-            self.cancel_write(Write::Transfer, Outcome::Uncertain);
+    }
+
+    fn expire_data_writes(&mut self, now: u64) {
+        let mut writes = [
+            (self.message_deadline, Write::Message),
+            (self.transfer_deadline, Write::Transfer),
+        ];
+        // Stable order preserves message before transfer at the same deadline.
+        writes.sort_by_key(|(deadline, _)| *deadline);
+        for (deadline, write) in writes {
+            if deadline.is_some_and(|time| now >= time) {
+                self.cancel_write(write, Outcome::Uncertain);
+            }
         }
     }
 

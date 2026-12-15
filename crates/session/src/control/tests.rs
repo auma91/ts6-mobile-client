@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::mock::*;
+use std::{cell::RefCell, rc::Rc};
 
 const VECTORS: &str = include_str!("../../../../fixtures/session-v2.tsv");
 type Client = Control<MockTransport, MockAudio, FakeClock>;
@@ -304,6 +305,8 @@ fn privacy_actions_purge_audio_before_return_even_under_backpressure() {
             client.submit(command(2, Intent::Move(id(50)))),
             Err(Error::Busy)
         );
+        assert!(!client.snapshot().view.microphone_open);
+        assert!(!client.audio.capture(context(7), 43));
         client.submit(command(1, intent)).unwrap();
         assert!(!client.audio.capture(context(7), 43));
         assert!(!client.snapshot().view.microphone_open);
@@ -689,7 +692,58 @@ fn muted_interruption_publishes_capture_invalidation() {
 
 fn assert_stale_capture(client: &mut Client, generation: CaptureGeneration) {
     for intent in [Intent::Press(generation), Intent::ChooseSource(generation)] {
-        assert_eq!(client.submit(command(1, intent)), Err(Error::Stale));
+        assert_eq!(
+            client.submit(command(client.last_id + 1, intent)),
+            Err(Error::Stale)
+        );
+    }
+}
+
+#[test]
+fn blocked_capture_tokens_expire_when_authorization_recovers() {
+    let mut client = open();
+    input(&mut client, context(7), "permissions", 10, 0).unwrap();
+    let denied = client.snapshot().view.capture_generation;
+    input(&mut client, context(7), "permissions", 10, 2).unwrap();
+    assert_stale_capture(&mut client, denied);
+
+    let mic_blocked = client.snapshot().view.capture_generation;
+    input(&mut client, context(7), "allow", 1, 0).unwrap();
+    assert_stale_capture(&mut client, mic_blocked);
+
+    client.submit(command(1, Intent::Deafen(true))).unwrap();
+    let deafened = client.snapshot().view.capture_generation;
+    client.submit(command(2, Intent::Deafen(false))).unwrap();
+    assert_stale_capture(&mut client, deafened);
+
+    let eligible = client.snapshot();
+    input(&mut client, context(7), "permissions", 10, 2).unwrap();
+    input(&mut client, context(7), "allow", 1, 0).unwrap();
+    client.submit(command(3, Intent::Deafen(false))).unwrap();
+    assert_eq!(client.snapshot(), eligible);
+    client.submit(command(4, press(&client))).unwrap();
+    assert!(client.snapshot().view.microphone_open);
+}
+
+#[test]
+fn source_picker_rotates_capture_through_cancel_and_live() {
+    for accepted in [false, true] {
+        let mut client = talker();
+        let off = client.snapshot().view.capture_generation;
+        client.submit(command(2, choose_source(&client))).unwrap();
+        assert_stale_capture(&mut client, off);
+        let choosing = client.snapshot().view.capture_generation;
+        client
+            .update(context(7), 3, Update::BroadcastResult(id(2), accepted))
+            .unwrap();
+        assert_stale_capture(&mut client, choosing);
+        if accepted {
+            let live = client.snapshot().view.capture_generation;
+            client.submit(command(3, Intent::StopShare)).unwrap();
+            assert_stale_capture(&mut client, live);
+        }
+        client.submit(command(4, choose_source(&client))).unwrap();
+        assert_eq!(client.snapshot().view.share, Share::Choosing(id(4)));
     }
 }
 
@@ -810,27 +864,102 @@ fn capture_generation_changes_when_room_or_authorization_changes() {
 #[test]
 fn move_waits_for_both_placement_and_ack() {
     for placement_first in [true, false] {
-        let mut client = open();
-        client.submit(command(1, Intent::Move(id(20)))).unwrap();
+        let mut client = talker();
+        client.submit(command(2, Intent::Move(id(20)))).unwrap();
         let placement = Update::Placement(id(20));
-        let ack = Update::Ack(id(1), true);
+        let ack = Update::Ack(id(2), true);
         let (first, second, expected_channel) = if placement_first {
             (placement, ack, id(20))
         } else {
             (ack, placement, id(10))
         };
-        client.update(context(7), 1, first).unwrap();
+        client.update(context(7), 3, first).unwrap();
         assert_eq!(client.snapshot().view.channel, Some(expected_channel));
         assert_eq!(
             client.snapshot().view.movement.unwrap().outcome,
             Outcome::Pending
         );
-        client.update(context(7), 2, second).unwrap();
+        if placement_first {
+            input(&mut client, context(7), "permissions", 20, 2).unwrap();
+        }
+        let blocked = client.snapshot().view.capture_generation;
+        client
+            .update(context(7), client.sequence + 1, second)
+            .unwrap();
         assert_eq!(client.snapshot().view.channel, Some(id(20)));
         assert_eq!(
             client.snapshot().view.movement.unwrap().outcome,
             Outcome::Accepted
         );
+        assert_stale_capture(&mut client, blocked);
+        input(&mut client, context(7), "permissions", 20, 2).unwrap();
+        client.submit(command(3, press(&client))).unwrap();
+        client.submit(command(4, choose_source(&client))).unwrap();
+    }
+}
+
+#[test]
+fn denied_move_invalidates_capture_from_pending_view() {
+    let mut client = talker();
+    client.submit(command(2, Intent::Move(id(20)))).unwrap();
+    let blocked = client.snapshot().view.capture_generation;
+    client
+        .update(context(7), 3, Update::Ack(id(2), false))
+        .unwrap();
+    assert_eq!(
+        client.snapshot().view.movement.unwrap().outcome,
+        Outcome::Denied
+    );
+    assert_stale_capture(&mut client, blocked);
+    client.submit(command(3, press(&client))).unwrap();
+    client.submit(command(4, choose_source(&client))).unwrap();
+}
+
+#[test]
+fn ordered_input_cannot_pass_an_expired_move_before_tick() {
+    let permissions = Update::Permissions(
+        id(20),
+        Permissions {
+            talk: Capability::Available,
+            broadcast: Capability::Available,
+        },
+    );
+    for update in [Some(permissions), Some(Update::MicPermission(true)), None] {
+        let run = |tick_first| {
+            let mut client = open();
+            client.submit(command(1, Intent::Move(id(20)))).unwrap();
+            client
+                .update(context(7), 1, Update::Placement(id(20)))
+                .unwrap();
+            client.clock.advance(ACK_TIMEOUT_MS);
+            let before = client.snapshot();
+            assert_eq!(client.update(context(6), 2, permissions), Err(Error::Stale));
+            assert_eq!(
+                client.update(context(7), 1, permissions),
+                Err(Error::Duplicate)
+            );
+            assert_eq!(client.snapshot(), before);
+            if tick_first {
+                client.tick();
+            }
+            let result = match update {
+                Some(update) => client.update(context(7), 2, update),
+                None => client.replace_tree(context(7), 2, &rooms()),
+            };
+            let after = client.snapshot();
+            assert_eq!(
+                result,
+                Err(Error::NotReady),
+                "{update:?}, tick first {tick_first}"
+            );
+            assert_eq!(after.view.phase, Phase::Reconnecting);
+            assert_eq!(after.view.channel, None);
+            assert_eq!(after.view.movement.unwrap().outcome, Outcome::Uncertain);
+            assert!(client.tree(after.cursor()).unwrap().is_empty());
+            assert_eq!(client.terminal_receipts(after.cursor()).unwrap().len(), 1);
+            after
+        };
+        assert_eq!(run(false), run(true));
     }
 }
 
@@ -907,6 +1036,237 @@ fn transfer_times_out_alongside_send_without_retry() {
         client.update(context(7), 1, Update::Ack(id(2), true)),
         Err(Error::WrongTarget)
     );
+}
+
+#[test]
+fn delayed_drain_preserves_independent_deadline_order_across_boundaries() {
+    for stagger in [0, 250] {
+        let run = |step_deadlines, finish| {
+            let mut client = open();
+            client
+                .submit(command(
+                    1,
+                    Intent::Transfer {
+                        channel: id(10),
+                        file: id(1),
+                    },
+                ))
+                .unwrap();
+            client.clock.advance(stagger);
+            client
+                .submit(command(
+                    2,
+                    Intent::Send {
+                        target: Target::Server,
+                        draft: id(2),
+                    },
+                ))
+                .unwrap();
+            client.clock.advance(ACK_TIMEOUT_MS - stagger);
+            if step_deadlines && stagger != 0 {
+                client.tick();
+                let view = client.snapshot().view;
+                assert_eq!(view.transfer.unwrap().outcome, Outcome::Uncertain);
+                assert_eq!(view.message.unwrap().outcome, Outcome::Pending);
+            }
+            client.clock.advance(stagger);
+            match finish {
+                0 => client.tick(),
+                1 => client.update(context(7), 1, Update::Lost).unwrap(),
+                2 => client.close(),
+                _ => unreachable!(),
+            }
+            assert!(client.transport.queued.is_empty());
+            assert_eq!(client.transport.cancellations, 2);
+            client
+                .terminal_receipts(client.snapshot().cursor())
+                .unwrap()
+                .iter()
+                .map(|receipt| (receipt.command.id, receipt.outcome))
+                .collect::<Vec<_>>()
+        };
+        let ids = if stagger == 0 { [2, 1] } else { [1, 2] };
+        let expected = ids.map(|n| (id(n), Outcome::Uncertain));
+        for finish in 0..=2 {
+            assert_eq!(run(true, finish), expected);
+            assert_eq!(run(false, finish), expected);
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct ObservedAudio(Rc<RefCell<MockAudio>>);
+
+impl AudioSource for ObservedAudio {
+    fn start(&mut self, context: Context) -> Result<(), Error> {
+        self.0.borrow_mut().start(context)
+    }
+
+    fn stop_and_purge(&mut self) {
+        self.0.borrow_mut().stop_and_purge();
+    }
+}
+
+struct ObservingTransport {
+    audio: ObservedAudio,
+    observed: Vec<(&'static str, Option<i16>, bool)>,
+    inner: MockTransport,
+    reject_move: bool,
+}
+
+impl ObservingTransport {
+    fn observe(&mut self, action: &'static str, context: Context) {
+        let mut audio = self.audio.0.borrow_mut();
+        self.observed
+            .push((action, audio.take(context), audio.capture(context, 43)));
+    }
+}
+
+impl Transport for ObservingTransport {
+    fn enqueue(&mut self, command: Command) -> Result<(), Error> {
+        if matches!(command.intent, Intent::Move(_)) {
+            self.observe("move enqueue", command.context);
+            if self.reject_move {
+                return Err(Error::Busy);
+            }
+        }
+        self.inner.enqueue(command)
+    }
+
+    fn complete(&mut self, context: Context, id: RequestId) {
+        self.inner.complete(context, id);
+    }
+
+    fn cancel(&mut self, context: Context, id: RequestId) {
+        self.observe("cancel", context);
+        self.inner.cancel(context, id);
+    }
+
+    fn disconnect(&mut self, context: Context) {
+        self.observe("disconnect", context);
+        self.inner.disconnect(context);
+    }
+}
+
+#[test]
+fn movement_and_disconnect_purge_capture_before_transport_calls() {
+    #[derive(Clone, Copy, Debug)]
+    enum Boundary {
+        Move,
+        BusyMove,
+        Placement,
+        Lost,
+        Close,
+    }
+
+    let context = context(7);
+    for boundary in [
+        Boundary::Move,
+        Boundary::BusyMove,
+        Boundary::Placement,
+        Boundary::Lost,
+        Boundary::Close,
+    ] {
+        for expired in [false, true] {
+            let audio = ObservedAudio::default();
+            let transport = ObservingTransport {
+                audio: audio.clone(),
+                observed: Vec::new(),
+                inner: MockTransport::default(),
+                reject_move: matches!(boundary, Boundary::BusyMove),
+            };
+            let mut client = Control::ready(
+                context,
+                id(10),
+                &keys(),
+                transport,
+                audio.clone(),
+                FakeClock::default(),
+            )
+            .unwrap();
+            client
+                .update(
+                    context,
+                    1,
+                    Update::Permissions(
+                        id(10),
+                        Permissions {
+                            talk: Capability::Available,
+                            broadcast: Capability::Available,
+                        },
+                    ),
+                )
+                .unwrap();
+            client
+                .update(context, 2, Update::MicPermission(true))
+                .unwrap();
+            let token = client.snapshot().view.capture_generation;
+            client.submit(command(1, Intent::Press(token))).unwrap();
+            assert!(audio.0.borrow_mut().capture(context, 42));
+            client
+                .submit(command(
+                    2,
+                    Intent::Transfer {
+                        channel: id(10),
+                        file: id(2),
+                    },
+                ))
+                .unwrap();
+            if expired {
+                client.clock.advance(ACK_TIMEOUT_MS);
+            }
+            let expected: &[&str] = match boundary {
+                Boundary::Move => {
+                    client.submit(command(3, Intent::Move(id(20)))).unwrap();
+                    if expired {
+                        &["cancel", "move enqueue"]
+                    } else {
+                        &["move enqueue", "cancel"]
+                    }
+                }
+                Boundary::BusyMove => {
+                    assert_eq!(
+                        client.submit(command(3, Intent::Move(id(20)))),
+                        Err(Error::Busy)
+                    );
+                    assert_eq!(client.snapshot().view.movement, None);
+                    assert_eq!(
+                        client.submit(command(3, Intent::Press(token))),
+                        Err(Error::Stale)
+                    );
+                    if expired {
+                        &["cancel", "move enqueue"]
+                    } else {
+                        &["move enqueue"]
+                    }
+                }
+                Boundary::Placement => {
+                    client
+                        .update(context, 3, Update::Placement(id(20)))
+                        .unwrap();
+                    &["cancel"]
+                }
+                Boundary::Lost => {
+                    client.update(context, 3, Update::Lost).unwrap();
+                    &["cancel", "disconnect"]
+                }
+                Boundary::Close => {
+                    client.close();
+                    &["cancel", "disconnect"]
+                }
+            };
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|action| (*action, None, false))
+                .collect();
+            assert_eq!(
+                client.transport.observed, expected,
+                "{boundary:?}, expired {expired}"
+            );
+            assert!(!client.snapshot().view.microphone_open);
+            assert!(!audio.0.borrow_mut().capture(context, 44));
+        }
+    }
 }
 
 #[test]
