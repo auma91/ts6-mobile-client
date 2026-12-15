@@ -694,6 +694,64 @@ fn assert_stale_capture(client: &mut Client, generation: CaptureGeneration) {
 }
 
 #[test]
+fn capture_generation_is_bound_to_context_and_placement() {
+    let ready = |context: Context, room| {
+        let mut client = Client::ready(
+            context,
+            id(room),
+            &MockKey {
+                server: context.server,
+                identity: context.identity,
+                locked: false,
+            },
+            MockTransport::default(),
+            MockAudio::default(),
+            FakeClock::default(),
+        )
+        .unwrap();
+        input(&mut client, context, "permissions", room, 2).unwrap();
+        input(&mut client, context, "allow", 1, 0).unwrap();
+        client
+    };
+    let original = context(7);
+    let old = ready(original, 10).snapshot();
+    for (current, room) in [
+        (
+            Context {
+                server: id(61),
+                ..original
+            },
+            10,
+        ),
+        (
+            Context {
+                identity: id(91),
+                ..original
+            },
+            10,
+        ),
+        (context(8), 10),
+        (original, 20),
+    ] {
+        let mut client = ready(current, room);
+        let before = client.snapshot();
+        assert_eq!(before.revision, old.revision);
+        let results = [
+            (1, Intent::Press(old.view.capture_generation)),
+            (2, Intent::ChooseSource(old.view.capture_generation)),
+        ]
+        .map(|(n, intent)| {
+            client.submit(Command {
+                context: current,
+                ..command(n, intent)
+            })
+        });
+        assert_eq!(results, [Err(Error::Stale); 2], "{current:?} in {room}");
+        assert_eq!(client.snapshot(), before);
+    }
+}
+
+#[test]
 fn capture_generation_changes_when_room_or_authorization_changes() {
     for update in [
         Update::Interrupted,
@@ -873,6 +931,103 @@ fn late_transfer_ack_cannot_confirm_before_periodic_tick() {
         Outcome::Uncertain
     );
     assert!(client.transport.queued.is_empty());
+}
+
+#[test]
+fn elapsed_transfer_deadline_takes_priority_over_cancellation() {
+    #[derive(Clone, Copy, Debug)]
+    enum Cancel {
+        Abort,
+        Lost,
+        Close,
+        Move,
+        Placement,
+    }
+
+    for action in [
+        Cancel::Abort,
+        Cancel::Lost,
+        Cancel::Close,
+        Cancel::Move,
+        Cancel::Placement,
+    ] {
+        let run = |elapsed, tick_first| {
+            let mut client = talker();
+            client
+                .submit(command(
+                    2,
+                    Intent::Send {
+                        target: Target::Server,
+                        draft: id(1),
+                    },
+                ))
+                .unwrap();
+            client
+                .submit(command(
+                    3,
+                    Intent::Transfer {
+                        channel: id(10),
+                        file: id(2),
+                    },
+                ))
+                .unwrap();
+            client.clock.advance(elapsed);
+            if tick_first {
+                client.tick();
+            }
+            let result = match action {
+                Cancel::Abort => client.submit(command(4, Intent::Abort(id(3)))),
+                Cancel::Lost => client.update(context(7), 3, Update::Lost),
+                Cancel::Close => {
+                    client.close();
+                    Ok(())
+                }
+                Cancel::Move => client.submit(command(4, Intent::Move(id(20)))),
+                Cancel::Placement => client.update(context(7), 3, Update::Placement(id(20))),
+            };
+            (result, client)
+        };
+
+        let (result, early) = run(ACK_TIMEOUT_MS - 1, false);
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            early.snapshot().view.transfer.unwrap().outcome,
+            Outcome::Aborted,
+            "{action:?}"
+        );
+
+        let (result, mut at_deadline) = run(ACK_TIMEOUT_MS, false);
+        let snapshot = at_deadline.snapshot();
+        assert_eq!(
+            snapshot.view.transfer.unwrap().outcome,
+            Outcome::Uncertain,
+            "{action:?}"
+        );
+        assert_eq!(
+            snapshot.view.message.unwrap().outcome,
+            Outcome::Uncertain,
+            "{action:?}"
+        );
+        assert_eq!(
+            at_deadline.audio.take(context(7)),
+            matches!(action, Cancel::Abort).then_some(42)
+        );
+
+        let (expected, tick_first) = run(ACK_TIMEOUT_MS, true);
+        assert_eq!(result, expected, "{action:?}");
+        assert_eq!(
+            at_deadline.terminal_receipts(snapshot.cursor()).unwrap(),
+            tick_first
+                .terminal_receipts(tick_first.snapshot().cursor())
+                .unwrap(),
+            "{action:?}"
+        );
+        assert_eq!(
+            at_deadline.transport.queued, tick_first.transport.queued,
+            "{action:?}"
+        );
+        assert_eq!(at_deadline.transport.cancellations, 2, "{action:?}");
+    }
 }
 
 #[test]
