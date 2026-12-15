@@ -217,7 +217,7 @@ impl<P: Port> Established<P> {
             .is_none_or(|active| active.reply.is_some() || !active.frames.at_command_boundary())
     }
 
-    /// Sticky hint for suppressing optional observations only. An unexpected
+    /// Sticky hint for withdrawing optional membership evidence. An unexpected
     /// command ID is checked before authentication and cannot prove packet loss.
     pub fn command_order_uncertain(&self) -> bool {
         self.0
