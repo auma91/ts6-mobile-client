@@ -1,8 +1,19 @@
-# Loopback UDP opening, response and command receive
+# UDP opening, response and command receive
 
 The UDP driver runs the hello, cookie echo, opt-in step 4 and opt-in initial command receive on one nonblocking loopback socket. The socket stays private throughout the exchange. [Driver source](../crates/session/src/transport/init1/udp.rs), [full connection issue](https://github.com/auma91/ts6-mobile-client/issues/10), [Init1 codec and outstanding live gates](init1.md).
 
-## Owner loop
+## Foreground connected socket
+
+The separate [Windows foreground probe](../experiments/connection/README.md#foreground-windows-opening)
+uses `UdpOpening::adopt_connected`. After independent approval the owner
+provides an untouched opening and transfers exclusive ownership of a fresh
+socket connected to the exact preview. Never retain a clone. The driver
+can check the peer and deadline but cannot establish socket history.
+Connected writes use the socket's peer throughout, including step 4, replay
+and ACKs. An unexpected or lost peer terminates setup. No fallback to
+unconnected sends, trust grant or login is available.
+
+## Loopback owner
 
 1. Resolve the route on the session's monotonic clock and approve the exact address and port. In the approved acquisition path, explicitly authorize the `ClientBuild` with `LoopbackAuthorization::for_build(&build)`. The library relies on the owner to authorize that descriptor and the route.
 2. Call `authorization.begin(&mut resolver, attempt, approved_endpoint, unix_seconds, nonce)`. The resolver checks both the server and epoch, then validates the exact address and port before consuming its one-use preview. A wrong server or epoch leaves the preview available for the approved attempt. The `Opening` uses the descriptor supplied to the authorization call. Supply a fresh nonce and the current Unix time for each attempt. The loopback example supplies deterministic fixture values. Both IPv4 and IPv6 loopback literals are supported. All other destinations and port zero are rejected before socket creation.

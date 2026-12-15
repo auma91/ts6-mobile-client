@@ -1,9 +1,10 @@
-//! One loopback Init1 exchange through unconfirmed agreement. No trust grant.
+//! One Init1 exchange through unconfirmed agreement. No trust grant.
 #![forbid(unsafe_code)]
 
 pub mod channel;
 pub mod direct;
 pub mod flow;
+pub mod profile;
 
 use std::{net::SocketAddr, task::Poll};
 use ts6_command_frames::opening::{OpeningEvent, OpeningReceiver, OpeningWithAcks};
