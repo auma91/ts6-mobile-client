@@ -94,6 +94,7 @@ impl PeerFingerprint {
 /// Issued once per verified handshake. Numeric candidates can repeat across drivers.
 pub struct VerifiedPeer {
     context: Context,
+    endpoint: SocketAddr,
     fingerprint: PeerFingerprint,
     token: SetupToken,
     client_init_taken: bool,
@@ -1044,6 +1045,7 @@ impl<B: Backend, C: Clock> Driver<B, C> {
                         self.setup_token = Some(token);
                         let evidence = VerifiedPeer {
                             context,
+                            endpoint,
                             fingerprint: peer.fingerprint,
                             token,
                             client_init_taken: false,
