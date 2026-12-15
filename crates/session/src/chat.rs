@@ -14,6 +14,8 @@ use std::num::NonZeroU64 as Id;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub mod wire;
+
 #[cfg(test)]
 mod tests;
 

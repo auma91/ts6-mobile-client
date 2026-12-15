@@ -1,0 +1,23 @@
+# Classic channel text wire codec
+
+The codec lives in `ts6_session::chat::wire`. Its inputs are an admitted Control command for sending and a complete authenticated command payload for receiving. The transport still owns packet authentication, reassembly, ordering and connection lifetime.
+
+## Send
+
+Use `write_channel_text` during `Transport::enqueue` after reserving write capacity. Pass the original `Command`, the `Payloads` shared with `Chat`, and the authenticated connection's live `Context` and settled room. Pass `None` for an unsettled or unknown room. The codec checks schema, connection and channel target before taking the exact staged payload once. Feed its bytes to that connection's writer in the same call. Discard pending transport output when its route becomes stale and never retry a taken payload. The adapter reports command completion independently through the existing Control acknowledgement path.
+
+The outgoing shape is `sendtextmessage targetmode=2 msg=<escaped UTF-8>`. Mode 2 uses the server's current channel, so the command carries no client-selected destination field. Local placement checks cover the route known when the adapter writes. A concurrent server-side move can change the placement the server uses to evaluate the command. The exact outgoing form and server behavior during a forced move are pending stock-client verification.
+
+## Receive
+
+Pass one complete `notifytextmessage` payload with its original authenticated `Context`, `Scope` and dense chat sequence to `receive_channel_text`. Preserve those values across delayed work. Update placement and membership in wire order. The lookup must resolve a connection-local `invokerid` slot using the authoritative assignment for the original scope and event sequence. Return `None` when that assignment is unavailable or ambiguous. A nickname, the numeric slot by itself, or a later occupant of a reused slot cannot establish the sender's stable chat UID.
+
+The supported notification has exactly one each of `targetmode=2`, `msg`, `invokerid` and `invokername` in any order. Additional fields require separate evidence before support. The decoder rejects duplicate fields, destination overrides, multiple rows, malformed UTF-8, raw control characters and unknown escapes. It checks the display name's syntax and size and discards it. Chat checks current placement and membership before accepting the mapped sender into the live conversation. Keep rejected events consumed in the transport stream and invalidate chat membership on a feed loss before reestablishing it from a complete snapshot.
+
+The shared escape rules preserve spaces, pipes, slashes, backslashes and the standard escaped control characters. Decoded message length is bounded by the chat limit of 4,096 UTF-8 bytes. An outgoing control character without a supported escape fails before invoking the writer. A live notification carries no trusted send correlation, so it uses `echo: None` even for the local sender. Codec activity supplies neither server history nor receipt or delivery confirmation.
+
+## Evidence
+
+The pinned HoneyBBQ library shows channel target mode `2` and the four-field `notifytextmessage` form. The repository retains its MIT notice. [Target mode enum](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/core/enums.ts), [client test](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/client.test.ts), [MIT notice](../third-party/HoneyBBQ/LICENSE)
+
+Run `cargo test --locked --offline -j2 -p ts6-session --lib chat::wire` for synthetic codec and session cases. Stock peer interoperability remains unverified.
