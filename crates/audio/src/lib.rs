@@ -41,7 +41,7 @@ pub use capture::{
 };
 pub use jitter::{JitterStats, PacketAdmission, JITTER_DELAY_MS, JITTER_FRAMES};
 pub use mixer::{Mixer, SpeakerGain, MAX_SPEAKERS};
-pub use playback::{playback, PlaybackCallback, PlaybackStats, PlaybackWriter};
+pub use playback::{playback, PlaybackCallback, PlaybackGuard, PlaybackStats, PlaybackWriter};
 pub use ts6_session::control::AudioCapture;
 pub use ts6_session::ports::AudioSource;
 
