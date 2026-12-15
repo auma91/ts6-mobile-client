@@ -1,8 +1,13 @@
 //! In-memory identity references and peer trust for the portable session.
 //!
-//! Authenticate the peer through the protocol adapter for each connection
-//! attempt. Use [`Store::connection_keys`] with that attempt's context and
-//! verified peer when handing the synchronized connection to the session.
+//! Take the driver's verified peer once per connection. Use the same
+//! [`Store::connection_keys`] port for authentication and admission. The
+//! immutable borrow holds the profile and pin stable through both checks.
+//! The backend must prove possession of the fingerprinted key and keep the
+//! same connection through quit. The host must retire setup and active work
+//! for a deleted registration, and close its Control on a synchronous
+//! terminal authentication error. Only explicit user action starts a new
+//! driver after a trust change. These bindings do not survive process exit.
 //! Message content stays in the session. This store keeps metadata in process memory.
 //!
 //! Profile deletion coordinates session retirement and material destruction
@@ -19,22 +24,22 @@
 //! Restored profiles start locked with empty local metadata.
 //!
 //! ```
-//! use ts6_session::control::{Context, Control, ReadyError};
-//! use ts6_session::ports::{AudioSource, Clock, Transport};
-//! use ts6_session::ChannelId;
-//! use ts6_store::{KeyPort, PeerFingerprint, Store};
+//! use ts6_session::control::Context;
+//! use ts6_session::ports::Clock;
+//! use ts6_session::transport::{Backend, Driver, Failure};
+//! use ts6_store::{KeyPort, Store};
 //!
-//! fn ready<T: Transport, A: AudioSource, C: Clock>(
-//!     context: Context,
-//!     channel: ChannelId,
-//!     store: &Store,
-//!     verified_peer: Option<PeerFingerprint>,
-//!     keys: &impl KeyPort,
-//!     (transport, audio, clock): (T, A, C),
-//! ) -> Result<Control<T, A, C>, ReadyError<T>> {
-//!     let keys = store.connection_keys(context, verified_peer, keys);
-//!     // On rejection the caller retains the transport to drain any pending quit.
-//!     Control::ready(context, channel, &keys, transport, audio, clock)
+//! fn authenticate<'a, B: Backend, C: Clock>(
+//!     driver: &mut Driver<B, C>,
+//!     candidate: Context,
+//!     store: &'a Store,
+//!     platform: &'a impl KeyPort,
+//! ) -> Result<impl KeyPort + 'a, Failure> {
+//!     let peer = driver.take_verified_peer(candidate)?;
+//!     let keys = store.connection_keys(peer, platform);
+//!     driver.authenticate(candidate, &keys)?;
+//!     // Pass these keys to Driver::ready or Driver::reconnect after sync.
+//!     Ok(keys)
 //! }
 //! ```
 
@@ -44,7 +49,8 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64 as Id;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use ts6_session::control::{Context, Error};
+use ts6_session::control::Error;
+use ts6_session::transport::{Failure, KeyRequest, SetupToken, VerifiedPeer};
 
 mod backup;
 mod deletion;
@@ -58,6 +64,7 @@ pub use deletion::{
 };
 pub use migration::{LegacyRecords, MigrationError, SchemaVersion};
 pub use ts6_session::ports::KeyPort;
+pub use ts6_session::transport::PeerFingerprint;
 
 const RECENTS_LIMIT: usize = 8;
 
@@ -74,14 +81,17 @@ impl Scope {
     }
 }
 
-/// An opaque fingerprint from a peer whose key the protocol adapter verified.
-/// The store compares fingerprints. The adapter verifies proof of possession.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct PeerFingerprint([u8; 32]);
+/// One explicit decision about a particular registration, server and pin revision.
+pub struct PeerConfirmation {
+    instance: ProfileInstance,
+    server: Id,
+    previous: Option<Arc<PeerFingerprint>>,
+    verified: PeerFingerprint,
+}
 
-impl PeerFingerprint {
-    pub fn new(verified_fingerprint: [u8; 32]) -> Self {
-        Self(verified_fingerprint)
+impl PeerConfirmation {
+    pub fn previous(&self) -> Option<PeerFingerprint> {
+        self.previous.as_deref().copied()
     }
 }
 
@@ -128,7 +138,7 @@ impl Bookmark {
 struct Profile {
     instance: ProfileInstance,
     state: ProfileState,
-    peers: BTreeMap<Id, PeerFingerprint>,
+    peers: BTreeMap<Id, Arc<PeerFingerprint>>,
     bookmarks: BTreeMap<(Id, Id), Bookmark>,
     recents_enabled: bool,
     recents: Vec<Id>,
@@ -165,7 +175,7 @@ impl Profile {
 
     fn check_peer(&self, server: Id, peer: Option<PeerFingerprint>) -> Result<(), StoreError> {
         match (self.peers.get(&server), peer) {
-            (Some(pinned), Some(observed)) if *pinned == observed => Ok(()),
+            (Some(pinned), Some(observed)) if **pinned == observed => Ok(()),
             (Some(_), Some(_)) => Err(StoreError::ChangedPeer),
             _ => Err(StoreError::UntrustedPeer),
         }
@@ -262,19 +272,35 @@ impl Store {
         Ok(profile)
     }
 
-    /// Record an explicit trust decision. Use `None` as the expectation for a
-    /// new pin, or the previously reviewed fingerprint to replace a pin.
-    pub fn confirm_peer(
-        &mut self,
+    /// Capture before presenting consent. Use the previous pin from this review.
+    pub fn prepare_peer(
+        &self,
         scope: Scope,
-        expected: Option<PeerFingerprint>,
         verified: PeerFingerprint,
-    ) -> Result<(), StoreError> {
-        let peers = &mut self.profile_mut(scope.identity)?.peers;
-        if peers.get(&scope.server).copied() != expected {
+    ) -> Result<PeerConfirmation, StoreError> {
+        let profile = self.profile(scope.identity)?;
+        Ok(PeerConfirmation {
+            instance: profile.instance.clone(),
+            server: scope.server,
+            previous: profile.peers.get(&scope.server).cloned(),
+            verified,
+        })
+    }
+
+    /// Reject a replaced profile or an intervening decision, even A -> B -> A.
+    pub fn confirm_peer(&mut self, review: PeerConfirmation) -> Result<(), StoreError> {
+        let profile = self.profile_mut(review.instance.identity())?;
+        let unchanged = match (profile.peers.get(&review.server), review.previous) {
+            (None, None) => true,
+            (Some(current), Some(previous)) => Arc::ptr_eq(current, &previous),
+            _ => false,
+        };
+        if profile.instance != review.instance || !unchanged {
             return Err(StoreError::TrustConflict);
         }
-        peers.insert(scope.server, verified);
+        profile
+            .peers
+            .insert(review.server, Arc::new(review.verified));
         Ok(())
     }
 
@@ -292,10 +318,11 @@ impl Store {
             .profile(scope.identity)?
             .peers
             .get(&scope.server)
-            .copied())
+            .map(|pin| **pin))
     }
 
-    /// Explicitly unlock a profile. Any failure leaves the profile locked.
+    /// Explicit local profile unlock. Any failure leaves the profile locked.
+    /// This does not authorize a driver or replace its connection checks.
     pub fn unlock_profile(
         &mut self,
         scope: Scope,
@@ -380,21 +407,32 @@ impl Store {
         Ok(&self.profile(identity)?.recents)
     }
 
-    /// Bind key access to a setup candidate and its authenticated peer.
-    /// Issued snapshot contexts cannot authorize a new attempt.
-    /// Supply the fingerprint verified on that attempt, or `None` if peer
-    /// evidence is unavailable. Use [`KeyPort::unlock_for_attempt`] with the
-    /// matching context. The first matching call consumes the capability even
-    /// if unlocking fails. Each new attempt requires fresh peer evidence.
+    fn connection_profile(
+        &self,
+        scope: Scope,
+        peer: PeerFingerprint,
+    ) -> Result<&Profile, StoreError> {
+        let profile = self.profile(scope.identity)?;
+        profile.check_peer(scope.server, Some(peer))?;
+        if !matches!(profile.state, ProfileState::Unlocked) {
+            return Err(StoreError::ProfileLocked);
+        }
+        Ok(profile)
+    }
+
+    /// Bind the platform lookup to evidence taken from one verified driver.
+    /// Raw pair and candidate lookups cannot consume this capability.
     pub fn connection_keys<'a, P: KeyPort>(
         &'a self,
-        context: Context,
-        peer: Option<PeerFingerprint>,
+        peer: VerifiedPeer,
         platform: &'a P,
     ) -> impl KeyPort + 'a {
+        let context = peer.context();
         ConnectionKeys {
-            store: self,
-            context,
+            profile: self.connection_profile(
+                Scope::new(context.server, context.identity),
+                peer.fingerprint(),
+            ),
             peer,
             platform,
             used: AtomicBool::new(false),
@@ -403,9 +441,8 @@ impl Store {
 }
 
 struct ConnectionKeys<'a, P> {
-    store: &'a Store,
-    context: Context,
-    peer: Option<PeerFingerprint>,
+    profile: Result<&'a Profile, StoreError>,
+    peer: VerifiedPeer,
     platform: &'a P,
     used: AtomicBool,
 }
@@ -415,26 +452,21 @@ impl<P: KeyPort> KeyPort for ConnectionKeys<'_, P> {
         Err(Error::Unverified)
     }
 
-    fn unlock_for_attempt(&self, context: Context) -> Result<Id, Error> {
-        if (context.server, context.identity) != (self.context.server, self.context.identity) {
-            return Err(Error::WrongTarget);
+    fn verify_peer(&self, token: SetupToken) -> Result<(), Failure> {
+        if !self.peer.matches(token) {
+            return Err(Failure::Stale);
         }
-        if context != self.context
-            || context != Context::new(context.server, context.identity, context.epoch)
-            || self.used.swap(true, Ordering::Relaxed)
-        {
+        self.profile.map(|_| ()).map_err(|error| match error {
+            StoreError::ChangedPeer => Failure::TrustChanged,
+            _ => Failure::Authentication,
+        })
+    }
+
+    fn unlock_for_connection(&self, request: &KeyRequest) -> Result<Id, Error> {
+        if !request.matches(&self.peer) || self.used.swap(true, Ordering::Relaxed) {
             return Err(Error::Stale);
         }
-        let profile = self
-            .store
-            .profile(context.identity)
-            .map_err(|_| Error::KeyUnavailable)?;
-        profile
-            .check_peer(context.server, self.peer)
-            .map_err(|_| Error::Unverified)?;
-        if !matches!(profile.state, ProfileState::Unlocked) {
-            return Err(Error::KeyUnavailable);
-        }
-        profile.verify_handle(self.platform.unlock_for_attempt(context))
+        let profile = self.profile.map_err(|_| Error::KeyUnavailable)?;
+        profile.verify_handle(self.platform.unlock_for_attempt(request.context()))
     }
 }

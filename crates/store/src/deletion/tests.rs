@@ -1,7 +1,5 @@
 use std::cell::{Cell, RefCell};
 
-use ts6_session::control::Context;
-
 use super::*;
 use crate::{Bookmark, KeyPort, LegacyRecords, PeerFingerprint, Scope};
 
@@ -77,7 +75,9 @@ fn setup(store: &mut Store, identity: Id, keys: &Keys) -> (Scope, PeerFingerprin
     let scope = Scope::new(id(1), identity);
     let peer = PeerFingerprint::new([5; 32]);
     store.register_profile(identity, keys.handle).unwrap();
-    store.confirm_peer(scope, None, peer).unwrap();
+    store
+        .confirm_peer(store.prepare_peer(scope, peer).unwrap())
+        .unwrap();
     store.unlock_profile(scope, Some(peer), keys).unwrap();
     store.set_recents_enabled(identity, true).unwrap();
     store.record_recent(scope, Some(peer)).unwrap();
@@ -88,17 +88,14 @@ fn setup(store: &mut Store, identity: Id, keys: &Keys) -> (Scope, PeerFingerprin
 }
 
 fn assert_pending(store: &mut Store, scope: Scope, peer: PeerFingerprint, keys: &Keys) {
-    let attempt = Context::new(scope.server, scope.identity, id(1));
     let previous_calls = keys.calls.get();
     assert_eq!(
         store.unlock_profile(scope, Some(peer), keys),
         Err(StoreError::DeletionPending)
     );
     assert_eq!(
-        store
-            .connection_keys(attempt, Some(peer), keys)
-            .unlock_for_attempt(attempt),
-        Err(Error::KeyUnavailable)
+        store.connection_profile(scope, peer).map(|_| ()),
+        Err(StoreError::DeletionPending)
     );
     assert_eq!(keys.calls.get(), previous_calls);
     assert_eq!(
@@ -118,7 +115,7 @@ fn assert_pending(store: &mut Store, scope: Scope, peer: PeerFingerprint, keys: 
         Err(StoreError::DeletionPending)
     ));
     assert_eq!(
-        store.confirm_peer(scope, Some(peer), peer),
+        store.prepare_peer(scope, peer).map(|_| ()),
         Err(StoreError::DeletionPending)
     );
     assert!(matches!(
@@ -161,7 +158,9 @@ fn partial_retirement_and_destruction_keep_the_profile_pending_until_retry_succe
     let (a, peer) = setup(&mut store, id(301), &a_keys);
     let (b, b_peer) = setup(&mut store, id(302), &b_keys);
     let a_other = Scope::new(id(2), a.identity);
-    store.confirm_peer(a_other, None, peer).unwrap();
+    store
+        .confirm_peer(store.prepare_peer(a_other, peer).unwrap())
+        .unwrap();
     store.record_recent(a_other, Some(peer)).unwrap();
     store
         .put_bookmark(a_other, Bookmark::new(id(40), "other.invalid".into()))
@@ -186,6 +185,7 @@ fn partial_retirement_and_destruction_keep_the_profile_pending_until_retry_succe
         lose_acknowledgement: true,
     };
     let confirmation = store.prepare_profile_deletion(a.identity).unwrap();
+    let peer_review = store.prepare_peer(a, peer).unwrap();
     assert!(calls.borrow().is_empty());
     assert_eq!(
         store.recents(a.identity).unwrap(),
@@ -208,6 +208,10 @@ fn partial_retirement_and_destruction_keep_the_profile_pending_until_retry_succe
         ]
     );
     assert_pending(&mut store, a, peer, &a_keys);
+    assert_eq!(
+        store.confirm_peer(peer_review),
+        Err(StoreError::DeletionPending)
+    );
     assert_pending(&mut store, a_other, peer, &a_keys);
     assert_eq!(
         store.register_profile(a.identity, id(999)),
@@ -239,13 +243,12 @@ fn partial_retirement_and_destruction_keep_the_profile_pending_until_retry_succe
             retained.bookmarks[&(a_other.server, id(40))].endpoint(),
             "other.invalid"
         );
-        assert!(retained.peers.get(&a.server) == Some(&peer));
+        assert!(retained.peers[&a.server].as_ref() == &peer);
         assert_eq!(sessions.active, [(b_instance.clone(), b.server)]);
-        let b_attempt = Context::new(b.server, b.identity, id(1));
         assert_eq!(
             store
-                .connection_keys(b_attempt, Some(b_peer), &b_keys)
-                .unlock_for_attempt(b_attempt),
+                .connection_profile(b, b_peer)
+                .map(|profile| profile.instance.handle()),
             Ok(b_keys.handle)
         );
     }
@@ -287,18 +290,19 @@ fn partial_retirement_and_destruction_keep_the_profile_pending_until_retry_succe
     assert!(store.bookmark(a_other, id(40)).unwrap().is_none());
     assert!(store.pinned_peer(a).unwrap().is_none());
 
-    store.confirm_peer(a, None, peer).unwrap();
+    store
+        .confirm_peer(store.prepare_peer(a, peer).unwrap())
+        .unwrap();
     store.unlock_profile(a, Some(peer), &a_keys).unwrap();
     assert_eq!(
         store.confirm_profile_deletion(&confirmation, &mut sessions, &mut material),
         Err(StoreError::StaleDeletionConfirmation)
     );
     assert_eq!(calls.borrow().len(), 5);
-    let attempt = Context::new(a.server, a.identity, id(1));
     assert_eq!(
         store
-            .connection_keys(attempt, Some(peer), &a_keys)
-            .unlock_for_attempt(attempt),
+            .connection_profile(a, peer)
+            .map(|profile| profile.instance.handle()),
         Ok(a_keys.handle)
     );
     assert_eq!(store.recents(b.identity).unwrap(), [b.server]);
@@ -356,11 +360,10 @@ fn foreign_confirmation_and_reused_platform_handle_cannot_delete_a_replacement()
     assert_eq!(material.remaining, 1);
     assert_eq!(sessions.active, [(replacement, scope.server)]);
     assert_eq!(other.recents(scope.identity).unwrap(), [scope.server]);
-    let attempt = Context::new(scope.server, scope.identity, id(1));
     assert_eq!(
         other
-            .connection_keys(attempt, Some(peer), &keys)
-            .unlock_for_attempt(attempt),
+            .connection_profile(scope, peer)
+            .map(|profile| profile.instance.handle()),
         Ok(keys.handle)
     );
 }

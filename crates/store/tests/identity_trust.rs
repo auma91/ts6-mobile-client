@@ -1,12 +1,14 @@
 use std::cell::{Cell, RefCell};
 use std::num::NonZeroU64;
 use ts6_session::control::{AudioCapture, Command, Context, Control, Error, Phase, Update};
-use ts6_session::ports::{AudioSource, Clock, Transport};
-use ts6_session::RequestId;
+use ts6_session::ports::{AudioSource, Clock};
+use ts6_session::transport::Failure;
 use ts6_store::{
     Bookmark, KeyPort, LegacyRecords, MigrationError, PeerFingerprint, SchemaVersion, Scope, Store,
     StoreError,
 };
+
+mod driver;
 
 fn id(value: u64) -> NonZeroU64 {
     NonZeroU64::new(value).unwrap()
@@ -41,45 +43,9 @@ impl KeyPort for Keys {
     }
 }
 
-struct Connection<'a> {
-    attempts: &'a RefCell<Vec<Context>>,
-    disconnected: &'a RefCell<Vec<Context>>,
-}
-
-impl Transport for Connection<'_> {
-    fn enqueue(&mut self, _: Command) -> Result<(), Error> {
-        panic!("unexpected command")
-    }
-
-    fn complete(&mut self, _: Context, _: RequestId) {
-        panic!("unexpected completion")
-    }
-
-    fn cancel(&mut self, _: Context, _: RequestId) {
-        panic!("unexpected cancellation")
-    }
-
-    fn disconnect(&mut self, context: Context) {
-        let mut attempts = self.attempts.borrow_mut();
-        let index = attempts.iter().position(|entry| *entry == context).unwrap();
-        attempts.remove(index);
-        self.disconnected.borrow_mut().push(context);
-    }
-}
-
-// Mirror the transport handoff only after a successful Control admission.
-fn bind(attempts: &RefCell<Vec<Context>>, candidate: Context, issued: Context) -> Context {
-    assert_eq!(
-        Context::new(issued.server, issued.identity, issued.epoch),
-        candidate
-    );
-    assert_ne!(candidate, issued);
-    let mut attempts = attempts.borrow_mut();
-    *attempts
-        .iter_mut()
-        .find(|entry| **entry == candidate)
-        .unwrap() = issued;
-    issued
+fn pin(store: &mut Store, scope: Scope, fingerprint: PeerFingerprint) {
+    let review = store.prepare_peer(scope, fingerprint).unwrap();
+    store.confirm_peer(review).unwrap();
 }
 
 struct Audio<'a>(&'a Cell<usize>);
@@ -103,284 +69,31 @@ impl Clock for FixedClock {
 }
 
 #[test]
-fn admission_checks_peer_scope_and_lock_before_platform_unlock() {
-    let initial = context(1);
-    let scope = Scope::new(initial.server, initial.identity);
-    let handle = id(31);
-    let platform = Keys::new(handle);
+fn pending_peer_review_rejects_foreign_profiles_and_intervening_pin_changes() {
+    let scope = Scope::new(id(1), id(2));
     let mut store = Store::default();
-    store.register_profile(initial.identity, handle).unwrap();
-
-    assert_eq!(
-        store.check_peer(scope, Some(peer(1))),
-        Err(StoreError::UntrustedPeer)
-    );
-    assert_eq!(
-        store
-            .connection_keys(initial, Some(peer(1)), &platform)
-            .unlock_for_attempt(initial),
-        Err(Error::Unverified)
-    );
-
-    store.confirm_peer(scope, None, peer(1)).unwrap();
-    assert_eq!(
-        store
-            .connection_keys(initial, Some(peer(1)), &platform)
-            .unlock_for_attempt(initial),
-        Err(Error::KeyUnavailable)
-    );
-    assert!(platform.calls.borrow().is_empty());
-
-    store
-        .unlock_profile(scope, Some(peer(1)), &platform)
-        .unwrap();
-    platform.calls.borrow_mut().clear();
-    let approved = store.connection_keys(initial, Some(peer(1)), &platform);
-    assert_eq!(
-        approved.unlock(initial.server, initial.identity),
-        Err(Error::Unverified)
-    );
-    assert_eq!(
-        approved.unlock_for_attempt(Context::new(id(9), initial.identity, initial.epoch)),
-        Err(Error::WrongTarget)
-    );
-    assert_eq!(
-        approved.unlock_for_attempt(Context::new(initial.server, id(9), initial.epoch)),
-        Err(Error::WrongTarget)
-    );
-    assert!(platform.calls.borrow().is_empty());
-
-    let unrelated = context(20);
-    let attempts = RefCell::new(vec![unrelated]);
-    let disconnected = RefCell::new(Vec::new());
-    let stops = Cell::new(0);
-    for (epoch, observation) in [(1, None), (2, Some(peer(2)))] {
-        let attempt = context(epoch);
-        attempts.borrow_mut().push(attempt);
-        let keys = store.connection_keys(attempt, observation, &platform);
-        let result = Control::ready(
-            attempt,
-            id(5),
-            &keys,
-            Connection {
-                attempts: &attempts,
-                disconnected: &disconnected,
-            },
-            Audio(&stops),
-            FixedClock,
-        );
-        let rejected = result.err().expect("unverified peer");
-        assert_eq!(rejected.error, Error::Unverified);
-        assert_eq!(*rejected.transport.attempts.borrow(), [unrelated]);
+    let mut foreign = Store::default();
+    for owner in [&mut store, &mut foreign] {
+        owner.register_profile(scope.identity, id(31)).unwrap();
     }
-    assert!(platform.calls.borrow().is_empty());
-    assert_eq!(*attempts.borrow(), [unrelated]);
-    assert_eq!(*disconnected.borrow(), [context(1), context(2)]);
-    assert_eq!(stops.get(), 2);
+    let first_use = store.prepare_peer(scope, peer(1)).unwrap();
+    let elsewhere = foreign.prepare_peer(scope, peer(1)).unwrap();
     assert_eq!(
-        store.check_peer(scope, Some(peer(2))),
-        Err(StoreError::ChangedPeer)
+        store.confirm_peer(elsewhere),
+        Err(StoreError::TrustConflict)
     );
-    assert_eq!(approved.unlock_for_attempt(initial), Ok(handle));
-    assert_eq!(approved.unlock_for_attempt(initial), Err(Error::Stale));
-    assert!(platform.calls.borrow().iter().copied().eq([scope]));
-}
-
-#[test]
-fn reconnect_requires_fresh_peer_evidence_for_its_epoch() {
-    let first = context(1);
-    let reused = context(2);
-    let unused = context(3);
-    let mismatched = context(4);
-    let fresh = context(5);
-    let scope = Scope::new(first.server, first.identity);
-    let handle = id(31);
-    let platform = Keys::new(handle);
-    let mut store = Store::default();
-    store.register_profile(first.identity, handle).unwrap();
-    store.confirm_peer(scope, None, peer(1)).unwrap();
-    store
-        .unlock_profile(scope, Some(peer(1)), &platform)
-        .unwrap();
-    platform.calls.borrow_mut().clear();
-
-    let attempts = RefCell::new(vec![first]);
-    let disconnected = RefCell::new(Vec::new());
-    let stops = Cell::new(0);
-    let first_keys = store.connection_keys(first, Some(peer(1)), &platform);
-    let mut control = Control::ready(
-        first,
-        id(5),
-        &first_keys,
-        Connection {
-            attempts: &attempts,
-            disconnected: &disconnected,
-        },
-        Audio(&stops),
-        FixedClock,
-    )
-    .unwrap();
-    let first = bind(&attempts, first, control.snapshot().context);
-    let candidate = context(1);
-    let candidate_keys = store.connection_keys(candidate, Some(peer(1)), &platform);
-    assert_eq!(candidate_keys.unlock_for_attempt(first), Err(Error::Stale));
-    let issued_keys = store.connection_keys(first, Some(peer(1)), &platform);
-    assert_eq!(issued_keys.unlock_for_attempt(candidate), Err(Error::Stale));
-    assert_eq!(issued_keys.unlock_for_attempt(first), Err(Error::Stale));
-    assert_eq!(platform.calls.borrow().len(), 1);
-    control.update(first, 1, Update::Lost).unwrap();
-
-    attempts.borrow_mut().push(reused);
+    assert!(store.pinned_peer(scope).unwrap().is_none());
+    pin(&mut store, scope, peer(1));
     assert_eq!(
-        (
-            control.reconnect(reused, id(5), &first_keys),
-            platform.calls.borrow().len(),
-        ),
-        (Err(Error::Stale), 1)
+        store.confirm_peer(first_use),
+        Err(StoreError::TrustConflict)
     );
-
-    let unused_keys = store.connection_keys(unused, Some(peer(1)), &platform);
-    attempts.borrow_mut().extend([unused, mismatched]);
-    assert_eq!(
-        control.reconnect(mismatched, id(5), &unused_keys),
-        Err(Error::Stale)
-    );
-    assert_eq!(platform.calls.borrow().len(), 1);
-    assert_eq!(control.snapshot().context, first);
-    assert_eq!(control.snapshot().view.phase, Phase::Reconnecting);
-    assert_eq!(*attempts.borrow(), [unused]);
-    assert_eq!(*disconnected.borrow(), [first, reused, mismatched]);
-
-    attempts.borrow_mut().push(fresh);
-    control
-        .reconnect(
-            fresh,
-            id(6),
-            &store.connection_keys(fresh, Some(peer(1)), &platform),
-        )
-        .unwrap();
-    assert_eq!(platform.calls.borrow().len(), 2);
-    let fresh = bind(&attempts, fresh, control.snapshot().context);
-    assert_eq!(control.snapshot().view.phase, Phase::Ready);
-    assert!(!control.snapshot().view.microphone_open);
-    control.close();
-    assert_eq!(*attempts.borrow(), [unused]);
-    assert_eq!(*disconnected.borrow(), [first, reused, mismatched, fresh]);
-}
-
-#[test]
-fn failed_platform_unlock_retires_only_attempted_epoch_and_requires_fresh_epoch() {
-    let failed = context(1);
-    let first = context(2);
-    let scope = Scope::new(first.server, first.identity);
-    let mut store = Store::default();
-    let handle = id(31);
-    let platform = Keys::new(handle);
-    store.register_profile(first.identity, handle).unwrap();
-    store.confirm_peer(scope, None, peer(1)).unwrap();
-    store
-        .unlock_profile(scope, Some(peer(1)), &platform)
-        .unwrap();
-    let attempts = RefCell::new(vec![failed]);
-    let disconnected = RefCell::new(Vec::new());
-    let stops = Cell::new(0);
-    platform.result.set(Err(Error::KeyUnavailable));
-    let result = Control::ready(
-        failed,
-        id(5),
-        &store.connection_keys(failed, Some(peer(1)), &platform),
-        Connection {
-            attempts: &attempts,
-            disconnected: &disconnected,
-        },
-        Audio(&stops),
-        FixedClock,
-    );
-    let rejected = result.err().expect("key unavailable");
-    assert_eq!(rejected.error, Error::KeyUnavailable);
-    assert!(rejected.transport.attempts.borrow().is_empty());
-    assert!(attempts.borrow().is_empty());
-    assert_eq!(*disconnected.borrow(), [failed]);
-
-    platform.result.set(Ok(handle));
-    attempts.borrow_mut().push(first);
-    let mut control = Control::ready(
-        first,
-        id(5),
-        &store.connection_keys(first, Some(peer(1)), &platform),
-        Connection {
-            attempts: &attempts,
-            disconnected: &disconnected,
-        },
-        Audio(&stops),
-        FixedClock,
-    )
-    .unwrap();
-    assert_eq!(control.snapshot().view.phase, Phase::Ready);
-    assert!(!control.snapshot().view.microphone_open);
-    let first = bind(&attempts, first, control.snapshot().context);
-    control.update(first, 1, Update::Lost).unwrap();
-
-    let changed = context(3);
-    attempts.borrow_mut().push(changed);
-    let call_count = platform.calls.borrow().len();
-    let changed_keys = store.connection_keys(changed, Some(peer(2)), &platform);
-    assert_eq!(
-        control.reconnect(changed, id(5), &changed_keys),
-        Err(Error::Unverified)
-    );
-    assert_eq!(platform.calls.borrow().len(), call_count);
-
-    let wrong_handle = context(4);
-    attempts.borrow_mut().push(wrong_handle);
-    platform.result.set(Ok(id(32)));
-    let keys = store.connection_keys(wrong_handle, Some(peer(1)), &platform);
-    assert_eq!(
-        control.reconnect(wrong_handle, id(5), &keys),
-        Err(Error::KeyUnavailable)
-    );
-
-    let unavailable = context(5);
-    attempts.borrow_mut().push(unavailable);
-    platform.result.set(Err(Error::Busy));
-    let keys = store.connection_keys(unavailable, Some(peer(1)), &platform);
-    assert_eq!(
-        control.reconnect(unavailable, id(5), &keys),
-        Err(Error::Busy)
-    );
-    assert_eq!(control.snapshot().context, first);
-    assert_eq!(control.snapshot().view.phase, Phase::Reconnecting);
-    assert_eq!(
-        *disconnected.borrow(),
-        [failed, first, changed, wrong_handle, unavailable]
-    );
-    assert!(attempts.borrow().is_empty());
-
-    platform.result.set(Ok(handle));
-    let call_count = platform.calls.borrow().len();
-    assert_eq!(keys.unlock_for_attempt(unavailable), Err(Error::Stale));
-    assert_eq!(
-        control.reconnect(unavailable, id(5), &keys),
-        Err(Error::Stale)
-    );
-    assert_eq!(platform.calls.borrow().len(), call_count);
-    let fresh = context(6);
-    attempts.borrow_mut().push(fresh);
-    control
-        .reconnect(
-            fresh,
-            id(6),
-            &store.connection_keys(fresh, Some(peer(1)), &platform),
-        )
-        .unwrap();
-    let fresh = bind(&attempts, fresh, control.snapshot().context);
-    assert_eq!(control.snapshot().view.phase, Phase::Ready);
-    control.close();
-    assert!(attempts.borrow().is_empty());
-    assert_eq!(
-        *disconnected.borrow(),
-        [failed, first, changed, wrong_handle, unavailable, fresh]
-    );
+    let obsolete = store.prepare_peer(scope, peer(3)).unwrap();
+    assert!(obsolete.previous() == Some(peer(1)));
+    pin(&mut store, scope, peer(2));
+    pin(&mut store, scope, peer(1));
+    assert_eq!(store.confirm_peer(obsolete), Err(StoreError::TrustConflict));
+    assert!(store.pinned_peer(scope).unwrap() == Some(peer(1)));
 }
 
 #[test]
@@ -405,7 +118,7 @@ fn explicit_replacement_lock_and_failed_unlock_are_profile_local() {
         Err(StoreError::DuplicateProfile)
     );
 
-    store.confirm_peer(a, None, peer(1)).unwrap();
+    pin(&mut store, a, peer(1));
     assert_eq!(
         store.check_peer(b, Some(peer(1))),
         Err(StoreError::UntrustedPeer)
@@ -414,19 +127,13 @@ fn explicit_replacement_lock_and_failed_unlock_are_profile_local() {
         store.check_peer(other_server, Some(peer(1))),
         Err(StoreError::UntrustedPeer)
     );
-    store.confirm_peer(b, None, peer(2)).unwrap();
-    assert_eq!(
-        store.confirm_peer(a, None, peer(3)),
-        Err(StoreError::TrustConflict)
-    );
-    assert_eq!(
-        store.confirm_peer(a, Some(peer(2)), peer(3)),
-        Err(StoreError::TrustConflict)
-    );
+    pin(&mut store, b, peer(2));
     assert_eq!(store.check_peer(a, Some(peer(1))), Ok(()));
     let previous = store.pinned_peer(a).unwrap();
     assert!(previous == Some(peer(1)));
-    store.confirm_peer(a, previous, peer(3)).unwrap();
+    let review = store.prepare_peer(a, peer(3)).unwrap();
+    assert!(review.previous() == previous);
+    store.confirm_peer(review).unwrap();
     assert_eq!(
         store.check_peer(a, Some(peer(1))),
         Err(StoreError::ChangedPeer)
@@ -442,28 +149,19 @@ fn explicit_replacement_lock_and_failed_unlock_are_profile_local() {
     );
     let before = platform.calls.borrow().len();
     assert_eq!(
-        store
-            .connection_keys(attempt_a, Some(peer(3)), &platform)
-            .unlock_for_attempt(attempt_a),
-        Err(Error::KeyUnavailable)
+        driver::admit(&store, attempt_a, 3, &platform),
+        Err(Failure::Authentication)
     );
     assert_eq!(platform.calls.borrow().len(), before);
-    assert_eq!(
-        store
-            .connection_keys(attempt_b, Some(peer(2)), &platform)
-            .unlock_for_attempt(attempt_b),
-        Ok(b_handle)
-    );
+    assert_eq!(driver::admit(&store, attempt_b, 2, &platform), Ok(()));
 
     platform.result.set(Ok(a_handle));
     store.unlock_profile(a, Some(peer(3)), &platform).unwrap();
     store.lock_profile(a.identity).unwrap();
     let before = platform.calls.borrow().len();
     assert_eq!(
-        store
-            .connection_keys(attempt_a, Some(peer(3)), &platform)
-            .unlock_for_attempt(attempt_a),
-        Err(Error::KeyUnavailable)
+        driver::admit(&store, attempt_a, 3, &platform),
+        Err(Failure::Authentication)
     );
     assert_eq!(platform.calls.borrow().len(), before);
     assert_eq!(store.check_peer(b, Some(peer(2))), Ok(()));
@@ -507,7 +205,7 @@ fn bookmarks_and_opt_in_recents_are_isolated() {
     ));
 
     let keys = Keys::new(id(31));
-    store.confirm_peer(a, None, peer(1)).unwrap();
+    pin(&mut store, a, peer(1));
     assert_eq!(
         store.record_recent(a, Some(peer(1))),
         Err(StoreError::ProfileLocked)
@@ -522,7 +220,7 @@ fn bookmarks_and_opt_in_recents_are_isolated() {
     );
     for server in 10..20 {
         let scope = Scope::new(id(server), a.identity);
-        store.confirm_peer(scope, None, peer(1)).unwrap();
+        pin(&mut store, scope, peer(1));
         store.record_recent(scope, Some(peer(1))).unwrap();
     }
     let repeated = Scope::new(id(14), a.identity);
@@ -571,10 +269,8 @@ fn migration_publishes_only_after_commit_and_can_retry_from_original_records() {
         Err(StoreError::MigrationRequired)
     ));
     assert_eq!(
-        store
-            .connection_keys(attempt, Some(peer(1)), &keys)
-            .unlock_for_attempt(attempt),
-        Err(Error::KeyUnavailable)
+        driver::admit(&store, attempt, 1, &keys),
+        Err(Failure::Authentication)
     );
     assert!(keys.calls.borrow().is_empty());
 
@@ -597,28 +293,16 @@ fn migration_publishes_only_after_commit_and_can_retry_from_original_records() {
     );
     assert!(store.recents(a.identity).unwrap().is_empty());
     assert_eq!(
-        store
-            .connection_keys(attempt, Some(peer(1)), &keys)
-            .unlock_for_attempt(attempt),
-        Err(Error::KeyUnavailable)
+        driver::admit(&store, attempt, 1, &keys),
+        Err(Failure::Authentication)
     );
     assert!(keys.calls.borrow().is_empty());
     store.unlock_profile(a, Some(peer(1)), &keys).unwrap();
-    assert_eq!(
-        store
-            .connection_keys(attempt, Some(peer(1)), &keys)
-            .unlock_for_attempt(attempt),
-        Ok(id(31))
-    );
+    assert_eq!(driver::admit(&store, attempt, 1, &keys), Ok(()));
     store
         .migrate(|| panic!("current schema should skip commit"))
         .unwrap();
-    assert_eq!(
-        store
-            .connection_keys(attempt, Some(peer(1)), &keys)
-            .unlock_for_attempt(attempt),
-        Ok(id(31))
-    );
+    assert_eq!(driver::admit(&store, attempt, 1, &keys), Ok(()));
 }
 
 #[test]
