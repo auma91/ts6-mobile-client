@@ -23,11 +23,11 @@ agreed on SHA-256
 The archive reports commit `ab7a371cf9827f1c2bab89ab27eea1abbc1381c3` and a dirty tree.
 The tagged manifest says 0.0.0. The [publish workflow](https://github.com/Dr1mH4X/tsclient-rs/blob/ab7a371cf9827f1c2bab89ab27eea1abbc1381c3/.github/workflows/publish.yml#L38-L42)
 updates that version from the tag and permits a dirty build. This explains a version
-difference without proving what else changed. Compare the seven named files below
+difference without proving what else changed. Compare the eight named files below
 byte for byte against that commit before relying on the observations.
 
 - `LICENSE`, `README.md`, `src/types.rs` and `src/handshake/mod.rs` matched.
-- `src/discovery.rs`, `src/client/commands.rs` and `src/transfer.rs` matched.
+- `src/discovery.rs`, `src/client/commands.rs` `src/transfer.rs` and `src/client/reconnect.rs` matched.
 
 The comparison read registry bytes in memory. No library code was built or executed.
 Dependency closure, notices and target builds remain unverified.
@@ -39,7 +39,7 @@ Dependency closure, notices and target builds remain unverified.
 | Client identification | Empty or missing fields fall back to [bundled version, platform and signature values](https://github.com/Dr1mH4X/tsclient-rs/blob/ab7a371cf9827f1c2bab89ab27eea1abbc1381c3/src/handshake/mod.rs#L15-L54). The [initialization packet](https://github.com/Dr1mH4X/tsclient-rs/blob/ab7a371cf9827f1c2bab89ab27eea1abbc1381c3/src/handshake/mod.rs#L174-L202) derives a stable hardware field from the client public key. | Require an authorized, truthful identification path with no fallback. Review the stable identifier and prohibit presentation of a saved identity or proof to an unverified peer. Verify password disclosure separately. |
 | Discovery | [Options](https://github.com/Dr1mH4X/tsclient-rs/blob/ab7a371cf9827f1c2bab89ab27eea1abbc1381c3/src/types.rs#L2356-L2375) accept an injected resolver. The [default path](https://github.com/Dr1mH4X/tsclient-rs/blob/ab7a371cf9827f1c2bab89ab27eea1abbc1381c3/src/discovery.rs#L321-L349) considers nickname resolution, SRV and TSDNS. | Use only a previously approved numeric destination from the project resolver. Demonstrate zero unapproved queries, secondary connections or retries. |
 | Classic files | [Data methods](https://github.com/Dr1mH4X/tsclient-rs/blob/ab7a371cf9827f1c2bab89ab27eea1abbc1381c3/src/client/commands.rs#L1235-L1271) take a host and transfer information. [Opening the transfer](https://github.com/Dr1mH4X/tsclient-rs/blob/ab7a371cf9827f1c2bab89ab27eea1abbc1381c3/src/transfer.rs#L308-L332) dials and writes a key inside one operation. | Keep those helpers unavailable. Bind approval to the pending operation before dialing and check the connected endpoint before allowing a token write. Verify both directions and revocation with the offline observer. |
-| Lifetime | The candidate has [connection task ownership](https://github.com/Dr1mH4X/tsclient-rs/blob/ab7a371cf9827f1c2bab89ab27eea1abbc1381c3/src/client/reconnect.rs#L22-L43) and [cancellation handling](https://github.com/Dr1mH4X/tsclient-rs/blob/ab7a371cf9827f1c2bab89ab27eea1abbc1381c3/src/client/reconnect.rs#L124-L153). | Prove cancellation during each setup phase, explicit shutdown, socket closure and release of peer slots. Run the 30-cycle lab check only after all earlier gates clear. |
+| Lifetime | The candidate has [connection task ownership](https://github.com/Dr1mH4X/tsclient-rs/blob/ab7a371cf9827f1c2bab89ab27eea1abbc1381c3/src/client/reconnect.rs#L22-L43) and [cancellation handling](https://github.com/Dr1mH4X/tsclient-rs/blob/ab7a371cf9827f1c2bab89ab27eea1abbc1381c3/src/client/reconnect.rs#L124-L153). | Only the Rust session may schedule retries. Disable adapter reconnects. In offline tests, close during each setup phase and during backoff. Require zero remaining tasks, timers or sockets, no new dial and no stale events. Verify peer slot release in the authorized lab. Run the 30-cycle lab check only after all earlier gates clear. |
 
 ## Next decision
 
