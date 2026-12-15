@@ -1,0 +1,166 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "case": "session",
+      "profiles": ["ts3", "ts6"],
+      "steps": [
+        {"step": "connected", "at_ms": 0, "deadline_ms": 90, "settle_ms": 80,
+         "stimulus": [[0, "connect", 29, "member", "lobby"]],
+         "observe": ["connection", "epoch", "room", "visible_rooms", "mic", "result"],
+         "expect": {"connection": "ready", "epoch": 1, "room": "lobby", "visible_rooms": 3, "mic": "closed", "result": "ok"}},
+        {"step": "denied_move", "at_ms": 100, "deadline_ms": 180, "settle_ms": 75,
+         "stimulus": [[0, "move", "locked", 7]],
+         "observe": ["connection", "epoch", "room", "visible_rooms", "mic", "result"],
+         "expect": {"connection": "ready", "epoch": 1, "room": "lobby", "visible_rooms": 3, "mic": "closed", "result": "denied"}},
+        {"step": "moved", "at_ms": 200, "deadline_ms": 280, "settle_ms": 75,
+         "stimulus": [[0, "move", "voice", 11]],
+         "observe": ["connection", "epoch", "room", "visible_rooms", "mic", "result"],
+         "expect": {"connection": "ready", "epoch": 1, "room": "voice", "visible_rooms": 3, "mic": "closed", "result": "ok"}},
+        {"step": "link_lost", "at_ms": 300, "deadline_ms": 380, "settle_ms": 75,
+         "stimulus": [[4, "link_lost"]],
+         "observe": ["connection", "epoch", "room", "visible_rooms", "mic", "result"],
+         "expect": {"connection": "reconnecting", "epoch": 1, "room": "none", "visible_rooms": 0, "mic": "closed", "result": "link_lost"}},
+        {"step": "stale_move_ignored", "at_ms": 400, "deadline_ms": 480, "settle_ms": 75,
+         "stimulus": [[0, "move_reply", 1, "locked", true]],
+         "observe": ["connection", "epoch", "room", "visible_rooms", "mic", "result"],
+         "expect": {"connection": "reconnecting", "epoch": 1, "room": "none", "visible_rooms": 0, "mic": "closed", "result": "link_lost"}},
+        {"step": "recovered", "at_ms": 500, "deadline_ms": 600, "settle_ms": 95,
+         "stimulus": [[0, "connect", 37, "member", "lobby"]],
+         "observe": ["connection", "epoch", "room", "visible_rooms", "mic", "result", "group_preserved"],
+         "expect": {"connection": "ready", "epoch": 2, "room": "lobby", "visible_rooms": 3, "mic": "closed", "result": "ok", "group_preserved": true}},
+        {"step": "disconnected", "at_ms": 800, "deadline_ms": 890, "settle_ms": 75,
+         "stimulus": [[6, "close"]],
+         "observe": ["connection", "epoch", "room", "visible_rooms", "mic", "occupied_slots"],
+         "expect": {"connection": "closed", "epoch": 2, "room": "none", "visible_rooms": 0, "mic": "closed", "occupied_slots": 0}}
+      ]
+    },
+    {
+      "case": "cancel",
+      "profiles": ["ts3", "ts6"],
+      "steps": [
+        {"step": "connecting", "at_ms": 0, "deadline_ms": 90, "settle_ms": 80,
+         "stimulus": [[0, "connect", 222, "member", "lobby"]],
+         "observe": ["connection", "occupied_slots", "mic"],
+         "expect": {"connection": "connecting", "occupied_slots": 1, "mic": "closed"}},
+        {"step": "cancelled", "at_ms": 100, "deadline_ms": 180, "settle_ms": 75,
+         "stimulus": [[0, "close"]],
+         "observe": ["connection", "occupied_slots", "mic"],
+         "expect": {"connection": "closed", "occupied_slots": 0, "mic": "closed"}},
+        {"step": "late_setup_ignored", "at_ms": 200, "deadline_ms": 280, "settle_ms": 75,
+         "stimulus": [[0, "close"]],
+         "observe": ["connection", "occupied_slots", "mic"],
+         "expect": {"connection": "closed", "occupied_slots": 0, "mic": "closed"}}
+      ]
+    },
+    {
+      "case": "chat",
+      "profiles": ["ts3", "ts6"],
+      "steps": [
+        {"step": "sent", "at_ms": 0, "deadline_ms": 90, "settle_ms": 80,
+         "stimulus": [[0, "connect", 1, "member", "voice"], [3, "send_chat", "voice", 45, 5]],
+         "observe": ["result", "chat_attempts", "channel_receipts", "out_of_scope_receipts"],
+         "expect": {"result": "ok", "chat_attempts": 1, "channel_receipts": 1, "out_of_scope_receipts": 0}},
+        {"step": "ack_missing", "at_ms": 100, "deadline_ms": 180, "settle_ms": 75,
+         "stimulus": [[0, "send_chat", "voice", 30, null]],
+         "observe": ["result", "chat_attempts", "channel_receipts", "out_of_scope_receipts"],
+         "expect": {"result": "uncertain", "chat_attempts": 2, "channel_receipts": 2, "out_of_scope_receipts": 0}},
+        {"step": "no_replay", "at_ms": 200, "deadline_ms": 280, "settle_ms": 75,
+         "stimulus": [[0, "link_lost"], [1, "connect", 10, "member", "voice"], [20, "chat_delivery", 2, "voice"]],
+         "observe": ["result", "chat_attempts", "channel_receipts", "out_of_scope_receipts"],
+         "expect": {"result": "uncertain", "chat_attempts": 2, "channel_receipts": 2, "out_of_scope_receipts": 0}}
+      ]
+    },
+    {
+      "case": "voice",
+      "profiles": ["ts3", "ts6"],
+      "network_faults": {"drop_marker_indices": [3, 10], "delay_ms_by_marker_index": {"4": 30, "7": 10}, "reorder_pair": [4, 5]},
+      "steps": [
+        {"step": "mic_denied", "at_ms": 0, "deadline_ms": 90, "settle_ms": 80,
+         "stimulus": [[0, "connect", 1, "member", "voice"], [2, "mic_permission", false], [3, "ptt", true], [4, "voice_burst", 0, 1]],
+         "observe": ["mic", "result", "voice_frames"],
+         "expect": {"mic": "closed", "result": "denied", "voice_frames": 0}},
+        {"step": "ptt_active", "at_ms": 100, "deadline_ms": 180, "settle_ms": 75,
+         "stimulus": [[0, "mic_permission", true], [1, "ptt", true], [2, "voice_burst", 0, 12]],
+         "observe": ["mic", "result", "voice_frames", "peer_voice_markers"],
+         "expect": {"mic": "open", "result": "ok", "voice_frames": 12, "peer_voice_markers": 10}},
+        {"step": "interrupted", "at_ms": 200, "deadline_ms": 280, "settle_ms": 75,
+         "stimulus": [[0, "focus", false], [1, "voice_burst", 12, 1]],
+         "observe": ["mic", "voice_frames"],
+         "expect": {"mic": "closed", "voice_frames": 12}},
+        {"step": "stale_voice_dropped", "at_ms": 300, "deadline_ms": 380, "settle_ms": 75,
+         "stimulus": [[0, "voice_burst", 13, 4], [1, "ptt", false], [2, "focus", true]],
+         "observe": ["mic", "voice_frames"],
+         "expect": {"mic": "closed", "voice_frames": 12}}
+      ]
+    },
+    {
+      "case": "files",
+      "profiles": ["ts3", "ts6"],
+      "steps": [
+        {"step": "in_progress", "at_ms": 0, "deadline_ms": 90, "settle_ms": 80,
+         "stimulus": [[0, "connect", 1, "member", "voice"], [2, "file_start", 256], [5, "file_chunk", 0, 64]],
+         "observe": ["transfer", "partial_bytes", "file_matches"],
+         "expect": {"transfer": "running", "partial_bytes": 64, "file_matches": false}},
+        {"step": "aborted", "at_ms": 100, "deadline_ms": 180, "settle_ms": 75,
+         "stimulus": [[0, "file_abort"]],
+         "observe": ["transfer", "partial_bytes", "file_matches"],
+         "expect": {"transfer": "aborted", "partial_bytes": 0, "file_matches": false}},
+        {"step": "retried", "at_ms": 200, "deadline_ms": 280, "settle_ms": 75,
+         "stimulus": [[0, "file_start", 256], [5, "file_chunk", 0, 128], [10, "file_chunk", 128, 128]],
+         "observe": ["transfer", "partial_bytes", "file_matches"],
+         "expect": {"transfer": "complete", "partial_bytes": 0, "file_matches": true}}
+      ]
+    },
+    {
+      "case": "legacy_media",
+      "profiles": ["ts3"],
+      "steps": [
+        {"step": "unsupported", "at_ms": 0, "deadline_ms": 90, "settle_ms": 80,
+         "stimulus": [[0, "connect", 1, "member", "voice"], [2, "share_open"]],
+         "observe": ["result", "share", "picker_opens", "share_frames"],
+         "expect": {"result": "unsupported", "share": "off", "picker_opens": 0, "share_frames": 0}}
+      ]
+    },
+    {
+      "case": "watch",
+      "profiles": ["ts6"],
+      "steps": [
+        {"step": "announced", "at_ms": 0, "deadline_ms": 90, "settle_ms": 80,
+         "stimulus": [[0, "connect", 1, "member", "voice"], [2, "announce"], [3, "watch_frame"]],
+         "observe": ["watch", "decoded_frames"],
+         "expect": {"watch": "available", "decoded_frames": 0}},
+        {"step": "viewing", "at_ms": 100, "deadline_ms": 180, "settle_ms": 75,
+         "stimulus": [[0, "watch_open"], [1, "watch_frame"]],
+         "observe": ["watch", "decoded_frames"],
+         "expect": {"watch": "viewing", "decoded_frames": 1}},
+        {"step": "source_left", "at_ms": 200, "deadline_ms": 280, "settle_ms": 75,
+         "stimulus": [[0, "source_left"], [1, "watch_frame"]],
+         "observe": ["watch", "decoded_frames", "connection"],
+         "expect": {"watch": "off", "decoded_frames": 1, "connection": "ready"}}
+      ]
+    },
+    {
+      "case": "publish",
+      "profiles": ["ts6"],
+      "steps": [
+        {"step": "picker_cancelled", "at_ms": 0, "deadline_ms": 90, "settle_ms": 80,
+         "stimulus": [[0, "connect", 1, "member", "voice"], [2, "share_open"], [3, "picker_reply", false]],
+         "observe": ["share", "picker_opens", "share_frames", "peer_share_markers"],
+         "expect": {"share": "off", "picker_opens": 1, "share_frames": 0, "peer_share_markers": 0}},
+        {"step": "publishing", "at_ms": 100, "deadline_ms": 180, "settle_ms": 75,
+         "stimulus": [[0, "share_open"], [1, "picker_reply", true], [2, "queue_share_frame", 0]],
+         "observe": ["share", "picker_opens", "share_frames", "peer_share_markers"],
+         "expect": {"share": "live", "picker_opens": 2, "share_frames": 1, "peer_share_markers": 1}},
+        {"step": "revoked", "at_ms": 200, "deadline_ms": 280, "settle_ms": 75,
+         "stimulus": [[0, "queue_share_frame", 105], [1, "capture_route", false]],
+         "observe": ["share", "share_frames", "peer_share_markers", "connection"],
+         "expect": {"share": "off", "share_frames": 1, "peer_share_markers": 1, "connection": "ready"}},
+        {"step": "stale_share_dropped", "at_ms": 300, "deadline_ms": 380, "settle_ms": 75,
+         "stimulus": [[0, "capture_route", true]],
+         "observe": ["share", "share_frames", "peer_share_markers", "connection"],
+         "expect": {"share": "off", "share_frames": 1, "peer_share_markers": 1, "connection": "ready"}}
+      ]
+    }
+  ]
+}
