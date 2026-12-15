@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "ack_tests.rs"]
+mod ack_tests;
+
 const START: Position = Position {
     generation: 0x0102_0304,
     packet_id: 0x1234,
