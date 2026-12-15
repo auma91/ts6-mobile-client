@@ -168,6 +168,50 @@ fn explicit_replacement_lock_and_failed_unlock_are_profile_local() {
 }
 
 #[test]
+fn invalid_direct_entry_cannot_replace_a_profile_bookmark_or_enter_legacy_storage() {
+    let mut store = Store::default();
+    let scope = Scope::new(id(1), id(2));
+    let profile = (scope.identity, id(31));
+    store.register_profile(profile.0, profile.1).unwrap();
+    let saved = id(20);
+    let endpoint = "[2001:db8::7]:9990";
+    store
+        .put_bookmark(scope, Bookmark::new(saved, endpoint.into()))
+        .unwrap();
+    for invalid in [
+        "",
+        "voice.invalid:0",
+        "voice.invalid:65536",
+        "a@voice.invalid",
+        "voice.invalid?x=y",
+        "voice.invalid/path",
+        "voice.invalid\n",
+    ] {
+        let entry = || Bookmark::new(saved, invalid.into());
+        assert!(matches!(
+            store.put_bookmark(scope, entry()),
+            Err(StoreError::InvalidEndpoint)
+        ));
+        let previous = store.bookmark(scope, saved).unwrap().unwrap();
+        assert_eq!(previous.endpoint(), endpoint);
+        assert_eq!(
+            previous.address().unwrap().explicit_port().unwrap().get(),
+            9990
+        );
+        let mut legacy = Store::from_v1(LegacyRecords {
+            profiles: vec![profile],
+            bookmarks: vec![(scope, entry())],
+            ..Default::default()
+        });
+        assert_eq!(
+            legacy.migrate(|| panic!("invalid rows cannot be committed")),
+            Err(MigrationError::InvalidRecords(StoreError::InvalidEndpoint))
+        );
+        assert_eq!(legacy.schema_version(), SchemaVersion::V1);
+    }
+}
+
+#[test]
 fn bookmarks_and_opt_in_recents_are_isolated() {
     let mut store = Store::default();
     let a = Scope::new(id(1), id(2));
