@@ -106,10 +106,18 @@ impl VerifiedPeer {
     }
 }
 
-/// Control creates the request. Only a synchronized driver can bind it.
+/// Each connection requires two independent, just-in-time handle checks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum KeyUse {
+    Authentication,
+    Admission,
+}
+
+/// Only the driver can bind a lookup to a verified connection.
 pub struct KeyRequest {
     pub(crate) context: Context,
     pub(crate) token: Option<SetupToken>,
+    purpose: KeyUse,
 }
 
 impl KeyRequest {
@@ -117,7 +125,12 @@ impl KeyRequest {
         Self {
             context,
             token: None,
+            purpose: KeyUse::Admission,
         }
+    }
+
+    pub fn purpose(&self) -> KeyUse {
+        self.purpose
     }
 
     pub fn context(&self) -> Context {
@@ -126,6 +139,28 @@ impl KeyRequest {
 
     pub fn matches(&self, peer: &VerifiedPeer) -> bool {
         self.context == peer.context && self.token == Some(peer.token)
+    }
+}
+
+/// Borrowed only by the backend authenticating this verified connection.
+/// The handle is an opaque platform reference, never key material.
+pub struct Authentication {
+    context: Context,
+    token: SetupToken,
+    handle: NonZeroU64,
+}
+
+impl Authentication {
+    pub fn context(&self) -> Context {
+        self.context
+    }
+
+    pub fn token(&self) -> SetupToken {
+        self.token
+    }
+
+    pub fn handle(&self) -> NonZeroU64 {
+        self.handle
     }
 }
 
@@ -275,13 +310,14 @@ pub trait Backend {
         &mut self,
         connection: &mut Self::Connection,
     ) -> Poll<Result<AuthenticatedPeer, Failure>>;
-    /// First permitted access to the local identity for this attempt.
-    /// Register setup errors with the connection's unique token.
+    /// Use only the supplied handle on this exact verified connection. Never
+    /// resolve a replacement by profile ID. Fail closed if the platform cannot
+    /// keep the same key bound through proof generation. Release key access
+    /// promptly and register setup errors with the supplied token.
     fn authenticate(
         &mut self,
         connection: &mut Self::Connection,
-        context: Context,
-        token: SetupToken,
+        authentication: &Authentication,
     ) -> Result<(), Failure>;
     /// Install the issued scope for new callback registrations on this handle.
     /// Already queued work (including errors) must retain its original scope.
@@ -321,9 +357,14 @@ enum State<B: Backend> {
     AwaitingApproval(SocketAddr),
     Verifying(B::Connection, SocketAddr),
     Verified(B::Connection, Option<VerifiedPeer>),
-    Authenticating(B::Connection),
-    Synchronizing(B::Connection),
-    AwaitingControl(ChannelId, Option<welcome::InitialView>, B::Connection),
+    Authenticating(B::Connection, Authentication),
+    Synchronizing(B::Connection, Authentication),
+    AwaitingControl(
+        ChannelId,
+        Option<welcome::InitialView>,
+        B::Connection,
+        Authentication,
+    ),
     Ready(Writes<B::Request>, B::Connection),
     Closing(B::Connection),
     Closed,
@@ -548,8 +589,8 @@ impl<B: Backend, C: Clock> Driver<B, C> {
             State::AwaitingApproval(_) => Phase::AwaitingApproval,
             State::Verifying(..) => Phase::Verifying,
             State::Verified(..) => Phase::Verified,
-            State::Authenticating(_) => Phase::Authenticating,
-            State::Synchronizing(_) => Phase::Synchronizing,
+            State::Authenticating(..) => Phase::Authenticating,
+            State::Synchronizing(..) => Phase::Synchronizing,
             State::AwaitingControl(..) => Phase::AwaitingControl,
             State::Ready(..) => Phase::Ready,
             State::Closing(_) => Phase::Closing,
@@ -606,16 +647,30 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         let State::Verified(mut connection, _) = self.take_state() else {
             unreachable!()
         };
-        let result = self.backend.authenticate(&mut connection, context, token);
+        // A failed lookup consumes this attempt. No authenticated queue exists yet.
+        let request = KeyRequest {
+            context,
+            token: Some(token),
+            purpose: KeyUse::Authentication,
+        };
+        let handle = keys
+            .unlock_for_connection(&request)
+            .map_err(|_| Failure::Authentication);
+        let authentication = Authentication {
+            context,
+            token,
+            handle: self.setup_result(handle)?,
+        };
+        let result = self.backend.authenticate(&mut connection, &authentication);
         if let Err(reason) = result {
             let reason = self.dead_cause(&mut connection, None, reason);
             return self.setup_result(Err(reason));
         }
         if self.clock.now_ms() >= self.deadline {
-            let reason = self.expire_setup(State::Authenticating(connection));
+            let reason = self.expire_setup(State::Authenticating(connection, authentication));
             return Err(self.record(reason));
         }
-        self.state = State::Authenticating(connection);
+        self.state = State::Authenticating(connection, authentication);
         Ok(())
     }
 
@@ -683,7 +738,13 @@ impl<B: Backend, C: Clock> Driver<B, C> {
             &mut KeyRequest::new(candidate),
             admission.channel,
         )?;
-        let State::AwaitingControl(channel, view, mut connection) = self.take_state() else {
+        let State::AwaitingControl(_, _, _, authentication) = &self.state else {
+            unreachable!()
+        };
+        if admission.handle != authentication.handle {
+            return Err(Error::KeyUnavailable);
+        }
+        let State::AwaitingControl(channel, view, mut connection, _) = self.take_state() else {
             unreachable!()
         };
         self.backend.bind_context(&mut connection, issued);
@@ -837,8 +898,8 @@ impl<B: Backend, C: Clock> Driver<B, C> {
     // cancellation and Control-initiated teardown. Never restart a quit.
     fn release(&mut self, state: State<B>) -> Option<Failure> {
         let (mut connection, bound, admitted, limit) = match state {
-            State::Authenticating(connection) => (connection, None, false, self.deadline),
-            State::Synchronizing(connection) | State::AwaitingControl(_, _, connection) => {
+            State::Authenticating(connection, _) => (connection, None, false, self.deadline),
+            State::Synchronizing(connection, _) | State::AwaitingControl(_, _, connection, _) => {
                 (connection, None, true, self.deadline)
             }
             State::Ready(writes, connection) => {
@@ -943,8 +1004,8 @@ impl<B: Backend, C: Clock> Driver<B, C> {
                 }
                 return Ok((State::Verifying(connection, endpoint), None));
             }
-            State::Authenticating(ref mut connection)
-            | State::Synchronizing(ref mut connection)
+            State::Authenticating(ref mut connection, _)
+            | State::Synchronizing(ref mut connection, _)
             | State::Ready(_, ref mut connection) => {
                 let result = prefetched.map_or_else(
                     || self.backend.poll_frame(connection),
@@ -1034,17 +1095,18 @@ impl<B: Backend, C: Clock> Driver<B, C> {
                 Some(Event::Update(frame.sequence, Update::Lost)),
             )),
             (_, Incoming::Update(Update::Lost)) => Err(Failure::Lost),
-            (State::Authenticating(connection), Incoming::Admitted) => {
-                Ok((State::Synchronizing(connection), Some(Event::Admitted)))
-            }
-            (State::Synchronizing(connection), Incoming::Synchronized(channel)) => Ok((
-                State::AwaitingControl(channel, None, connection),
+            (State::Authenticating(connection, auth), Incoming::Admitted) => Ok((
+                State::Synchronizing(connection, auth),
+                Some(Event::Admitted),
+            )),
+            (State::Synchronizing(connection, auth), Incoming::Synchronized(channel)) => Ok((
+                State::AwaitingControl(channel, None, connection, auth),
                 Some(Event::Ready(channel)),
             )),
-            (State::Synchronizing(connection), Incoming::Welcome(view)) => {
+            (State::Synchronizing(connection, auth), Incoming::Welcome(view)) => {
                 let channel = view.channel;
                 Ok((
-                    State::AwaitingControl(channel, Some(view), connection),
+                    State::AwaitingControl(channel, Some(view), connection, auth),
                     Some(Event::Ready(channel)),
                 ))
             }

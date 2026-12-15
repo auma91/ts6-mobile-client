@@ -2,13 +2,14 @@ use super::*;
 use std::net::SocketAddr;
 use std::task::Poll;
 use ts6_session::transport::{
-    Attempt, AuthenticatedPeer, Backend, Driver, Event, Failure, FailureOrigin, Frame, Incoming,
-    SetupToken,
+    Attempt, AuthenticatedPeer, Authentication, Backend, Driver, Event, Failure, FailureOrigin,
+    Frame, Incoming,
 };
 
 #[derive(Default)]
 struct Lab {
     authentications: Cell<usize>,
+    handle: Cell<Option<NonZeroU64>>,
     fingerprint: Cell<u8>,
 }
 
@@ -51,9 +52,11 @@ impl Backend for &Lab {
     fn authenticate(
         &mut self,
         connection: &mut Self::Connection,
-        context: Context,
-        _: SetupToken,
+        authentication: &Authentication,
     ) -> Result<(), Failure> {
+        let context = authentication.context();
+        assert_eq!(connection.0, context.epoch);
+        self.handle.set(Some(authentication.handle()));
         self.authentications.set(self.authentications.get() + 1);
         connection.1 = Some(context);
         Ok(())
@@ -148,6 +151,8 @@ fn equal_candidates_cannot_exchange_connection_trust() {
 
     let own = store.connection_keys(second.take_verified_peer(candidate).unwrap(), &platform);
     second.authenticate(candidate, &own).unwrap();
+    assert_eq!(b.handle.get(), Some(id(31)));
+    assert_eq!(platform.calls.borrow().len(), 1);
     synchronize(&mut second);
     let second = RefCell::new(second);
     let stops = Cell::new(0);
@@ -156,14 +161,15 @@ fn equal_candidates_cannot_exchange_connection_trust() {
         .expect("another driver's evidence cannot authorize Ready");
     assert_eq!(rejected.error, Error::Stale);
     assert_eq!(stops.get(), 1);
-    assert!(platform.calls.borrow().is_empty());
+    assert_eq!(platform.calls.borrow().len(), 1);
 
     first.authenticate(candidate, &keys).unwrap();
+    assert_eq!(platform.calls.borrow().len(), 2);
     synchronize(&mut first);
     let first = RefCell::new(first);
     let control = Driver::ready(&first, candidate, &keys, Audio(&stops), FixedClock).unwrap();
     assert_eq!(control.snapshot().view.phase, Phase::Ready);
-    assert_eq!(platform.calls.borrow().len(), 1);
+    assert_eq!(platform.calls.borrow().len(), 3);
 }
 
 #[test]
@@ -226,7 +232,7 @@ fn changed_pin_retires_reconnecting_owner() {
     );
     assert_eq!(
         (lab.authentications.get(), platform.calls.borrow().len()),
-        (1, 1)
+        (1, 2)
     );
 
     // Only an explicit fresh owner can use the original pin again.
@@ -298,6 +304,62 @@ fn setup<'a>(
 }
 
 #[test]
+fn initial_authentication_rechecks_the_registered_handle_before_calling_backend() {
+    for result in [Ok(id(32)), Err(Error::KeyUnavailable), Err(Error::Busy)] {
+        let (store, platform) = unlocked();
+        let lab = Lab::default();
+        lab.fingerprint.set(1);
+        let mut driver = Driver::new(&lab, FixedClock);
+        let candidate = context(1);
+        verify(&mut driver, candidate);
+        let keys = store.connection_keys(driver.take_verified_peer(candidate).unwrap(), &platform);
+        assert!(platform.calls.borrow().is_empty());
+        platform.result.set(result);
+        let outcome = driver.authenticate(candidate, &keys);
+        assert_eq!(lab.authentications.get(), 0);
+        assert_eq!(outcome, Err(Failure::Authentication));
+        assert_eq!(platform.calls.borrow().len(), 1);
+        assert_eq!(driver.phase(), ts6_session::transport::Phase::Closed);
+        assert_eq!(driver.start(context(2), None), Err(Failure::Authentication));
+    }
+}
+
+#[test]
+fn reconnect_authentication_rechecks_the_registered_handle_before_calling_backend() {
+    for result in [Ok(id(32)), Err(Error::KeyUnavailable), Err(Error::Busy)] {
+        let (store, platform) = unlocked();
+        let lab = Lab::default();
+        lab.fingerprint.set(1);
+        let driver = RefCell::new(Driver::new(&lab, FixedClock));
+        let stops = Cell::new(0);
+        let first = setup(&driver, context(1), &store, &platform);
+        let mut control =
+            Driver::ready(&driver, context(1), &first, Audio(&stops), FixedClock).unwrap();
+        let old = control.snapshot().context;
+        control.update(old, 1, Update::Lost).unwrap();
+        assert!(driver.borrow_mut().poll().is_none());
+        let candidate = context(2);
+        verify(&mut driver.borrow_mut(), candidate);
+        let keys = store.connection_keys(
+            driver.borrow_mut().take_verified_peer(candidate).unwrap(),
+            &platform,
+        );
+        let before = platform.calls.borrow().len();
+        platform.result.set(result);
+        let outcome = driver.borrow_mut().authenticate(candidate, &keys);
+        assert_eq!(lab.authentications.get(), 1);
+        assert_eq!(outcome, Err(Failure::Authentication));
+        assert_eq!(platform.calls.borrow().len(), before + 1);
+        assert_eq!(
+            Driver::reconnect(&driver, candidate, &keys, &mut control),
+            Err(Error::Closed)
+        );
+        assert_eq!(control.snapshot().context, old);
+        assert_eq!(control.snapshot().view.phase, Phase::Closed);
+    }
+}
+
+#[test]
 fn reconnect_rejects_old_evidence_and_retires_failed_lookups() {
     let (store, platform) = unlocked();
     let lab = Lab::default();
@@ -327,6 +389,7 @@ fn reconnect_rejects_old_evidence_and_retires_failed_lookups() {
         (5, Err(Error::Busy), Error::Busy),
     ] {
         let candidate = context(epoch);
+        platform.result.set(Ok(id(31)));
         let keys = setup(&driver, candidate, &store, &platform);
         platform.result.set(result);
         let before = platform.calls.borrow().len();
@@ -354,6 +417,7 @@ fn reconnect_rejects_old_evidence_and_retires_failed_lookups() {
     }
     platform.result.set(Ok(id(31)));
     let fresh = setup(&driver, context(6), &store, &platform);
+    assert_eq!(lab.handle.get(), Some(id(31)));
     Driver::reconnect(&driver, context(6), &fresh, &mut control).unwrap();
     assert_eq!(control.snapshot().view.phase, Phase::Ready);
     assert!(!control.snapshot().view.microphone_open);
