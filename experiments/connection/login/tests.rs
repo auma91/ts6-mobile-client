@@ -722,6 +722,84 @@ fn through_tree(
 }
 
 #[test]
+fn settled_login_shows_observations_without_certifying_a_roster() {
+    check(|setup, auth| {
+        let wire = Wire::default();
+        let mut login = wire.login(setup, auth);
+        through_tree(&wire, &mut login, &mut VecDeque::new());
+        let local = MemberId(id(7));
+        assert!(login
+            .observed_occupants(local, |_| panic!("unsettled"))
+            .unwrap()
+            .is_none());
+        wire.reads.borrow_mut().push_back(packet(31, 6, &[0, 31]));
+        assert!(matches!(login.step(id(6)), Ok(Step::Progress)));
+        let sample = login
+            .observed_occupants(local, |uid| match uid {
+                "self" => Some(local),
+                "peer" => Some(MemberId(id(8))),
+                _ => None,
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(sample.channel, id(4));
+        assert_eq!(sample.sequence, id(5));
+        assert_eq!(sample.occupants.len(), 2);
+        assert_eq!(sample.occupants.iter().filter(|x| x.is_local).count(), 1);
+        login.invalidate_member_view(auth.token());
+        assert!(login
+            .observed_occupants(local, |_| panic!("revoked"))
+            .unwrap()
+            .is_none());
+        assert_eq!(login.finish().unwrap().last_sequence(), 5);
+    });
+}
+
+#[test]
+fn command_gap_suppresses_observations_without_consuming_the_missing_command() {
+    check(|setup, auth| {
+        let wire = Wire::default();
+        let mut login = wire.login(setup, auth);
+        through_tree(&wire, &mut login, &mut VecDeque::new());
+        wire.reads.borrow_mut().push_back(packet(31, 6, &[0, 31]));
+        assert!(matches!(login.step(id(6)), Ok(Step::Progress)));
+        let local = MemberId(id(7));
+        let lookup = |uid: &str| match uid {
+            "self" => Some(local),
+            "peer" => Some(MemberId(id(8))),
+            _ => None,
+        };
+        let writes = wire.writes.borrow().len();
+
+        // ACK positions are independent of the regular command stream.
+        wire.reads.borrow_mut().push_back(packet(33, 6, &[0, 31]));
+        assert!(matches!(login.step(id(6)), Ok(Step::Progress)));
+        let before = login.observed_occupants(local, lookup).unwrap().unwrap();
+        assert_eq!(before.occupants.len(), 2);
+
+        // Packet 36 contains a departure. Packet 37 arrives first.
+        let withheld = packet(36, 0x22, b"notifyclientleftview clid=8");
+        wire.command(6, NEW_ENTRY);
+        assert!(matches!(login.step(id(6)), Ok(Step::Progress)));
+        assert!(login.settled().unwrap());
+        assert!(login.observed_occupants(local, lookup).unwrap().is_none());
+        assert!(matches!(login.step(id(6)), Ok(Step::IdleUntil(END))));
+        assert!(login
+            .observed_occupants(local, |_| panic!("gap"))
+            .unwrap()
+            .is_none());
+        assert_eq!(wire.writes.borrow().len(), writes);
+
+        wire.reads.borrow_mut().push_back(withheld);
+        assert!(matches!(login.step(id(6)), Ok(Step::Collecting)));
+        wire.command(6, NEW_ENTRY);
+        assert!(matches!(login.step(id(7)), Ok(Step::Collecting)));
+        assert_eq!(wire.writes.borrow().len(), writes + 2);
+        assert_eq!(login.finish().unwrap().last_sequence(), 7);
+    });
+}
+
+#[test]
 fn public_handoff_preserves_welcome_receipts_and_encrypted_channel_positions() {
     handoff("send", None, None);
 }

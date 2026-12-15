@@ -370,6 +370,33 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
         Ok(self.tree_complete && settled)
     }
 
+    /// Display the joined room's observed entries without asserting a complete
+    /// roster. Supply the authenticated local member and a bounded UID lookup
+    /// scoped to this server. Discard the sample on a new input or setup loss.
+    /// Unavailable evidence is distinct from an empty room.
+    /// A possible command gap suppresses observations for the rest of this login.
+    pub fn observed_occupants(
+        &mut self,
+        local: ts6_session::roster::MemberId,
+        lookup: impl FnMut(&str) -> Option<ts6_session::roster::MemberId>,
+    ) -> Result<Option<members::ObservedOccupants>, Error> {
+        if !self.settled()? {
+            return Ok(None);
+        }
+        let active = self.active.as_ref().ok_or(Error::Closed)?;
+        if active.transport.command_order_uncertain() {
+            return Ok(None);
+        }
+        let sequence = NonZeroU64::new(active.last_sequence).ok_or(Error::Sequence)?;
+        let observed = active
+            .welcome
+            .observed_occupants(active.token, sequence, local, lookup);
+        if !self.settled()? {
+            return Ok(None);
+        }
+        Ok(observed)
+    }
+
     /// Transfer after the tree even if no membership evidence is available.
     pub fn finish(mut self) -> Result<Continuation<P>, Error> {
         let mut active = self.active.take().ok_or(Error::Closed)?;
