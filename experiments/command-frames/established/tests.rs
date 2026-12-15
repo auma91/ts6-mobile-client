@@ -78,7 +78,7 @@ impl Port for &RefCell<Wire> {
         (!w.cancelled).then_some((w.live.unwrap_or(BINDING), w.now))
     }
 
-    fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    fn recv_from(&mut self, buf: &mut [u8], _cutoff: Duration) -> io::Result<(usize, SocketAddr)> {
         let mut w = self.borrow_mut();
         w.reads += 1;
         if w.expire_on_read {
@@ -90,7 +90,7 @@ impl Port for &RefCell<Wire> {
         Ok((len, source))
     }
 
-    fn send_to(&mut self, bytes: &[u8], peer: SocketAddr) -> io::Result<usize> {
+    fn send_to(&mut self, bytes: &[u8], peer: SocketAddr, _cutoff: Duration) -> io::Result<usize> {
         assert_eq!(peer, BINDING.peer);
         let mut w = self.borrow_mut();
         w.writes.push(bytes.to_vec());
