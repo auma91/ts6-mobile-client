@@ -89,11 +89,14 @@ impl Confirmation {
 
 /// Echo the original ID for completion. Its owner disambiguates callbacks
 /// even if the same Control context is paired with a replacement action owner.
+/// The original permission key travels with the ID so a late denial can
+/// invalidate evidence after the receipt has been dismissed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ReceiptId {
-    context: Context,
     owner: u64,
     request: RequestId,
+    scope: Scope,
+    permission_generation: NonZeroU64,
 }
 
 impl ReceiptId {
@@ -111,8 +114,6 @@ impl fmt::Debug for ReceiptId {
 /// Dispatch data issued after checking the live roster and permission evidence.
 pub struct Command {
     id: ReceiptId,
-    scope: Scope,
-    permission_generation: NonZeroU64,
 }
 
 impl Command {
@@ -121,11 +122,11 @@ impl Command {
     }
 
     pub fn scope(&self) -> Scope {
-        self.scope
+        self.id.scope
     }
 
     pub fn permission_generation(&self) -> NonZeroU64 {
-        self.permission_generation
+        self.id.permission_generation
     }
 }
 
@@ -147,8 +148,11 @@ pub trait Port {
     /// An error may follow a partial dispatch, so the result is uncertain.
     fn dispatch(&mut self, command: Command) -> Result<(), DispatchError>;
 
-    /// Release local correlation. A permission denial invalidates the
-    /// corresponding permission evidence. Remote rollback is unverified.
+    /// Invalidate current evidence only if both its scope and generation match.
+    /// This may arrive after command correlation has been released.
+    fn invalidate_permission(&mut self, scope: Scope, generation: NonZeroU64);
+
+    /// Release local command correlation. Remote rollback is unverified.
     fn retire(&mut self, id: ReceiptId, outcome: Outcome);
 }
 
@@ -311,21 +315,17 @@ impl<P: Port, C: Clock> Actions<P, C> {
             .checked_add(ACK_TIMEOUT_MS)
             .ok_or(Error::Busy)?;
         let id = ReceiptId {
-            context: self.context,
             owner: self.owner,
             request,
+            scope,
+            permission_generation,
         };
         self.receipt = Some(Receipt {
             id,
             outcome: Outcome::Pending,
         });
         self.deadline = deadline;
-        let command = Command {
-            id,
-            scope,
-            permission_generation,
-        };
-        if self.port.dispatch(command).is_err() {
+        if self.port.dispatch(Command { id }).is_err() {
             self.finish(Outcome::Uncertain);
         }
         Ok(id)
@@ -446,7 +446,8 @@ impl<P: Port, C: Clock> Actions<P, C> {
     }
 
     /// Apply the callback's original ID. A late or unmatched callback cannot
-    /// change a receipt, even after a subsequent dispatch or reconnect.
+    /// change a receipt. A permission denial from this live owner and context
+    /// can still invalidate the original scope and generation.
     pub fn acknowledge<T: Transport, A: AudioSource, K: Clock>(
         &mut self,
         control: &Control<T, A, K>,
@@ -454,6 +455,15 @@ impl<P: Port, C: Clock> Actions<P, C> {
         acknowledgement: Acknowledgement,
     ) -> Result<(), Error> {
         self.tick(control);
+        let state = control.snapshot();
+        if acknowledgement == Acknowledgement::Denied(Denial::PermissionMissing)
+            && id.owner == self.owner
+            && id.scope.selection.stamp.cursor.context == state.context
+            && state.view.phase == Phase::Ready
+        {
+            self.port
+                .invalidate_permission(id.scope, id.permission_generation);
+        }
         if self.receipt
             != Some(Receipt {
                 id,

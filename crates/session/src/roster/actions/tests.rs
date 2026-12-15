@@ -53,12 +53,19 @@ impl Port for FakePort {
         Ok(())
     }
 
-    fn retire(&mut self, id: ReceiptId, outcome: Outcome) {
+    fn invalidate_permission(&mut self, scope: Scope, generation: NonZeroU64) {
         let mut state = self.0.borrow_mut();
-        if outcome == Outcome::Denied(Denial::PermissionMissing) {
+        if state
+            .evidence
+            .as_ref()
+            .is_some_and(|evidence| evidence.scope == scope && evidence.generation == generation)
+        {
             state.evidence = None;
         }
-        state.retired.push((id, outcome));
+    }
+
+    fn retire(&mut self, id: ReceiptId, outcome: Outcome) {
+        self.0.borrow_mut().retired.push((id, outcome));
     }
 }
 
@@ -553,6 +560,118 @@ fn denial_is_terminal_redacted_and_does_not_change_membership() {
 }
 
 #[test]
+fn permission_denial_blocks_retry_before_at_and_after_deadline() {
+    let denial = Acknowledgement::Denied(Denial::PermissionMissing);
+    for (elapsed, expected_ack, expected_outcome) in [
+        (
+            ACK_TIMEOUT_MS - 1,
+            Ok(()),
+            Outcome::Denied(Denial::PermissionMissing),
+        ),
+        (ACK_TIMEOUT_MS, Err(Error::Stale), Outcome::Uncertain),
+        (ACK_TIMEOUT_MS + 1, Err(Error::Stale), Outcome::Uncertain),
+    ] {
+        for tick_first in [false, true] {
+            let mut f = Fixture::new();
+            let selection = f.select(2, 10, Action::RemoveFromServer);
+            f.evidence(selection, GRANTED, 1);
+            let prompt = f.prepare(1, selection).unwrap();
+            let receipt = f.confirm(prompt).unwrap();
+
+            f.clock.0.set(elapsed);
+            if tick_first {
+                f.actions.tick(&f.control);
+            }
+            assert_eq!(f.acknowledge(receipt, denial), expected_ack);
+            assert_eq!(f.outcome(), expected_outcome);
+            assert_eq!(
+                f.port.0.borrow().retired.as_slice(),
+                &[(receipt, expected_outcome)]
+            );
+            f.actions.dismiss(receipt).unwrap();
+            assert_eq!(
+                f.prepare(2, selection).err(),
+                Some(Error::PermissionUnknown)
+            );
+            assert_eq!(f.sent(), 1);
+
+            f.evidence(selection, GRANTED, 2);
+            let retry = f.prepare(2, selection).unwrap();
+            f.confirm(retry).unwrap();
+            assert_eq!(f.sent(), 2);
+        }
+    }
+}
+
+#[test]
+fn permission_denial_after_dismissal_blocks_prepared_retry() {
+    let mut f = Fixture::new();
+    let selection = f.select(2, 10, Action::RemoveFromServer);
+    f.evidence(selection, GRANTED, 1);
+    let prompt = f.prepare(1, selection).unwrap();
+    let receipt = f.confirm(prompt).unwrap();
+
+    f.clock.0.set(ACK_TIMEOUT_MS);
+    assert_eq!(f.outcome(), Outcome::Uncertain);
+    f.actions.dismiss(receipt).unwrap();
+    let retry = f.prepare(2, selection).unwrap();
+
+    assert_eq!(
+        f.acknowledge(receipt, Acknowledgement::Denied(Denial::PermissionMissing)),
+        Err(Error::Stale)
+    );
+    assert_eq!(f.confirm(retry), Err(Error::PermissionUnknown));
+    assert_eq!(f.sent(), 1);
+}
+
+#[test]
+fn permission_denial_preserves_replacement_generation_and_scope() {
+    for elapsed in [ACK_TIMEOUT_MS - 1, ACK_TIMEOUT_MS] {
+        for same_scope in [false, true] {
+            let mut f = Fixture::new();
+            let selection = f.select(2, 10, Action::RemoveFromServer);
+            f.evidence(selection, GRANTED, 1);
+            let prompt = f.prepare(1, selection).unwrap();
+            let receipt = f.confirm(prompt).unwrap();
+
+            let (replacement, generation) = if same_scope {
+                (selection, 2)
+            } else {
+                (f.select(3, 20, Action::RemoveFromServer), 1)
+            };
+            f.evidence(replacement, GRANTED, generation);
+            f.clock.0.set(elapsed);
+            let result = if elapsed < ACK_TIMEOUT_MS {
+                Ok(())
+            } else {
+                assert_eq!(f.outcome(), Outcome::Uncertain);
+                Err(Error::Stale)
+            };
+            assert_eq!(
+                f.acknowledge(receipt, Acknowledgement::Denied(Denial::PermissionMissing)),
+                result
+            );
+            f.actions.dismiss(receipt).unwrap();
+            let prompt = f.prepare(2, replacement).unwrap();
+            let current = f.confirm(prompt).unwrap();
+            assert_eq!(
+                f.acknowledge(receipt, Acknowledgement::Denied(Denial::PermissionMissing)),
+                Err(Error::Stale)
+            );
+            assert_eq!(
+                f.actions.receipt(&f.control),
+                Some(Receipt {
+                    id: current,
+                    outcome: Outcome::Pending,
+                })
+            );
+            assert!(f.port.0.borrow().evidence.is_some());
+            assert_eq!(f.sent(), 2);
+        }
+    }
+}
+
+#[test]
 fn timeout_partial_dispatch_and_loss_never_replay_or_accept_late_acks() {
     let mut f = Fixture::new();
     let selection = f.select(1, 10, Action::RequestTalkPower);
@@ -637,6 +756,11 @@ fn replacement_owner_cannot_use_foreign_confirmation_or_receipt() {
         f.acknowledge(old, Acknowledgement::Accepted),
         Err(Error::Stale)
     );
+    assert_eq!(
+        f.acknowledge(old, Acknowledgement::Denied(Denial::PermissionMissing)),
+        Err(Error::Stale)
+    );
+    assert!(f.port.0.borrow().evidence.is_some());
     assert_eq!(f.outcome(), Outcome::Pending);
     f.control.close();
     assert_eq!(f.outcome(), Outcome::Uncertain);
