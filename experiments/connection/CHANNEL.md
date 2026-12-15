@@ -9,7 +9,9 @@ come from outside this experiment. The opening probe supplies none of them.
    Reserve earlier return codes through this registration. Keep the issued
    `bind_context` value unchanged. Finish admission before opening the channel.
 2. Share `Payloads` with Chat. Publish `Route::capture` from the admitted
-   Control and Chat with the original setup token. Refresh after state changes.
+   Control and Chat with the original setup token. Refresh after every placement
+   or membership change, including permission changes in the same room.
+   Receive-only members can still receive text and acknowledge packets.
    Withdraw immediately on unsettled placement, cancellation or uncertainty.
    Never reenter Control from the port. Supply live binding and monotonic time
    via `Port::sample` and the published placement via `ChannelPort::route`.
@@ -18,6 +20,9 @@ come from outside this experiment. The opening probe supplies none of them.
    deadline and exclusive nonblocking port. In `Backend::send`, pass the exact
    command and live route to `Channel::send`. Retain `Request` until retirement.
    Tick Control for application deadlines. Never replay a taken draft.
+   After request retirement, a late packet ACK can drain the batch. A first
+   write or retry without a live request and current send permission closes
+   the transport because sealed packet positions cannot be skipped.
 4. For each received datagram retain its route, positive wire sequence, next
    dense Chat sequence and original completed roster stamp (or `None`).
    The completing datagram supplies the metadata. Preserve it across queues.

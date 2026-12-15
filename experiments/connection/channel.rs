@@ -2,7 +2,7 @@
 //! This module cannot authenticate a peer or turn opening material into a session.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     io,
     net::SocketAddr,
     num::{NonZeroU32, NonZeroU64},
@@ -96,12 +96,11 @@ impl Registration {
             outcomes: self.outcomes,
             blocked: false,
             flight: false,
-            pending: None,
         })
     }
 }
 
-/// Publish a fresh sample on the serialized owner after each placement change.
+/// Publish a fresh sample after every placement or membership change.
 /// Scope equality also detects leaving and returning to the same channel.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Route {
@@ -109,6 +108,7 @@ pub struct Route {
     context: Context,
     room: ChannelId,
     scope: Scope,
+    can_send: bool,
 }
 
 impl Route {
@@ -126,12 +126,22 @@ impl Route {
         {
             return None;
         }
+        let scope = chat.sync(control).ok()?;
         Some(Self {
             setup,
             context: snapshot.context,
             room: view.channel?,
-            scope: chat.sync(control).ok()?,
+            scope,
+            can_send: chat.can_send_channel(scope),
         })
+    }
+
+    // Losing send permission does not invalidate the incoming chat feed.
+    fn same_placement(self, other: Self) -> bool {
+        self.setup == other.setup
+            && self.context == other.context
+            && self.room == other.room
+            && self.scope == other.scope
     }
 }
 
@@ -156,6 +166,13 @@ pub trait ChannelPort: Port {
 struct IoState {
     ingress: Cell<Option<Ingress>>,
     remaining: Cell<usize>,
+    pending: RefCell<Weak<ChannelTextRequest>>,
+}
+
+impl IoState {
+    fn request_live(&self) -> bool {
+        self.pending.borrow().strong_count() != 0
+    }
 }
 
 struct Checked<P> {
@@ -167,7 +184,8 @@ struct Checked<P> {
 impl<P: ChannelPort> Port for Checked<P> {
     fn sample(&mut self) -> Option<(Binding, Duration)> {
         let sample = self.port.sample()?;
-        (self.port.route() == Some(self.route)).then_some(sample)
+        let live = self.port.route()?;
+        live.same_placement(self.route).then_some(sample)
     }
 
     fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
@@ -175,7 +193,7 @@ impl<P: ChannelPort> Port for Checked<P> {
         // Established can hold plaintext across blocked ACK writes. There is
         // no intervening receive, so keep the original metadata beside it.
         let origin = self.port.ingress().ok_or(io::ErrorKind::InvalidData)?;
-        if origin.route != self.route {
+        if !origin.route.same_placement(self.route) {
             // Discard obsolete queued input before it can consume a position
             // or elicit an ACK. Interrupted yields a turn without sending.
             return Err(io::ErrorKind::Interrupted.into());
@@ -185,12 +203,24 @@ impl<P: ChannelPort> Port for Checked<P> {
     }
 
     fn send_to(&mut self, bytes: &[u8], peer: SocketAddr) -> io::Result<usize> {
+        const HEADER: usize = 13; // 8-byte tag and 5-byte client header
+        let command = match bytes.get(HEADER - 1) {
+            Some(0x22 | 0x32) => true,
+            Some(0x06) => false,
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        // Completion and cancellation both drop Request. A late receipt may
+        // drain the batch, but neither path authorizes another Command write.
+        if command {
+            let live = self.port.route().ok_or(io::ErrorKind::PermissionDenied)?;
+            if !live.same_placement(self.route) || !live.can_send || !self.state.request_live() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
         let n = self.port.send_to(bytes, peer)?;
         // Established writes every fragment in order before retrying any.
-        // Count only complete Command writes (8-byte tag, 5-byte client header).
         // A guessed return_code in queued input cannot confirm an unsent tail.
-        const HEADER: usize = 13;
-        if n == bytes.len() && matches!(bytes.get(HEADER - 1), Some(0x22 | 0x32)) {
+        if command && n == bytes.len() {
             let remaining = &self.state.remaining;
             remaining.set(remaining.get().saturating_sub(n - HEADER));
         }
@@ -213,7 +243,6 @@ pub struct Channel<P> {
     outcomes: CommandOutcomes,
     blocked: bool,
     flight: bool,
-    pending: Option<Weak<ChannelTextRequest>>,
 }
 
 pub enum Step {
@@ -258,14 +287,17 @@ impl<P: ChannelPort> Channel<P> {
     /// Synchronous Backend::send. Supply the live placement before taking the
     /// draft. Established samples it again around sealing and every I/O.
     pub fn send(&mut self, command: Command, live: Option<Route>) -> Result<Request, Error> {
-        if self.wire.is_none() || live != Some(self.route) {
+        let Some(live) = live.filter(|route| route.same_placement(self.route)) else {
             self.wire = None;
             return Err(Error::Closed);
+        };
+        if self.wire.is_none() {
+            return Err(Error::Closed);
         }
-        if self.flight
-            || self.blocked
-            || self.pending.as_ref().is_some_and(|p| p.strong_count() > 0)
-        {
+        if !live.can_send {
+            return Err(Error::Denied);
+        }
+        if self.flight || self.blocked || self.state.request_live() {
             return Err(Error::Busy);
         }
         let request = self.outcomes.write_channel_text(
@@ -283,7 +315,7 @@ impl<P: ChannelPort> Channel<P> {
             },
         )?;
         let request = Request(Rc::new(request));
-        self.pending = Some(Rc::downgrade(&request.0));
+        self.state.pending.replace(Rc::downgrade(&request.0));
         self.flight = true;
         Ok(request)
     }
@@ -292,7 +324,7 @@ impl<P: ChannelPort> Channel<P> {
     pub fn step(&mut self) -> Result<Step, established::Error> {
         use established::{Error, Step as Wire};
         let mut wire = self.wire.take().ok_or(Error::Closed)?;
-        if self.flight && self.pending.as_ref().is_some_and(|p| p.strong_count() == 0) {
+        if self.state.remaining.get() != 0 && !self.state.request_live() {
             // Sealed positions cannot be skipped or reused after cancellation.
             return Err(Error::Cancelled);
         }
@@ -330,9 +362,6 @@ impl<P: ChannelPort> Channel<P> {
                         bytes,
                     };
                     if let Ok(Some(frame)) = self.outcomes.receive(event) {
-                        // Completion drops the request too. A late transport
-                        // receipt may still need to drain this exact batch.
-                        self.pending = None;
                         return Ok(Step::Outcome(frame));
                     }
                 }

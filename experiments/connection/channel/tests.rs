@@ -12,7 +12,9 @@ use std::{cell::RefCell, num::NonZeroU16, task::Poll};
 use ts6_command_frames::Position;
 use ts6_session::{
     chat::{self, Membership, Peer},
-    control::{AudioCapture, Capability, Evidence, Room, Target, Update, ACK_TIMEOUT_MS},
+    control::{
+        AudioCapture, Capability, DenialReason, Evidence, Room, Target, Update, ACK_TIMEOUT_MS,
+    },
     ports::KeyPort,
     roster::{
         decoder::{EnterViewBatch, EnterViewCommand},
@@ -321,14 +323,17 @@ impl<'a, 'lab> Client<'a, 'lab> {
                 }],
             )
             .unwrap();
-        let route = Route::capture(self.lab.token.get().unwrap(), &mut self.chat, &self.control)
-            .unwrap();
-        self.lab.route.set(Some(route));
+        self.membership(1, Capability::Available(Evidence::Synthetic));
+        assert!(matches!(self.turn(), Step::IdleUntil(_)));
+    }
+
+    fn membership(&mut self, sequence: u64, send_channel: Capability) {
+        let scope = self.chat.sync(&self.control).unwrap();
         self.chat
             .replace_membership(
                 &self.control,
-                route.scope,
-                id(1),
+                scope,
+                id(sequence),
                 Membership {
                     local: id(7),
                     peers: &[Peer {
@@ -337,11 +342,15 @@ impl<'a, 'lab> Client<'a, 'lab> {
                         send_private: Capability::Unknown,
                     }],
                     send_server: Capability::Unknown,
-                    send_channel: Capability::Available(Evidence::Synthetic),
+                    send_channel,
                 },
             )
             .unwrap();
-        assert!(matches!(self.turn(), Step::IdleUntil(_)));
+        self.lab.route.set(Route::capture(
+            self.lab.token.get().unwrap(),
+            &mut self.chat,
+            &self.control,
+        ));
     }
 
     fn view(&mut self, seq: u64) -> Stamp {
@@ -430,6 +439,8 @@ impl<'a, 'lab> Client<'a, 'lab> {
 }
 
 const OK: &[u8] = b"error id=0 msg=ok return_code=2";
+const RECEIVE_ONLY: Capability =
+    Capability::Denied(DenialReason::PermissionMissing, Evidence::Synthetic);
 const DENIED: &[u8] = br"error id=2568 msg=not\sallowed return_code=2";
 const NOTICE: &[u8] =
     br"notifytextmessage targetmode=2 msg=hello\sworld invokerid=9 invokername=P invokeruid=peer=";
@@ -551,6 +562,76 @@ fn blocked_ack_keeps_original_roster_evidence_and_chat_sequence() {
     lab.input.set(Some(packet(1, 2, 0x22, NOTICE)));
     assert!(matches!(client.turn(), Step::Progress));
     assert_eq!(client.chat.history().count(), 1);
+}
+
+#[test]
+fn expiry_while_applying_an_outcome_cannot_authorize_a_retry() {
+    let lab = Lab::default();
+    let driver = RefCell::new(Driver::new(&lab, &lab));
+    let mut client = Client::new(&lab, &driver);
+    client.send(1, "deadline");
+    lab.now.set(ACK_TIMEOUT_MS - 2);
+    assert!(matches!(client.turn(), Step::Progress));
+    lab.now.set(ACK_TIMEOUT_MS - 1);
+    client.input(packet(1, 1, 0x22, OK), 4);
+    let Some((context, Event::Update(sequence, update))) = client.poll() else {
+        panic!("missing correlated outcome");
+    };
+    assert_eq!(update, Update::Ack(id(1), true));
+    assert_eq!(lab.writes.borrow().len(), 2); // text and the outcome's transport ACK
+    lab.now.set(ACK_TIMEOUT_MS);
+    assert_eq!(
+        client.control.update(context, sequence, update),
+        Err(Error::WrongTarget)
+    );
+    assert_eq!(client.outcome(), Outcome::Uncertain);
+    lab.now.set(ACK_TIMEOUT_MS - 2 + 250);
+    client.lost();
+    assert_eq!(lab.writes.borrow().len(), 2);
+    assert_eq!(client.outcome(), Outcome::Uncertain);
+}
+
+#[test]
+fn same_room_revocation_stops_the_first_write_and_retries() {
+    for already_sent in [false, true] {
+        let lab = Lab::default();
+        let driver = RefCell::new(Driver::new(&lab, &lab));
+        let mut client = Client::new(&lab, &driver);
+        client.send(1, "revoked");
+        if already_sent {
+            assert!(matches!(client.turn(), Step::Progress));
+            lab.now.set(250);
+        }
+        client.membership(2, RECEIVE_ONLY);
+        client.lost();
+        assert_eq!(lab.writes.borrow().len(), usize::from(already_sent));
+        assert_eq!(client.outcome(), Outcome::Uncertain);
+    }
+}
+
+#[test]
+fn receive_only_membership_still_allows_notifications_and_transport_acks() {
+    let lab = Lab::default();
+    let driver = RefCell::new(Driver::new(&lab, &lab));
+    let mut client = Client::new(&lab, &driver);
+    let stamp = client.view(1);
+    client.membership(2, RECEIVE_ONLY);
+    client.input(packet(1, 1, 0x22, NOTICE), 4);
+    lab.metadata.set(Some(Ingress {
+        stamp: Some(stamp),
+        chat_sequence: id(3),
+        ..lab.metadata.get().unwrap()
+    }));
+    let Step::Notification(notification) = client.turn() else {
+        panic!("missing receive-only notification");
+    };
+    notification
+        .receive(&mut client.chat, &client.control, &mut client.roster)
+        .unwrap();
+    assert_eq!(client.chat.history().next().unwrap().sender(), id(99));
+    assert_eq!(lab.writes.borrow().len(), 1);
+    assert_eq!(lab.writes.borrow()[0][12], 6);
+    assert!(matches!(client.turn(), Step::IdleUntil(_)));
 }
 
 #[test]
