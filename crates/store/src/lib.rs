@@ -53,6 +53,7 @@ use std::num::NonZeroU64 as Id;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use ts6_session::control::Error;
+use ts6_session::transport::resolver::ServerAddress;
 use ts6_session::transport::{Failure, KeyRequest, KeyUse, SetupToken, VerifiedPeer};
 
 mod backup;
@@ -106,6 +107,7 @@ pub enum StoreError {
     DuplicateProfile,
     DuplicateHandle,
     DuplicateBookmark,
+    InvalidEndpoint,
     ProfileLocked,
     DeletionPending,
     BackupCleanupPending,
@@ -118,7 +120,8 @@ pub enum StoreError {
     KeyPort(Error),
 }
 
-/// A saved destination. Callers supply a credential-free endpoint.
+/// A proposed destination. The store checks direct address syntax before
+/// saving or migrating it. Never include passwords or invite links.
 pub struct Bookmark {
     id: Id,
     endpoint: String,
@@ -135,6 +138,12 @@ impl Bookmark {
 
     pub fn endpoint(&self) -> &str {
         &self.endpoint
+    }
+
+    pub fn address(&self) -> Result<ServerAddress, StoreError> {
+        self.endpoint
+            .parse()
+            .map_err(|_| StoreError::InvalidEndpoint)
     }
 }
 
@@ -357,6 +366,7 @@ impl Store {
         bookmark: Bookmark,
     ) -> Result<Option<Bookmark>, StoreError> {
         let profile = self.profile_mut(scope.identity)?;
+        bookmark.address()?;
         Ok(profile
             .bookmarks
             .insert((scope.server, bookmark.id), bookmark))

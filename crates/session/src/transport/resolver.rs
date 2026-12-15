@@ -69,6 +69,62 @@ enum Destination {
     Name(String),
 }
 
+/// A direct server address checked without DNS, connection or key access.
+/// Keep endpoint text out of diagnostics. Approval still requires the numeric
+/// preview from the resolver for the current connection attempt.
+pub struct ServerAddress {
+    destination: Destination,
+    explicit: Option<NonZeroU16>,
+}
+
+impl std::str::FromStr for ServerAddress {
+    type Err = Failure;
+
+    fn from_str(input: &str) -> Result<Self, Failure> {
+        let (destination, explicit) = parse(input)?;
+        Ok(Self {
+            destination,
+            explicit,
+        })
+    }
+}
+
+impl ServerAddress {
+    pub fn explicit_port(&self) -> Option<NonZeroU16> {
+        self.explicit
+    }
+
+    /// Start a direct lookup using the selected profile, with no duplicate
+    /// port override. The backend factory receives the resolver, never the
+    /// identity. Its clock clone must share the driver's monotonic clock.
+    /// The caller must still approve the numeric preview and verify the peer.
+    pub fn start_driver<D, C, B>(
+        self,
+        candidate: crate::control::Context,
+        dns: D,
+        clock: C,
+        timeout_ms: u64,
+        backend: impl FnOnce(Resolver<D, C>) -> B,
+    ) -> Result<super::Driver<B, C>, Failure>
+    where
+        D: PlatformDns,
+        C: Clock + Clone,
+        B: super::Backend<Resolution = Resolution<D::Handle>>,
+    {
+        if candidate
+            != crate::control::Context::new(candidate.server, candidate.identity, candidate.epoch)
+        {
+            return Err(Failure::Stale);
+        }
+        let port = self.explicit_port();
+        let resolver =
+            Resolver::from_address(candidate.server, self, dns, clock.clone(), timeout_ms);
+        let mut driver = super::Driver::new(backend(resolver), clock);
+        driver.start(candidate, port)?;
+        Ok(driver)
+    }
+}
+
 pub struct Resolver<D, C> {
     server: NonZeroU64,
     destination: Destination,
@@ -106,18 +162,34 @@ impl<D: PlatformDns, C: Clock> Resolver<D, C> {
         clock: C,
         timeout_ms: u64,
     ) -> Result<Self, Failure> {
-        let (destination, explicit) = parse(input)?;
-        Ok(Self {
+        Ok(Self::from_address(
             server,
-            destination,
-            explicit,
+            input.parse()?,
+            dns,
+            clock,
+            timeout_ms,
+        ))
+    }
+
+    /// Use the exact address checked by the entry form or bookmark store.
+    pub fn from_address(
+        server: NonZeroU64,
+        address: ServerAddress,
+        dns: D,
+        clock: C,
+        timeout_ms: u64,
+    ) -> Self {
+        Self {
+            server,
+            destination: address.destination,
+            explicit: address.explicit,
             dns,
             clock,
             timeout_ms: timeout_ms.min(SETUP_TIMEOUT_MS),
             last: None,
             active: Weak::new(),
             preview: None,
-        })
+        }
     }
 
     pub fn explicit_port(&self) -> Option<NonZeroU16> {
