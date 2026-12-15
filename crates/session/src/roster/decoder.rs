@@ -57,13 +57,14 @@ impl Roster {
     /// Keep pending setup data tied to its original connection until admission.
     /// Associate only that connection's current entries with the admitted batch
     /// stamp. Discard obsolete entries and preserve batch tags on delayed work.
-    /// A command with a different stamp rejects the batch before any UID lookup.
+    /// A command with a different stamp rejects a newer in-scope batch before
+    /// any UID lookup and leaves membership unknown.
     ///
     /// Each UTF-8 payload starts with "notifycliententerview " followed by
-    /// pipe-separated rows of space-separated key=value fields. User rows
-    /// require clid, ctid, client_nickname, client_type=0 and
-    /// client_unique_identifier. TeamSpeak escapes are decoded once. Query rows
-    /// (client_type=1) have no roster entry.
+    /// pipe-separated rows of space-separated key=value fields. A bare key
+    /// represents an empty value. User rows require clid, ctid, client_nickname,
+    /// client_type=0 and client_unique_identifier. TeamSpeak escapes are decoded
+    /// once. Query rows (client_type=1) have no roster entry.
     ///
     /// The trusted lookup consistently resolves decoded UIDs to stable IDs in
     /// this context. An unresolved user rejects the baseline. Slots identify the
@@ -75,6 +76,9 @@ impl Roster {
         commands: impl IntoIterator<Item = EnterViewCommand<'a>>,
         lookup: impl FnMut(&str) -> Option<MemberId>,
     ) -> Result<(), Error> {
+        let current = self
+            .begin_replace(control, batch.stamp)
+            .map_err(Error::Roster)?;
         // Every command must contain at least one row. Read one extra command
         // to detect excessive batches without exhausting the iterator.
         let mut payloads = Vec::new();
@@ -84,9 +88,6 @@ impl Roster {
             }
             payloads.push(command.payload);
         }
-        let current = self
-            .begin_replace(control, batch.stamp)
-            .map_err(Error::Roster)?;
         let members = decode(&payloads, &batch, lookup)?;
         self.install(current, batch.stamp, batch.local_member, &members)
             .map_err(Error::Roster)
@@ -184,7 +185,7 @@ impl<'a> Fields<'a> {
             if index >= MAX_FIELDS {
                 return Err(Error::Limit);
             }
-            let (key, value) = field.split_once('=').ok_or(Error::Malformed)?;
+            let (key, value) = field.split_once('=').unwrap_or((field, ""));
             let mut key_bytes = key.bytes();
             if !key_bytes.next().is_some_and(|b| b.is_ascii_lowercase())
                 || !key_bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
