@@ -1,6 +1,7 @@
 //! Offline control boundary. All calls are serialized by one owner.
 //! The transport and device ports run outside a real-time callback.
-use crate::ports::{AudioSource, Clock, KeyPort, Transport};
+use crate::files::ApprovedTransfer;
+use crate::ports::{Admission, AudioSource, Clock, KeyPort, Transport};
 use crate::{ChannelId, Event, RequestId, Session, Share};
 use std::collections::VecDeque;
 use std::num::NonZeroU64 as Id;
@@ -74,17 +75,38 @@ impl Context {
         }
     }
 
-    fn admit(self, keys: &impl KeyPort, transport: &mut impl Transport) -> Result<Self, Error> {
+    fn admit(
+        self,
+        previous: Option<Context>,
+        channel: ChannelId,
+        keys: &impl KeyPort,
+        transport: &mut impl Transport,
+    ) -> Result<Self, Error> {
         static LAST: AtomicU64 = AtomicU64::new(0);
         // The caller may have copied a previous snapshot, even from another owner.
         let candidate = Self::new(self.server, self.identity, self.epoch);
-        let instance = keys
-            .unlock(self.server, self.identity)
+        let result = keys
+            .unlock_for_attempt(candidate)
             .and_then(|_| next_generation(&LAST))
-            .inspect_err(|_| transport.disconnect(candidate))?;
-        Ok(Self {
-            instance,
-            ..candidate
+            .and_then(|instance| {
+                let issued = Self {
+                    instance,
+                    ..candidate
+                };
+                transport.bind_scope(Admission {
+                    previous,
+                    channel,
+                    issued,
+                })?;
+                Ok(issued)
+            });
+        result.map_err(|error| {
+            transport.disconnect(candidate);
+            if transport.terminal_failure(candidate) {
+                Error::Closed
+            } else {
+                error
+            }
         })
     }
 }
@@ -97,10 +119,23 @@ pub enum Target {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Upload,
+    Download,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intent {
     Move(ChannelId),
-    Send { target: Target, draft: Id },
-    Transfer { channel: ChannelId, file: Id },
+    Send {
+        target: Target,
+        draft: Id,
+    },
+    /// Legacy single-slot transfer. No direction is implied.
+    Transfer {
+        channel: ChannelId,
+        file: Id,
+    },
     Abort(RequestId),
     Press(CaptureGeneration),
     Release,
@@ -108,6 +143,14 @@ pub enum Intent {
     Deafen(bool),
     ChooseSource(CaptureGeneration),
     StopShare,
+    /// Admission negotiates a data path. Acceptance alone never confirms publication.
+    NegotiateTransfer {
+        channel: ChannelId,
+        file: Id,
+        direction: Direction,
+        /// Exact approved upload length or expected download length in bytes.
+        bytes: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,6 +373,7 @@ pub struct View {
     pub capture_generation: CaptureGeneration,
     pub movement: Option<Receipt>,
     pub message: Option<Receipt>,
+    /// Latest negotiation change. Files tracks all active transfers by receipt.
     pub transfer: Option<Receipt>,
     /// Latest reported broadcast outcome, independent of current capture state.
     pub broadcast_result: Option<BroadcastReceipt>,
@@ -376,6 +420,22 @@ pub enum Batch {
     Resync,
 }
 
+/// Initial admission failed. The caller still owns the transport, including
+/// any failure event or asynchronous disconnect it needs to drive.
+pub struct ReadyError<T> {
+    pub error: Error,
+    pub transport: T,
+}
+
+// Transport handles may contain private endpoint or identity information.
+impl<T> std::fmt::Debug for ReadyError<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadyError")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
 pub struct Control<T: Transport, A: AudioSource, C: Clock> {
     state: Snapshot,
     highest_attempted_epoch: Id,
@@ -387,7 +447,8 @@ pub struct Control<T: Transport, A: AudioSource, C: Clock> {
     last_id: u64,
     sequence: u64,
     message_deadline: Option<u64>,
-    transfer_deadline: Option<u64>,
+    // Admission order is also deadline order under the monotonic clock.
+    transfers: VecDeque<(Receipt, u64)>,
     move_deadline: Option<u64>,
     move_acknowledged: bool,
     transport: T,
@@ -400,12 +461,14 @@ pub struct Control<T: Transport, A: AudioSource, C: Clock> {
 enum Write {
     Move,
     Message,
-    Transfer,
+    Transfer(usize),
 }
 
 impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
     /// Take ownership of synchronized transport at a confirmed placement.
-    /// On success, bind the adapter to the newly issued `snapshot().context`.
+    /// Scoped transports bind callbacks before the first snapshot is available.
+    /// On rejection inspect [`ReadyError::error`] and recover [`ReadyError::transport`].
+    /// A failed preflight leaves an unrelated or mismatched attempt untouched.
     pub fn ready(
         context: Context,
         channel: ChannelId,
@@ -413,9 +476,15 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         mut transport: T,
         mut audio: A,
         clock: C,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, ReadyError<T>> {
         audio.stop_and_purge();
-        let context = context.admit(keys, &mut transport)?;
+        let admission = transport
+            .check_attempt(None, context, channel)
+            .and_then(|()| context.admit(None, channel, keys, &mut transport));
+        let context = match admission {
+            Ok(issued) => issued,
+            Err(error) => return Err(ReadyError { error, transport }),
+        };
         let mut room = Session::default();
         room.apply(context.epoch.get(), Event::Ready(channel));
         let view = View {
@@ -453,7 +522,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
             last_id: 0,
             sequence: 0,
             message_deadline: None,
-            transfer_deadline: None,
+            transfers: VecDeque::new(),
             move_deadline: None,
             move_acknowledged: false,
             transport,
@@ -566,6 +635,11 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         });
     }
 
+    /// Invalidate the cursor for the file result journal, like terminal receipts.
+    pub(crate) fn publish_file_results(&mut self) {
+        self.publish();
+    }
+
     fn publish_view(&mut self, before: View) {
         let after = self.state.view;
         let Permissions { talk, broadcast } = before.permissions;
@@ -649,6 +723,20 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
 
     /// An Ok result admits a command. Only a matching event confirms a write or startup.
     pub fn submit(&mut self, command: Command) -> Result<(), Error> {
+        self.submit_with(command, |transport| transport.enqueue(command))
+    }
+
+    pub(crate) fn submit_transfer(&mut self, approved: ApprovedTransfer) -> Result<(), Error> {
+        self.submit_with(approved.command(), |transport| {
+            transport.enqueue_transfer(approved)
+        })
+    }
+
+    fn submit_with(
+        &mut self,
+        command: Command,
+        enqueue: impl FnOnce(&mut T) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         use Intent::*;
         if command.schema != SCHEMA {
             return Err(Error::Schema);
@@ -689,10 +777,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                     return Err(Error::Busy);
                 }
                 self.apply(Event::Interrupted);
-                if let Err(error) = self.enqueue_write(command) {
-                    self.publish_view(before);
-                    return Err(error);
-                }
+                self.enqueue_write(enqueue, before)?;
                 self.cancel_channel_writes();
                 self.move_deadline = Some(self.ack_deadline());
                 self.move_acknowledged = false;
@@ -706,24 +791,26 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                 if is_pending(before.message) {
                     return Err(Error::Busy);
                 }
-                self.enqueue_write(command)?;
+                self.enqueue_write(enqueue, before)?;
                 self.message_deadline = Some(self.ack_deadline());
                 self.state.view.message = Some(pending);
             }
-            Transfer { channel, .. } => {
+            Transfer { channel, .. } | NegotiateTransfer { channel, .. } => {
                 self.check_channel(channel)?;
-                if is_pending(before.transfer) {
-                    return Err(Error::Busy);
+                if let Some((first, _)) = self.transfers.front() {
+                    if matches!(first.command.intent, Transfer { .. })
+                        || matches!(command.intent, Transfer { .. })
+                    {
+                        return Err(Error::Busy);
+                    }
                 }
-                self.enqueue_write(command)?;
-                self.transfer_deadline = Some(self.ack_deadline());
+                self.enqueue_write(enqueue, before)?;
+                self.transfers.push_back((pending, self.ack_deadline()));
                 self.state.view.transfer = Some(pending);
             }
             Abort(request) => {
-                if !matches_pending(before.transfer, request) {
-                    return Err(Error::WrongTarget);
-                }
-                self.cancel_write(Write::Transfer, Outcome::Aborted);
+                let write = self.pending_transfer(request).ok_or(Error::WrongTarget)?;
+                self.cancel_write(write, Outcome::Aborted);
             }
             Press(_) => {
                 if is_pending(before.movement) || before.deafened {
@@ -771,10 +858,11 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
 
     fn require_receipt_space(&self) -> Result<(), Error> {
         let view = self.state.view;
-        let pending = [view.movement, view.message, view.transfer]
+        let pending = [view.movement, view.message]
             .into_iter()
             .filter(|receipt| is_pending(*receipt))
             .count()
+            + self.transfers.len()
             + usize::from(self.pending_choice.is_some());
         if self.terminal.len() + pending >= RECEIPT_CAPACITY {
             return Err(Error::Busy);
@@ -782,9 +870,20 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         Ok(())
     }
 
-    fn enqueue_write(&mut self, command: Command) -> Result<(), Error> {
-        self.require_receipt_space()?;
-        self.transport.enqueue(command)
+    fn enqueue_write(
+        &mut self,
+        enqueue: impl FnOnce(&mut T) -> Result<(), Error>,
+        before: View,
+    ) -> Result<(), Error> {
+        self.require_receipt_space()
+            .and_then(|()| enqueue(&mut self.transport))
+            .inspect_err(|error| {
+                if *error == Error::Closed {
+                    self.end(Phase::Reconnecting);
+                }
+                // A rejected move may already have interrupted capture.
+                self.publish_view(before);
+            })
     }
 
     fn finish_broadcast(&mut self, outcome: BroadcastOutcome) {
@@ -830,14 +929,47 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         }) {
             self.cancel_write(Write::Message, Outcome::Uncertain);
         }
-        self.cancel_write(Write::Transfer, Outcome::Aborted);
+        self.cancel_transfers();
+    }
+
+    fn pending_transfer(&self, request: RequestId) -> Option<Write> {
+        self.transfers
+            .iter()
+            .position(|(receipt, _)| receipt.command.id == request)
+            .map(Write::Transfer)
+    }
+
+    pub(crate) fn transfer_outcome(&self, id: ReceiptId) -> Option<Outcome> {
+        if id.context == self.state.context && self.pending_transfer(id.request).is_some() {
+            return Some(Outcome::Pending);
+        }
+        self.terminal
+            .iter()
+            .find(|r| r.identity() == id)
+            .map(|r| r.outcome)
+    }
+
+    fn cancel_transfers(&mut self) {
+        while !self.transfers.is_empty() {
+            self.cancel_write(Write::Transfer(0), Outcome::Aborted);
+        }
+    }
+
+    /// Local invalidation needs neither a new command ID nor transport admission.
+    pub(crate) fn invalidate_transfer(&mut self, id: ReceiptId) {
+        if id.context == self.state.context {
+            if let Some(write) = self.pending_transfer(id.request) {
+                self.cancel_write(write, Outcome::Aborted);
+                self.publish();
+            }
+        }
     }
 
     fn cancel_write(&mut self, write: Write, outcome: Outcome) {
         let receipt = match write {
             Write::Move => self.state.view.movement,
             Write::Message => self.state.view.message,
-            Write::Transfer => self.state.view.transfer,
+            Write::Transfer(index) => Some(self.transfers[index].0),
         };
         if let Some(receipt) = receipt.filter(|r| r.outcome == Outcome::Pending) {
             self.transport
@@ -848,10 +980,20 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
 
     fn finish_write(&mut self, write: Write, outcome: Outcome) {
         let view = &mut self.state.view;
-        let (slot, deadline) = match write {
-            Write::Move => (&mut view.movement, &mut self.move_deadline),
-            Write::Message => (&mut view.message, &mut self.message_deadline),
-            Write::Transfer => (&mut view.transfer, &mut self.transfer_deadline),
+        let slot = match write {
+            Write::Move => {
+                self.move_deadline = None;
+                &mut view.movement
+            }
+            Write::Message => {
+                self.message_deadline = None;
+                &mut view.message
+            }
+            Write::Transfer(index) => {
+                let (receipt, _) = self.transfers.remove(index).expect("pending negotiation");
+                view.transfer = Some(receipt);
+                &mut view.transfer
+            }
         };
         let receipt = slot
             .as_mut()
@@ -860,7 +1002,6 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         debug_assert!(self.terminal.len() < RECEIPT_CAPACITY);
         receipt.outcome = outcome;
         self.terminal.push(*receipt);
-        *deadline = None;
     }
 
     fn pending_move(&self) -> Option<(RequestId, ChannelId)> {
@@ -979,8 +1120,8 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                 } else if matches_pending(before.message, id) {
                     self.finish_write(Write::Message, result);
                     self.transport.complete(context, id);
-                } else if matches_pending(before.transfer, id) {
-                    self.finish_write(Write::Transfer, result);
+                } else if let Some(write) = self.pending_transfer(id) {
+                    self.finish_write(write, result);
                     self.transport.complete(context, id);
                 } else {
                     return Err(Error::WrongTarget);
@@ -1042,17 +1183,19 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
 
     pub fn tick(&mut self) {
         let now = self.clock.now_ms();
-        let mut writes = [
-            (self.message_deadline, Write::Message),
-            (self.transfer_deadline, Write::Transfer),
-            (self.move_deadline, Write::Move),
-        ];
         // At the same deadline, retire data writes before move teardown.
-        writes.sort_by_key(|(deadline, _)| *deadline);
-        for (deadline, write) in writes {
-            if !deadline.is_some_and(|time| now >= time) {
-                continue;
-            }
+        while let Some((_, write)) = [
+            (self.message_deadline, Write::Message),
+            (
+                self.transfers.front().map(|(_, deadline)| *deadline),
+                Write::Transfer(0),
+            ),
+            (self.move_deadline, Write::Move),
+        ]
+        .into_iter()
+        .filter(|(deadline, _)| deadline.is_some_and(|time| now >= time))
+        .min_by_key(|(deadline, _)| *deadline)
+        {
             if matches!(write, Write::Move) {
                 // Location is unknown. Resynchronize before accepting room-bound work.
                 self.finish_write(Write::Move, Outcome::Uncertain);
@@ -1067,7 +1210,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
 
     fn end(&mut self, phase: Phase) {
         self.apply(Event::Disconnected);
-        self.cancel_write(Write::Transfer, Outcome::Aborted);
+        self.cancel_transfers();
         self.cancel_write(Write::Message, Outcome::Uncertain);
         if is_pending(self.state.view.movement) {
             self.finish_write(Write::Move, Outcome::Uncertain);
@@ -1075,8 +1218,18 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         self.move_acknowledged = false;
         if self.state.view.phase == Phase::Ready {
             self.transport.disconnect(self.state.context);
+        } else if phase == Phase::Closed {
+            self.transport.cancel_reconnect(self.state.context);
         }
-        self.state.view.phase = phase;
+        // Disconnect itself can uncover a denial behind the event that
+        // triggered resynchronization (for example, a move timeout).
+        self.state.view.phase = if phase == Phase::Reconnecting
+            && self.transport.terminal_failure(self.state.context)
+        {
+            Phase::Closed
+        } else {
+            phase
+        };
         self.state.view.permissions = Permissions::default();
         self.state.view.mic_allowed = false;
         self.tree.clear();
@@ -1085,7 +1238,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
     }
 
     /// Admit a synchronized transport context at an epoch newer than every prior attempt.
-    /// On success, bind new callbacks to the newly issued `snapshot().context`.
+    /// Only publish the new epoch after the transport accepts its callback scope.
     pub fn reconnect(
         &mut self,
         context: Context,
@@ -1105,8 +1258,24 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         {
             return Err(Error::Stale);
         }
-        self.highest_attempted_epoch = context.epoch;
-        self.state.context = context.admit(keys, &mut self.transport)?;
+        let issued = self
+            .transport
+            .check_attempt(Some(old), context, channel)
+            .and_then(|()| {
+                self.highest_attempted_epoch = context.epoch;
+                context.admit(Some(old), channel, keys, &mut self.transport)
+            })
+            .map_err(|error| {
+                // A denial belongs to the candidate, but ends the previous
+                // owner's retry loop without publishing the rejected scope.
+                if self.transport.terminal_failure(context) {
+                    self.close();
+                    Error::Closed
+                } else {
+                    error
+                }
+            })?;
+        self.state.context = issued;
         self.sequence = 0;
         self.last_id = 0;
         self.history.clear();
