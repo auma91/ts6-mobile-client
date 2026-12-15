@@ -136,7 +136,7 @@ internal fun Settings(
         settings.filter { it.matches(query.trim()) }
     }.filterValues { it.isNotEmpty() }
     val scroll = rememberScrollState()
-    SearchPane(controls = { short ->
+    SearchPane(minControlWidth = 200.dp, controls = { short ->
         if (!short) PageTitle("Settings", "Local demo", leading = { GlyphButton(Glyph.Back, "Back", back) })
         Row(
             Modifier.fillMaxWidth().padding(start = if (short) 8.dp else 16.dp, end = 16.dp),
