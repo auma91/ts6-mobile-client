@@ -172,16 +172,18 @@ struct Writes<R> {
     last_id: u64,
     message: Option<Pending<R>>,
     movement: Option<Pending<R>>,
-    // A positive move ACK can precede authoritative placement.
-    awaiting_placement: Option<(RequestId, ChannelId)>,
+    // Only a change from the last wire placement can settle a move.
+    channel: ChannelId,
+    awaiting_placement: Option<RequestId>,
 }
 
 impl<R> Writes<R> {
-    fn new() -> Self {
+    fn new(channel: ChannelId) -> Self {
         Self {
             last_id: 0,
             message: None,
             movement: None,
+            channel,
             awaiting_placement: None,
         }
     }
@@ -195,11 +197,7 @@ impl<R> Writes<R> {
                 *slot = None;
             }
         }
-        if cancel
-            && self
-                .awaiting_placement
-                .is_some_and(|(request, _)| request == id)
-        {
+        if cancel && self.awaiting_placement == Some(id) {
             self.awaiting_placement = None;
         }
     }
@@ -207,11 +205,8 @@ impl<R> Writes<R> {
     fn accept(&mut self, update: Update) -> bool {
         let id = match update {
             Update::Placement(channel) => {
-                if self.movement.is_none()
-                    || self
-                        .awaiting_placement
-                        .is_some_and(|(_, target)| target == channel)
-                {
+                if self.channel != channel {
+                    self.channel = channel;
                     self.awaiting_placement = None;
                 }
                 return true;
@@ -234,15 +229,14 @@ impl<R> Writes<R> {
             .filter(|p| p.id == id && !p.responded)
         {
             pending.responded = true;
-        } else if matches!(update, Update::Ack(_, true))
-            || self
-                .awaiting_placement
-                .is_none_or(|(request, _)| request != id)
-        {
+        } else if matches!(update, Update::Ack(_, true)) || self.awaiting_placement != Some(id) {
             return false;
         }
         // After a positive ACK, Control can still require a paired placement
         // or a conflicting denial. Placement may also have arrived first.
+        if let Update::MoveConfirmed(_, channel) = update {
+            self.channel = channel;
+        }
         if !matches!(update, Update::Ack(_, true)) {
             self.awaiting_placement = None;
         }
@@ -463,7 +457,7 @@ impl<B: Backend, C: Clock> Driver<B, C> {
                 Ok((State::Synchronizing(connection), Some(Event::Admitted)))
             }
             (State::Synchronizing(connection), Incoming::Synchronized(channel)) => Ok((
-                State::Ready(Writes::new(), connection),
+                State::Ready(Writes::new(channel), connection),
                 Some(Event::Ready(channel)),
             )),
             (State::Ready(mut writes, connection), Incoming::Update(update)) => {
@@ -514,8 +508,8 @@ impl<B: Backend, C: Clock> Transport for Driver<B, C> {
             responded: false,
             _operation: operation,
         });
-        if let Intent::Move(target) = command.intent {
-            writes.awaiting_placement = Some((command.id, target));
+        if let Intent::Move(_) = command.intent {
+            writes.awaiting_placement = Some(command.id);
         }
         writes.last_id = command.id.get();
         Ok(())
