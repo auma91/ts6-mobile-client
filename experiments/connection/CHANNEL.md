@@ -37,5 +37,37 @@ come from outside this experiment. The opening probe supplies none of them.
    experiment because they could invalidate placement. Reconnect requires
    independent admission, a new epoch, fresh framing and fresh roster evidence.
 
+## Graceful close after channel admission
+
+In `Backend::quit`, retire requests, take the channel from the connection and
+call [`channel.begin_quit(clock, deadline_ms)`](channel/closing.rs) once. Store
+the returned `Closing` on that connection. The call consumes the channel even
+on failure. It keeps the same port, binding, framing positions, setup, issued
+context, room, placement scope and return-code allocator. The Driver clock and
+`Port::sample` must share a monotonic origin. Pass the unchanged absolute Driver
+deadline. The original session deadline and the one-second quit limit still
+apply. Keep sampling the live placement and cancellation authority through
+close. Receive-only placement permits disconnect. Never republish a retired
+route to enable it.
+
+The [existing quit codec](../../docs/channel-text-wire.md#disconnect) reserves
+the next code and supplies the complete command. One nonblocking turn must
+find an empty receive path and write the whole datagram. Any queued input,
+live request, sealed chat batch, blocked reply or possible inbound prefix
+prevents quit. An ACK without a completed command can also indicate a duplicate.
+The channel conservatively waits for the next complete command to clear that
+ambiguity during normal operation. Close never waits for this or retries chat.
+A short, blocked, interrupted or otherwise uncertain quit write ends the attempt.
+
+Forward only `Closing::poll_quit()` from `Backend::poll_quit`, one turn per
+poll. Continue polling under the Driver deadline, including on quiet reads.
+The drain can ACK ingress but cannot retransmit quit. It discards text,
+rejects unknown commands and feeds only ordered authenticated results to
+`QuitDrain`. A packet ACK alone leaves the drain pending. Only a fresh matching
+success confirms command acceptance. A matching rejection is terminal.
+Dropping the drain cancels it. Timeout, cancellation and loss leave the remote
+outcome unknown. Verify slot removal separately with an authorized observer.
+
 The [in-memory tests](channel/tests.rs) exercise Driver, Control, Chat and
-Roster with synthetic packets. Live interoperability remains unverified.
+Roster with synthetic packets. Opening, login integration, pre-channel quit
+and live interoperability remain outside this path.

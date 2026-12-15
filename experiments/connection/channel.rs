@@ -30,6 +30,9 @@ use ts6_session::{
     ChannelId,
 };
 
+mod closing;
+pub use closing::Closing;
+
 /// Keep on the original Backend connection from authenticate through bind_context.
 /// The token is a callback discriminator. Admission must be established independently.
 pub struct Registration {
@@ -167,11 +170,23 @@ struct IoState {
     ingress: Cell<Option<Ingress>>,
     remaining: Cell<usize>,
     pending: RefCell<Weak<ChannelTextRequest>>,
+    unresolved: Cell<bool>,
+    quit_deadline: Cell<Option<Duration>>,
 }
 
 impl IoState {
     fn request_live(&self) -> bool {
         self.pending.borrow().strong_count() != 0
+    }
+
+    fn completed(&self, last: &mut NonZeroU64) -> Result<Ingress, established::Error> {
+        let origin = self.ingress.take().ok_or(established::Error::Stale)?;
+        if origin.sequence <= *last {
+            return Err(established::Error::Stale);
+        }
+        *last = origin.sequence;
+        self.unresolved.set(false);
+        Ok(origin)
     }
 }
 
@@ -183,16 +198,32 @@ struct Checked<P> {
 
 impl<P: ChannelPort> Port for Checked<P> {
     fn sample(&mut self) -> Option<(Binding, Duration)> {
-        let sample = self.port.sample()?;
+        let (binding, now) = self.port.sample()?;
         let live = self.port.route()?;
-        live.same_placement(self.route).then_some(sample)
+        if self.state.quit_deadline.get().is_some_and(|t| now >= t) {
+            return None;
+        }
+        live.same_placement(self.route).then_some((binding, now))
     }
 
     fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let result = self.port.recv_from(buf)?;
+        let closing = self.state.quit_deadline.get().is_some();
+        let written = self.state.remaining.get() == 0;
+        let result = match self.port.recv_from(buf) {
+            // WouldBlock runs Established's command scheduler. Yield instead
+            // after the one quit write, even when a retry would be due.
+            Err(e) if closing && written && e.kind() == io::ErrorKind::WouldBlock => {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            result => result?,
+        };
         // Established can hold plaintext across blocked ACK writes. There is
         // no intervening receive, so keep the original metadata beside it.
         let origin = self.port.ingress().ok_or(io::ErrorKind::InvalidData)?;
+        if closing && !written {
+            // Queued input might be an early response or a placement change.
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         if !origin.route.same_placement(self.route) {
             // Discard obsolete queued input before it can consume a position
             // or elicit an ACK. Interrupted yields a turn without sending.
@@ -209,9 +240,15 @@ impl<P: ChannelPort> Port for Checked<P> {
             Some(0x06) => false,
             _ => return Err(io::ErrorKind::InvalidData.into()),
         };
-        // Completion and cancellation both drop Request. A late receipt may
-        // drain the batch, but neither path authorizes another Command write.
-        if command {
+        if command && self.state.quit_deadline.get().is_some() {
+            // Only the single, still-unwritten disconnect can pass this gate.
+            let remaining = self.state.remaining.get();
+            if remaining == 0 || bytes[HEADER - 1] != 0x22 || bytes.len() != HEADER + remaining {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        } else if command {
+            // Completion and cancellation both drop Request. A late receipt may
+            // drain the batch, but neither path authorizes another Command write.
             let live = self.port.route().ok_or(io::ErrorKind::PermissionDenied)?;
             if !live.same_placement(self.route) || !live.can_send || !self.state.request_live() {
                 return Err(io::ErrorKind::PermissionDenied.into());
@@ -223,6 +260,10 @@ impl<P: ChannelPort> Port for Checked<P> {
         if command && n == bytes.len() {
             let remaining = &self.state.remaining;
             remaining.set(remaining.get().saturating_sub(n - HEADER));
+        } else if !command && n == bytes.len() {
+            // An ACK without a complete command can mean a buffered prefix.
+            // Established also ACKs duplicates. Conservatively treat both alike.
+            self.state.unresolved.set(true);
         }
         Ok(n)
     }
@@ -345,11 +386,7 @@ impl<P: ChannelPort> Channel<P> {
     }
 
     fn dispatch(&mut self, body: Plaintext) -> Result<Step, established::Error> {
-        let origin = self.state.ingress.take().ok_or(established::Error::Stale)?;
-        if origin.sequence <= self.last_sequence {
-            return Err(established::Error::Stale);
-        }
-        self.last_sequence = origin.sequence;
+        let origin = self.state.completed(&mut self.last_sequence)?;
         let bytes = body.as_bytes();
         match bytes.split(|&b| b == b' ').next() {
             Some(b"notifytextmessage") => Ok(Step::Notification(Notification { origin, body })),
