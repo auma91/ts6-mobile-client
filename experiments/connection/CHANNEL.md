@@ -23,6 +23,9 @@ come from outside this experiment. The opening probe supplies none of them.
    After request retirement, a late packet ACK can drain the batch. A first
    write or retry without a live request and current send permission closes
    the transport because sealed packet positions cannot be skipped.
+   While an inbound command is incomplete, only its transport ACKs may be
+   sent. A prefix could announce a forced move. Classify the full command
+   and refresh the route before allowing a first write or retry.
 4. For each received datagram retain its route, positive wire sequence, next
    dense Chat sequence and original completed roster stamp (or `None`).
    The completing datagram supplies the metadata. Preserve it across queues.
