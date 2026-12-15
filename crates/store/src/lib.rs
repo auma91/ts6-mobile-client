@@ -3,6 +3,9 @@
 //! Take the driver's verified peer once per connection. Use the same
 //! [`Store::connection_keys`] port for authentication and admission. The
 //! immutable borrow holds the profile and pin stable through both checks.
+//! Each check resolves the registered handle anew. A matching number cannot
+//! detect platform key substitution behind a reused handle. The platform
+//! must prevent rebinding and enforce revocation when using a key.
 //! The backend must prove possession of the fingerprinted key and keep the
 //! same connection through quit. The host must retire setup and active work
 //! for a deleted registration, and close its Control on a synchronous
@@ -50,7 +53,7 @@ use std::num::NonZeroU64 as Id;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use ts6_session::control::Error;
-use ts6_session::transport::{Failure, KeyRequest, SetupToken, VerifiedPeer};
+use ts6_session::transport::{Failure, KeyRequest, KeyUse, SetupToken, VerifiedPeer};
 
 mod backup;
 mod deletion;
@@ -435,7 +438,8 @@ impl Store {
             ),
             peer,
             platform,
-            used: AtomicBool::new(false),
+            authentication_used: AtomicBool::new(false),
+            admission_used: AtomicBool::new(false),
         }
     }
 }
@@ -444,7 +448,8 @@ struct ConnectionKeys<'a, P> {
     profile: Result<&'a Profile, StoreError>,
     peer: VerifiedPeer,
     platform: &'a P,
-    used: AtomicBool,
+    authentication_used: AtomicBool,
+    admission_used: AtomicBool,
 }
 
 impl<P: KeyPort> KeyPort for ConnectionKeys<'_, P> {
@@ -463,7 +468,11 @@ impl<P: KeyPort> KeyPort for ConnectionKeys<'_, P> {
     }
 
     fn unlock_for_connection(&self, request: &KeyRequest) -> Result<Id, Error> {
-        if !request.matches(&self.peer) || self.used.swap(true, Ordering::Relaxed) {
+        let used = match request.purpose() {
+            KeyUse::Authentication => &self.authentication_used,
+            KeyUse::Admission => &self.admission_used,
+        };
+        if !request.matches(&self.peer) || used.swap(true, Ordering::Relaxed) {
             return Err(Error::Stale);
         }
         let profile = self.profile.map_err(|_| Error::KeyUnavailable)?;
