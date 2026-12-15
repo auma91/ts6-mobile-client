@@ -1,6 +1,6 @@
-# Loopback connection probe for issue #10
+# Connection probe for issue #10
 
-This nonshipping workspace runs a numeric resolver preview, explicit
+The nonshipping loopback probe runs a numeric resolver preview, explicit
 approval, Init1, opening command ACKs, unconfirmed key agreement and
 local disposable proof inspection on one client socket. Anyone
 can forge the opening EAX frames. A replayed license signature can pass the
@@ -8,13 +8,39 @@ pin check without binding beta or proving current possession of a key.
 **Never release an identity or password, log in or send application traffic
 on the strength of this result.**
 
+## Direct server address check
+
+Run the socket-free check from the repository root with a synthetic address.
+
+```powershell
+'192.0.2.40:9987' | cargo run --example connect --offline --locked -j2 --manifest-path experiments/connection/Cargo.toml -- --check-address
+```
+
+`--check-address` must be the only option. Supply one UTF-8 `host:port` or
+`[IPv6]:port` on stdin, followed by EOF. The address is limited to 260 bytes,
+with an optional final LF or CRLF. The port must be explicit and between 1
+and 65535. The check accepts only the address and rejects URLs, userinfo and
+extra lines. Other modes never read stdin. The check reads no configuration
+from files or environment variables and emits only fixed messages.
+
+| Exit | Address check result |
+| --- | --- |
+| 0 | Valid numeric address with a local resolver preview |
+| 6 | Valid server name requiring platform DNS |
+| 2 | Invalid input, including a missing or invalid explicit port, or CLI usage error |
+| 7 | Unsafe numeric address, including unspecified, broadcast and multicast literals |
+| 1 | Input, output or local preview failure |
+
+The check makes no DNS queries and opens no sockets. It establishes no trust,
+does not log in and leaves the connection gated pending approval.
+
 ## Coordinator example
 
-Only the coordinator with explicit IPv4 loopback consent should run
-[`connect`](examples/connect.rs). From the repository root, use cached
-dependencies and the standalone manifest. Cargo's offline flag controls
-dependency access. The example itself opens two real ephemeral UDP sockets
-on `127.0.0.1`.
+Only the coordinator with explicit IPv4 loopback consent should run the
+loopback modes of [`connect`](examples/connect.rs). From the repository root,
+use cached dependencies and the standalone manifest. Cargo's offline flag
+controls dependency access. Each loopback run opens two real ephemeral UDP
+sockets on `127.0.0.1`.
 
 ```powershell
 cargo run --example connect --offline --locked -j2 --manifest-path experiments/connection/Cargo.toml
@@ -38,7 +64,7 @@ peer and final ACK wait. The peer checks the preselected client port,
 hello, cookie echo, challenge echo and ACKs across packet-ID rollover.
 It sends the second signed-command fragment only after checking the first ACK.
 
-The example accepts no address, credential, identity, key or payload.
+The loopback fixture accepts no address, credential, identity, key or payload.
 It uses a synthetic build, fixed license time, public per-epoch hello
 bytes and [local fixtures](tests/support/mod.rs). Step 4 generates a fresh
 disposable key. Only the opening packets and ACKs leave the client socket.

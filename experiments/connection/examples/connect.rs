@@ -1,6 +1,8 @@
-//! Coordinator-only synthetic exchange. No address or credential arguments.
+//! Socket-free address check and coordinator-only synthetic exchange.
 #![forbid(unsafe_code)]
 
+#[path = "connect/address_check.rs"]
+mod address_check;
 #[path = "../tests/support/mod.rs"]
 mod support;
 
@@ -35,20 +37,28 @@ enum Mode {
     WrongPin,
 }
 
-fn parse(mut args: impl Iterator<Item = OsString>) -> Option<Mode> {
+#[derive(PartialEq, Eq)]
+enum Command {
+    Loopback(Mode),
+    CheckAddress,
+}
+
+fn parse(mut args: impl Iterator<Item = OsString>) -> Option<Command> {
     let Some(flag) = args.next() else {
-        return Some(Mode::Normal);
+        return Some(Command::Loopback(Mode::Normal));
     };
     if args.next().is_some() {
         return None;
     }
-    match flag.to_str()? {
-        "--cancel" => Some(Mode::Cancel),
-        "--timeout" => Some(Mode::Timeout),
-        "--recover" => Some(Mode::Recover),
-        "--wrong-pin" => Some(Mode::WrongPin),
-        _ => None,
-    }
+    let mode = match flag.to_str()? {
+        "--check-address" => return Some(Command::CheckAddress),
+        "--cancel" => Mode::Cancel,
+        "--timeout" => Mode::Timeout,
+        "--recover" => Mode::Recover,
+        "--wrong-pin" => Mode::WrongPin,
+        _ => return None,
+    };
+    Some(Command::Loopback(mode))
 }
 
 #[derive(Clone, Copy)]
@@ -330,9 +340,16 @@ fn run(mode: Mode) -> Result<u8, &'static str> {
 }
 
 fn main() -> ExitCode {
-    let Some(mode) = parse(std::env::args_os().skip(1)) else {
-        eprintln!("usage: connect [--cancel | --timeout | --recover | --wrong-pin]");
-        return ExitCode::from(2);
+    let mode = match parse(std::env::args_os().skip(1)) {
+        Some(Command::CheckAddress) => {
+            let code = address_check::run(std::io::stdin().lock(), std::io::stdout().lock());
+            return ExitCode::from(code);
+        }
+        Some(Command::Loopback(mode)) => mode,
+        None => {
+            eprintln!("usage: connect [--check-address | --cancel | --timeout | --recover | --wrong-pin]");
+            return ExitCode::from(2);
+        }
     };
     println!("Synthetic IPv4 loopback only. Trust unconfirmed. No login. No proof sent.");
     match run(mode) {
@@ -384,6 +401,20 @@ fn peer_replays_exact_retries_and_requires_evidence_of_cookie_loss() {
 fn rejects_unknown_or_combined_options() {
     assert!(parse([OsString::from("--address")].into_iter()).is_none());
     assert!(parse(["--recover", "--timeout"].map(OsString::from).into_iter()).is_none());
+    assert!(parse(["--check-address", "--cancel"].map(OsString::from).into_iter()).is_none());
+    assert!(parse(
+        ["--check-address", "server.example:9987"]
+            .map(OsString::from)
+            .into_iter()
+    )
+    .is_none());
+    assert!(parse([OsString::from("server.example:9987")].into_iter()).is_none());
+}
+
+#[test]
+fn address_check_is_opt_in() {
+    assert!(parse(std::iter::empty()) == Some(Command::Loopback(Mode::Normal)));
+    assert!(parse([OsString::from("--check-address")].into_iter()) == Some(Command::CheckAddress));
 }
 
 #[test]
