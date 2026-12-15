@@ -10,7 +10,11 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -19,7 +23,10 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getBoundsInRoot
@@ -33,9 +40,12 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.withKeyDown
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
@@ -183,7 +193,7 @@ class ClientFlowTest {
         stop.assertDoesNotExist()
         mic.assertDoesNotExist()
         leave.assertDoesNotExist()
-        compose.onNode(composer and hasText("Keep this draft")).assertIsDisplayed()
+        compose.onNode(composer and hasText("Keep this draft")).assertIsDisplayed().assertIsNotFocused()
         send.assertIsNotEnabled()
         compose.runOnIdle {
             val state = requireNotNull(adapter.state)
@@ -192,6 +202,11 @@ class ClientFlowTest {
             assertTrue(state.sent.isEmpty())
         }
         compose.runOnIdle { viewport.value = 640.dp }
+        // The real keyboard can still be resizing the window outside Compose's clock.
+        compose.waitUntil(timeoutMillis = 5_000) {
+            compose.onNodeWithText("Campfire").isDisplayed() &&
+                compose.onNodeWithText(Outcome.RoomRequired.message).isDisplayed()
+        }
         compose.onNodeWithText("Campfire").assertIsDisplayed()
         compose.onNodeWithText(Outcome.RoomRequired.message).assertIsDisplayed()
     }
@@ -383,6 +398,47 @@ class ClientFlowTest {
         compose.onNodeWithText("Your mic is off").assertIsDisplayed()
         compose.onNodeWithText("Unmute").performClick()
         compose.onNodeWithText("Demo mic is on").assertIsDisplayed()
+    }
+
+    @Test
+    fun hardwareKeyboardMovesBetweenDraftSendAndSearch() {
+        val adapter = RecordingSession()
+        lateinit var mode: InputModeManager
+        compose.setContent {
+            mode = LocalInputModeManager.current
+            ClientApp(adapter)
+        }
+        compose.onNodeWithText("Mira").performClick()
+        val input = compose.onNode(composer)
+        val send = compose.onNodeWithContentDescription("Send demo message", substring = true)
+        val search = compose.onNode(hasTestTag(ChatSearchTag) and hasSetTextAction())
+        input.performClick().performTextInput("Saturday")
+        compose.waitUntil(timeoutMillis = 5_000) { send.isDisplayed() }
+        // Compose key injection does not switch the window out of touch mode.
+        compose.runOnIdle { assertTrue(mode.requestInputMode(InputMode.Keyboard)) }
+        input.performKeyInput { pressKey(Key.Tab) }
+        send.assertIsFocused().performKeyInput {
+            withKeyDown(Key.ShiftLeft) { pressKey(Key.Tab) }
+        }
+        input.assertIsFocused().assertTextContains("Saturday").performKeyInput {
+            withKeyDown(Key.CtrlLeft) { pressKey(Key.F) }
+        }
+        compose.waitUntil(timeoutMillis = 5_000) { search.isDisplayed() }
+        search.assertIsFocused().performTextInput("Camp")
+        search.performKeyInput { pressKey(Key.Escape) }
+        search.assertDoesNotExist()
+        input.assertTextContains("Saturday")
+        input.performClick()
+        compose.runOnIdle { assertTrue(mode.requestInputMode(InputMode.Keyboard)) }
+        input.performKeyInput { pressKey(Key.Tab) }
+        send.assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+        compose.runOnIdle {
+            val sent = requireNotNull(adapter.state).sent
+            assertEquals(setOf(DemoThreadIds.Mira), sent.keys)
+            assertEquals("Saturday", sent.getValue(DemoThreadIds.Mira).single().body)
+        }
+        send.assertIsNotEnabled()
+        compose.onNode(composer and hasText("Saturday")).assertDoesNotExist()
     }
 
     @Test
