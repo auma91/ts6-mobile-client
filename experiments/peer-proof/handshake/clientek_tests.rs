@@ -116,6 +116,27 @@ fn issue(response: &mut Response<Time<'_>>) -> ([u8; 10], crate::VerifyingKey) {
 }
 
 #[test]
+fn identical_public_inputs_do_not_authorize_a_second_response() {
+    let time = Cell::new(0);
+    let fixture = Fixture::signed(chain());
+    let repeated = || {
+        DisposableClientEk::prepare_fixture(solved(&time), attempt(), endpoint(), |out| {
+            out.fill(13);
+            Some(())
+        })
+        .expect("synthetic repeat")
+    };
+    let (mut first, key) = repeated();
+    let (mut second, _) = repeated();
+    assert!(issue(&mut first) == issue(&mut second));
+    let agreed = candidate(second, &fixture, || Some(live()));
+    assert_eq!(
+        key.inspect(agreed),
+        Err(Error::Init1(Failure::InvalidState))
+    );
+}
+
+#[test]
 fn exact_wire_proof_verifies_with_issued_point_and_agreed_public_and_beta() {
     let time = Cell::new(0);
     let fixture = Fixture::signed(chain());

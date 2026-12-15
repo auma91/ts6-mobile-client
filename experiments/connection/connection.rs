@@ -228,14 +228,25 @@ pub struct Handoff<'a, C> {
 }
 
 impl<C: Clock> Handoff<'_, C> {
+    /// Check a one-use local proof with the key that supplied the issued
+    /// step 4. Nothing is sent and success does not establish peer trust.
+    pub fn inspect_proof(mut self, key: ts6_peer_proof::DisposableClientEk) -> Result<(), Error> {
+        self.scope.check_socket(&mut self.socket)?;
+        let result = key.inspect(self.candidate);
+        self.scope.check_socket(&mut self.socket)?;
+        result
+    }
+
     /// Borrow once for bounded local work. Never copy, log or retain bytes.
     /// No identity, password, login or application traffic is authorized.
     /// A late return fails and cannot undo callback side effects.
     pub fn with_material(mut self, inspect: impl FnOnce(&SessionMaterial)) -> Result<(), Error> {
         self.scope.check_socket(&mut self.socket)?;
-        self.candidate
-            .with_material(self.scope.attempt, self.scope.endpoint, inspect)?;
-        self.scope.check_socket(&mut self.socket)
+        let result = self
+            .candidate
+            .with_material(self.scope.attempt, self.scope.endpoint, inspect);
+        self.scope.check_socket(&mut self.socket)?;
+        result
     }
 }
 
