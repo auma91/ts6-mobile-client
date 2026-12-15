@@ -223,6 +223,61 @@ fn replacement_retires_only_the_old_stream_and_stale_interrupts_are_ignored() {
 }
 
 #[test]
+fn activated_capture_and_playback_retire_together_on_room_change() {
+    let (s, mut registrations) = endpoint();
+    let settings = ts6_audio::VoiceActivation::new(1000, 500, 0).unwrap();
+    let (mut input, mut sender) = registrations.take_voice_activation(settings).unwrap();
+    let cursor = s.snapshot().cursor();
+    let (mut writer, mut output) = s.start_playback(cursor).unwrap();
+    let remote = [-2400; FRAME_SAMPLES];
+    let local = [1200; FRAME_SAMPLES];
+    let mut rendered = [0; FRAME_SAMPLES];
+    assert!(writer.queue(&remote));
+    let start = Barrier::new(2);
+    thread::scope(|scope| {
+        let capture = scope.spawn(|| {
+            start.wait();
+            assert_eq!(input.capture(&[600; FRAME_SAMPLES], 0), 0);
+            assert_eq!(input.capture(&local[..480], 20), 0);
+            assert_eq!(input.capture(&local[480..], 30), 1);
+        });
+        start.wait();
+        assert_eq!(output.render(&mut rendered), FRAME_SAMPLES);
+        assert_eq!(rendered, remote);
+        capture.join().unwrap();
+    });
+    assert_eq!(
+        s.transmit_next(&mut sender, 40, |pcm, ms| (*pcm, ms)),
+        Some((local, 20))
+    );
+
+    // Leave a complete and a partial frame in each direction.
+    assert_eq!(input.capture(&[600; FRAME_SAMPLES + 480], 40), 1);
+    assert!(writer.queue(&remote));
+    assert!(writer.queue(&remote));
+    assert_eq!(output.render(&mut rendered[..480]), 480);
+    s.update(cursor.context, 3, Update::Placement(id(8)))
+        .unwrap();
+    assert_eq!(s.snapshot().view.channel, Some(id(8)));
+    assert!(!s.snapshot().view.microphone_open);
+    assert!(sender.is_closed());
+    assert_eq!(input.capture(&local[480..], 70), 0);
+    assert_eq!(
+        s.transmit_next(&mut sender, 80, |_, _| panic!()),
+        None::<()>
+    );
+    assert!(!writer.queue(&remote));
+    assert_eq!(output.render(&mut rendered), 0);
+    assert_eq!(rendered, [0; FRAME_SAMPLES]);
+    assert!(s.start_playback(cursor).is_err());
+    let (mut fresh, mut playback) = s.start_playback(s.snapshot().cursor()).unwrap();
+    assert!(fresh.queue(&remote));
+    assert_eq!(playback.render(&mut rendered), FRAME_SAMPLES);
+    assert_eq!(rendered, remote);
+    assert!(registrations.take_voice_activation(settings).is_none());
+}
+
+#[test]
 fn revoke_queued_capture_and_partial_playback_even_with_endpoints_retained() {
     for event in 0..7 {
         let (s, mut registrations) = endpoint();
