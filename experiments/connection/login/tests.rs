@@ -51,21 +51,28 @@ fn packet(id: u16, kind: u8, payload: &[u8]) -> Vec<u8> {
     [tag.as_slice(), &header, &body].concat()
 }
 
-fn assert_client_init(bytes: &[u8]) {
-    // Same fixture in the client direction (0x31), first Command position.
+fn client_command(bytes: &[u8], position: u16) -> Vec<u8> {
+    // Same fixture in the client direction (0x31).
     let mut digest = [
         250, 214, 205, 180, 62, 84, 170, 36, 56, 122, 177, 29, 139, 48, 200, 145, 174, 157, 247,
         196, 114, 103, 137, 192, 58, 132, 118, 203, 245, 224, 162, 214,
     ];
     let (tag, packet) = bytes.split_at(8);
     let (header, ciphertext) = packet.split_at(5);
-    assert_eq!(header, &[0, 31, 0, 1, 0x22]);
+    let [hi, lo] = position.to_be_bytes();
+    assert_eq!(header, &[hi, lo, 0, 1, 0x22]);
+    digest[0] ^= header[0];
     digest[1] ^= header[1];
     let cipher = Eax::<Aes128, U8>::new_from_slice(&digest[..16]).unwrap();
     let mut body = ciphertext.to_vec();
     cipher
         .decrypt_in_place_detached((&digest[16..]).into(), header, &mut body, tag.into())
         .unwrap();
+    body
+}
+
+fn assert_client_init(bytes: &[u8]) {
+    let body = client_command(bytes, START.packet_id);
     let command = std::str::from_utf8(&body).unwrap();
     assert!(command.starts_with(r"clientinit client_nickname=Synthetic\stest "));
     assert!(command.contains(" client_input_hardware=0 "));
@@ -112,6 +119,7 @@ struct Wire {
     reads: RefCell<VecDeque<Vec<u8>>>,
     writes: RefCell<Vec<Vec<u8>>>,
     cancel_on_receive: Cell<bool>,
+    block_write: Cell<Option<usize>>,
 }
 
 impl Wire {
@@ -178,6 +186,9 @@ impl Port for &Wire {
     fn send_to(&mut self, bytes: &[u8], peer: SocketAddr) -> io::Result<usize> {
         assert_eq!(peer, binding().peer);
         self.writes.borrow_mut().push(bytes.to_vec());
+        if self.block_write.get() == Some(self.writes.borrow().len()) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         Ok(bytes.len())
     }
 }
@@ -282,6 +293,7 @@ impl<F: FnOnce(SetupBinding, &Authentication)> Backend for Lab<'_, F> {
 }
 
 fn authenticated(
+    expect_members: bool,
     run: impl FnOnce(SetupBinding, &Authentication, &mut VecDeque<Frame>) -> Option<members::Completed>,
 ) {
     let setup = Cell::new(None);
@@ -311,15 +323,19 @@ fn authenticated(
     assert!(matches!(driver.poll(), Some((_, Event::Ready(room))) if room == id(4)));
     let driver = RefCell::new(driver);
     let completed = members.take();
-    let has_members = completed.is_some();
     let ready =
         Driver::ready_with_members(&driver, context(), &keys, Fixed, Fixed, completed).unwrap();
-    assert_eq!(ready.members.is_some(), has_members);
+    assert_eq!(ready.members.is_some(), expect_members);
+    let snapshot = ready.control.snapshot();
+    assert_eq!(
+        ready.control.room_name(snapshot.cursor(), id(4)),
+        Ok(Some("Lobby"))
+    );
     assert!(!ready.control.snapshot().view.microphone_open);
 }
 
 fn check(run: impl FnOnce(SetupBinding, &Authentication)) {
-    authenticated(|setup, auth, _| {
+    authenticated(false, |setup, auth, _| {
         run(setup, auth);
         None
     });
@@ -542,7 +558,7 @@ fn encrypted_welcome_reaches_driver_and_preserves_transport_and_membership_origi
     for boundary in ["absent", "before", "after"] {
         let wire = Wire::default();
         let mut handoff = None;
-        authenticated(|setup, auth, queue| {
+        authenticated(boundary != "absent", |setup, auth, queue| {
             let mut login = wire.login(setup, auth);
             assert!(wire.writes.borrow().is_empty());
             assert!(matches!(login.step(id(10)), Ok(Step::Progress)));
@@ -634,4 +650,215 @@ fn receipt_is_neither_admission_nor_a_member_boundary() {
         assert!(matches!(login.step(id(1)), Ok(Step::IdleUntil(END))));
         assert_eq!(login.finish().err(), Some(Error::TreeIncomplete));
     });
+}
+
+fn through_tree(
+    wire: &Wire,
+    login: &mut Login<&Wire, impl FnMut() -> Option<Current>>,
+    queue: &mut VecDeque<Frame>,
+) {
+    assert!(matches!(login.step(id(1)), Ok(Step::Progress)));
+    let commands = [INIT, ROOM, SELF, OTHER, b"channellistfinished"];
+    for (index, bytes) in commands.into_iter().enumerate() {
+        wire.command(index as u16, bytes);
+        match login.step(id(index as u64 + 1)).unwrap() {
+            Step::Frame(frame) => queue.push_back(frame),
+            Step::Collecting => {}
+            _ => panic!("missing welcome command"),
+        }
+    }
+    assert_eq!(queue.len(), 2);
+}
+
+#[test]
+fn post_tree_remote_changes_revoke_only_membership() {
+    for change in [
+        &b"notifyclientleftview clid=8 reasonid=8"[..],
+        b"notifyclientmoved ctid=9 clid=8",
+        b"notifyclientleftview clid=8|clid=9",
+    ] {
+        let wire = Wire::default();
+        let mut handoff = None;
+        authenticated(false, |setup, auth, queue| {
+            let mut login = wire.login(setup, auth);
+            through_tree(&wire, &mut login, queue);
+            wire.command(5, change);
+            assert!(matches!(login.step(id(6)), Ok(Step::Collecting)));
+            assert_eq!(
+                login.complete_member_view(auth.token(), id(7)).err(),
+                Some(Error::Members(members::Error::Incomplete))
+            );
+            handoff = Some(login.finish().unwrap());
+            None
+        });
+        assert_eq!(handoff.unwrap().last_sequence, 7);
+    }
+}
+
+#[test]
+fn explicit_revocation_while_login_owns_the_decoder_is_setup_scoped() {
+    for revoke in [false, true] {
+        let wire = Wire::default();
+        let mut handoff = None;
+        authenticated(!revoke, |setup, auth, queue| {
+            let mut login = wire.login(setup, auth);
+            through_tree(&wire, &mut login, queue);
+            let completed = login.complete_member_view(auth.token(), id(6)).unwrap();
+            check(|_, other| login.invalidate_member_view(other.token()));
+            if revoke {
+                login.invalidate_member_view(auth.token());
+            }
+            handoff = Some(login.finish().unwrap());
+            Some(completed)
+        });
+        assert!(handoff.is_some());
+    }
+}
+
+#[test]
+fn post_tree_local_ambiguous_or_malformed_events_retire_login() {
+    for change in [
+        &b"notifyclientleftview clid=7"[..],
+        b"notifyclientmoved clid=7 ctid=9",
+        b"notifyclientleftview clid=8|clid=7",
+        b"notifyclientmoved clid=8 ctid=4|clid=7 ctid=9",
+        b"notifyclientleftview clid=8 clid=7",
+        b"notifyclientleftview clid=8|",
+        b"notifyclientleftview clid=8|clid=8",
+        b"notifyclientleftview clid=0",
+        b"notifyclientleftview clid=65536",
+        b"notifyclientleftview reasonid=8",
+        b"notifyclientleftview clid=8 reasonmsg=bad\\x",
+        b"notifyclientleftview clid=8\n",
+        b"notifyclientmoved clid=8",
+        b"notifyclientmoved clid=8 ctid=0",
+        b"notifyclientmoved clid=8 ctid=x",
+        b"notifyclientleftviewextra clid=8",
+        b"error id=1",
+    ] {
+        check(|setup, auth| {
+            let wire = Wire::default();
+            let mut login = wire.login(setup, auth);
+            through_tree(&wire, &mut login, &mut VecDeque::new());
+            wire.command(5, change);
+            assert!(matches!(
+                login.step(id(6)),
+                Err(Error::Welcome(_) | Error::ServerError)
+            ));
+            assert_eq!(login.finish().err(), Some(Error::Closed));
+        });
+    }
+}
+
+const QUIT: &[u8] = b"initserver aclid=7 virtualserver_hostmessage_mode=3";
+
+#[test]
+fn host_quit_uses_next_command_once_even_with_pending_ack_or_blocked_write() {
+    for case in ["pending", "acked", "blocked", "fragmented"] {
+        check(|setup, auth| {
+            let wire = Wire::default();
+            let metadata = "x".repeat(500);
+            let mut login = Login::start(
+                wire.session(setup, auth),
+                auth,
+                &build(),
+                "test",
+                || wire.live.get(),
+                |_, _, _| true,
+                |auth| {
+                    let mut fields = input(auth)?;
+                    if case == "fragmented" {
+                        fields.metadata = &metadata;
+                    }
+                    Ok(fields)
+                },
+            )
+            .unwrap();
+            let count = if case == "fragmented" { 2 } else { 1 };
+            for _ in 0..count {
+                assert!(matches!(login.step(id(1)), Ok(Step::Progress)));
+            }
+            if case == "acked" {
+                wire.reads.borrow_mut().push_back(packet(31, 6, &[0, 31]));
+                assert!(matches!(login.step(id(1)), Ok(Step::Progress)));
+            }
+            if case == "blocked" {
+                wire.block_write.set(Some(3));
+            }
+            wire.command(0, QUIT);
+            assert_eq!(
+                login.step(id(1)).err(),
+                Some(Error::Welcome(welcome::Error::HostRequestedQuit))
+            );
+            assert_eq!(login.step(id(2)).err(), Some(Error::Closed));
+            let writes = wire.writes.borrow();
+            assert_eq!(writes.len(), count + 2);
+            assert_eq!(writes[count][12], 6);
+            let quit = client_command(&writes[count + 1], START.packet_id + count as u16);
+            assert_eq!(quit, b"clientdisconnect reasonid=8 reasonmsg=Shutdown");
+        });
+    }
+}
+
+#[test]
+fn host_quit_rechecks_caller_and_port_after_the_response_ack() {
+    for case in ["cancel", "expired", "stale", "port"] {
+        check(|setup, auth| {
+            let wire = Wire::default();
+            let mut login = Login::start(
+                wire.session(setup, auth),
+                auth,
+                &build(),
+                "test",
+                || {
+                    let mut live = wire.live.get()?;
+                    if wire.writes.borrow().len() == 2 {
+                        match case {
+                            "cancel" => return None,
+                            "expired" => live.now = END,
+                            "stale" => live.binding.session += 1,
+                            _ => wire.live.set(None),
+                        }
+                    }
+                    Some(live)
+                },
+                |_, _, _| true,
+                input,
+            )
+            .unwrap();
+            assert!(matches!(login.step(id(1)), Ok(Step::Progress)));
+            wire.command(0, QUIT);
+            assert_eq!(
+                login.step(id(1)).err(),
+                Some(Error::Welcome(welcome::Error::HostRequestedQuit))
+            );
+            assert_eq!(wire.writes.borrow().len(), 2);
+        });
+    }
+}
+
+#[test]
+fn disconnect_cannot_overtake_partial_writes_or_extend_the_setup_deadline() {
+    for partial in [true, false] {
+        check(|setup, auth| {
+            let wire = Wire::default();
+            let mut transport = wire.session(setup, auth).transport;
+            let command = if partial { &[0; 500][..] } else { b"test" };
+            assert_eq!(transport.submit(binding(), command), Ok(Submission::Queued));
+            assert!(matches!(
+                transport.step_request(binding()),
+                Ok(established::Step::Progress)
+            ));
+            let (deadline, expected) = if partial {
+                (END, established::Error::PrematureResponse)
+            } else {
+                (Duration::from_millis(1), established::Error::Expired)
+            };
+            assert_eq!(
+                transport.disconnect_once(binding(), deadline),
+                Err(expected)
+            );
+            assert_eq!(wire.writes.borrow().len(), 1);
+        });
+    }
 }

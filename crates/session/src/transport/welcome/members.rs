@@ -196,6 +196,48 @@ fn valid_field(field: &str) -> bool {
     true
 }
 
+// After tree publication a local move would invalidate the placement already
+// queued for Driver. Only a fully parsed, exclusively remote batch is safe.
+fn remote_change(bytes: &[u8], local: NonZeroU16) -> Result<(), WelcomeError> {
+    if bytes.len() > MAX_COMMAND {
+        return Err(WelcomeError::Limit);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| WelcomeError::Malformed)?;
+    if text.chars().any(char::is_control) {
+        return Err(WelcomeError::Malformed);
+    }
+    let (name, body) = text.split_once(' ').ok_or(WelcomeError::Malformed)?;
+    let mut slots = BTreeSet::new();
+    for record in body.split('|') {
+        if !record
+            .split(' ')
+            .all(|field| field.contains('=') && valid_field(field))
+        {
+            return Err(WelcomeError::Malformed);
+        }
+        let row = Fields::parse(record)?;
+        let slot = row.client("clid")?;
+        if slot == local {
+            return Err(if name == "notifyclientleftview" {
+                WelcomeError::SelfLeft
+            } else {
+                WelcomeError::Unexpected
+            });
+        }
+        if !slots.insert(slot) {
+            return Err(WelcomeError::Malformed);
+        }
+        if name == "notifyclientmoved" {
+            row.channel("ctid")?;
+        } else {
+            row.number_or_zero("ctid")?;
+        }
+        row.number_or_zero("cfid")?;
+        row.number_or_zero("reasonid")?;
+    }
+    Ok(())
+}
+
 /// One-use completion attested by the backend on the setup connection.
 /// Keep this with its original welcome, sequence and attempt until admission.
 pub struct Completed {
@@ -218,8 +260,8 @@ impl Welcome {
 
     /// Assign each command its original sequence on the setup connection.
     /// Use this sequence when queueing any resulting `Step::incoming`.
-    /// After tree completion, this also accepts initial member entries until
-    /// the independent boundary. Handle ordinary bound updates outside Welcome.
+    /// Until the independent boundary, post-tree entries extend the batch.
+    /// Remote moves and departures revoke only the optional member view.
     pub fn receive_ordered(
         &mut self,
         source: SetupToken,
@@ -231,11 +273,18 @@ impl Welcome {
         }
         if let Some(members) = &mut self.members {
             if members.tree_finished {
-                if !members.boundary_seen && command_name(command) == ENTER {
+                let name = command_name(command);
+                if !members.boundary_seen && name == ENTER {
                     members.observe(sequence, command);
                     return Ok(Step::Collecting);
                 }
                 members.invalidate();
+                if !members.boundary_seen
+                    && matches!(name, b"notifyclientmoved" | b"notifyclientleftview")
+                {
+                    remote_change(command, members.local_slot.ok_or(WelcomeError::Unexpected)?)?;
+                    return Ok(Step::Collecting);
+                }
                 return Err(WelcomeError::Finished);
             }
         }
