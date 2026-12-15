@@ -6,12 +6,18 @@ exchange on the approved connection. The opening probe supplies none of them.
 
 ## From login to channel text
 
-Drive `Login::step` until `settled()` confirms a complete tree and drained
-setup traffic. Apply the original frames in order. For display only, sample
+Drive `Login::step` in order. A true `settled()` confirms a complete tree,
+the setup receipts and a framing boundary. It does not poll the port.
+A departure or move can still be queued behind the final receipt. Process
+queued input and apply the original frames in order before using the view.
+Recheck settlement after each turn and retain the original deadline. If
+the owner cannot establish current visibility, invalidate membership.
+For display only, sample
 `Login::observed_occupants` with the authenticated local member and a
 server-scoped UID lookup. Present unavailable evidence as unknown. The sample
 can be partial and expires on new input or setup loss. A command ID gap
-suppresses further samples during that login. It cannot authorize
+revokes even a completed member view and suppresses further samples during
+that login. A display sample cannot authorize
 a roster, speaking, sending text or identifying a speaker.
 
 Use `complete_member_view` only with independent evidence of completeness.

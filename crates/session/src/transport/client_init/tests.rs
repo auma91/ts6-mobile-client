@@ -36,6 +36,15 @@ fn setup_for(endpoint: SocketAddr) -> (Authentication, SetupBinding) {
     )
 }
 
+fn sample(auth: &Authentication, endpoint: SocketAddr) -> LiveSetup {
+    LiveSetup {
+        context: auth.context(),
+        token: auth.token(),
+        fingerprint: PeerFingerprint::new([5; 32]),
+        endpoint,
+    }
+}
+
 fn build() -> ClientBuild<'static> {
     ClientBuild::loopback_fixture(MobileOs::Android, "Test 0.0", &[1; 64], 7).unwrap()
 }
@@ -74,7 +83,7 @@ fn ordinary_build_never_discloses_a_foreign_platform_even_on_loopback() {
             assert_eq!(
                 encode(
                     &authentication,
-                    (binding, || Some(remote)),
+                    (binding, || Some(sample(&authentication, remote))),
                     &build,
                     "fixture-hwid",
                     |_, _, _| panic!("mismatch reached policy"),
@@ -94,7 +103,7 @@ fn fixture_cannot_be_used_on_a_verified_remote_route() {
     assert_eq!(
         encode(
             &authentication,
-            (binding, || Some(peer)),
+            (binding, || Some(sample(&authentication, peer))),
             &build(),
             "fixture-hwid",
             |_, _, _| panic!("fixture reached remote policy"),
@@ -103,6 +112,46 @@ fn fixture_cannot_be_used_on_a_verified_remote_route() {
         ),
         Err(Error::Unauthorized)
     );
+}
+
+#[test]
+fn same_address_trust_changes_prevent_command_disclosure() {
+    for change in ["pin", "token", "context"] {
+        for at_last_sample in [false, true] {
+            let (authentication, binding) = setup();
+            let initial = sample(&authentication, loopback().unwrap());
+            let mut replacement = initial;
+            match change {
+                "pin" => replacement.fingerprint = PeerFingerprint::new([6; 32]),
+                "token" => replacement.token = SetupToken::allocate().unwrap(),
+                _ => replacement.context = Context::new(id(1), id(2), id(8)),
+            }
+            let current = Cell::new(initial);
+            let reads = Cell::new(0);
+            let result = encode(
+                &authentication,
+                (binding, || {
+                    reads.set(reads.get() + 1);
+                    if at_last_sample && reads.get() == 4 {
+                        current.set(replacement);
+                    }
+                    Some(current.get())
+                }),
+                &build(),
+                "fixture-hwid",
+                |_, _, _| true,
+                |_| {
+                    if !at_last_sample {
+                        current.set(replacement);
+                    }
+                    Ok(input("fixture"))
+                },
+                |_| panic!("released command after setup changed"),
+            );
+            assert_eq!(result, Err(Error::StaleSetup));
+            assert_eq!(reads.get(), if at_last_sample { 4 } else { 3 });
+        }
+    }
 }
 
 #[test]
@@ -120,7 +169,9 @@ fn route_loss_or_change_blocks_the_next_disclosure() {
             let calls = Cell::new(0);
             let result = encode(
                 &authentication,
-                (binding, || live.get()),
+                (binding, || {
+                    live.get().map(|peer| sample(&authentication, peer))
+                }),
                 &build(),
                 "fixture-hwid",
                 |setup, _, _| {
@@ -161,7 +212,7 @@ fn windows_descriptor_uses_the_explicit_build_and_still_requires_a_matching_pin(
         let matches_pin = binding.fingerprint() == pin;
         let result = encode(
             &authentication,
-            (binding, || Some(peer)),
+            (binding, || Some(sample(&authentication, peer))),
             &build,
             "fixture-hwid",
             |setup, candidate, _| {
@@ -193,7 +244,7 @@ fn emits_the_exact_ordered_command_after_authorization() {
     let hardware_id = r"test/app|slot \1";
     encode(
         &authentication,
-        (binding, loopback),
+        (binding, || loopback().map(|peer| sample(&authentication, peer))),
         &build,
         hardware_id,
         |evidence, candidate, hwid| {
@@ -249,7 +300,7 @@ fn emits_empty_optional_fields_and_inactive_audio_for_ios() {
     let observed = Cell::new(false);
     encode(
         &authentication,
-        (binding, loopback),
+        (binding, || loopback().map(|peer| sample(&authentication, peer))),
         &build,
         "ios-test",
         |_, _, _| true,
@@ -280,7 +331,7 @@ fn reject_setup(authentication: &Authentication, binding: SetupBinding) {
     assert_eq!(
         encode(
             authentication,
-            (binding, loopback),
+            (binding, || panic!("stale setup sampled")),
             &build(),
             "fixture-hwid",
             |_, _, _| panic!("stale setup reached authorization"),
@@ -310,7 +361,8 @@ fn policy_denial_requests_no_input_and_emits_nothing() {
     assert_eq!(
         encode(
             &authentication,
-            (binding, loopback),
+            (binding, || loopback()
+                .map(|peer| sample(&authentication, peer))),
             &build(),
             "fixture-hwid",
             |_, _, _| {
@@ -336,7 +388,8 @@ fn rejects_invalid_hardware_id_before_requesting_identity_input() {
         assert_eq!(
             encode(
                 &authentication,
-                (binding, loopback),
+                (binding, || loopback()
+                    .map(|peer| sample(&authentication, peer))),
                 &build(),
                 hardware_id,
                 |_, _, _| panic!("invalid hardware ID reached policy"),
@@ -383,7 +436,8 @@ fn rejects_invalid_input_and_size_without_exposing_a_partial_command() {
         assert_eq!(
             encode(
                 &authentication,
-                (binding, loopback),
+                (binding, || loopback()
+                    .map(|peer| sample(&authentication, peer))),
                 &expanded_build,
                 &expanded_field,
                 |_, _, _| true,
@@ -419,7 +473,8 @@ fn input_provider_failure_exposes_no_command() {
     assert_eq!(
         encode(
             &authentication,
-            (binding, loopback),
+            (binding, || loopback()
+                .map(|peer| sample(&authentication, peer))),
             &build(),
             "fixture-hwid",
             |_, _, _| true,
