@@ -3,13 +3,18 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    io::ErrorKind,
     net::UdpSocket,
     num::NonZeroU64,
     task::Poll,
+    thread,
     time::{Duration, Instant},
 };
 use ts6_session::transport::{
-    init1::{ClientBuild, MobileOs},
+    init1::{
+        udp::{LoopbackAuthorization, UdpOpening},
+        ClientBuild, MobileOs,
+    },
     resolver::{Answer, DnsError, PlatformDns, Query, Resolver},
     Attempt, Failure,
 };
@@ -35,13 +40,9 @@ impl PlatformDns for NoDns {
 }
 fn main() {
     let server = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-    for sock in [&server, &client] {
-        sock.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-    }
+    server.set_nonblocking(true).unwrap();
     let target = server.local_addr().unwrap();
-    let peer = client.local_addr().unwrap();
-    assert!(target.ip().is_loopback() && peer.ip().is_loopback());
+    assert!(target.ip().is_loopback());
     let build = ClientBuild::new(MobileOs::Android, "Fixture", &[3; 64], 0x06050403).unwrap();
     let mut resolver = Resolver::new(
         NonZeroU64::MIN,
@@ -63,17 +64,26 @@ fn main() {
         );
         // Deterministic fixture nonce. A real adapter would use OS randomness.
         let random = (i as u32).to_be_bytes();
-        let mut exchange = resolver
-            .begin_init1(attempt.epoch, target, &build, 120, random)
+        let approved = LoopbackAuthorization::for_build(&build)
+            .begin(&mut resolver, attempt, target, 120, random)
             .unwrap();
+        let mut opening = UdpOpening::bind(approved).unwrap();
+        let peer = opening.local_addr().unwrap();
+        assert!(peer.ip().is_loopback());
         let mut buf = [0; 512];
         let mut echo = vec![i as u8; 16];
         echo.extend(random.into_iter().rev());
         for pass in 0..=1 {
-            let (address, payload) = exchange.outbound().unwrap().unwrap();
-            assert_eq!(address, target);
-            client.send_to(payload, address).unwrap();
-            let (n, sender) = server.recv_from(&mut buf).unwrap();
+            let (n, sender) = loop {
+                assert!(opening.poll(attempt, target).is_pending());
+                match server.recv_from(&mut buf) {
+                    Ok(packet) => break packet,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => panic!("local receive failed: {error}"),
+                }
+            };
             assert_eq!(sender, peer);
             assert_eq!(&buf[..13], b"TS3INIT1\0\x65\0\0\x08");
             assert_eq!(&buf[13..17], &[6, 5, 4, 3]);
@@ -95,15 +105,24 @@ fn main() {
                 reply.extend([1; 100]);
             }
             server.send_to(&reply, peer).unwrap();
-            let (n, sender) = client.recv_from(&mut buf).unwrap();
-            let result = exchange.receive(attempt, sender, &buf[..n]).unwrap();
-            if pass == 0 {
-                assert!(result.is_none())
-            } else {
-                assert_eq!(result.unwrap().level, 21);
-            }
         }
-        assert!(matches!(exchange.outbound(), Err(Failure::InvalidState)));
+        let mut handoff = loop {
+            match opening.poll(attempt, target) {
+                Poll::Pending => thread::sleep(Duration::from_millis(1)),
+                Poll::Ready(result) => break result.unwrap(),
+            }
+        };
+        assert_eq!(handoff.local_addr().unwrap(), peer);
+        assert!(handoff.poll_puzzle(20).is_pending());
+        assert!(matches!(handoff.poll_puzzle(1), Poll::Ready(Ok(_))));
+        assert!(matches!(
+            opening.poll(attempt, target),
+            Poll::Ready(Err(Failure::InvalidState))
+        ));
+        assert_eq!(
+            server.recv_from(&mut buf).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
     }
-    println!("PASS: 30 local IPv4 UDP exchanges, synthetic peer, 120 datagrams. All stopped at challenge receipt.");
+    println!("PASS: 30 local IPv4 UDP exchanges, synthetic peer, 120 datagrams. Each original socket stayed open through puzzle completion.");
 }
