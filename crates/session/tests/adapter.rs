@@ -348,6 +348,7 @@ fn resolves_numeric_host_and_srv_without_unapproved_fallbacks() {
                     );
                 }
                 trace.emit(EPOCH, Event::Resolved(expected));
+                trace.emit(EPOCH, Event::Checkpoint(Phase::Handshake));
                 let wrong_target = endpoint("192.0.2.99:9987");
                 rejects(
                     &trace,
@@ -355,7 +356,6 @@ fn resolves_numeric_host_and_srv_without_unapproved_fallbacks() {
                     Event::DialSession(wrong_target, SESSION_SOCKET_ID),
                     Route,
                 );
-                trace.emit(EPOCH, Event::Checkpoint(Phase::Handshake));
                 dial_session(&mut trace, EPOCH, target);
                 close_dialed(&mut trace, false);
             }
