@@ -1,6 +1,7 @@
 //! Nonshipping backend transition after independent peer and identity verification.
 //! There is no path here from opening agreement or disposable proof inspection.
 
+pub mod mute;
 pub mod udp;
 
 use std::{cell::RefCell, num::NonZeroU64, time::Duration};
