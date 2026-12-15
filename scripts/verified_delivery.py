@@ -83,9 +83,8 @@ def check_rules(rules):
             "Required checks or strict up-to-date policy missing")
 
 
-def check_runs(runs, statuses, head, required, review_id=None):
-    require(runs["total_count"] == len(runs["check_runs"]) and len(statuses["statuses"]) < 100,
-            "Incomplete check list")
+def check_runs(runs, head, required):
+    require(runs["total_count"] == len(runs["check_runs"]), "Incomplete check list")
     passed = set()
     for run in runs["check_runs"]:
         require(run["head_sha"] == head and run["status"] == "completed"
@@ -94,17 +93,55 @@ def check_runs(runs, statuses, head, required, review_id=None):
         if run["app"]["id"] == ACTIONS:
             passed.add(run["name"])
     require(required <= passed, "Missing required Actions checks: " + ", ".join(sorted(required - passed)))
-    review_passed = False
-    for status in statuses["statuses"]:
+
+
+def confirm_review_status(status, state):
+    require(isinstance(status, dict) and type(status.get("id")) is int and status["id"] > 0
+            and status.get("context") == CONTEXT and status.get("state") == state,
+            "Review attestation unconfirmed")
+    creator = status.get("creator")
+    require(isinstance(creator, dict) and creator.get("login") == OWNER, "Unexpected review publisher")
+    return status["id"]
+
+
+def check_statuses(head, review_id):
+    combined = api(f"commits/{head}/status?per_page=100")
+    require(isinstance(combined, dict) and combined.get("sha") == head, "Current status commit unconfirmed")
+    current = combined.get("statuses")
+    total = combined.get("total_count")
+    require(isinstance(current, list) and type(total) is int and total == len(current) < 100,
+            "Incomplete current status list")
+    review = None
+    seen_ids = set()
+    for status in current:
+        require(isinstance(status, dict) and type(status.get("id")) is int and status["id"] > 0
+                and nonempty(status.get("context")), "Current status unconfirmed")
+        require(status["id"] not in seen_ids, "Duplicate current status ID")
+        seen_ids.add(status["id"])
         if status["context"] == CONTEXT:
-            require(status["creator"]["login"] == OWNER, "Unexpected review publisher")
-            if review_id is not None:
-                require(status["id"] == review_id and status["state"] == "success",
-                        "Current review attestation was superseded")
-                review_passed = True
+            require(review is None, "Duplicate current review attestation")
+            review = status
         else:
-            require(status["state"] == "success", "External status is pending or failed")
-    require(review_id is None or review_passed, "Current review attestation is missing")
+            require(status.get("state") == "success", "External status is pending or failed")
+    if review is None:
+        require(review_id is None, "Current review attestation is missing")
+        return
+
+    status_id, state = review["id"], review.get("state")
+    require(state in ("error", "failure", "pending", "success"), "Current review attestation unconfirmed")
+    require(review_id is None or (status_id == review_id and state == "success"),
+            "Current review attestation was superseded")
+
+    # Only full status records include creator. The history is newest first.
+    history = api(f"commits/{head}/statuses?per_page=100")
+    require(isinstance(history, list) and len(history) < 100, "Incomplete full status list")
+    require(all(isinstance(status, dict) and type(status.get("id")) is int and status["id"] > 0
+                and nonempty(status.get("context")) for status in history), "Unconfirmed full status list")
+    matches = [status for status in history if status["id"] == status_id]
+    require(len(matches) == 1, "Full review attestation is missing or duplicated")
+    latest = next((status for status in history if status["context"] == CONTEXT), None)
+    require(matches[0] is latest, "Full review attestation does not match the current review")
+    confirm_review_status(matches[0], state)
 
 
 def nonempty(value):
@@ -159,8 +196,8 @@ def verify(number, head, base, review_id=None):
                       ("android", "android-preview")):
         if path in paths:
             required.add(job)
-    check_runs(api(f"commits/{head}/check-runs?per_page=100"),
-               api(f"commits/{head}/status?per_page=100"), head, required, review_id)
+    check_runs(api(f"commits/{head}/check-runs?per_page=100"), head, required)
+    check_statuses(head, review_id)
     pr = pull(number)
     check_pr(pr, head, base)
     check_base(base)
@@ -195,8 +232,7 @@ def deliver(number, head, base, record=None, land=False):
         attestation = api(status_path, "POST", state="success", context=CONTEXT,
                           description=f"PR #{number} | {count} independent {label} passed | base {base[:10]} | record {digest[:16]}",
                           target_url=url)
-        review_id = attestation.get("id")
-        require(type(review_id) is int and review_id > 0, "Review attestation unconfirmed")
+        review_id = confirm_review_status(attestation, "success")
         # GitHub can briefly report BLOCKED while the required status propagates.
         for attempt in range(3):
             if attempt:
@@ -219,8 +255,9 @@ def deliver(number, head, base, record=None, land=False):
                 and merged["merge_commit_sha"] == result["sha"], "Check merge result before board updates")
     except (Exception, KeyboardInterrupt):
         try:
-            api(status_path, "POST", state="failure", context=CONTEXT,
-                description=f"PR #{number} | merge unconfirmed, inspect GitHub before retry", target_url=url)
+            withdrawal = api(status_path, "POST", state="failure", context=CONTEXT,
+                             description=f"PR #{number} | merge unconfirmed, inspect GitHub before retry", target_url=url)
+            confirm_review_status(withdrawal, "failure")
         except Exception as exc:
             raise Hold("Could not confirm review withdrawal. Inspect the PR and status before retry.") from exc
         raise
