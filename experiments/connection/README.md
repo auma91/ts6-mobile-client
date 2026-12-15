@@ -72,7 +72,8 @@ in history, files or logs. Do not supply credentials or identity data.
 3. The offline `--preview-answers` mode reads the original port, 1 to 16
    records (`1 <IPv4>` or `28 <IPv6>`) and a final dot, each on its own
    LF-terminated line. A malformed, truncated, oversized or unsafe record
-   invalidates the entire batch.
+   invalidates the entire batch. This includes an IPv6 link-local answer
+   in any position because these records carry no interface scope.
    The local resolver previews the first IP with that port and discards it.
    Neither Rust invocation can send to the server, establish trust or log in.
 

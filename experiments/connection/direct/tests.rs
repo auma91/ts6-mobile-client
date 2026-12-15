@@ -68,6 +68,7 @@ fn canonical_preview_preserves_explicit_port_and_rejects_unsafe_routes() {
         "192.0.2.1:0".parse().unwrap(),
         "[::ffff:0.0.0.0]:1".parse().unwrap(),
         "[::ffff:224.0.0.1]:1".parse().unwrap(),
+        "[fe80::1]:1".parse().unwrap(),
         "255.255.255.255:1".parse().unwrap(),
         SocketAddrV6::new(ip, 1, 0, 2).into(),
         SocketAddrV6::new(ip, 1, 2, 0).into(),

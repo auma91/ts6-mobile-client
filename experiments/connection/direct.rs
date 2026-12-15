@@ -1,6 +1,10 @@
 //! One numeric preview through the socket-free Init1 opening. No peer trust.
 
-use std::{convert::Infallible, net::SocketAddr, task::Poll};
+use std::{
+    convert::Infallible,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    task::Poll,
+};
 use ts6_peer_proof::ActiveSetup;
 use ts6_session::{
     ports::Clock,
@@ -63,6 +67,16 @@ impl PlatformDns for NoDns {
     }
 }
 
+/// Direct answers carry no IPv6 interface scope. Check every record before
+/// selecting any of them, including records after the preferred address.
+pub fn valid_answer(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    !ip.is_unspecified()
+        && !ip.is_multicast()
+        && ip != Ipv4Addr::BROADCAST
+        && !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
+}
+
 /// Drop to cancel. Never reuse an attempt, including after a failed opening.
 pub struct Direct<C> {
     resolver: Resolver<NoDns, C>,
@@ -85,8 +99,9 @@ impl<C: Clock + Clone> Direct<C> {
             .now_ms()
             .saturating_add(timeout_ms.min(SETUP_TIMEOUT_MS));
         if endpoint.port() == 0
+            || !valid_answer(endpoint.ip())
             || matches!(endpoint, SocketAddr::V6(v6)
-                if v6.scope_id() != 0 || v6.flowinfo() != 0 || v6.ip().is_unicast_link_local())
+                if v6.scope_id() != 0 || v6.flowinfo() != 0)
         {
             return Err(Failure::Endpoint);
         }
