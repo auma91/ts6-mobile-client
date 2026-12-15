@@ -271,9 +271,12 @@ fn activated_capture_and_playback_retire_together_on_room_change() {
     assert_eq!(rendered, [0; FRAME_SAMPLES]);
     assert!(s.start_playback(cursor).is_err());
     let (mut fresh, mut playback) = s.start_playback(s.snapshot().cursor()).unwrap();
-    assert!(fresh.queue(&remote));
+    let new_room = [3300; FRAME_SAMPLES];
+    assert!(fresh.queue(&new_room));
     assert_eq!(playback.render(&mut rendered), FRAME_SAMPLES);
-    assert_eq!(rendered, remote);
+    assert_eq!(rendered, new_room);
+    assert_eq!(playback.render(&mut rendered), 0);
+    assert_eq!(rendered, [0; FRAME_SAMPLES]);
     assert!(registrations.take_voice_activation(settings).is_none());
 }
 
