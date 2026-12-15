@@ -1,0 +1,30 @@
+# Native Android preview
+
+The debug app hosts the [Compose feature](feature/README.md) with local synthetic data. The presentation adapter supplies demonstration state. It has no server, capture or media implementation. The app manifest requests no internet, microphone or camera access. The release variant is disabled until the live session and release checks are ready. A restart resets the demo.
+
+## Reproduce on Windows
+
+Use a JDK 21 shell with `ANDROID_HOME` pointing at an SDK containing `platforms;android-37.0`, `build-tools;36.0.0` and current platform tools. Start in this directory.
+
+```powershell
+(Get-FileHash gradle/wrapper/gradle-wrapper.jar -Algorithm SHA256).Hash
+.\gradlew.bat --dependency-verification strict :feature:testDebugUnitTest :feature:assembleDebugAndroidTest :app:assembleDebug :feature:lintDebug :app:lintDebug
+```
+
+The first build downloads tools and dependencies. For a cached clean rebuild, add `--offline clean` before the tasks. To run UI tests, use an isolated API 37 emulator with no personal accounts. Set `ANDROID_SERIAL` to its serial. The test package hosts the same composable as the app.
+
+```powershell
+adb -s $env:ANDROID_SERIAL install -r app/build/outputs/apk/debug/app-debug.apk
+adb -s $env:ANDROID_SERIAL install -r feature/build/outputs/apk/androidTest/debug/feature-debug-androidTest.apk
+adb -s $env:ANDROID_SERIAL shell am start -W -n org.ts6mobile.preview/org.ts6mobile.app.MainActivity
+adb -s $env:ANDROID_SERIAL shell am instrument -w org.ts6mobile.feature.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+Require the runner to report all five tests passing. A successful shell exit alone can hide failed assertions. Repeat at 360 ? 720 dp light, 320 ? 640 dp dark with 200% font scale, and 1200 ? 840 dp dark. Inspect focus order, the keyboard, minimized call controls and Stop separately. Preserve failures and compare the same APK after changes to emulator settings. [Release gates](../docs/verification.md) still apply.
+
+## Tool and dependency boundaries
+
+- [Gradle 9.9.4 checksums](https://gradle.org/release-checksums/) cover the wrapper JAR (`621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8`) and the binary distribution pinned in the wrapper properties. Generated wrapper files are Gradle build tooling under Apache-2.0.
+- [Android Gradle plugin 9.5.3](https://developer.android.com/build/releases/agp-9-5-0-release-notes) supplies Android tooling. Compose compiler 2.4.0, Activity Compose 1.13.0 and BOM 2026.09.00 use Maven Central and Google Maven. The 2026.12.00 BOM required compilation against 37.1 in the metadata check. This preview uses 37.0 and provisionally sets minimum API 26. Device support is unverified.
+- AndroidX Test and JUnit stay in test configurations. Espresso Core 3.8.0-alpha04 is pinned for the API 37 input manager fix. The previous runner failed before exercising the screens.
+- The [SHA-256 inventory](gradle/verification-metadata.xml) covers resolved Windows build inputs. Review new checksums and sources before updating it. Verification on a different build host can require additional platform artifacts. Full transitive source, notice, native code and redistribution clearance remain open. Do not ship the preview.
