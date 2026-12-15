@@ -110,6 +110,22 @@ class DemoSessionTest {
     }
 
     @Test
+    fun unreadCountsAgreeWithTheIncomingFixtureMessagesAndClearOnRead() {
+        val initial = adapter.initial()
+        val mira = adapter.threads.first { it.id == DemoThreadIds.Mira }
+        assertEquals(2, mira.unreadCount(initial))
+        for (thread in adapter.threads) {
+            val messages = adapter.messages(initial, thread.id)
+            assertEquals(messages.count { it.isUnreadIncoming }, thread.unreadCount(initial))
+        }
+        val sent = adapter.submit(initial, Intent.Send(mira.id, "Meet at dusk"))
+        val history = adapter.messages(sent, mira.id)
+        assertEquals(listOf("mira-1", "mira-3"), history.filter { it.isUnreadIncoming }.map { it.id })
+        assertFalse(history.last().isUnreadIncoming)
+        assertEquals(0, mira.unreadCount(adapter.submit(sent, Intent.Read(mira.id))))
+    }
+
+    @Test
     fun inboxSearchFindsOlderChannelMessageAfterReadingWithoutSending() {
         val read = adapter.submit(adapter.initial(), Intent.Read(DemoThreadIds.Campfire))
 

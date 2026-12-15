@@ -50,7 +50,7 @@ import kotlin.time.TimeSource
 internal sealed interface Page {
     data object Inbox : Page
     data object Tree : Page
-    data class Chat(val thread: ThreadId) : Page
+    data class Chat(val thread: ThreadId, val firstUnreadMessageId: String?) : Page
     data object Stage : Page
     data object Profile : Page
     data object Settings : Page
@@ -188,8 +188,20 @@ private fun PreviewState.Content() {
     }
 
     fun openChat(id: ThreadId) {
-        showPage(Page.Chat(id))
-        submit(Intent.Read(id))
+        val current = navigation.last()
+        if (current is Page.Chat && current.thread == id) {
+            showOverlay(null)
+            return
+        }
+        val unreadCount = adapter.threads.first { it.id == id }.unreadCount(session)
+        val availableUnread = if (unreadCount > 0) {
+            adapter.messages(session, id).filter { it.isUnreadIncoming }
+        } else {
+            emptyList()
+        }
+        showPage(Page.Chat(id, availableUnread.firstOrNull()?.id))
+        // Keep the unread count when the available history cannot account for it.
+        if (availableUnread.size == unreadCount) submit(Intent.Read(id))
     }
 
     fun openStage() {
@@ -273,7 +285,7 @@ private fun PreviewState.Content() {
                                 portrait = adapter.identity.portrait,
                                 online = session.online,
                                 inVoice = call != null,
-                                unread = adapter.threads.filter { it.id !in session.read }.sumOf { it.unread },
+                                unread = adapter.threads.sumOf { it.unreadCount(session) },
                                 openInbox = { navigateTo(listOf(Page.Inbox)) },
                                 openServer = { navigateTo(listOf(Page.Inbox, Page.Tree)) },
                                 add = { showOverlay(Overlay.About) },
@@ -312,6 +324,7 @@ private fun PreviewState.Content() {
                                         thread = adapter.threads.first { it.id == thread },
                                         viewState = conversations.getValue(thread),
                                         messages = adapter.messages(session, thread),
+                                        firstUnreadMessageId = page.firstUnreadMessageId,
                                         online = session.online, draft = drafts[thread].orEmpty(),
                                         viewportHeight = maxHeight,
                                         roomAccess = adapter.rooms.none { it.thread == thread && it.id != session.call?.room },

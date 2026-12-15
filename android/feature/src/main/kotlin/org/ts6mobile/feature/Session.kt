@@ -70,7 +70,10 @@ internal data class Message(
     val body: String,
     val local: Boolean = false,
     val fromSelf: Boolean = false,
-)
+    val initiallyUnread: Boolean = false,
+) {
+    val isUnreadIncoming: Boolean get() = initiallyUnread && !local && !fromSelf
+}
 
 internal data class ShareOptions(
     val source: Source = Source.App,
@@ -98,6 +101,8 @@ internal data class SessionState(
     val sent: Map<ThreadId, List<Message>> = emptyMap(),
     val read: Set<ThreadId> = emptySet(),
 )
+
+internal fun Thread.unreadCount(state: SessionState): Int = if (id in state.read) 0 else unread
 
 internal sealed interface Intent {
     data class Join(val room: RoomId) : Intent
@@ -128,6 +133,8 @@ internal interface SessionAdapter {
     val threads: List<Thread>
     fun initial(): SessionState
     fun submit(state: SessionState, intent: Intent): SessionState
+
+    /** Available messages in chronological order, with stable IDs unique within the thread. */
     fun messages(state: SessionState, thread: ThreadId): List<Message>
 }
 
@@ -167,25 +174,12 @@ internal object DemoSessionAdapter : SessionAdapter {
         Room(DemoRoomIds.QuietCorner, "Quiet corner", "Hangouts", DemoThreadIds.QuietCorner, emptyList()),
     )
 
-    override val threads = listOf(
-        Thread(DemoThreadIds.Mira, "Mira", "Private chat", Portrait.Mira, "1m", 2),
-        Thread(DemoThreadIds.Jonah, "Jonah", "Private chat", Portrait.Jonah, "3m"),
-        Thread(DemoThreadIds.Sage, "Sage", "Private chat", Portrait.Sage, "16m"),
-        Thread(DemoThreadIds.Finley, "Finley", "Private chat", Portrait.Finley, "1h"),
-        Thread(DemoThreadIds.River, "River", "Private chat", Portrait.River, "4h"),
-        Thread(DemoThreadIds.Luca, "Luca", "Private chat", Portrait.Luca, "6h"),
-        Thread(DemoThreadIds.Server, "Server chat", "Server chat"),
-        Thread(DemoThreadIds.Lobby, "Lobby", "Channel chat"),
-        Thread(DemoThreadIds.Campfire, "Campfire", "Channel chat"),
-        Thread(DemoThreadIds.AfterHours, "After hours", "Channel chat"),
-        Thread(DemoThreadIds.QuietCorner, "Quiet corner", "Channel chat"),
-    )
-
     private val history = mapOf(
         DemoThreadIds.Mira to listOf(
-            Message("mira-1", mira, "9:36", "Same group for the next hike?"),
+            Message("mira-0", mira, "9:32", "I have the trail map."),
+            Message("mira-1", mira, "9:36", "Same group for the next hike?", initiallyUnread = true),
             Message("mira-2", self, "9:37", "We’re meeting in Campfire.", fromSelf = true),
-            Message("mira-3", mira, "9:41", "Count me in!"),
+            Message("mira-3", mira, "9:41", "Count me in!", initiallyUnread = true),
         ),
         DemoThreadIds.Jonah to listOf(Message("jonah-1", jonah, "9:39", "West ridge?")),
         DemoThreadIds.Sage to listOf(Message("sage-1", sage, "9:26", "I found the map.")),
@@ -202,6 +196,22 @@ internal object DemoSessionAdapter : SessionAdapter {
             Message("campfire-5", mira, "9:41", "Count me in!"),
         ),
     )
+
+    override val threads = listOf(
+        Thread(DemoThreadIds.Mira, "Mira", "Private chat", Portrait.Mira, "1m"),
+        Thread(DemoThreadIds.Jonah, "Jonah", "Private chat", Portrait.Jonah, "3m"),
+        Thread(DemoThreadIds.Sage, "Sage", "Private chat", Portrait.Sage, "16m"),
+        Thread(DemoThreadIds.Finley, "Finley", "Private chat", Portrait.Finley, "1h"),
+        Thread(DemoThreadIds.River, "River", "Private chat", Portrait.River, "4h"),
+        Thread(DemoThreadIds.Luca, "Luca", "Private chat", Portrait.Luca, "6h"),
+        Thread(DemoThreadIds.Server, "Server chat", "Server chat"),
+        Thread(DemoThreadIds.Lobby, "Lobby", "Channel chat"),
+        Thread(DemoThreadIds.Campfire, "Campfire", "Channel chat"),
+        Thread(DemoThreadIds.AfterHours, "After hours", "Channel chat"),
+        Thread(DemoThreadIds.QuietCorner, "Quiet corner", "Channel chat"),
+    ).map { thread ->
+        thread.copy(unread = history[thread.id].orEmpty().count { it.isUnreadIncoming })
+    }
 
     override fun initial() = SessionState()
 
