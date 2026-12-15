@@ -199,7 +199,9 @@ def validate_observation(status, evidence, reason, roles, local):
                 and reason["retest"] in RETEST)
 
 
-def validate_verified_context(pair, operation):
+def validate_verified_context(pair, operation, case):
+    if operation["id"] == "voice_codec" and case == "positive":
+        require(pair["servers"][0]["codec"] in ("opus-voice", "opus-music"))
     dependency = operation.get("requires")
     storage = pair["servers"][0]["storage"]
     if dependency == "classic":
@@ -249,7 +251,7 @@ def validate_evidence(document, plan, operations):
         cites_stock = status == "unsupported_external" and reason["alternative"] == "stock_control"
         require(not stock_control or not cites_stock)
         if status in VERIFIED:
-            validate_verified_context(pair, operation)
+            validate_verified_context(pair, operation, case)
         if not stock_control and (status in VERIFIED or cites_stock):
             controls.append((pair_id, name, case, directions[0]))
 
