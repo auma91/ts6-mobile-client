@@ -1,0 +1,579 @@
+//! Single-owner transport for the serialized session loop. No live backend.
+//!
+//! Start an epoch, poll for the destination preview, approve it, then explicitly
+//! authenticate only after verification. Hand the synchronized placement and
+//! a reference to a `RefCell<Driver<_, _>>` to [`crate::control::Control::ready`].
+//! Finish each poll borrow before dispatching its result. The owner serializes
+//! updates with local events, calls Control::tick on its clock and continues
+//! polling after disconnect until [`Phase::Closed`]. Close Control on terminal
+//! failures. Only the owner decides whether link loss warrants another epoch.
+//!
+//! Live use still requires cleared identification, trust, egress, cancellation
+//! and stock-peer evidence per docs/protocol-provenance.md.
+use crate::control::{Command, Context, Error, Intent, Update, SCHEMA};
+use crate::ports::{Clock, Transport};
+use crate::{ChannelId, RequestId};
+use std::net::SocketAddr;
+use std::num::{NonZeroU16, NonZeroU64};
+use std::task::Poll;
+
+#[cfg(test)]
+mod tests;
+
+pub const SETUP_TIMEOUT_MS: u64 = 30_000;
+pub const QUIT_TIMEOUT_MS: u64 = 1_000;
+
+/// The pre-authentication path gets no local identity handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attempt {
+    pub server: NonZeroU64,
+    pub epoch: NonZeroU64,
+}
+
+/// A backend attestation from this connection's authenticated handshake.
+/// Map the proven peer key to the trusted server handle independently of DNS.
+#[derive(Clone, Copy)]
+pub struct AuthenticatedPeer {
+    pub epoch: NonZeroU64,
+    pub server: NonZeroU64,
+    pub endpoint: SocketAddr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Resolution,
+    Endpoint,
+    TrustChanged,
+    Authentication,
+    Kicked,
+    Banned,
+    Lost,
+    Timeout,
+    Protocol,
+    InvalidState,
+    Stale,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Incoming {
+    Admitted,
+    Synchronized(ChannelId),
+    Update(Update),
+    Terminated(Failure),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Frame {
+    pub context: Context,
+    pub sequence: u64,
+    pub incoming: Incoming,
+}
+
+/// The destination preview is private. Never log it or forward raw host input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub enum Event {
+    Resolved(SocketAddr),
+    Verified,
+    Admitted,
+    Ready(ChannelId),
+    Update(u64, Update),
+    Failed(Failure),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Resolving,
+    AwaitingApproval,
+    Verifying,
+    Verified,
+    Authenticating,
+    Synchronizing,
+    Ready,
+    Closing,
+    Closed,
+}
+
+/// All methods must be bounded, nonblocking and non-reentrant. Each returned
+/// handle exclusively owns its work. Drop must synchronously cancel and release
+/// it, including queued sends. An error must leave no unowned operation behind.
+/// No detached workers, automatic identity upgrades, retries, secondary sockets,
+/// redirects, or raw logging. Never retarget a verified connection.
+///
+/// Poll results belong to the supplied handle. Tag events at origin. An error
+/// describes that handle's failure. Discard obsolete errors in the backend.
+pub trait Backend {
+    type Resolution;
+    type Connection;
+    type Request;
+
+    /// Resolve the configured destination using only approved platform DNS
+    /// (including SRV) or a literal. No vendor, public fallback or TSDNS lookup.
+    fn resolve(&mut self, attempt: Attempt) -> Result<Self::Resolution, Failure>;
+    fn poll_resolution(
+        &mut self,
+        op: &mut Self::Resolution,
+    ) -> Poll<Result<(Attempt, SocketAddr), Failure>>;
+    /// First permitted connection acquisition. Use only this exact address.
+    fn acquire(
+        &mut self,
+        epoch: NonZeroU64,
+        endpoint: SocketAddr,
+    ) -> Result<Self::Connection, Failure>;
+    /// Fail closed if the peer cannot be authenticated without disclosing a
+    /// local identity, proof or password. Preserve that binding through quit.
+    fn poll_peer(
+        &mut self,
+        connection: &mut Self::Connection,
+    ) -> Poll<Result<AuthenticatedPeer, Failure>>;
+    /// First permitted access to the local identity for this attempt.
+    fn authenticate(
+        &mut self,
+        connection: &mut Self::Connection,
+        context: Context,
+    ) -> Result<(), Failure>;
+    /// Supply strictly increasing positive sequence numbers within the epoch.
+    /// Report admission immediately, then confirm synchronized placement.
+    /// Report independent authoritative placement even if a request expired.
+    /// A terminal result means the link is already unusable.
+    fn poll_frame(&mut self, connection: &mut Self::Connection) -> Poll<Result<Frame, Failure>>;
+    /// Admit once or reject without side effects. Closed means link loss.
+    fn send(
+        &mut self,
+        connection: &mut Self::Connection,
+        command: Command,
+    ) -> Result<Self::Request, Error>;
+    /// Initiate one best-effort quit. Further polls may only drive its drain.
+    fn quit(&mut self, connection: &mut Self::Connection, deadline_ms: u64) -> Result<(), Failure>;
+    fn poll_quit(&mut self, connection: &mut Self::Connection) -> Poll<Result<(), Failure>>;
+}
+
+enum State<B: Backend> {
+    Resolving(B::Resolution, Option<NonZeroU16>),
+    AwaitingApproval(SocketAddr),
+    Verifying(B::Connection, SocketAddr),
+    Verified(B::Connection),
+    Authenticating(B::Connection),
+    Synchronizing(B::Connection),
+    Ready(Writes<B::Request>, B::Connection),
+    Closing(B::Connection),
+    Closed,
+}
+
+struct Pending<R> {
+    id: RequestId,
+    responded: bool,
+    _operation: R,
+}
+
+// Mirror only the in-flight wire operations. Control owns placement, outcomes
+// and acknowledgement timeouts. There is no retry queue or transfer path.
+struct Writes<R> {
+    last_id: u64,
+    message: Option<Pending<R>>,
+    movement: Option<Pending<R>>,
+    // A positive move ACK can precede authoritative placement.
+    awaiting_placement: Option<(RequestId, ChannelId)>,
+}
+
+impl<R> Writes<R> {
+    fn new() -> Self {
+        Self {
+            last_id: 0,
+            message: None,
+            movement: None,
+            awaiting_placement: None,
+        }
+    }
+
+    fn retire(&mut self, id: RequestId, cancel: bool) {
+        for slot in [&mut self.message, &mut self.movement] {
+            if slot
+                .as_ref()
+                .is_some_and(|p| p.id == id && (cancel || p.responded))
+            {
+                *slot = None;
+            }
+        }
+        if cancel
+            && self
+                .awaiting_placement
+                .is_some_and(|(request, _)| request == id)
+        {
+            self.awaiting_placement = None;
+        }
+    }
+
+    fn accept(&mut self, update: Update) -> bool {
+        let id = match update {
+            Update::Placement(channel) => {
+                if self.movement.is_none()
+                    || self
+                        .awaiting_placement
+                        .is_some_and(|(_, target)| target == channel)
+                {
+                    self.awaiting_placement = None;
+                }
+                return true;
+            }
+            Update::Permissions(..) => return true,
+            Update::Ack(id, _) => {
+                if let Some(message) = self.message.as_mut().filter(|p| p.id == id) {
+                    return !std::mem::replace(&mut message.responded, true);
+                }
+                id
+            }
+            Update::MoveConfirmed(id, _) | Update::MoveDenied(id, _) => id,
+            // Device permissions, interruption and capture results are local.
+            _ => return false,
+        };
+
+        if let Some(pending) = self
+            .movement
+            .as_mut()
+            .filter(|p| p.id == id && !p.responded)
+        {
+            pending.responded = true;
+        } else if matches!(update, Update::Ack(_, true))
+            || self
+                .awaiting_placement
+                .is_none_or(|(request, _)| request != id)
+        {
+            return false;
+        }
+        // After a positive ACK, Control can still require a paired placement
+        // or a conflicting denial. Placement may also have arrived first.
+        if !matches!(update, Update::Ack(_, true)) {
+            self.awaiting_placement = None;
+        }
+        true
+    }
+}
+
+/// One driver per server and local identity, with session-supplied epochs.
+pub struct Driver<B: Backend, C: Clock> {
+    backend: B,
+    clock: C,
+    state: State<B>,
+    // Retain the high-water mark even when a setup operation fails.
+    last: Option<Context>,
+    deadline: u64,
+    sequence: u64,
+}
+
+impl From<Context> for Attempt {
+    fn from(context: Context) -> Self {
+        Self {
+            server: context.server,
+            epoch: context.epoch,
+        }
+    }
+}
+
+impl<B: Backend, C: Clock> Driver<B, C> {
+    pub fn new(backend: B, clock: C) -> Self {
+        Self {
+            backend,
+            clock,
+            state: State::Closed,
+            last: None,
+            deadline: 0,
+            sequence: 0,
+        }
+    }
+
+    /// Only the session may start another attempt, even after link loss.
+    pub fn start(
+        &mut self,
+        context: Context,
+        explicit_port: Option<NonZeroU16>,
+    ) -> Result<(), Failure> {
+        if !matches!(self.state, State::Closed) {
+            return Err(Failure::InvalidState);
+        }
+        if self.last.is_some_and(|old| {
+            old.server != context.server
+                || old.identity != context.identity
+                || old.epoch >= context.epoch
+        }) {
+            return Err(Failure::Stale);
+        }
+        self.last = Some(context);
+        self.sequence = 0;
+        self.deadline = self.clock.now_ms().saturating_add(SETUP_TIMEOUT_MS);
+        self.state = State::Resolving(self.backend.resolve(context.into())?, explicit_port);
+        Ok(())
+    }
+
+    pub fn phase(&self) -> Phase {
+        match self.state {
+            State::Resolving(..) => Phase::Resolving,
+            State::AwaitingApproval(_) => Phase::AwaitingApproval,
+            State::Verifying(..) => Phase::Verifying,
+            State::Verified(_) => Phase::Verified,
+            State::Authenticating(_) => Phase::Authenticating,
+            State::Synchronizing(_) => Phase::Synchronizing,
+            State::Ready(..) => Phase::Ready,
+            State::Closing(_) => Phase::Closing,
+            State::Closed => Phase::Closed,
+        }
+    }
+
+    fn check_setup(&mut self, context: Context, phase: Phase) -> Result<(), Failure> {
+        if self.last != Some(context) {
+            return Err(Failure::Stale);
+        }
+        if self.phase() != phase {
+            return Err(Failure::InvalidState);
+        }
+        if self.clock.now_ms() >= self.deadline {
+            self.state = State::Closed;
+            return Err(Failure::Timeout);
+        }
+        Ok(())
+    }
+
+    /// Approve exactly the previewed numeric endpoint. Never resolve it again.
+    pub fn approve(&mut self, context: Context, endpoint: SocketAddr) -> Result<(), Failure> {
+        self.check_setup(context, Phase::AwaitingApproval)?;
+        if !matches!(self.state, State::AwaitingApproval(addr) if addr == endpoint) {
+            return Err(Failure::Endpoint);
+        }
+        self.state = State::Closed;
+        self.state = State::Verifying(self.backend.acquire(context.epoch, endpoint)?, endpoint);
+        Ok(())
+    }
+
+    /// Explicit owner action after trust verification. No automatic key work.
+    pub fn authenticate(&mut self, context: Context) -> Result<(), Failure> {
+        self.check_setup(context, Phase::Verified)?;
+        let State::Verified(mut connection) = self.take_state() else {
+            unreachable!()
+        };
+        self.backend.authenticate(&mut connection, context)?;
+        self.state = State::Authenticating(connection);
+        Ok(())
+    }
+
+    fn take_state(&mut self) -> State<B> {
+        std::mem::replace(&mut self.state, State::Closed)
+    }
+
+    /// At most one backend poll and one normalized event per call.
+    pub fn poll(&mut self) -> Option<(Context, Event)> {
+        let context = self.last?;
+        let state = self.take_state();
+        match self.advance(context, state) {
+            Ok((next, event)) => {
+                self.state = next;
+                event.map(|event| (context, event))
+            }
+            Err(reason) => Some((context, Event::Failed(reason))),
+        }
+    }
+
+    // An error drops the moved operation and leaves the driver closed.
+    fn advance(
+        &mut self,
+        context: Context,
+        mut state: State<B>,
+    ) -> Result<(State<B>, Option<Event>), Failure> {
+        if let State::Closing(connection) = &mut state {
+            if self.clock.now_ms() >= self.deadline || self.backend.poll_quit(connection).is_ready()
+            {
+                return Ok((State::Closed, None));
+            }
+            return Ok((state, None));
+        }
+        if !matches!(state, State::Closed | State::Ready(..))
+            && self.clock.now_ms() >= self.deadline
+        {
+            // The setup budget is exhausted. Attempt quit, but never extend it.
+            if let State::Synchronizing(connection) = &mut state {
+                let _ = self.backend.quit(connection, self.deadline);
+            }
+            return Err(Failure::Timeout);
+        }
+        match state {
+            State::Resolving(ref mut op, port) => {
+                if let Poll::Ready(result) = self.backend.poll_resolution(op) {
+                    let (attempt, mut endpoint) = result?;
+                    if attempt != context.into() {
+                        return Ok((state, None));
+                    }
+                    if let Some(port) = port {
+                        endpoint.set_port(port.get());
+                    }
+                    let ip = endpoint.ip().to_canonical();
+                    if endpoint.port() == 0
+                        || ip.is_unspecified()
+                        || ip.is_multicast()
+                        || ip == std::net::Ipv4Addr::BROADCAST
+                    {
+                        return Err(Failure::Endpoint);
+                    }
+                    return Ok((
+                        State::AwaitingApproval(endpoint),
+                        Some(Event::Resolved(endpoint)),
+                    ));
+                }
+            }
+            State::Verifying(mut connection, endpoint) => {
+                if let Poll::Ready(result) = self.backend.poll_peer(&mut connection) {
+                    let peer = result?;
+                    if peer.epoch == context.epoch {
+                        if peer.server != context.server || peer.endpoint != endpoint {
+                            return Err(Failure::TrustChanged);
+                        }
+                        return Ok((State::Verified(connection), Some(Event::Verified)));
+                    }
+                }
+                return Ok((State::Verifying(connection, endpoint), None));
+            }
+            State::Authenticating(ref mut connection)
+            | State::Synchronizing(ref mut connection)
+            | State::Ready(_, ref mut connection) => {
+                if let Poll::Ready(result) = self.backend.poll_frame(connection) {
+                    let frame = result?;
+                    if frame.context != context || frame.sequence <= self.sequence {
+                        return Ok((state, None));
+                    }
+                    // Consume even rejected results before admitting later requests.
+                    self.sequence = frame.sequence;
+                    return Self::on_frame(state, frame);
+                }
+            }
+            _ => {}
+        }
+        Ok((state, None))
+    }
+
+    fn on_frame(state: State<B>, frame: Frame) -> Result<(State<B>, Option<Event>), Failure> {
+        match (state, frame.incoming) {
+            (
+                State::Ready(..),
+                Incoming::Update(Update::Lost) | Incoming::Terminated(Failure::Lost),
+            ) => Ok((
+                State::Closed,
+                Some(Event::Update(frame.sequence, Update::Lost)),
+            )),
+            (_, Incoming::Terminated(reason)) => Err(reason),
+            (_, Incoming::Update(Update::Lost)) => Err(Failure::Lost),
+            (State::Authenticating(connection), Incoming::Admitted) => {
+                Ok((State::Synchronizing(connection), Some(Event::Admitted)))
+            }
+            (State::Synchronizing(connection), Incoming::Synchronized(channel)) => Ok((
+                State::Ready(Writes::new(), connection),
+                Some(Event::Ready(channel)),
+            )),
+            (State::Ready(mut writes, connection), Incoming::Update(update)) => {
+                let event = writes
+                    .accept(update)
+                    .then_some(Event::Update(frame.sequence, update));
+                Ok((State::Ready(writes, connection), event))
+            }
+            (state, _) => Ok((state, None)),
+        }
+    }
+}
+
+impl<B: Backend, C: Clock> Transport for Driver<B, C> {
+    fn enqueue(&mut self, command: Command) -> Result<(), Error> {
+        if command.schema != SCHEMA {
+            return Err(Error::Schema);
+        }
+        if matches!(self.state, State::Closing(_) | State::Closed) {
+            return Err(Error::Closed);
+        }
+        if self.last != Some(command.context) {
+            return Err(Error::Stale);
+        }
+        let State::Ready(writes, connection) = &mut self.state else {
+            return Err(Error::NotReady);
+        };
+        if command.id.get() <= writes.last_id {
+            return Err(Error::Duplicate);
+        }
+        let slot = match command.intent {
+            Intent::Move(_) => &mut writes.movement,
+            Intent::Send { .. } => &mut writes.message,
+            _ => return Err(Error::Unsupported),
+        };
+        if slot.is_some() {
+            return Err(Error::Busy);
+        }
+        let operation = match self.backend.send(connection, command) {
+            Err(Error::Closed) => {
+                self.state = State::Closed;
+                return Err(Error::Closed);
+            }
+            result => result?,
+        };
+        *slot = Some(Pending {
+            id: command.id,
+            responded: false,
+            _operation: operation,
+        });
+        if let Intent::Move(target) = command.intent {
+            writes.awaiting_placement = Some((command.id, target));
+        }
+        writes.last_id = command.id.get();
+        Ok(())
+    }
+
+    fn complete(&mut self, context: Context, id: RequestId) {
+        if let State::Ready(writes, _) = &mut self.state {
+            if self.last == Some(context) {
+                writes.retire(id, false);
+            }
+        }
+    }
+
+    fn cancel(&mut self, context: Context, id: RequestId) {
+        if let State::Ready(writes, _) = &mut self.state {
+            if self.last == Some(context) {
+                writes.retire(id, true);
+            }
+        }
+    }
+
+    fn disconnect(&mut self, context: Context) {
+        if self.last != Some(context) || matches!(self.state, State::Closing(_)) {
+            return;
+        }
+        let mut connection = match self.take_state() {
+            State::Synchronizing(connection) | State::Ready(_, connection) => connection,
+            _ => return,
+        };
+        self.deadline = self.clock.now_ms().saturating_add(QUIT_TIMEOUT_MS);
+        if self.backend.quit(&mut connection, self.deadline).is_ok() {
+            self.state = State::Closing(connection);
+        }
+    }
+}
+
+impl<B: Backend, C: Clock> Drop for Driver<B, C> {
+    fn drop(&mut self) {
+        if let Some(context) = self.last {
+            self.disconnect(context);
+        }
+        // Drop never waits for a peer. Normal close polls through Closing.
+        self.state = State::Closed;
+    }
+}
+
+// Control owns the port while the serialized owner continues polling between calls.
+impl<B: Backend, C: Clock> Transport for &std::cell::RefCell<Driver<B, C>> {
+    fn enqueue(&mut self, command: Command) -> Result<(), Error> {
+        self.borrow_mut().enqueue(command)
+    }
+    fn complete(&mut self, context: Context, id: RequestId) {
+        self.borrow_mut().complete(context, id);
+    }
+    fn cancel(&mut self, context: Context, id: RequestId) {
+        self.borrow_mut().cancel(context, id);
+    }
+    fn disconnect(&mut self, context: Context) {
+        self.borrow_mut().disconnect(context);
+    }
+}
