@@ -120,6 +120,10 @@ impl Registration {
         self.outcomes
             .bind_context(issued)
             .map_err(|_| established::Error::Stale)?;
+        port.install_guard(ChannelGuard {
+            state: state.clone(),
+            route,
+        });
         let checked = Checked {
             port,
             route,
@@ -191,7 +195,7 @@ impl Route {
     }
 
     // Losing send permission does not invalidate the incoming chat feed.
-    fn same_placement(self, other: Self) -> bool {
+    pub(crate) fn same_placement(self, other: Self) -> bool {
         self.setup == other.setup
             && self.context == other.context
             && self.room == other.room
@@ -210,6 +214,10 @@ pub struct Ingress {
 }
 
 pub trait ChannelPort: Port {
+    /// Ports that run callbacks inside send_to must retain this guard and
+    /// check it after the callbacks, immediately before the write.
+    fn install_guard(&mut self, _guard: ChannelGuard) {}
+
     /// Sample independently of queued input. None retires this placement.
     /// This can run synchronously during Session submission. Read a sample
     /// published outside that operation to avoid reentering the Session lock.
@@ -223,7 +231,37 @@ struct IoState {
     ingress: Cell<Option<Ingress>>,
     remaining: Cell<usize>,
     pending: RefCell<Weak<ChannelTextRequest>>,
-    quitting: Cell<bool>,
+    quit_deadline: Cell<Option<Duration>>,
+}
+
+/// Read-only access to the serialized owner's final write checks. Holding
+/// this guard never keeps the request alive.
+pub struct ChannelGuard {
+    state: Rc<IoState>,
+    route: Route,
+}
+
+impl ChannelGuard {
+    pub fn quit_deadline(&self) -> Option<Duration> {
+        self.state.quit_deadline.get()
+    }
+
+    pub fn check(&self, live: Route, now: Duration, command: bool) -> io::Result<()> {
+        if !live.same_placement(self.route) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if let Some(deadline) = self.quit_deadline() {
+            if now >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            if command && self.state.remaining.get() == 0 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        } else if command && (!live.can_send || !self.state.request_live()) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
 }
 
 impl IoState {
@@ -249,15 +287,27 @@ struct Checked<P> {
     _welcome: Option<Welcome>,
 }
 
+const HEADER: usize = 13; // 8-byte tag and 5-byte client header
+
+pub(crate) fn is_command(bytes: &[u8]) -> io::Result<bool> {
+    match bytes.get(HEADER - 1) {
+        Some(0x22 | 0x32) => Ok(true),
+        Some(0x06) => Ok(false),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
 impl<P: ChannelPort> Port for Checked<P> {
     fn sample(&mut self) -> Option<(Binding, Duration)> {
-        let sample = self.port.sample()?;
+        let (binding, before) = self.port.sample()?;
         let live = self.port.route()?;
-        live.same_placement(self.route).then_some(sample)
+        let (current, now) = self.port.sample()?;
+        (live.same_placement(self.route) && current == binding && now >= before)
+            .then_some((current, now))
     }
 
     fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let closing = self.state.quitting.get();
+        let closing = self.state.quit_deadline.get().is_some();
         let written = self.state.remaining.get() == 0;
         let result = match self.port.recv_from(buf) {
             // WouldBlock runs Established's command scheduler. Yield instead
@@ -284,13 +334,8 @@ impl<P: ChannelPort> Port for Checked<P> {
     }
 
     fn send_to(&mut self, bytes: &[u8], peer: SocketAddr) -> io::Result<usize> {
-        const HEADER: usize = 13; // 8-byte tag and 5-byte client header
-        let command = match bytes.get(HEADER - 1) {
-            Some(0x22 | 0x32) => true,
-            Some(0x06) => false,
-            _ => return Err(io::ErrorKind::InvalidData.into()),
-        };
-        if command && self.state.quitting.get() {
+        let command = is_command(bytes)?;
+        if command && self.state.quit_deadline.get().is_some() {
             // Only the single, still-unwritten disconnect can pass this gate.
             let remaining = self.state.remaining.get();
             if remaining == 0 || bytes[HEADER - 1] != 0x22 || bytes.len() != HEADER + remaining {

@@ -28,9 +28,9 @@ expiry retire the port. A completed send cannot be recalled. A read checks
 the actual source and rejects oversized or truncated input before exposing
 any bytes. The 500-byte limit follows the [framing lab](../command-frames/README.md).
 
-For Channel, install `with_channel` before moving the port. Supply two
-independent callbacks. One reads the live published route. The other must
-consume original `Ingress` evidence for the exact received datagram on this
+For Channel, install `with_channel` before moving the port. Publish each
+route change in a `Cell<Option<Route>>` on the same serialized owner.
+The lookup callback must consume original `Ingress` evidence for the exact received datagram on this
 connection, including receipts and repeats. Registration's first route
 check activates the lookup. UDP supplies no placement history. Never stamp
 a delayed packet with the current route, infer its origin from queue order
@@ -38,6 +38,20 @@ or reuse evidence for identical bytes. Return `None` for missing or ambiguous
 evidence, which ends the channel. Without an independent source, omit
 `with_channel` and stop at login. The adapter retains at most one result,
 consumed immediately by the channel before framing or a blocked ACK.
+
+Registration installs a `ChannelGuard` on the original port. Forward
+`install_guard` through any wrapper. Ports that run callbacks before writing
+must check the guard after those callbacks, immediately before the write.
+UDP reads the route cell directly after the last authority and time sample.
+No callback runs between that sample and the write.
+The guard checks placement, send permission and the weak request reference.
+Losing send permission alone still permits reads, ACKs and disconnect.
+
+During quit, the tighter of the session and closing deadlines bounds each
+new socket operation. After a receive or ACK, a valid but expired clock
+sample still reaches the terminal drain so it can retain an authenticated
+denial. Expiry cannot authorize another write or confirm a late success.
+Withdrawal, changed scope and clock reversal still invalidate the result.
 
 Only the coordinator with explicit loopback consent should run the
 [ignored UDP tests](login/tests/established_udp.rs) from this directory.

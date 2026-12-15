@@ -112,6 +112,14 @@ impl<A: FnMut() -> Option<Current>> Guard<A> {
     }
 
     fn check(&mut self) -> Result<(), Error> {
+        self.refresh()?;
+        if self.expected.now >= self.deadline {
+            return Err(Error::Expired);
+        }
+        Ok(())
+    }
+
+    fn refresh(&mut self) -> Result<(), Error> {
         let live = (self.current)().ok_or(Error::Cancelled)?;
         let expected = &mut self.expected;
         if live.token != expected.token
@@ -123,9 +131,6 @@ impl<A: FnMut() -> Option<Current>> Guard<A> {
         }
         if live.now < expected.now {
             return Err(Error::ClockReversed);
-        }
-        if live.now >= self.deadline {
-            return Err(Error::Expired);
         }
         *expected = live;
         Ok(())
