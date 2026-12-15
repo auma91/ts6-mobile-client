@@ -17,20 +17,38 @@ pub struct ActiveSetup {
 /// Drop on cancellation. Neither this value nor its material is peer evidence.
 pub struct CandidateSession<'a> {
     material: SessionMaterial,
-    check: Box<dyn FnOnce(Attempt, SocketAddr) -> Result<u64, Error> + 'a>,
+    check: Box<dyn FnMut(Attempt, SocketAddr) -> Result<u64, Error> + 'a>,
 }
 
 impl CandidateSession<'_> {
     /// Consume even on failure. Pass the attempt and endpoint receiving the
     /// material. Use a successful result immediately on that same setup.
     pub fn into_material(
-        self,
+        mut self,
         active: Attempt,
         endpoint: SocketAddr,
     ) -> Result<SessionMaterial, Error> {
-        let now = (self.check)(active, endpoint)?;
-        self.material.check_window(now)?;
+        self.recheck(active, endpoint)?;
         Ok(self.material)
+    }
+
+    /// Inspect synchronously while the candidate owns the live setup sampler.
+    /// A change during inspection invalidates the result. Keep the callback
+    /// free of side effects since the final check cannot undo them.
+    pub fn with_material(
+        mut self,
+        active: Attempt,
+        endpoint: SocketAddr,
+        inspect: impl FnOnce(&SessionMaterial),
+    ) -> Result<(), Error> {
+        self.recheck(active, endpoint)?;
+        inspect(&self.material);
+        self.recheck(active, endpoint)
+    }
+
+    fn recheck(&mut self, active: Attempt, endpoint: SocketAddr) -> Result<(), Error> {
+        let now = (self.check)(active, endpoint)?;
+        self.material.check_window(now)
     }
 }
 

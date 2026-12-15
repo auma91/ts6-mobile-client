@@ -166,12 +166,8 @@ impl<C: Clock> Handoff<'_, C> {
     /// A late return fails and cannot undo callback side effects.
     pub fn with_material(mut self, inspect: impl FnOnce(&SessionMaterial)) -> Result<(), Error> {
         self.scope.check_socket(&mut self.socket)?;
-        // Consuming the candidate resamples live scope and checks both clocks.
-        let material = self
-            .candidate
-            .into_material(self.scope.attempt, self.scope.endpoint)?;
-        self.scope.check_socket(&mut self.socket)?;
-        inspect(&material);
+        self.candidate
+            .with_material(self.scope.attempt, self.scope.endpoint, inspect)?;
         self.scope.check_socket(&mut self.socket)
     }
 }
