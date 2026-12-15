@@ -299,6 +299,21 @@ impl<'a> Room<'a> {
         Ok(Some(send(packet)))
     }
 
+    /// Send an end marker for the original native capture registration.
+    /// Check ring liveness immediately before the synchronous send.
+    pub fn transmit_capture_end<R>(
+        &self,
+        control: &Control<impl Transport, CaptureSource, impl Clock>,
+        sender: &CaptureSender,
+        parent_packet_id: u16,
+        send: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>, Error> {
+        self.transmit_end(control, sender.registration(), parent_packet_id, |packet| {
+            (!sender.is_closed()).then(|| send(packet))
+        })
+        .map(Option::flatten)
+    }
+
     /// Send a header-only end marker while its original capture token is
     /// still authorized. A closed mic gate suppresses the marker.
     pub fn transmit_end<R>(
