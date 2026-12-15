@@ -1,0 +1,109 @@
+//! Server-confirmed roster observations for a single [Session].
+//!
+//! Feed observations with their original [Stamp], captured after any related
+//! control updates. Establish a baseline with [Session::replace_roster],
+//! then use consecutive sequence numbers with [Session::apply_roster].
+//! Each admitted context has an independent sequence. After reconnect,
+//! establish a fresh baseline for the newly issued context.
+//!
+//! Read [Session::roster_snapshot] explicitly after feeding observations
+//! or processing control changes. Roster-only changes leave the control
+//! cursor unchanged and do not wake a batch wait, so two reads at the
+//! same cursor can have different membership. Discard cached views on
+//! loss, close, or reconnect. Roster observations convey display state
+//! only. Chat authorization continues to use its own feed.
+
+use super::{Cursor, Owner, Room, Session, State};
+use ts6_session::control::{Capability, Control, Phase};
+use ts6_session::ports::{AudioSource, Clock, Transport};
+use ts6_session::roster::Roster;
+use ts6_session::ChannelId;
+
+pub use ts6_session::roster::{
+    DisplayName, Error, Member, MemberId, Stamp, TalkPower, Update, MAX_MEMBERS, MAX_NAME_BYTES,
+};
+
+/// An owned view of the confirmed placement, talk capability and roster.
+#[derive(Debug)]
+pub struct Snapshot {
+    pub cursor: Cursor,
+    pub channel: ChannelId,
+    /// The local user's effective talk capability from Control permissions.
+    pub talk: Capability,
+    /// Up to 4096 rooms in parent-first order. None means the tree is
+    /// unsynchronized or disagrees with the confirmed placement. See
+    /// [Session::named_tree] for optional room names.
+    pub rooms: Option<Vec<Room>>,
+    /// None means membership is unsynchronized.
+    pub membership: Option<Membership>,
+}
+
+#[derive(Debug)]
+pub struct Membership {
+    /// The most recent applied observation in this context.
+    pub sequence: u64,
+    pub local: MemberId,
+    /// Up to [MAX_MEMBERS] visible rows in member ID order. Names are at most
+    /// [MAX_NAME_BYTES] UTF-8 bytes and are redacted in Debug output.
+    /// The server may report only a subset of occupants.
+    pub members: Vec<Member>,
+}
+
+impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
+    /// Copy the current roster under the session lock, within the core tree
+    /// and member limits. Retry a stale cursor with a fresh control snapshot.
+    /// During link loss this returns [Error::NotReady]. Once shutdown starts
+    /// it returns [Error::Closed].
+    pub fn roster_snapshot(&self, cursor: Cursor) -> Result<Snapshot, Error> {
+        self.with_roster(|roster, control| {
+            if cursor != control.snapshot().cursor() {
+                return Err(Error::Stale);
+            }
+            let view = roster.snapshot(control)?;
+            Ok(Snapshot {
+                cursor: view.cursor,
+                channel: view.channel,
+                talk: view.talk,
+                rooms: view.rooms.map(<[Room]>::to_vec),
+                membership: view.membership.map(|membership| Membership {
+                    sequence: membership.sequence,
+                    local: membership.local,
+                    members: membership.members.values().cloned().collect(),
+                }),
+            })
+        })
+    }
+
+    /// Install a full baseline of the adapter's visible members, including
+    /// the local member at the confirmed placement. A rejected in-scope
+    /// observation can invalidate membership and require a newer baseline.
+    pub fn replace_roster(
+        &self,
+        stamp: Stamp,
+        local: MemberId,
+        members: &[Member],
+    ) -> Result<(), Error> {
+        self.with_roster(|roster, control| roster.replace(control, stamp, local, members))
+    }
+
+    /// Apply the next stamped observation. A gap or malformed update
+    /// invalidates membership and requires a newer baseline.
+    pub fn apply_roster(&self, stamp: Stamp, update: Update) -> Result<(), Error> {
+        self.with_roster(|roster, control| roster.apply(control, stamp, update))
+    }
+
+    fn with_roster<R>(
+        &self,
+        apply: impl FnOnce(&mut Roster, &Control<T, A, C>) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let mut state = self.lock();
+        let State { owner, roster, .. } = &mut *state;
+        let Owner::Open(control) = owner else {
+            return Err(Error::Closed);
+        };
+        if control.snapshot().view.phase != Phase::Ready {
+            return Err(Error::NotReady);
+        }
+        apply(roster.get_or_insert_with(|| Roster::new(control)), control)
+    }
+}
