@@ -559,8 +559,10 @@ internal fun Chat(
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
             // Reclaim the list when the viewport can show a readable portion of a message.
             if (maxHeight >= 48.dp) {
+                // Keep message widths steady as the inline jump button appears and disappears.
+                val inlineJumpSpace = if (inlineEditor && query.isBlank()) 48.dp else 0.dp
                 LazyColumn(
-                    Modifier.fillMaxSize(), state = list, reverseLayout = true,
+                    Modifier.fillMaxSize().padding(end = inlineJumpSpace), state = list, reverseLayout = true,
                     verticalArrangement = Arrangement.Top,
                 ) {
                     if (short && accessNotice != null) item { ChatAccessNotice(accessNotice, online) }
@@ -582,6 +584,9 @@ internal fun Chat(
                             SectionLabel("TODAY", Modifier.padding(horizontal = 16.dp, vertical = 14.dp).semantics { heading() })
                         }
                     }
+                }
+                if (inlineEditor && canJumpToLatest) {
+                    GlyphButton(Glyph.Down, "Jump to latest", jumpToLatest, Modifier.align(Alignment.BottomEnd))
                 }
             }
         }

@@ -233,11 +233,31 @@ class ClientFlowTest {
         compose.onNodeWithContentDescription("Messages").performClick()
         compose.onNodeWithText("Mira").performClick()
 
+        val send = compose.onNodeWithContentDescription("Send demo message")
+        val mic = compose.onNodeWithContentDescription("Mic off. Unmute demo microphone")
+        val stop = compose.onNodeWithContentDescription("Stop sharing")
+        compose.runOnIdle {
+            // Leave an inline editor and a scrollable list beneath the compact call strip.
+            fontScale.value = 2f
+            viewport.value = 174.dp
+        }
+        compose.onNode(hasText("Mira") and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)).assertDoesNotExist()
+        val messageList = compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex))
+        messageList.performScrollToIndex(3)
+        val jump = compose.onNodeWithContentDescription("Jump to latest")
+        val back = compose.onNodeWithContentDescription("Back")
+        for (control in listOf(jump, compose.onNode(composer), send, back, mic, stop)) {
+            control.assertIsDisplayed().assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
+            assertEquals(control.getUnclippedBoundsInRoot(), control.getBoundsInRoot())
+        }
+        jump.performClick()
+        jump.assertDoesNotExist()
+        compose.onNodeWithText("Count me in!").assertIsDisplayed()
+
         compose.runOnIdle {
             fontScale.value = 2f
             viewport.value = 128.dp
         }
-        val send = compose.onNodeWithContentDescription("Send demo message")
         val recipient = compose.onNodeWithText("Mira", useUnmergedTree = true)
         send.assertIsNotEnabled()
         recipient.assertIsDisplayed()
@@ -246,8 +266,6 @@ class ClientFlowTest {
         compose.onNode(composer).assertIsDisplayed().performTextInput(message)
 
         val draft = compose.onNode(composer and hasText(message)).assertIsDisplayed()
-        val mic = compose.onNodeWithContentDescription("Mic off. Unmute demo microphone")
-        val stop = compose.onNodeWithContentDescription("Stop sharing")
         val leave = compose.onNodeWithContentDescription("Leave demo voice")
         for (control in listOf(send, mic, stop, leave)) {
             control.assertIsDisplayed().assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
@@ -522,14 +540,12 @@ class ClientFlowTest {
 
     @Test
     fun incompleteHistoryOnlyMarksAnAvailableUnreadMessageAndKeepsTheUnreadCount() {
-        val showOneUnread = mutableStateOf(false)
+        val visibleUnreadIds = mutableStateOf(emptySet<String>())
         val adapter = object : SessionAdapter by DemoSessionAdapter {
             override fun messages(state: SessionState, thread: ThreadId): List<Message> {
                 val messages = DemoSessionAdapter.messages(state, thread)
                 if (thread != DemoThreadIds.Mira) return messages
-                return messages.filter {
-                    !it.initiallyUnread || (showOneUnread.value && it.id == "mira-3")
-                }
+                return messages.filter { !it.isUnreadIncoming || it.id in visibleUnreadIds.value }
             }
         }
         compose.setContent { ClientApp(adapter) }
@@ -542,7 +558,7 @@ class ClientFlowTest {
         availableUnread.assertDoesNotExist()
         divider.assertDoesNotExist()
 
-        compose.runOnIdle { showOneUnread.value = true }
+        compose.runOnIdle { visibleUnreadIds.value = setOf("mira-3") }
         // A late arrival can leave the reader anchored to the previous message.
         val jumpToLatest = compose.onNode(hasContentDescription("Jump to latest") or hasText("Jump to latest"))
         if (jumpToLatest.isDisplayed()) jumpToLatest.performClick()
@@ -551,6 +567,66 @@ class ClientFlowTest {
         assertTrue(divider.getUnclippedBoundsInRoot().bottom < availableUnread.getUnclippedBoundsInRoot().top)
         compose.onNodeWithContentDescription("Back").performClick()
         mira.assertIsDisplayed()
+        compose.runOnIdle { visibleUnreadIds.value = setOf("mira-1", "mira-3") }
+        mira.assertIsDisplayed()
+    }
+
+    @Test
+    fun delayedUnreadHistoryClearsTheBadgeOnceWhenTheVisitReceivesBothMessages() {
+        val visibleUnreadIds = mutableStateOf(emptySet<String>())
+        val readThreads = mutableListOf<ThreadId>()
+        val adapter = object : SessionAdapter by DemoSessionAdapter {
+            override fun messages(state: SessionState, thread: ThreadId): List<Message> {
+                val messages = DemoSessionAdapter.messages(state, thread)
+                if (thread != DemoThreadIds.Mira) return messages
+                return messages.filter { !it.isUnreadIncoming || it.id in visibleUnreadIds.value }
+            }
+
+            override fun submit(state: SessionState, intent: Intent): SessionState {
+                if (intent is Intent.Read) readThreads += intent.thread
+                return DemoSessionAdapter.submit(state, intent)
+            }
+        }
+        compose.setContent {
+            Box(Modifier.size(320.dp, 640.dp).consumeWindowInsets(WindowInsets.safeDrawing.union(WindowInsets.ime))) {
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale = 1f)) {
+                    ClientApp(adapter)
+                }
+            }
+        }
+        val mira = compose.onNodeWithText("Mira")
+        val unreadMira = compose.onNode(hasText("Mira") and SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "2 unread"))
+        val divider = compose.onNodeWithText("Unread messages")
+        val lateUnread = compose.onNodeWithText("Count me in!")
+        val olderUnread = compose.onNodeWithText("Same group for the next hike?")
+        val jump = compose.onNode(hasContentDescription("Jump to latest") or hasText("Jump to latest"))
+
+        unreadMira.performClick()
+        divider.assertDoesNotExist()
+        lateUnread.assertDoesNotExist()
+        olderUnread.assertDoesNotExist()
+        compose.runOnIdle { assertTrue(readThreads.isEmpty()) }
+
+        compose.runOnIdle { visibleUnreadIds.value = setOf("mira-3") }
+        if (jump.isDisplayed()) jump.performClick()
+        lateUnread.assertIsDisplayed()
+        divider.assertIsDisplayed()
+        olderUnread.assertDoesNotExist()
+        compose.runOnIdle { assertTrue(readThreads.isEmpty()) }
+
+        compose.runOnIdle { visibleUnreadIds.value = setOf("mira-1", "mira-3") }
+        olderUnread.assertIsDisplayed()
+        assertTrue(divider.getUnclippedBoundsInRoot().bottom < lateUnread.getUnclippedBoundsInRoot().top)
+        assertTrue(olderUnread.getUnclippedBoundsInRoot().bottom < divider.getUnclippedBoundsInRoot().top)
+        compose.runOnIdle { assertEquals(listOf(DemoThreadIds.Mira), readThreads) }
+
+        compose.onNodeWithContentDescription("Back").performClick()
+        mira.assertIsDisplayed()
+        unreadMira.assertDoesNotExist()
+        mira.performClick()
+        lateUnread.assertIsDisplayed()
+        divider.assertDoesNotExist()
+        compose.runOnIdle { assertEquals(listOf(DemoThreadIds.Mira), readThreads) }
     }
 
     @Test

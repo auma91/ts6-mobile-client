@@ -51,8 +51,8 @@ import kotlin.time.TimeSource
 internal sealed interface Page {
     data object Inbox : Page
     data object Tree : Page
-    class Chat(val thread: ThreadId, firstUnreadMessageId: String?) : Page {
-        var firstUnreadMessageId by mutableStateOf(firstUnreadMessageId)
+    class Chat(val thread: ThreadId) : Page {
+        var firstUnreadMessageId by mutableStateOf<String?>(null)
     }
     data object Stage : Page
     data object Profile : Page
@@ -196,15 +196,7 @@ private fun PreviewState.Content() {
             showOverlay(null)
             return
         }
-        val unreadCount = adapter.threads.first { it.id == id }.unreadCount(session)
-        val availableUnread = if (unreadCount > 0) {
-            adapter.messages(session, id).filter { it.isUnreadIncoming }
-        } else {
-            emptyList()
-        }
-        showPage(Page.Chat(id, availableUnread.firstOrNull()?.id))
-        // Keep the unread count when the available history cannot account for it.
-        if (availableUnread.size == unreadCount) submit(Intent.Read(id))
+        showPage(Page.Chat(id))
     }
 
     fun openStage() {
@@ -324,21 +316,31 @@ private fun PreviewState.Content() {
                                 is Page.Chat -> BoxWithConstraints(Modifier.fillMaxSize()) {
                                     val thread = page.thread
                                     val conversation = adapter.threads.first { it.id == thread }
-                                    val messages = adapter.messages(session, thread)
-                                    val anchor = page.firstUnreadMessageId
-                                    val availableUnreadId = if (anchor == null && conversation.unreadCount(session) > 0) {
-                                        messages.firstOrNull { it.isUnreadIncoming }?.id
+                                    val chatSession = session
+                                    val messages = adapter.messages(chatSession, thread)
+                                    val unreadCount = conversation.unreadCount(chatSession)
+                                    val availableUnread = if (unreadCount > 0) {
+                                        messages.filter { it.isUnreadIncoming }
                                     } else {
-                                        null
+                                        emptyList()
                                     }
+                                    val availableUnreadId = availableUnread.firstOrNull()?.id
                                     if (availableUnreadId != null) {
-                                        SideEffect { page.firstUnreadMessageId = availableUnreadId }
+                                        SideEffect {
+                                            if (navigation.last() === page && session === chatSession) {
+                                                if (page.firstUnreadMessageId == null) {
+                                                    page.firstUnreadMessageId = availableUnreadId
+                                                }
+                                                // Keep the badge until the loaded history accounts for every unread message.
+                                                if (availableUnread.size == unreadCount) submit(Intent.Read(thread))
+                                            }
+                                        }
                                     }
                                     Chat(
                                         thread = conversation,
                                         viewState = conversations.getValue(thread),
                                         messages = messages,
-                                        firstUnreadMessageId = anchor ?: availableUnreadId,
+                                        firstUnreadMessageId = page.firstUnreadMessageId ?: availableUnreadId,
                                         online = session.online, draft = drafts[thread].orEmpty(),
                                         viewportHeight = maxHeight,
                                         roomAccess = adapter.rooms.none { it.thread == thread && it.id != session.call?.room },
