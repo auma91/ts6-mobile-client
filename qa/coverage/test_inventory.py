@@ -52,6 +52,17 @@ class CoverageTests(unittest.TestCase):
         return subprocess.run([sys.executable, "-B", str(inventory.PLAN.with_suffix(".py")), *args],
                               input=payload, capture_output=True, check=False)
 
+    def test_verified_opus_exchange_requires_recorded_opus_codec(self):
+        doc = self.document(self.result("voice_codec"),
+                            self.result("voice_codec", direction="mobile-to-mobile"))
+        for codec in inventory.CODECS:
+            with self.subTest(codec=codec):
+                doc["pairs"][0]["servers"][0]["codec"] = codec
+                if codec in ("opus-voice", "opus-music"):
+                    self.validate(doc)
+                else:
+                    self.assert_invalid(doc)
+
     def test_checked_in_plan_leaves_all_live_cells_open(self):
         self.assertEqual(self.plan["matrix"], {
             "ts3-hosted": "untested", "ts3-self-hosted": "untested",

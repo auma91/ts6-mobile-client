@@ -53,4 +53,6 @@ Build and OS build fields reject four consecutive dotted numeric components in t
 | `unsupported_external` | An observed external dependency prevents the workflow. The actor is `limited`. The reason has `dependency`, `alternative` and `retest` using the controlled codes in the validator. The artifact must show the actual constraint and the tried alternative. The `stock_control` alternative requires a mobile observation and a passing stock control for the same pair, operation and case. |
 | `defect` | Evidence contains an actor or peer `mismatch`. Reason is `null` and the reviewed artifact describes the defect. |
 
+A verified positive `voice_codec` case requires `opus-voice` or `opus-music` on the tested server.
+
 An expected access denial can pass the negative case once the actor and peer both match the expected behavior. A missing implementation or unavailable lab keeps work open. Close a compatibility claim only for the documented pair, case and direction. Complete both cases and all applicable lanes for operation coverage. Reopen affected results when a build, permission, service, codec or other relevant condition changes.
