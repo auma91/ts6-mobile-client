@@ -124,6 +124,54 @@ class CoverageTests(unittest.TestCase):
             with self.assertRaises(inventory.InvalidInput):
                 inventory.validate_plan(plan)
 
+    def comparison_pair(self, cell, operation):
+        # Synthetic inputs only. Keep all four possible endpoints distinct.
+        pair = self.pair()
+        pair["stock"]["recipient"]["device"] = 3
+        pair["mobile"]["recipient"]["device"] = 4
+        server = pair["servers"][0]
+        server["cell"] = cell
+        if cell.startswith("ts3-"):
+            server.update(build="3.99.99", storage="classic")
+        if operation["id"] == "voice_codec_additional":
+            server["codec"] = "celt-mono"
+        dependency = operation.get("requires")
+        if dependency == "two_servers":
+            pair["servers"].append(dict(server, configuration=2))
+        elif dependency == "account":
+            pair["service"] = "myteamspeak"
+        elif dependency in ("community", "communities"):
+            pair["service"] = "communities"
+        return pair
+
+    def test_planned_mobile_comparisons_require_matching_stock_cases(self):
+        # Keep the expected lanes independent of the validator's direction table.
+        mobile_lanes = {
+            "local": ("mobile-local",),
+            "peer": ("stock-to-mobile", "mobile-to-stock", "mobile-to-mobile"),
+            "watch": ("stock-to-mobile", "mobile-to-mobile"),
+            "publish": ("mobile-to-stock", "mobile-to-mobile"),
+        }
+        for name, operation in self.operations.items():
+            path = operation["path"]
+            stock = "stock-local" if path == "local" else "stock-to-stock"
+            for cell in self.plan["matrix"]:
+                pair = self.comparison_pair(cell, operation)
+                for case, other in (("positive", "negative"), ("negative", "positive")):
+                    control = self.result(name, case, stock)
+                    doc = {"schema": 2, "pairs": [pair], "results": [control]}
+                    if operation["generation"] not in ("both", cell.split("-")[0]):
+                        with self.subTest(operation=name, cell=cell, case=case):
+                            self.assert_invalid(doc)
+                        continue
+                    for lane in mobile_lanes[path]:
+                        with self.subTest(operation=name, cell=cell, case=case, lane=lane):
+                            claim = self.result(name, case, lane)
+                            self.validate(dict(doc, results=[control, claim]))
+                            self.assert_invalid(dict(doc, results=[claim]))
+                            wrong_case = self.result(name, other, stock)
+                            self.assert_invalid(dict(doc, results=[wrong_case, claim]))
+
     def test_mobile_claim_requires_same_operation_case_and_pair_control(self):
         control = self.result()
         claim = self.result(direction="stock-to-mobile")
