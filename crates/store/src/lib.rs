@@ -5,6 +5,10 @@
 //! verified peer when handing the synchronized connection to the session.
 //! Message content stays in the session. This store keeps metadata in process memory.
 //!
+//! Profile deletion coordinates session retirement and material destruction
+//! through portable ports. The store retains pending state only for its own
+//! lifetime. Native owners must provide durable recovery and platform erasure.
+//!
 //! ```
 //! use ts6_session::control::{Context, Control, Error};
 //! use ts6_session::ports::{AudioSource, Clock, Transport};
@@ -29,10 +33,15 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU64 as Id;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use ts6_session::control::{Context, Error};
 
+mod deletion;
 mod migration;
 
+pub use deletion::{
+    DeletionConfirmation, ProfileDestructionPort, ProfileInstance, SessionRetirementPort,
+};
 pub use migration::{LegacyRecords, MigrationError, SchemaVersion};
 pub use ts6_session::ports::KeyPort;
 
@@ -71,6 +80,10 @@ pub enum StoreError {
     DuplicateHandle,
     DuplicateBookmark,
     ProfileLocked,
+    DeletionPending,
+    StaleDeletionConfirmation,
+    SessionRetirement(Error),
+    MaterialDestruction(Error),
     UntrustedPeer,
     ChangedPeer,
     TrustConflict,
@@ -98,15 +111,32 @@ impl Bookmark {
 }
 
 struct Profile {
-    handle: Id,
-    unlocked: bool,
+    instance: ProfileInstance,
+    state: ProfileState,
     peers: BTreeMap<Id, PeerFingerprint>,
     bookmarks: BTreeMap<(Id, Id), Bookmark>,
     recents_enabled: bool,
     recents: Vec<Id>,
 }
 
+#[derive(Clone, Copy)]
+enum ProfileState {
+    Locked,
+    Unlocked,
+    RetiringSessions,
+    DestroyingMaterial,
+}
+
 impl Profile {
+    fn check_available(&self) -> Result<(), StoreError> {
+        match self.state {
+            ProfileState::Locked | ProfileState::Unlocked => Ok(()),
+            ProfileState::RetiringSessions | ProfileState::DestroyingMaterial => {
+                Err(StoreError::DeletionPending)
+            }
+        }
+    }
+
     fn check_peer(&self, server: Id, peer: Option<PeerFingerprint>) -> Result<(), StoreError> {
         match (self.peers.get(&server), peer) {
             (Some(pinned), Some(observed)) if *pinned == observed => Ok(()),
@@ -117,7 +147,7 @@ impl Profile {
 
     fn verify_handle(&self, resolved: Result<Id, Error>) -> Result<Id, Error> {
         let resolved = resolved?;
-        if resolved != self.handle {
+        if resolved != self.instance.handle() {
             return Err(Error::KeyUnavailable);
         }
         Ok(resolved)
@@ -127,6 +157,7 @@ impl Profile {
 /// Process-local state. Profiles begin locked and the store holds only key references.
 pub struct Store {
     records: Records,
+    registration_owner: Arc<()>,
 }
 
 type Profiles = BTreeMap<Id, Profile>;
@@ -140,6 +171,7 @@ impl Default for Store {
     fn default() -> Self {
         Self {
             records: Records::V2(Profiles::new()),
+            registration_owner: Arc::new(()),
         }
     }
 }
@@ -147,18 +179,22 @@ impl Default for Store {
 impl Store {
     /// Register an identity and its reference from the platform key inventory.
     pub fn register_profile(&mut self, identity: Id, handle: Id) -> Result<(), StoreError> {
+        let owner = Arc::clone(&self.registration_owner);
         let profiles = self.profiles_mut()?;
         if profiles.contains_key(&identity) {
             return Err(StoreError::DuplicateProfile);
         }
-        if profiles.values().any(|profile| profile.handle == handle) {
+        if profiles
+            .values()
+            .any(|profile| profile.instance.handle() == handle)
+        {
             return Err(StoreError::DuplicateHandle);
         }
         profiles.insert(
             identity,
             Profile {
-                handle,
-                unlocked: false,
+                instance: ProfileInstance::new(owner, identity, handle),
+                state: ProfileState::Locked,
                 peers: BTreeMap::new(),
                 bookmarks: BTreeMap::new(),
                 recents_enabled: false,
@@ -168,11 +204,20 @@ impl Store {
         Ok(())
     }
 
-    fn profile(&self, identity: Id) -> Result<&Profile, StoreError> {
+    fn profiles(&self) -> Result<&Profiles, StoreError> {
         let Records::V2(profiles) = &self.records else {
             return Err(StoreError::MigrationRequired);
         };
-        profiles.get(&identity).ok_or(StoreError::MissingProfile)
+        Ok(profiles)
+    }
+
+    fn profile(&self, identity: Id) -> Result<&Profile, StoreError> {
+        let profile = self
+            .profiles()?
+            .get(&identity)
+            .ok_or(StoreError::MissingProfile)?;
+        profile.check_available()?;
+        Ok(profile)
     }
 
     fn profiles_mut(&mut self) -> Result<&mut Profiles, StoreError> {
@@ -183,9 +228,12 @@ impl Store {
     }
 
     fn profile_mut(&mut self, identity: Id) -> Result<&mut Profile, StoreError> {
-        self.profiles_mut()?
+        let profile = self
+            .profiles_mut()?
             .get_mut(&identity)
-            .ok_or(StoreError::MissingProfile)
+            .ok_or(StoreError::MissingProfile)?;
+        profile.check_available()?;
+        Ok(profile)
     }
 
     /// Record an explicit trust decision. Use `None` as the expectation for a
@@ -229,26 +277,17 @@ impl Store {
         platform: &impl KeyPort,
     ) -> Result<(), StoreError> {
         let profile = self.profile_mut(scope.identity)?;
-        profile.unlocked = false;
+        profile.state = ProfileState::Locked;
         profile.check_peer(scope.server, peer)?;
         profile
             .verify_handle(platform.unlock(scope.server, scope.identity))
             .map_err(StoreError::KeyPort)?;
-        profile.unlocked = true;
+        profile.state = ProfileState::Unlocked;
         Ok(())
     }
 
     pub fn lock_profile(&mut self, identity: Id) -> Result<(), StoreError> {
-        self.profile_mut(identity)?.unlocked = false;
-        Ok(())
-    }
-
-    /// Remove local profile state. Platform key destruction and closing active
-    /// transport are the platform and session owners' responsibility.
-    pub fn delete_profile(&mut self, identity: Id) -> Result<(), StoreError> {
-        self.profiles_mut()?
-            .remove(&identity)
-            .ok_or(StoreError::MissingProfile)?;
+        self.profile_mut(identity)?.state = ProfileState::Locked;
         Ok(())
     }
 
@@ -297,7 +336,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         let profile = self.profile_mut(scope.identity)?;
         profile.check_peer(scope.server, peer)?;
-        if !profile.unlocked {
+        if !matches!(profile.state, ProfileState::Unlocked) {
             return Err(StoreError::ProfileLocked);
         }
         if profile.recents_enabled {
@@ -365,7 +404,7 @@ impl<P: KeyPort> KeyPort for ConnectionKeys<'_, P> {
         profile
             .check_peer(context.server, self.peer)
             .map_err(|_| Error::Unverified)?;
-        if !profile.unlocked {
+        if !matches!(profile.state, ProfileState::Unlocked) {
             return Err(Error::KeyUnavailable);
         }
         profile.verify_handle(self.platform.unlock_for_attempt(context))

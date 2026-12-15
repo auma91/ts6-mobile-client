@@ -380,7 +380,7 @@ fn failed_platform_unlock_retires_only_attempted_epoch_and_requires_fresh_epoch(
 }
 
 #[test]
-fn explicit_replacement_lock_failed_unlock_and_delete_are_profile_local() {
+fn explicit_replacement_lock_and_failed_unlock_are_profile_local() {
     let mut store = Store::default();
     let attempt_a = context(1);
     let a = Scope::new(attempt_a.server, attempt_a.identity);
@@ -461,24 +461,12 @@ fn explicit_replacement_lock_failed_unlock_and_delete_are_profile_local() {
             .unlock_for_attempt(attempt_a),
         Err(Error::KeyUnavailable)
     );
-    store.delete_profile(a.identity).unwrap();
-    assert_eq!(
-        store
-            .connection_keys(attempt_a, Some(peer(3)), &platform)
-            .unlock_for_attempt(attempt_a),
-        Err(Error::KeyUnavailable)
-    );
     assert_eq!(platform.calls.borrow().len(), before);
-    store.register_profile(a.identity, a_handle).unwrap();
-    assert_eq!(
-        store.check_peer(a, Some(peer(3))),
-        Err(StoreError::UntrustedPeer)
-    );
     assert_eq!(store.check_peer(b, Some(peer(2))), Ok(()));
 }
 
 #[test]
-fn bookmarks_and_opt_in_recents_are_isolated_and_delete_with_profile() {
+fn bookmarks_and_opt_in_recents_are_isolated() {
     let mut store = Store::default();
     let a = Scope::new(id(1), id(2));
     let b = Scope::new(a.server, id(3));
@@ -544,10 +532,7 @@ fn bookmarks_and_opt_in_recents_are_isolated_and_delete_with_profile() {
 
     store.set_recents_enabled(a.identity, true).unwrap();
     store.record_recent(a, Some(peer(1))).unwrap();
-    store.delete_profile(a.identity).unwrap();
-    store.register_profile(a.identity, id(31)).unwrap();
-    assert!(store.bookmark(a, bookmark).unwrap().is_none());
-    assert!(store.recents(a.identity).unwrap().is_empty());
+    assert_eq!(store.recents(a.identity).unwrap(), [a.server]);
     assert_eq!(
         store.bookmark(b, bookmark).unwrap().unwrap().endpoint(),
         "b.invalid"
@@ -573,6 +558,10 @@ fn migration_publishes_only_after_commit_and_can_retry_from_original_records() {
     assert_eq!(store.schema_version(), SchemaVersion::V1);
     assert_eq!(store.migrate(|| false), Err(MigrationError::CommitAborted));
     assert_eq!(store.schema_version(), SchemaVersion::V1);
+    assert!(matches!(
+        store.prepare_profile_deletion(a.identity),
+        Err(StoreError::MigrationRequired)
+    ));
     assert!(matches!(
         store.bookmark(a, bookmark),
         Err(StoreError::MigrationRequired)
