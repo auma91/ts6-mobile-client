@@ -199,7 +199,8 @@ fn pending_move_revokes_partial_playback_and_denial_allows_fresh_room_audio() {
     let (session, mut registrations) = endpoint();
     let local = local_slot(&session, 7);
     press(&session);
-    let stamp = observe(&session, 1, local, PEER);
+    let prior = observe(&session, 1, local, PEER);
+    let stamp = observe(&session, 2, local, PEER);
     let old_scope = session.room_scope(local).unwrap();
     let (mut old_input, mut old_sender) = registrations.take().unwrap();
     assert_eq!(old_input.capture(&[24; FRAME_SAMPLES], 0), 1);
@@ -225,6 +226,14 @@ fn pending_move_revokes_partial_playback_and_denial_allows_fresh_room_audio() {
     };
     queue(&mut playout, old_scope, 1, 0, 24);
     assert!(session.play_room_due(&mut playout, 40).unwrap());
+    assert!(matches!(
+        session.start_room_playback(&mut playout, local, prior, id(2), 40),
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        session.start_room_playback(&mut playout, local, stamp, id(1), 40),
+        Err(Error::Stale)
+    ));
     let mut samples = [0; 8];
     assert_eq!(old_output.render(&mut samples), 8);
     assert_eq!(samples, [24; 8]);

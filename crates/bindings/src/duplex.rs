@@ -107,18 +107,22 @@ impl<T: Transport, C: Clock> Session<T, CaptureSource, C> {
     ) -> Result<PlaybackCallback, Error> {
         let (cursor, scope) = {
             let mut state = self.lock();
+            // A delayed request cannot revoke a different, current route.
+            // Retire only an invalid incumbent before validating the proposal.
+            if let Some(active) = worker.active.as_ref() {
+                if active_room(&mut state, active, None).is_err() {
+                    worker.stop(now_ms);
+                } else if route <= active.id {
+                    return Err(Error::Stale);
+                }
+            }
             let State { owner, roster, .. } = &mut *state;
             let Owner::Open(control) = owner else {
                 worker.stop(now_ms);
                 return Err(Error::Closed);
             };
-            let room = match current_room(control, roster.as_mut(), local, Some(stamp)) {
-                Ok(room) => room,
-                Err(error) => {
-                    worker.stop(now_ms);
-                    return Err(playback_start_error(error));
-                }
-            };
+            let room = current_room(control, roster.as_mut(), local, Some(stamp))
+                .map_err(playback_start_error)?;
             worker.stop(now_ms);
             worker
                 .playout
