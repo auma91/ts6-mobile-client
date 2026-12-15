@@ -21,7 +21,12 @@ impl Probe {
             .unwrap();
         client_init::encode(
             authentication,
-            (binding, || Some(super::endpoint())),
+            (binding, || Some(client_init::LiveSetup {
+                context: authentication.context(),
+                token: authentication.token(),
+                fingerprint: self.pin,
+                endpoint: super::endpoint(),
+            })),
             &build,
             "fixture/app",
             |setup, build, identifier| {

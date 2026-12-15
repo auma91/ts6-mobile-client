@@ -195,7 +195,12 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
                 Err(error) => Err(Error::Transport(error)),
             };
             match result {
-                Ok(()) => Some(guard.expected.binding.peer),
+                Ok(()) => Some(client_init::LiveSetup {
+                    context: guard.expected.context,
+                    token: guard.expected.token,
+                    fingerprint: guard.expected.fingerprint,
+                    endpoint: guard.expected.binding.peer,
+                }),
                 Err(error) => {
                     denied = Some(error);
                     None
@@ -258,6 +263,11 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
                 other => Error::Transport(other),
             })?;
         self.pending_sequence = active.transport.input_pending().then_some(sequence);
+        // An unexpected command ID cannot authenticate a change, but a
+        // missing command could revoke even a completed membership view.
+        if active.transport.command_order_uncertain() {
+            active.welcome.invalidate_member_view(active.token);
+        }
         let deadline = self.guard.deadline;
         let output = match step {
             established::Step::IdleUntil(at) => Step::IdleUntil(at.min(deadline)),
@@ -357,6 +367,7 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
     }
 
     /// Check for a complete tree with all clientinit receipts and no held input.
+    /// This checks framing state only. The port may still have queued datagrams.
     /// While false, keep driving `step` on the original sequence, routing any
     /// intervening commands normally. A transport receipt consumes no sequence.
     pub fn settled(&mut self) -> Result<bool, Error> {
@@ -385,9 +396,6 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
             return Ok(None);
         }
         let active = self.active.as_ref().ok_or(Error::Closed)?;
-        if active.transport.command_order_uncertain() {
-            return Ok(None);
-        }
         let sequence = NonZeroU64::new(active.last_sequence).ok_or(Error::Sequence)?;
         let observed = active
             .welcome

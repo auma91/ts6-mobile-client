@@ -468,7 +468,7 @@ fn direct_encoder_checks_the_driver_route_before_requesting_input() {
         assert_eq!(
             client_init::encode(
                 auth,
-                (setup, || Some(peer)),
+                (setup, || panic!("foreign platform sampled the live setup")),
                 &build,
                 "test",
                 |_, _, _| panic!("foreign platform reached policy"),
@@ -881,6 +881,59 @@ fn settled_login_shows_observations_without_certifying_a_roster() {
             .is_none());
         assert_eq!(login.finish().unwrap().last_sequence(), 5);
     });
+}
+
+#[test]
+fn final_receipt_does_not_consume_a_queued_departure() {
+    let wire = Wire::default();
+    let mut handoff = None;
+    authenticated(false, |setup, auth, queue| {
+        let mut login = wire.login(setup, auth);
+        through_tree(&wire, &mut login, queue);
+        let completed = login.complete_member_view(auth.token(), id(6)).unwrap();
+        wire.reads.borrow_mut().push_back(packet(31, 6, &[0, 31]));
+        wire.command(5, b"notifyclientleftview clid=8");
+        assert!(matches!(login.step(id(7)), Ok(Step::Progress)));
+        assert!(login.settled().unwrap());
+        assert_eq!(wire.reads.borrow().len(), 1);
+        assert!(matches!(login.step(id(7)), Ok(Step::Collecting)));
+        assert!(login.settled().unwrap());
+        assert!(login
+            .observed_occupants(MemberId(id(7)), |_| panic!("retired"))
+            .unwrap()
+            .is_none());
+        handoff = Some(login.finish().unwrap());
+        Some(completed)
+    });
+    assert_eq!(handoff.unwrap().last_sequence(), 7);
+}
+
+#[test]
+fn command_gap_revokes_membership_on_both_sides_of_completion() {
+    for completed_first in [true, false] {
+        let wire = Wire::default();
+        let mut handoff = None;
+        authenticated(false, |setup, auth, queue| {
+            let mut login = wire.login(setup, auth);
+            through_tree(&wire, &mut login, queue);
+            let completed =
+                completed_first.then(|| login.complete_member_view(auth.token(), id(6)).unwrap());
+            // Withhold packet 36. The missing command may retire a speaker.
+            wire.command(6, NEW_ENTRY);
+            assert!(matches!(login.step(id(7)), Ok(Step::Progress)));
+            wire.reads.borrow_mut().push_back(packet(31, 6, &[0, 31]));
+            assert!(matches!(login.step(id(7)), Ok(Step::Progress)));
+            if !completed_first {
+                assert_eq!(
+                    login.complete_member_view(auth.token(), id(7)).err(),
+                    Some(Error::Members(members::Error::Incomplete))
+                );
+            }
+            handoff = Some(login.finish().unwrap());
+            completed
+        });
+        assert!(handoff.is_some());
+    }
 }
 
 #[test]
