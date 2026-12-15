@@ -69,7 +69,7 @@ pub use backup::{
 pub use deletion::{
     DeletionConfirmation, ProfileDestructionPort, ProfileInstance, SessionRetirementPort,
 };
-pub use metadata::{MetadataError, MAX_METADATA_BYTES};
+pub use metadata::{MetadataError, MAX_METADATA_BYTES, MAX_PROFILES};
 pub use migration::{LegacyRecords, MigrationError, SchemaVersion};
 pub use ts6_session::ports::KeyPort;
 pub use ts6_session::transport::PeerFingerprint;
@@ -253,7 +253,7 @@ impl Store {
         if profiles.contains_key(&identity) {
             return Err(StoreError::DuplicateProfile);
         }
-        metadata::reserve(profiles, metadata::MIN_PROFILE_BYTES)
+        metadata::reserve_profile(profiles)
     }
 
     /// Register an identity and its reference from the platform key inventory.
@@ -278,7 +278,7 @@ impl Store {
         {
             return Err(StoreError::DuplicateHandle);
         }
-        metadata::reserve(profiles, metadata::MIN_PROFILE_BYTES)
+        metadata::reserve_profile(profiles)
     }
 
     fn profiles(&self) -> Result<&Profiles, StoreError> {

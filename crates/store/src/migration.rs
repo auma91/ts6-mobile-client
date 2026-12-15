@@ -31,6 +31,16 @@ impl Store {
         }
     }
 
+    /// Recover the original V1 input for explicit repair after a failed
+    /// migration. Keep the original protected until migration commits. A
+    /// current store is returned intact and never downgraded.
+    pub fn into_legacy_records(self) -> Result<LegacyRecords, Box<Self>> {
+        match self.records {
+            Records::V1(rows) => Ok(rows),
+            Records::V2(_) => Err(Box::new(self)),
+        }
+    }
+
     pub fn schema_version(&self) -> SchemaVersion {
         match self.records {
             Records::V1(_) => SchemaVersion::V1,
