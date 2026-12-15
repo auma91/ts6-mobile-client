@@ -5,10 +5,11 @@ use std::num::NonZeroU64;
 use std::task::Poll;
 use ts6_bindings::{Command, Context, Error, Session, Update};
 use ts6_session::control::Outcome;
-use ts6_session::ports::mock::{FakeClock, MockAudio};
+use ts6_session::ports::mock::{FakeClock, MockAudio, MockKey};
+use ts6_session::ports::KeyPort;
 use ts6_session::transport::{
-    Attempt, AuthenticatedPeer, Backend, Driver, Event, Failure, FailureOrigin, Frame, Incoming,
-    Phase, SetupToken,
+    Attempt, AuthenticatedPeer, Authentication, Backend, Driver, Event, Failure, FailureOrigin,
+    Frame, Incoming, KeyRequest, PeerFingerprint, Phase, SetupToken, VerifiedPeer,
 };
 
 #[derive(Default)]
@@ -48,15 +49,17 @@ impl Backend for &Wire {
             server: candidate().server,
             epoch: *epoch,
             endpoint: address(),
+            fingerprint: PeerFingerprint::new([1; 32]),
         }))
     }
 
     fn authenticate(
         &mut self,
         epoch: &mut NonZeroU64,
-        context: Context,
-        _: SetupToken,
+        authentication: &Authentication,
     ) -> Result<(), Failure> {
+        let context = authentication.context();
+        assert_eq!(authentication.handle(), context.identity);
         assert_eq!(*epoch, context.epoch);
         self.registration.set(None);
         Ok(())
@@ -90,13 +93,43 @@ impl Backend for &Wire {
 
 type Port<'a> = RefCell<Driver<&'a Wire, FakeClock>>;
 
-fn synchronize(port: &Port<'_>, wire: &Wire, context: Context) {
+struct FixtureKeys {
+    peer: VerifiedPeer,
+    local: MockKey,
+}
+
+impl KeyPort for FixtureKeys {
+    fn unlock(&self, _: NonZeroU64, _: NonZeroU64) -> Result<NonZeroU64, Error> {
+        Err(Error::Unverified)
+    }
+
+    fn verify_peer(&self, token: SetupToken) -> Result<(), Failure> {
+        if self.peer.matches(token) && self.peer.fingerprint() == PeerFingerprint::new([1; 32]) {
+            Ok(())
+        } else {
+            Err(Failure::Stale)
+        }
+    }
+
+    fn unlock_for_connection(&self, request: &KeyRequest) -> Result<NonZeroU64, Error> {
+        if !request.matches(&self.peer) {
+            return Err(Error::Stale);
+        }
+        self.local.unlock_for_attempt(request.context())
+    }
+}
+
+fn synchronize(port: &Port<'_>, wire: &Wire, context: Context) -> FixtureKeys {
     let mut driver = port.borrow_mut();
     driver.start(context, None).unwrap();
     assert!(matches!(driver.poll(), Some((_, Event::Resolved(_)))));
     driver.approve(context, address()).unwrap();
     assert!(matches!(driver.poll(), Some((_, Event::Verified))));
-    driver.authenticate(context).unwrap();
+    let key = FixtureKeys {
+        peer: driver.take_verified_peer(context).unwrap(),
+        local: keys(context),
+    };
+    driver.authenticate(context, &key).unwrap();
     wire.queued.set(Some(Frame {
         context,
         sequence: 1,
@@ -111,15 +144,16 @@ fn synchronize(port: &Port<'_>, wire: &Wire, context: Context) {
     assert!(
         matches!(driver.poll(), Some((scope, Event::Ready(channel))) if scope == context && channel == id(4))
     );
+    key
 }
 
 fn open<'a, 'b>(port: &'a Port<'b>, wire: &Wire) -> Session<&'a Port<'b>, MockAudio, FakeClock> {
-    synchronize(port, wire, candidate());
+    let key = synchronize(port, wire, candidate());
     Session::open(
         Driver::ready(
             port,
             candidate(),
-            &keys(candidate()),
+            &key,
             MockAudio::default(),
             FakeClock::default(),
         )
@@ -154,19 +188,19 @@ fn reconnect_binds_only_the_original_driver_and_preserves_callback_origins() {
             panic!("missing link failure");
         };
         owner.update(scope, seq, update).unwrap();
-        synchronize(driver, backend, failed);
     }
+    let mut locked = synchronize(&port, &wire, failed);
+    let other_keys = synchronize(&other_port, &other_wire, failed);
     assert_eq!(
-        session.reconnect_driver(&other_port, failed, &keys(failed)),
+        session.reconnect_driver(&other_port, failed, &other_keys),
         Err(Error::Stale)
     );
     assert_eq!(other_port.borrow().phase(), Phase::AwaitingControl);
     assert_eq!(other_wire.registration.get(), None);
     other
-        .reconnect_driver(&other_port, failed, &keys(failed))
+        .reconnect_driver(&other_port, failed, &other_keys)
         .unwrap();
-    let mut locked = keys(failed);
-    locked.locked = true;
+    locked.local.locked = true;
     assert_eq!(
         session.reconnect_driver(&port, failed, &locked),
         Err(Error::KeyUnavailable)
@@ -177,8 +211,8 @@ fn reconnect_binds_only_the_original_driver_and_preserves_callback_origins() {
     assert!(port.borrow_mut().poll().is_none());
 
     let next = Context::new(old.server, old.identity, id(5));
-    synchronize(&port, &wire, next);
-    session.reconnect_driver(&port, next, &keys(next)).unwrap();
+    let fresh = synchronize(&port, &wire, next);
+    session.reconnect_driver(&port, next, &fresh).unwrap();
     let issued = wire.registration.get().unwrap();
     assert_eq!(issued, session.snapshot().context);
     assert_ne!(issued, next);
