@@ -141,6 +141,7 @@ pub struct Policy<'a> {
 pub enum Violation {
     Clock,
     Epoch,
+    Phase,
     Resolution,
     Route,
     Identification,
@@ -208,6 +209,14 @@ struct Transfer {
     wrote_token: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResourceState {
+    SessionDialed,
+    TransferDialed(u64),
+    Open,
+    Released,
+}
+
 struct Attempt {
     epoch: u64,
     phase: Phase,
@@ -217,27 +226,27 @@ struct Attempt {
     session_dial: Option<(SocketAddr, u64)>,
     trusted_peer: Option<Peer>,
     peer_changed: bool,
+    identified: bool,
     transfers: HashMap<u64, Transfer>,
-    transfer_sockets: HashSet<u64>,
-    resources: HashMap<Resource, bool>,
+    resources: HashMap<Resource, ResourceState>,
     close_requested_at: Option<u64>,
     quit: bool,
     closed: bool,
 }
 
 impl Attempt {
-    fn new(epoch: u64, phase: Phase, began_at: u64) -> Self {
+    fn new(epoch: u64, began_at: u64) -> Self {
         Self {
             epoch,
-            phase,
+            phase: Phase::Resolution,
             began_at,
             queries: 0,
             resolved: None,
             session_dial: None,
             trusted_peer: None,
             peer_changed: false,
+            identified: false,
             transfers: HashMap::new(),
-            transfer_sockets: HashSet::new(),
             resources: HashMap::new(),
             close_requested_at: None,
             quit: false,
@@ -245,12 +254,49 @@ impl Attempt {
         }
     }
 
+    fn resource_open(&self, resource: Resource) -> bool {
+        self.resources.get(&resource) == Some(&ResourceState::Open)
+    }
+
+    fn session_open(&self) -> bool {
+        self.session_dial
+            .is_some_and(|(_, id)| self.resource_open(Resource::Socket(id)))
+    }
+
+    fn admits_transfers(&self) -> bool {
+        self.phase.admitted() && self.session_open() && self.trusted_peer.is_some()
+    }
+
     fn check_peer(&self, peer: Peer) -> Result<(), Violation> {
-        if self.trusted_peer == Some(peer) {
+        if self.session_open() && self.trusted_peer == Some(peer) {
             Ok(())
         } else {
             Err(Violation::Trust)
         }
+    }
+
+    fn checkpoint(&mut self, phase: Phase) -> Result<(), Violation> {
+        match (self.phase, phase) {
+            (Phase::Resolution, Phase::Handshake) => {
+                if !matches!(self.resolved, Some(Resolution::Endpoint(_))) {
+                    return Err(Violation::Resolution);
+                }
+            }
+            (Phase::Handshake, Phase::Synchronization | Phase::Ready)
+            | (Phase::Synchronization, Phase::Ready) => {
+                if !self.identified {
+                    return Err(Violation::Identification);
+                }
+                if !self.session_open() || self.trusted_peer.is_none() {
+                    return Err(Violation::Trust);
+                }
+            }
+            (Phase::Handshake, Phase::IdentityWork | Phase::ReconnectBackoff)
+                if !self.session_open() => {}
+            _ => return Err(Violation::Phase),
+        }
+        self.phase = phase;
+        Ok(())
     }
 
     fn close_elapsed(&self, now_ms: u64) -> Result<u64, Violation> {
@@ -272,6 +318,7 @@ pub struct Monitor<'a> {
     policy: &'a Policy<'a>,
     last_ms: u64,
     attempt: Option<Attempt>,
+    socket_ids: HashSet<u64>,
 }
 
 impl<'a> Monitor<'a> {
@@ -280,6 +327,7 @@ impl<'a> Monitor<'a> {
             policy,
             last_ms: 0,
             attempt: None,
+            socket_ids: HashSet::new(),
         }
     }
 
@@ -302,7 +350,10 @@ impl<'a> Monitor<'a> {
             {
                 return Err(Violation::Epoch);
             }
-            self.attempt = Some(Attempt::new(epoch, phase, at_ms));
+            if phase != Phase::Resolution {
+                return Err(Violation::Phase);
+            }
+            self.attempt = Some(Attempt::new(epoch, at_ms));
             return Ok(());
         }
         let attempt = self.attempt.as_mut().ok_or(Violation::Epoch)?;
@@ -327,7 +378,7 @@ impl<'a> Monitor<'a> {
                 if attempt.quit
                     || !attempt.phase.admitted()
                     || attempt.session_dial.map(|(_, id)| id) != Some(socket)
-                    || attempt.resources.get(&Resource::Socket(socket)) != Some(&true)
+                    || !attempt.session_open()
                 {
                     return Err(Violation::CloseOrder);
                 }
@@ -337,31 +388,30 @@ impl<'a> Monitor<'a> {
                 if attempt.close_elapsed(at_ms)? > CLOSE_LIMIT_MS {
                     return Err(Violation::CloseDeadline);
                 }
-                if attempt.resources.values().any(|active| *active) {
+                if attempt
+                    .resources
+                    .values()
+                    .any(|state| *state == ResourceState::Open)
+                {
                     return Err(Violation::ResourceLeak);
                 }
                 if attempt.phase.admitted() && !attempt.quit {
                     return Err(Violation::CloseOrder);
                 }
-                let expected = self.policy.resolution.as_ref().map(|plan| plan.expected);
-                let canceled_lookup =
-                    attempt.phase == Phase::Resolution && attempt.resolved.is_none();
-                if !canceled_lookup && expected != attempt.resolved {
-                    return Err(Violation::Resolution);
-                }
                 attempt.closed = true;
             }
             Event::Release(resource) if !attempt.closed => {
-                if attempt.resources.insert(resource, false) != Some(true) {
+                if !attempt.resource_open(resource) {
                     return Err(Violation::ResourceAccounting);
                 }
+                attempt.resources.insert(resource, ResourceState::Released);
             }
             _ if attempt.close_requested_at.is_some() => {
                 if !input {
                     return Err(Violation::LateAction);
                 }
             }
-            _ => Self::observe_active(self.policy, attempt, at_ms, event)?,
+            _ => Self::observe_active(self.policy, attempt, &mut self.socket_ids, at_ms, event)?,
         }
         Ok(())
     }
@@ -369,14 +419,16 @@ impl<'a> Monitor<'a> {
     fn observe_active(
         policy: &Policy<'_>,
         attempt: &mut Attempt,
+        socket_ids: &mut HashSet<u64>,
         now_ms: u64,
         event: Event<'_>,
     ) -> Result<(), Violation> {
         match event {
-            Event::Checkpoint(phase) => attempt.phase = phase,
+            Event::Checkpoint(phase) => attempt.checkpoint(phase)?,
             Event::Query(query) => {
                 let plan = policy.resolution.as_ref().ok_or(Violation::Route)?;
-                if attempt.resolved.is_some()
+                if attempt.phase != Phase::Resolution
+                    || attempt.resolved.is_some()
                     || plan.queries.get(attempt.queries) != Some(&query)
                     || now_ms - attempt.began_at >= RESOLUTION_LIMIT_MS
                 {
@@ -392,7 +444,8 @@ impl<'a> Monitor<'a> {
                 } else {
                     elapsed < RESOLUTION_LIMIT_MS
                 };
-                if outcome != plan.expected
+                if attempt.phase != Phase::Resolution
+                    || outcome != plan.expected
                     || attempt.queries != plan.queries.len()
                     || attempt.resolved.is_some()
                     || !on_time
@@ -402,29 +455,39 @@ impl<'a> Monitor<'a> {
                 attempt.resolved = Some(outcome);
             }
             Event::DialSession(target, socket) => {
-                if attempt.resolved != Some(Resolution::Endpoint(target))
+                if attempt.phase != Phase::Handshake
+                    || attempt.resolved != Some(Resolution::Endpoint(target))
                     || attempt.session_dial.is_some()
-                    || attempt.resources.contains_key(&Resource::Socket(socket))
                 {
                     return Err(Violation::Route);
                 }
                 if policy.identification.is_none() {
                     return Err(Violation::Identification);
                 }
+                if !socket_ids.insert(socket) {
+                    return Err(Violation::Route);
+                }
                 attempt.session_dial = Some((target, socket));
+                attempt
+                    .resources
+                    .insert(Resource::Socket(socket), ResourceState::SessionDialed);
             }
             Event::DialOther(_) => return Err(Violation::Route),
             Event::PeerSeen(peer) => {
+                if !attempt.session_open() {
+                    return Err(Violation::Trust);
+                }
                 attempt.peer_changed |= attempt.session_dial.map(|(target, _)| target)
                     != Some(peer.target)
                     || policy.expected_peer != peer.id;
                 attempt.trusted_peer = (!attempt.peer_changed).then_some(peer);
             }
             Event::Identify(peer, tuple) => {
-                if policy.identification != Some(tuple) {
+                if policy.identification != Some(tuple) || attempt.identified {
                     return Err(Violation::Identification);
                 }
                 attempt.check_peer(peer)?;
+                attempt.identified = true;
             }
             Event::Disclose(peer, _) => {
                 if policy.identification.is_none() {
@@ -432,10 +495,15 @@ impl<'a> Monitor<'a> {
                 }
                 attempt.check_peer(peer)?;
             }
-            Event::Send(peer) => attempt.check_peer(peer)?,
+            Event::Send(peer) => {
+                attempt.check_peer(peer)?;
+                if !attempt.phase.admitted() {
+                    return Err(Violation::Phase);
+                }
+            }
             Event::Grant(key, expires_at) => {
                 if key.epoch != attempt.epoch
-                    || attempt.trusted_peer.is_none()
+                    || !attempt.admits_transfers()
                     || expires_at <= now_ms
                     || attempt.transfers.contains_key(&key.request)
                 {
@@ -452,13 +520,14 @@ impl<'a> Monitor<'a> {
                     },
                 );
             }
-            Event::Offer(ticket) => {
+            Event::Offer(ticket) if attempt.admits_transfers() => {
                 if let Some(transfer) = attempt.transfers.get_mut(&ticket.key.request) {
                     if transfer.key == ticket.key && now_ms < transfer.expires_at {
                         transfer.offer.get_or_insert(ticket);
                     }
                 }
             }
+            Event::Offer(_) => {}
             Event::Revoke(key) => {
                 if let Some(transfer) = attempt.transfers.get_mut(&key.request) {
                     if transfer.key == key {
@@ -467,32 +536,37 @@ impl<'a> Monitor<'a> {
                 }
             }
             Event::DialTransfer(ticket, socket) => {
+                if !attempt.admits_transfers() {
+                    return Err(Violation::TransferDial);
+                }
                 let transfer = attempt
                     .transfers
                     .get_mut(&ticket.key.request)
                     .ok_or(Violation::TransferDial)?;
                 if transfer.offer != Some(ticket)
                     || now_ms >= transfer.expires_at
-                    || attempt.trusted_peer.is_none()
                     || transfer.socket.is_some()
-                    || attempt.session_dial.map(|(_, id)| id) == Some(socket)
-                    || attempt.resources.contains_key(&Resource::Socket(socket))
-                    || !attempt.transfer_sockets.insert(socket)
+                    || !socket_ids.insert(socket)
                 {
                     return Err(Violation::TransferDial);
                 }
                 transfer.socket = Some(socket);
+                attempt.resources.insert(
+                    Resource::Socket(socket),
+                    ResourceState::TransferDialed(ticket.key.request),
+                );
             }
             Event::WriteToken(ticket, socket) => {
+                if !attempt.admits_transfers() || !attempt.resource_open(Resource::Socket(socket)) {
+                    return Err(Violation::TokenWrite);
+                }
                 let transfer = attempt
                     .transfers
                     .get_mut(&ticket.key.request)
                     .ok_or(Violation::TokenWrite)?;
                 if transfer.offer != Some(ticket)
                     || now_ms >= transfer.expires_at
-                    || attempt.trusted_peer.is_none()
                     || transfer.socket != Some(socket)
-                    || attempt.resources.get(&Resource::Socket(socket)) != Some(&true)
                     || transfer.wrote_token
                 {
                     return Err(Violation::TokenWrite);
@@ -500,9 +574,25 @@ impl<'a> Monitor<'a> {
                 transfer.wrote_token = true;
             }
             Event::Acquire(resource) => {
-                if attempt.resources.insert(resource, true).is_some() {
+                let state = attempt.resources.get(&resource);
+                let authorized = match (resource, state) {
+                    (Resource::Socket(_), Some(ResourceState::SessionDialed)) => {
+                        attempt.phase == Phase::Handshake
+                    }
+                    (Resource::Socket(_), Some(ResourceState::TransferDialed(request))) => {
+                        attempt.admits_transfers()
+                            && attempt
+                                .transfers
+                                .get(request)
+                                .is_some_and(|transfer| now_ms < transfer.expires_at)
+                    }
+                    (Resource::Task(_) | Resource::Worker(_), None) => true,
+                    _ => false,
+                };
+                if !authorized {
                     return Err(Violation::ResourceAccounting);
                 }
+                attempt.resources.insert(resource, ResourceState::Open);
             }
             Event::PrivateDiagnostic => return Err(Violation::Diagnostics),
             Event::Reconnect => return Err(Violation::AutonomousReconnect),

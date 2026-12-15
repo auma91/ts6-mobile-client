@@ -95,14 +95,24 @@ fn dns_policy() -> Policy {
 }
 
 fn dial_session(trace: &mut Recorder, epoch: u64, target: SocketAddr) {
-    trace.emit(epoch, Event::DialSession(target, SESSION_SOCKET_ID));
-    trace.emit(epoch, Event::Acquire(SESSION_SOCKET));
+    let socket = session_socket_id(epoch);
+    trace.emit(epoch, Event::DialSession(target, socket));
+    trace.emit(epoch, Event::Acquire(Resource::Socket(socket)));
 }
 
-fn dialed() -> (Recorder, Peer) {
+fn session_socket_id(epoch: u64) -> u64 {
+    SESSION_SOCKET_ID + epoch - EPOCH
+}
+
+fn handshaking() -> Recorder {
     let mut trace = started(Phase::Resolution);
     trace.emit(EPOCH, Event::Resolved(Resolution::Endpoint(server())));
     trace.emit(EPOCH, Event::Checkpoint(Phase::Handshake));
+    trace
+}
+
+fn dialed() -> (Recorder, Peer) {
+    let mut trace = handshaking();
     dial_session(&mut trace, EPOCH, server());
     let peer = Peer {
         target: server(),
@@ -121,6 +131,162 @@ fn admitted_session(phase: Phase) -> Recorder {
     let (mut trace, peer) = dialed();
     admit(&mut trace, EPOCH, peer, phase);
     trace
+}
+
+#[test]
+fn admission_requires_identification() {
+    let (mut trace, peer) = dialed();
+    let policy = numeric_policy();
+    let identify = Event::Identify(peer, UNSIGNED);
+    rejects(&trace, &policy, identify, Trust);
+    trace.emit(EPOCH, Event::PeerSeen(peer));
+    rejects(&trace, &policy, Event::Send(peer), Violation::Phase);
+    for phase in [Phase::Synchronization, Phase::Ready] {
+        rejects(
+            &trace,
+            &policy,
+            Event::Checkpoint(phase),
+            Violation::Identification,
+        );
+    }
+    trace.emit(EPOCH, identify);
+    rejects(&trace, &policy, identify, Violation::Identification);
+
+    trace.emit(EPOCH, Event::Checkpoint(Phase::Synchronization));
+    let mut changed = trace.clone();
+    changed.emit(EPOCH, Event::PeerSeen(Peer { id: 2, ..peer }));
+    changed.emit(EPOCH, Event::PeerSeen(peer));
+    rejects(&changed, &policy, Event::Checkpoint(Phase::Ready), Trust);
+    close_dialed(&mut changed, true);
+    assert_eq!(changed.check(&policy), Ok(()));
+
+    trace.emit(EPOCH, Event::Checkpoint(Phase::Ready));
+    for phase in [Phase::Resolution, Phase::Handshake, Phase::ReconnectBackoff] {
+        rejects(&trace, &policy, Event::Checkpoint(phase), Violation::Phase);
+    }
+    trace.emit(EPOCH, Event::Send(peer));
+    close_dialed(&mut trace, true);
+    assert_eq!(trace.check(&policy), Ok(()));
+}
+
+#[test]
+fn an_epoch_cannot_start_or_skip_setup_at_an_admitted_phase() {
+    let policy = numeric_policy();
+    let mut resolving = started(Phase::Resolution);
+    resolving.emit(EPOCH, Event::Resolved(Resolution::Endpoint(server())));
+    for phase in [Phase::Handshake, Phase::Synchronization, Phase::Ready] {
+        assert_eq!(started(phase).check(&policy), Err(Violation::Phase));
+    }
+    for phase in [Phase::Synchronization, Phase::Ready] {
+        rejects(
+            &resolving,
+            &policy,
+            Event::Checkpoint(phase),
+            Violation::Phase,
+        );
+    }
+}
+
+#[test]
+fn socket_acquisition_requires_a_matching_dial() {
+    let mut trace = handshaking();
+    let policy = numeric_policy();
+    let acquire = Event::Acquire(SESSION_SOCKET);
+    rejects(&trace, &policy, acquire, Violation::ResourceAccounting);
+
+    trace.emit(EPOCH, Event::DialSession(server(), SESSION_SOCKET_ID));
+    rejects(
+        &trace,
+        &policy,
+        Event::Acquire(Resource::Socket(9)),
+        Violation::ResourceAccounting,
+    );
+    rejects(
+        &trace,
+        &policy,
+        Event::PeerSeen(Peer {
+            target: server(),
+            id: 1,
+        }),
+        Trust,
+    );
+    let mut opened = trace.clone();
+    opened.emit(EPOCH, acquire);
+    rejects(&opened, &policy, acquire, Violation::ResourceAccounting);
+    opened.emit(EPOCH, Event::Release(SESSION_SOCKET));
+    rejects(&opened, &policy, acquire, Violation::ResourceAccounting);
+    close(&mut opened);
+    assert_eq!(opened.check(&policy), Ok(()));
+
+    close(&mut trace);
+    assert_eq!(
+        trace.check(&policy),
+        Ok(()),
+        "a failed or pending dial may have no socket"
+    );
+    let next_epoch = EPOCH + 1;
+    trace.emit(next_epoch, Event::Begin(Phase::Resolution));
+    trace.emit(next_epoch, Event::Resolved(Resolution::Endpoint(server())));
+    trace.emit(next_epoch, Event::Checkpoint(Phase::Handshake));
+    let mut monitor = trace.replay(&policy).unwrap();
+    assert_eq!(
+        monitor.observe(trace.stamp(next_epoch, Event::DialSession(server(), SESSION_SOCKET_ID))),
+        Err(Route)
+    );
+}
+
+#[test]
+fn releasing_the_session_socket_ends_peer_authority() {
+    let (mut trace, peer) = dialed();
+    let policy = numeric_policy();
+    trace.emit(EPOCH, Event::PeerSeen(peer));
+    let mut admitted = trace.clone();
+    admitted.emit(EPOCH, Event::Identify(peer, UNSIGNED));
+    admitted.emit(EPOCH, Event::Checkpoint(Phase::Synchronization));
+    admitted.emit(EPOCH, Event::Release(SESSION_SOCKET));
+    rejects(&admitted, &policy, Event::Checkpoint(Phase::Ready), Trust);
+    rejects(&admitted, &policy, Event::Send(peer), Trust);
+
+    trace.emit(EPOCH, Event::Release(SESSION_SOCKET));
+    for event in [
+        Event::Disclose(peer, Disclosure::Proof),
+        Event::Identify(peer, UNSIGNED),
+        Event::PeerSeen(peer),
+    ] {
+        rejects(&trace, &policy, event, Trust);
+    }
+}
+
+#[test]
+fn only_peer_evidence_from_the_open_epoch_can_authorize_identification() {
+    let (mut trace, peer) = dialed();
+    close_dialed(&mut trace, false);
+    let epoch = EPOCH + 1;
+    trace.emit(epoch, Event::Begin(Phase::Resolution));
+    trace.emit(epoch, Event::Resolved(Resolution::Endpoint(server())));
+    trace.emit(epoch, Event::Checkpoint(Phase::Handshake));
+    dial_session(&mut trace, epoch, server());
+    trace.emit(EPOCH, Event::PeerSeen(peer));
+    let policy = numeric_policy();
+    let mut monitor = trace.replay(&policy).unwrap();
+    let identify = trace.stamp(epoch, Event::Identify(peer, UNSIGNED));
+    assert_eq!(monitor.observe(identify), Err(Trust));
+    assert_eq!(
+        monitor.observe(trace.stamp(EPOCH, Event::Identify(peer, UNSIGNED))),
+        Err(Epoch)
+    );
+
+    admit(&mut trace, epoch, peer, Phase::Ready);
+    trace.emit(EPOCH, Event::PeerSeen(Peer { id: 2, ..peer }));
+    trace.emit(epoch, Event::Send(peer));
+    trace.emit(epoch, Event::CloseRequested);
+    trace.emit(epoch, Event::Quit(session_socket_id(epoch)));
+    trace.emit(
+        epoch,
+        Event::Release(Resource::Socket(session_socket_id(epoch))),
+    );
+    trace.emit(epoch, Event::Closed);
+    assert_eq!(trace.check(&policy), Ok(()));
 }
 
 #[test]
@@ -275,14 +441,10 @@ fn cancels_pending_dns_with_the_same_plan_as_successful_resolution() {
     close(&mut resolved);
     assert_eq!(resolved.check(&policy), Ok(()));
 
-    let mut skipped_result = pending.clone();
-    skipped_result.emit(EPOCH, Event::Checkpoint(Phase::Handshake));
-    skipped_result.emit(EPOCH, Event::CloseRequested);
-    skipped_result.emit(EPOCH, Event::Release(TASK));
     rejects(
-        &skipped_result,
+        &pending,
         &policy,
-        Event::Closed,
+        Event::Checkpoint(Phase::Handshake),
         Violation::Resolution,
     );
 
@@ -338,8 +500,7 @@ fn only_authorized_metadata_can_enter() {
         identification: None,
         ..numeric_policy()
     };
-    let mut resolved = started(Phase::Handshake);
-    resolved.emit(EPOCH, Event::Resolved(Resolution::Endpoint(server())));
+    let resolved = handshaking();
     rejects(
         &resolved,
         &unsupported,
@@ -501,6 +662,8 @@ fn transfer_dial_and_token_are_one_shot_and_bound_to_the_socket() {
     rejects_transfer(&trace, &policy, different_token);
     let write = Event::WriteToken(ticket, 1);
     rejects(&trace, &policy, write, TokenWrite);
+    let acquire = Event::Acquire(FIRST_TRANSFER_SOCKET);
+    rejects(&trace, &policy, acquire, Violation::ResourceAccounting);
     rejects(
         &trace,
         &policy,
@@ -510,7 +673,23 @@ fn transfer_dial_and_token_are_one_shot_and_bound_to_the_socket() {
 
     trace.emit(EPOCH, Event::DialTransfer(ticket, 1));
     rejects(&trace, &policy, write, TokenWrite);
-    trace.emit(EPOCH, Event::Acquire(FIRST_TRANSFER_SOCKET));
+    let mut lost_session = trace.clone();
+    lost_session.emit(EPOCH, Event::Release(SESSION_SOCKET));
+    rejects(
+        &lost_session,
+        &policy,
+        acquire,
+        Violation::ResourceAccounting,
+    );
+    let mut expired_acquisition = trace.clone();
+    expired_acquisition.advance(10);
+    rejects(
+        &expired_acquisition,
+        &policy,
+        acquire,
+        Violation::ResourceAccounting,
+    );
+    trace.emit(EPOCH, acquire);
     rejects(&trace, &policy, Event::WriteToken(ticket, 2), TokenWrite);
     rejects(
         &trace,
@@ -535,6 +714,31 @@ fn transfer_dial_and_token_are_one_shot_and_bound_to_the_socket() {
     let second_socket = Resource::Socket(2);
     trace.emit(EPOCH, Event::Grant(second_ticket.key, 10));
     trace.emit(EPOCH, Event::Offer(second_ticket));
+    rejects(
+        &trace,
+        &policy,
+        Event::DialTransfer(second_ticket, 1),
+        TransferDial,
+    );
+    let mut lost_session = trace.clone();
+    lost_session.emit(EPOCH, Event::Release(SESSION_SOCKET));
+    rejects(&lost_session, &policy, write, TokenWrite);
+    rejects(
+        &lost_session,
+        &policy,
+        Event::DialTransfer(second_ticket, 2),
+        TransferDial,
+    );
+    let extra_key = TransferKey {
+        request: 3,
+        ..ticket.key
+    };
+    rejects(
+        &lost_session,
+        &policy,
+        Event::Grant(extra_key, 10),
+        Violation::Grant,
+    );
     trace.emit(EPOCH, Event::DialTransfer(second_ticket, 2));
     trace.emit(EPOCH, Event::Acquire(second_socket));
 
@@ -551,6 +755,7 @@ fn transfer_dial_and_token_are_one_shot_and_bound_to_the_socket() {
         (write, Err(TokenWrite)),
         (Event::DialTransfer(ticket, 3), Err(TransferDial)),
         (Event::Release(FIRST_TRANSFER_SOCKET), Ok(())),
+        (acquire, Err(Violation::ResourceAccounting)),
         (Event::Release(second_socket), Ok(())),
         (Event::CloseRequested, Ok(())),
         (Event::Quit(SESSION_SOCKET_ID), Ok(())),
@@ -597,7 +802,10 @@ fn begin_cancellation_attempt(trace: &mut Recorder, epoch: u64, phase: Phase) {
             admit(trace, epoch, peer, phase);
         }
         Phase::IdentityWork | Phase::ReconnectBackoff => {
-            trace.emit(epoch, Event::Release(SESSION_SOCKET));
+            trace.emit(
+                epoch,
+                Event::Release(Resource::Socket(session_socket_id(epoch))),
+            );
             trace.emit(epoch, Event::Checkpoint(phase));
             if phase == Phase::IdentityWork {
                 trace.emit(epoch, Event::Acquire(WORKER));
@@ -609,6 +817,10 @@ fn begin_cancellation_attempt(trace: &mut Recorder, epoch: u64, phase: Phase) {
 
 fn release(trace: &mut Recorder, epoch: u64, resources: &[Resource]) {
     for &resource in resources {
+        let resource = match resource {
+            SESSION_SOCKET => Resource::Socket(session_socket_id(epoch)),
+            resource => resource,
+        };
         trace.emit(epoch, Event::Release(resource));
     }
 }
@@ -684,7 +896,7 @@ fn closes_thirty_attempts_across_all_cancellation_phases() {
         }
         trace.emit(epoch, Event::CloseRequested);
         if admitted {
-            trace.emit(epoch, Event::Quit(SESSION_SOCKET_ID));
+            trace.emit(epoch, Event::Quit(session_socket_id(epoch)));
         }
         trace.advance(1);
         trace.emit(epoch, Event::CloseRequested);
@@ -711,11 +923,14 @@ fn rejects_cancellation_leaks_and_late_actions_in_every_phase() {
     let late_actions = [
         Event::Publish,
         Event::Send(peer),
+        Event::Identify(peer, UNSIGNED),
         Event::Disclose(peer, Disclosure::Proof),
+        Event::Checkpoint(Phase::Ready),
         Event::Query(HOST),
         Event::DialSession(server(), SESSION_SOCKET_ID),
         Event::DialTransfer(download_ticket(), 1),
         Event::WriteToken(download_ticket(), 1),
+        Event::Acquire(SESSION_SOCKET),
         Event::Acquire(Resource::Task(2)),
         Event::Reconnect,
     ];
