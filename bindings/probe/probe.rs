@@ -31,7 +31,8 @@ impl Drop for Probe {
 #[derive(uniffi::Record)]
 pub struct Page {
     pub revision: u64,
-    pub permissions: Vec<bool>,
+    pub channels: Vec<u64>,
+    pub recovered_channel: Option<u64>,
     pub resync: bool,
     pub closed: bool,
 }
@@ -73,13 +74,17 @@ impl Probe {
         self.session.snapshot().revision
     }
     pub fn publish(&self, first: u64, count: u32) -> bool {
-        if count > 10000 || first.checked_add(count.into()).is_none() {
+        if first == 0 || count > 10000 || first.checked_add(count.into()).is_none() {
             return false;
         }
         let ctx = self.session.snapshot().context;
         (first..first + u64::from(count)).all(|n| {
             self.session
-                .update(ctx, n, Update::MicPermission(!n.is_multiple_of(2)))
+                .update(
+                    ctx,
+                    n,
+                    Update::Placement(Id::new(n).expect("nonzero channel")),
+                )
                 .is_ok()
         })
     }
@@ -88,7 +93,8 @@ impl Probe {
         cursor.revision = after;
         let mut page = Page {
             revision: self.revision(),
-            permissions: vec![],
+            channels: vec![],
+            recovered_channel: None,
             resync: false,
             closed: false,
         };
@@ -99,11 +105,16 @@ impl Probe {
                 match sub.next_batch(cursor, 32).await {
                     Ok(Batch::Delta { to, changes, .. }) => {
                         page.revision = to.revision;
-                        page.permissions = changes.iter().map(|c| c.view.mic_allowed).collect();
+                        page.channels = changes
+                            .iter()
+                            .map(|c| c.view.channel.map_or(0, Id::get))
+                            .collect();
                     }
                     Ok(Batch::Resync) => {
                         page.resync = true;
-                        page.revision = self.revision();
+                        let recovered = self.session.recover().snapshot;
+                        page.revision = recovered.revision;
+                        page.recovered_channel = recovered.view.channel.map(Id::get);
                     }
                     Err(Error::Closed) => page.closed = true,
                     Err(e) => panic!("unexpected read {e:?}"),
