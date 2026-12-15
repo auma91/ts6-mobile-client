@@ -103,6 +103,12 @@ pub trait AudioSource {
     /// Invalidate the device gate before stopping callbacks and purging samples.
     fn stop_and_purge(&mut self);
 
+    /// Report whether the current capture can still transmit.
+    /// Sources without a local liveness gate rely on Control's authorization.
+    fn capture_is_live(&self) -> bool {
+        true
+    }
+
     /// Revoke any receive route synchronously, before calling transport.
     /// Capture-only ports have no playback to stop.
     fn stop_playback(&mut self) {}

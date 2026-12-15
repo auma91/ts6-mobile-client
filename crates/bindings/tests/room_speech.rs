@@ -22,7 +22,7 @@ use ts6_session::{
     control::{Capability, Control, Evidence, Intent, Outcome, Permissions},
     ports::{
         mock::{FakeClock, MockKey, MockTransport},
-        Clock,
+        AudioSource, Clock,
     },
 };
 
@@ -248,6 +248,10 @@ fn pending_move_revokes_partial_playback_and_denial_allows_fresh_room_audio() {
     assert!(old_sender.is_closed());
     assert_eq!(old_input.capture(&[24; FRAME_SAMPLES], 40), 0);
     assert_eq!(session.room_scope(local), Err(wire::Error::PendingMove));
+    assert_eq!(
+        session.transmit_room_end((local, old_scope), &old_sender, 1, |_| panic!()),
+        Err(wire::Error::PendingMove)
+    );
 
     session
         .update(local.context, 4, Update::Ack(id(2), false))
@@ -258,6 +262,10 @@ fn pending_move_revokes_partial_playback_and_denial_allows_fresh_room_audio() {
     assert!(!denied.microphone_open);
     submit(&session, 3, Intent::Press(denied.capture_generation));
     let fresh_scope = session.room_scope(local).unwrap();
+    assert_eq!(
+        session.transmit_room_end((local, fresh_scope), &old_sender, 1, |_| panic!()),
+        Ok(None::<()>)
+    );
     let clock = TestClock(Cell::new(40));
     assert_eq!(
         session.transmit_room_next(
@@ -367,6 +375,18 @@ fn muted_join_listens_to_gated_room_speech_from_another_session() {
         Err(wire::Error::StaleScope)
     );
     let talker_scope = talker.room_scope(talker_local).unwrap();
+    assert_eq!(
+        talker.transmit_room_end((talker_local, retired_scope), &sender, 0, |_| panic!()),
+        Err(wire::Error::StaleScope)
+    );
+    let wrong_slot = LocalSlot {
+        slot: listener_local.slot,
+        ..talker_local
+    };
+    assert_eq!(
+        talker.transmit_room_end((wrong_slot, talker_scope), &sender, 0, |_| panic!()),
+        Err(wire::Error::StaleScope)
+    );
     let client = talker
         .transmit_room_next(
             (talker_local, talker_scope),
@@ -399,6 +419,15 @@ fn muted_join_listens_to_gated_room_speech_from_another_session() {
     let mut pcm = [0; FRAME_SAMPLES];
     assert_eq!(output.render(&mut pcm), FRAME_SAMPLES);
     assert_eq!(pcm, [34; FRAME_SAMPLES]);
+    assert_eq!(
+        talker.transmit_room_end(
+            (talker_local, talker_scope),
+            &sender,
+            0x1234,
+            <[u8]>::to_vec
+        ),
+        Ok(Some(vec![0x12, 0x34, 4]))
+    );
 
     assert_eq!(input.capture(&[35; FRAME_SAMPLES], 40), 1);
     submit(&talker, 2, Intent::Mute);
@@ -413,6 +442,82 @@ fn muted_join_listens_to_gated_room_speech_from_another_session() {
             |_| panic!()
         ),
         Ok(None::<()>)
+    );
+}
+
+#[test]
+fn burst_end_requires_the_current_capture_registration() {
+    let (other, mut other_registrations) = endpoint();
+    press(&other);
+    let (_other_input, other_sender) = other_registrations.take().unwrap();
+    assert!(!other_sender.is_closed());
+
+    for intent in [Intent::Mute, Intent::Release, Intent::Deafen(true)] {
+        let (session, mut registrations) = endpoint();
+        let local = local_slot(&session, 7);
+        observe(&session, 1, local, PEER);
+        press(&session);
+        let scope = session.room_scope(local).unwrap();
+        let (_input, sender) = registrations.take().unwrap();
+        assert!(session.snapshot().view.microphone_open);
+        assert_eq!(
+            session.transmit_room_end((local, scope), &other_sender, 1, |_| panic!()),
+            Ok(None::<()>)
+        );
+
+        submit(&session, 2, intent);
+        assert!(sender.is_closed());
+        let (scope, expected) = if intent == Intent::Deafen(true) {
+            (scope, Err(wire::Error::Deafened))
+        } else {
+            (session.room_scope(local).unwrap(), Ok(None::<()>))
+        };
+        assert_eq!(
+            session.transmit_room_end((local, scope), &sender, 1, |_| panic!()),
+            expected
+        );
+    }
+}
+
+#[test]
+fn reusing_a_capture_token_on_another_ring_cannot_send() {
+    let (session, mut registrations) = endpoint();
+    let local = local_slot(&session, 7);
+    observe(&session, 1, local, PEER);
+    press(&session);
+    let scope = session.room_scope(local).unwrap();
+    let (input, original_sender) = registrations.take().unwrap();
+    let token = input.registration();
+    drop(input);
+    assert!(original_sender.is_closed());
+    assert!(session.snapshot().view.microphone_open);
+
+    let (mut replacement_source, mut replacement_registrations) = capture_source();
+    replacement_source.start(token).unwrap();
+    let (mut replacement_input, mut replacement_sender) = replacement_registrations.take().unwrap();
+    assert!(!replacement_sender.is_closed());
+    assert_eq!(replacement_input.capture(&[17; FRAME_SAMPLES], 0), 1);
+    assert_eq!(replacement_input.capture(&[18; FRAME_SAMPLES], 20), 1);
+
+    let end =
+        session.transmit_room_end((local, scope), &replacement_sender, 0x1234, <[u8]>::to_vec);
+    let mut encoded = false;
+    let speech = session.transmit_room_next(
+        (local, scope),
+        &mut replacement_sender,
+        &TestClock(Cell::new(20)),
+        0x1235,
+        |pcm, opus| {
+            encoded = true;
+            opus[0] = pcm[0] as u8;
+            Some(1)
+        },
+        <[u8]>::to_vec,
+    );
+    let sample = session.transmit_next(&mut replacement_sender, 20, |pcm, _| pcm[0]);
+    assert_eq!(
+        (end, encoded, speech, sample),
+        (Ok(None), false, Ok(None), None)
     );
 }
 
@@ -472,6 +577,13 @@ fn transmit_drops_aged_and_cancelled_capture_and_rejects_closed_owner() {
         Ok(None::<()>)
     );
 
+    assert!(session.snapshot().view.microphone_open);
+    assert!(sender.is_closed());
+    assert_eq!(
+        session.transmit_room_end((local, scope), &sender, 1, |_| panic!()),
+        Ok(None::<()>)
+    );
+
     assert!(matches!(
         pin!(session.close()).poll(&mut TaskContext::from_waker(Waker::noop())),
         Poll::Ready(_)
@@ -485,6 +597,10 @@ fn transmit_drops_aged_and_cancelled_capture_and_rejects_closed_owner() {
             |_, _| panic!(),
             |_| panic!()
         ),
+        Err(wire::Error::Roster(ts6_bindings::roster::Error::Closed))
+    );
+    assert_eq!(
+        session.transmit_room_end((local, scope), &sender, 1, |_| panic!()),
         Err(wire::Error::Roster(ts6_bindings::roster::Error::Closed))
     );
 }
