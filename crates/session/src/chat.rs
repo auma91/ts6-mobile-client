@@ -5,6 +5,7 @@
 use crate::control::{self, Batch, Capability, Command, Context, Control, Cursor, Intent};
 use crate::control::{Outcome, Phase, Receipt, ReceiptId, Target, View};
 use crate::ports::{AudioSource, Clock, KeyPort, Transport};
+use crate::transport::welcome::members::{Admitted, Completed};
 use crate::transport::{Backend, Driver};
 use crate::{ChannelId, RequestId};
 use std::cell::RefCell;
@@ -414,9 +415,23 @@ impl Chat {
         context: Context,
         keys: &impl KeyPort,
     ) -> Result<Scope, Error> {
+        self.reconnect_driver_with_members(control, driver, context, keys, None)
+            .map(|(scope, _)| scope)
+    }
+
+    /// Preserve the chat projection across driver admission. The owner must
+    /// publish any returned roster evidence separately from chat permissions.
+    pub fn reconnect_driver_with_members<B: Backend, D: Clock, A: AudioSource, C: Clock>(
+        &mut self,
+        control: &mut Control<&RefCell<Driver<B, D>>, A, C>,
+        driver: &RefCell<Driver<B, D>>,
+        context: Context,
+        keys: &impl KeyPort,
+        members: Option<Completed>,
+    ) -> Result<(Scope, Option<Admitted>), Error> {
         self.sync(control)?;
-        Driver::reconnect(driver, context, keys, control)?;
-        Ok(self.resume(control.snapshot()))
+        let admitted = Driver::reconnect_with_members(driver, context, keys, control, members)?;
+        Ok((self.resume(control.snapshot()), admitted))
     }
 
     fn resume(&mut self, state: control::Snapshot) -> Scope {
