@@ -110,7 +110,7 @@ impl Port for &Lab {
         Some((self.binding.get()?, Duration::from_millis(self.now.get())))
     }
 
-    fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    fn recv_from(&mut self, buf: &mut [u8], _cutoff: Duration) -> io::Result<(usize, SocketAddr)> {
         if let Some(now) = self.after_recv.take() {
             self.now.set(now);
         }
@@ -119,7 +119,7 @@ impl Port for &Lab {
         Ok((packet.len(), binding(1).peer))
     }
 
-    fn send_to(&mut self, bytes: &[u8], peer: SocketAddr) -> io::Result<usize> {
+    fn send_to(&mut self, bytes: &[u8], peer: SocketAddr, _cutoff: Duration) -> io::Result<usize> {
         assert_eq!(peer, binding(1).peer);
         self.attempts.set(self.attempts.get() + 1);
         match self.fault.take() {
