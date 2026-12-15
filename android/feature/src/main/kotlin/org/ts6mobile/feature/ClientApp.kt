@@ -260,9 +260,9 @@ private fun PreviewState.Content() {
                 val largeType = LocalDensity.current.fontScale >= 1.6f
                 val short = maxHeight < 360.dp
                 val compactCall = short || (page is Page.Chat && maxWidth < 440.dp && largeType)
-                val tightCall = page is Page.Chat && maxHeight < 200.dp
                 val split = maxWidth >= 760.dp && !largeType
                 val railVisible = page == Page.Inbox || page == Page.Tree || split
+                val tightCall = maxHeight < 200.dp && (page is Page.Chat || page == Page.Settings || railVisible)
                 Column(Modifier.fillMaxSize()) {
                     if (call != null && activeRoom != null && page != Page.Stage) {
                         CallStrip(
