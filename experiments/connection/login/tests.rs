@@ -216,7 +216,7 @@ impl Port for &Wire {
         self.live.get().map(|live| (live.binding, live.now))
     }
 
-    fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    fn recv_from(&mut self, buf: &mut [u8], _cutoff: Duration) -> io::Result<(usize, SocketAddr)> {
         if self.cancel_on_receive.get() {
             self.live.set(None);
         }
@@ -229,7 +229,7 @@ impl Port for &Wire {
         Ok((bytes.len(), binding().peer))
     }
 
-    fn send_to(&mut self, bytes: &[u8], peer: SocketAddr) -> io::Result<usize> {
+    fn send_to(&mut self, bytes: &[u8], peer: SocketAddr, _cutoff: Duration) -> io::Result<usize> {
         assert_eq!(peer, binding().peer);
         self.writes.borrow_mut().push(bytes.to_vec());
         if self.block_write.get() == Some(self.writes.borrow().len()) {

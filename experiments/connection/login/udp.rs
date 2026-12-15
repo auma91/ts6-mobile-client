@@ -101,7 +101,7 @@ impl<'a> UdpPort<'a> {
         Ok(binding.peer)
     }
 
-    fn before_io(&mut self) -> io::Result<(SocketAddr, Duration)> {
+    fn before_io(&mut self, cutoff: Duration) -> io::Result<(SocketAddr, Duration)> {
         let peer = self.check_io()?;
         // A wrapper that fails to forward registration must not silently
         // fall back to the pre-channel write policy.
@@ -111,7 +111,7 @@ impl<'a> UdpPort<'a> {
         }
         let guard = self.guard.as_ref().ok_or(ErrorKind::PermissionDenied)?;
         let closing = self.owner.as_ref().and_then(ChannelGuard::quit_deadline);
-        if guard.expected.now >= guard.deadline
+        if guard.expected.now >= guard.deadline.min(cutoff)
             || closing.is_some_and(|deadline| guard.expected.now >= deadline)
         {
             return Err(ErrorKind::TimedOut.into());
@@ -153,8 +153,8 @@ impl Port for UdpPort<'_> {
         Some((live.binding, live.now))
     }
 
-    fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let (peer, _) = self.before_io()?;
+    fn recv_from(&mut self, buf: &mut [u8], cutoff: Duration) -> io::Result<(usize, SocketAddr)> {
+        let (peer, _) = self.before_io(cutoff)?;
         let mut packet = [0; LIMIT + 1];
         let received = self.socket.recv_from(&mut packet);
         self.check_io()?;
@@ -171,12 +171,12 @@ impl Port for UdpPort<'_> {
         Ok((len, source))
     }
 
-    fn send_to(&mut self, bytes: &[u8], peer: SocketAddr) -> io::Result<usize> {
+    fn send_to(&mut self, bytes: &[u8], peer: SocketAddr, cutoff: Duration) -> io::Result<usize> {
         self.ingress = None;
         if !peer.ip().is_loopback() || peer.port() == 0 || bytes.len() > LIMIT || bytes.is_empty() {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let (approved, now) = self.before_io()?;
+        let (approved, now) = self.before_io(cutoff)?;
         if peer != approved {
             return Err(ErrorKind::PermissionDenied.into());
         }

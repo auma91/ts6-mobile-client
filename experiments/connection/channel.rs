@@ -306,10 +306,10 @@ impl<P: ChannelPort> Port for Checked<P> {
             .then_some((current, now))
     }
 
-    fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    fn recv_from(&mut self, buf: &mut [u8], cutoff: Duration) -> io::Result<(usize, SocketAddr)> {
         let closing = self.state.quit_deadline.get().is_some();
         let written = self.state.remaining.get() == 0;
-        let result = match self.port.recv_from(buf) {
+        let result = match self.port.recv_from(buf, cutoff) {
             // WouldBlock runs Established's command scheduler. Yield instead
             // after the one quit write, even when a retry would be due.
             Err(e) if closing && written && e.kind() == io::ErrorKind::WouldBlock => {
@@ -333,7 +333,7 @@ impl<P: ChannelPort> Port for Checked<P> {
         Ok(result)
     }
 
-    fn send_to(&mut self, bytes: &[u8], peer: SocketAddr) -> io::Result<usize> {
+    fn send_to(&mut self, bytes: &[u8], peer: SocketAddr, cutoff: Duration) -> io::Result<usize> {
         let command = is_command(bytes)?;
         if command && self.state.quit_deadline.get().is_some() {
             // Only the single, still-unwritten disconnect can pass this gate.
@@ -349,7 +349,7 @@ impl<P: ChannelPort> Port for Checked<P> {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
         }
-        let n = self.port.send_to(bytes, peer)?;
+        let n = self.port.send_to(bytes, peer, cutoff)?;
         // Established writes every fragment in order before retrying any.
         // A guessed return_code in queued input cannot confirm an unsent tail.
         if command && n == bytes.len() {
