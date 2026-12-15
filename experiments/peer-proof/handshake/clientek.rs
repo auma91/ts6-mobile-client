@@ -9,6 +9,8 @@ use p256::ecdsa::{
 };
 use p256::EncodedPoint;
 use std::net::SocketAddr;
+use std::task::Poll;
+use ts6_session::transport::init1::udp::{UdpIssuedResponse, UdpStep4};
 use ts6_session::{
     ports::Clock,
     transport::{
@@ -45,6 +47,52 @@ impl<F: FnMut(&mut [u8]) -> Option<()>> DisposableProvider for GenerateOnce<F> {
     }
 }
 
+type OsDraw = fn(&mut [u8]) -> Option<()>;
+
+/// Own step 4 and the disposable signing key together across pending sends.
+/// Drop immediately on cancellation. Only the loopback transport can create
+/// a step-4 exchange. This does not enable sending a proof.
+pub struct UdpClientEk<C> {
+    step: UdpStep4<C>,
+    provider: GenerateOnce<OsDraw>,
+}
+
+impl<C: Clock + Clone> UdpClientEk<C> {
+    pub fn new(step: UdpStep4<C>) -> Self {
+        Self {
+            step,
+            provider: GenerateOnce {
+                fill: Some(|out| getrandom::getrandom(out).ok()),
+                generated: Err(Error::Init1(Failure::InvalidState)),
+            },
+        }
+    }
+
+    /// Supply the currently approved attempt and endpoint on each turn.
+    /// Only Pending permits another turn. Keep the two outputs together.
+    pub fn poll(
+        &mut self,
+        attempt: Attempt,
+        endpoint: SocketAddr,
+        budget: u32,
+    ) -> Poll<Result<(UdpIssuedResponse<C>, DisposableClientEk), Error>> {
+        let response = match self
+            .step
+            .poll(attempt, endpoint, budget, &mut self.provider)
+        {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(result) => result,
+        };
+        let generated = std::mem::replace(
+            &mut self.provider.generated,
+            Err(Error::Init1(Failure::InvalidState)),
+        );
+        Poll::Ready(DisposableClientEk::finish(
+            response, generated, attempt, endpoint,
+        ))
+    }
+}
+
 impl DisposableClientEk {
     /// Prepare a fresh step 4. Issue locally with Response::first and pass
     /// that response through derive_candidate on the original setup owner.
@@ -69,9 +117,18 @@ impl DisposableClientEk {
             generated: Err(Error::Init1(Failure::InvalidState)),
         };
         let response = solved.into_response(attempt, endpoint, &mut provider);
+        Self::finish(response, provider.generated, attempt, endpoint)
+    }
+
+    fn finish<T>(
+        response: Result<T, Failure>,
+        generated: Result<(SigningKey, [u8; 10]), Error>,
+        attempt: Attempt,
+        endpoint: SocketAddr,
+    ) -> Result<(T, Self), Error> {
         // Only InvalidState represents a provider returning None. The session's
         // deadline check after fresh takes precedence even when entropy failed.
-        let (response, (key, alpha)) = match (response, provider.generated) {
+        let (response, (key, alpha)) = match (response, generated) {
             (Err(Failure::InvalidState), Err(error)) => return Err(error),
             (response, generated) => (response.map_err(Error::Init1)?, generated?),
         };

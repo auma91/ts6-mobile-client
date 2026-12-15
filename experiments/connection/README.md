@@ -42,6 +42,21 @@ on the strength of this result.**
    or undo side effects. The socket and candidate cannot be recovered after
    failure. Success also closes the socket at the end of the call.
 
+## Disposable proof inspection
+
+When checking local proof generation, give the original step-4 owner to
+`ts6_peer_proof::UdpClientEk::new` before starting the solver. Poll it on
+the same owner with the live attempt, destination and bounded puzzle budget.
+Keep its one-use key with the issued response across all ACK and receive
+turns. Drop both on cancellation or failure. At handoff, consume the key
+with `Handoff::inspect_proof` instead of inspecting material. This signs
+and checks the candidate public key and beta locally. It never transmits
+the proof, authorizes a saved identity or establishes server trust.
+
+The coordinator test checks this path after ACK rollover, cancellation
+before proof inspection, and a mismatched key from a different socket
+deliberately assigned identical attempt and endpoint labels.
+
 ## Evidence and limits
 
 The [lock](Cargo.lock) resolves 46 registry packages offline. Their checksums
