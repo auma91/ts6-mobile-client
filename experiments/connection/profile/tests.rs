@@ -261,3 +261,21 @@ fn windows_ipv6_profile_supplies_socket_free_opening() {
     assert_eq!(destination, endpoint);
     assert_eq!(&hello[13..17], &u32::MAX.to_be_bytes());
 }
+
+#[test]
+fn approved_level_is_explicit_bounded_and_covered_by_the_receipt() {
+    let v2 = manifest().replace("v1", "v2");
+    let bytes = format!("{v2}identity_level=8\n");
+    let digest = Sha256::digest(bytes.as_bytes()).into();
+    let parsed = Profile::parse_for_host(bytes.as_bytes(), &digest, "windows").unwrap();
+    assert_eq!(parsed.identity_level(), 8);
+    let changed = bytes.replace("level=8", "level=0");
+    assert_eq!(
+        Profile::parse_for_host(changed.as_bytes(), &digest, "windows").err(),
+        Some(Error::Approval)
+    );
+    for invalid in ["9", "08", "-1", "", "1\nidentity_level=2"] {
+        let text = format!("{v2}identity_level={invalid}\n");
+        rejects(text.as_bytes(), Error::Format);
+    }
+}

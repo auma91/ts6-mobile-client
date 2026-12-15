@@ -17,7 +17,7 @@ fn fixture(port: u16) -> Profile {
         })
     }
     let manifest = format!(
-        "ts6-profile-v1\nendpoint=127.0.0.1:{port}\nos=Windows\nversion=Synthetic probe\nrevision=81\nsignature={}\npin={}\nauthorized_root={}\n",
+        "ts6-profile-v2\nendpoint=127.0.0.1:{port}\nos=Windows\nversion=Synthetic probe\nrevision=81\nsignature={}\npin={}\nauthorized_root={}\nidentity_level=1\n",
         "2a".repeat(64), hex(&omega(PIN_SEED)), hex(&point(7)));
     // Test-only receipt for the ephemeral local port. No external inputs.
     Profile::parse(
@@ -120,6 +120,7 @@ fn same_port_through_ack_and_local_proof_only() {
             Stage::Bind,
             Stage::Opening,
             Stage::Step4,
+            Stage::IdentityLevel,
             Stage::Agreement,
             Stage::InspectProof
         ]
