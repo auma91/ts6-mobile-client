@@ -128,8 +128,42 @@ impl Roster {
 fn decode(
     payloads: &[&[u8]],
     batch: &EnterViewBatch,
-    mut lookup: impl FnMut(&str) -> Option<MemberId>,
+    lookup: impl FnMut(&str) -> Option<MemberId>,
 ) -> Result<(Vec<Member>, SlotBindings), Error> {
+    let mut slots = SlotBindings {
+        stamp: batch.stamp,
+        by_slot: BTreeMap::new(),
+    };
+    let mut members = Vec::new();
+    visit_enter_view(
+        payloads,
+        batch.local_slot,
+        batch.local_member,
+        lookup,
+        |slot, member, server_uid| {
+            slots.by_slot.insert(
+                slot,
+                SlotBinding {
+                    member: member.id,
+                    server_uid,
+                },
+            );
+            members.push(member);
+            Ok(())
+        },
+    )?;
+    Ok((members, slots))
+}
+
+// Decode the same bounded rows without manufacturing a completion stamp.
+// The caller must discard all visited rows on any error.
+pub(crate) fn visit_enter_view(
+    payloads: &[&[u8]],
+    local_slot: NonZeroU16,
+    local_member: MemberId,
+    mut lookup: impl FnMut(&str) -> Option<MemberId>,
+    mut visit: impl FnMut(NonZeroU16, Member, Box<str>) -> Result<(), Error>,
+) -> Result<(), Error> {
     if payloads.len() > MAX_MEMBERS {
         return Err(Error::Limit);
     }
@@ -142,11 +176,6 @@ fn decode(
     }
 
     let mut seen_slots = BTreeSet::new();
-    let mut slots = SlotBindings {
-        stamp: batch.stamp,
-        by_slot: BTreeMap::new(),
-    };
-    let mut members = Vec::new();
     for payload in payloads {
         let text = std::str::from_utf8(payload).map_err(|_| Error::Malformed)?;
         if text.is_empty() || text.chars().any(char::is_control) {
@@ -161,25 +190,19 @@ fn decode(
                 return Err(Error::Limit);
             }
             if let Some((slot, member, server_uid)) =
-                decode_row(row, batch, &mut seen_slots, &mut lookup)?
+                decode_row(row, local_slot, local_member, &mut seen_slots, &mut lookup)?
             {
-                slots.by_slot.insert(
-                    slot,
-                    SlotBinding {
-                        member: member.id,
-                        server_uid,
-                    },
-                );
-                members.push(member);
+                visit(slot, member, server_uid)?;
             }
         }
     }
-    Ok((members, slots))
+    Ok(())
 }
 
 fn decode_row(
     row: &str,
-    batch: &EnterViewBatch,
+    local_slot: NonZeroU16,
+    local_member: MemberId,
     seen_slots: &mut BTreeSet<NonZeroU16>,
     lookup: &mut impl FnMut(&str) -> Option<MemberId>,
 ) -> Result<Option<(NonZeroU16, Member, Box<str>)>, Error> {
@@ -209,7 +232,7 @@ fn decode_row(
         return Err(Error::Malformed);
     }
     let id = lookup(uid).ok_or(Error::UnmappedIdentity)?;
-    if (slot == batch.local_slot) != (id == batch.local_member) {
+    if (slot == local_slot) != (id == local_member) {
         return Err(Error::LocalIdentity);
     }
     Ok(Some((
