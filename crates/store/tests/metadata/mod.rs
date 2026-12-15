@@ -138,6 +138,18 @@ fn pending_backup_and_oversized_metadata_never_invoke_the_commit_port() {
 }
 
 #[test]
+fn registration_above_256_still_fits_the_metadata_budget() {
+    let mut store = Store::default();
+    let inventory: Vec<_> = (1..=257).map(|i| (id(i), id(i + 1000))).collect();
+    for &(identity, handle) in &inventory {
+        store.register_profile(identity, handle).unwrap();
+    }
+    let bytes = save(&store);
+    let fresh = Store::reopen(&bytes, id(7), &inventory).unwrap();
+    assert_eq!(save(&fresh), bytes);
+}
+
+#[test]
 fn failed_commit_retains_the_previous_generation_for_recovery() {
     let mut store = Store::default();
     let old = save(&store);
@@ -146,7 +158,13 @@ fn failed_commit_retains_the_previous_generation_for_recovery() {
         store.checkpoint(id(8), |_| false),
         Err(MetadataError::Commit)
     );
-    assert!(Store::reopen(&old, id(7), &[]).is_ok());
+    let current = [(id(2), id(31))];
+    assert!(Store::reopen(&old, id(7), &current).is_err());
+    let restored = Store::recover_inventory(&old, id(7), &current, &[], &current).unwrap();
+    assert_eq!(restored.profile_instance(id(2)).unwrap().handle(), id(31));
+    assert!(Store::recover_inventory(&old, id(7), &current, &[], &[(id(2), id(99))]).is_err());
+    assert!(Store::recover_inventory(&old, id(7), &current, &[], &[]).is_err());
+    assert!(Store::recover_inventory(&old, id(8), &current, &[], &current).is_err());
     assert!(store.profile_instance(id(2)).is_ok());
     let legacy = Store::from_v1(LegacyRecords::default());
     assert!(legacy.checkpoint(id(9), |_| panic!()).is_err());

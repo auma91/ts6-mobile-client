@@ -5,14 +5,18 @@
 //! groups pins, bookmarks and opt-in recents under one identity and handle.
 //! All lengths are checked against the enclosing snapshot before copying.
 
-use super::{backup::BackupState, Bookmark, Id, PeerFingerprint, Store, RECENTS_LIMIT};
+use super::{
+    backup::BackupState, Bookmark, Id, PeerFingerprint, Profile, ProfileInstance, Store,
+    RECENTS_LIMIT,
+};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Bounds for the local handoff. The platform must bound input before decryption.
 pub const MAX_METADATA_BYTES: usize = 1024 * 1024;
-const MAX_PROFILES: usize = 256;
 const FORMAT: &[u8; 5] = b"TS6M\x01";
+// Two IDs, three counts and the recents flag, even in an empty profile.
+const MIN_PROFILE_BYTES: usize = 29;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetadataError {
@@ -25,6 +29,17 @@ pub enum MetadataError {
 }
 
 type Result<T> = std::result::Result<T, MetadataError>;
+
+fn validate_inventory(rows: &[(Id, Id)]) -> Result<()> {
+    let mut identities = BTreeSet::new();
+    let mut handles = BTreeSet::new();
+    for &(identity, handle) in rows {
+        if !identities.insert(identity) || !handles.insert(handle) {
+            return Err(MetadataError::Inventory);
+        }
+    }
+    Ok(())
+}
 
 #[derive(Default)]
 struct Writer(Vec<u8>);
@@ -83,9 +98,6 @@ impl Store {
         if !matches!(self.backup, BackupState::Idle) {
             return Err(MetadataError::Busy);
         }
-        if profiles.len() > MAX_PROFILES {
-            return Err(MetadataError::TooLarge);
-        }
         let mut out = Writer::default();
         out.put(FORMAT)?;
         out.id(generation)?;
@@ -132,12 +144,13 @@ impl Store {
             return Err(MetadataError::Stale);
         }
         let count = input.count()?;
-        if count > MAX_PROFILES {
-            return Err(MetadataError::TooLarge);
+        if count > input.0.len() / MIN_PROFILE_BYTES {
+            return Err(MetadataError::Format);
         }
         if count != inventory.len() {
             return Err(MetadataError::Inventory);
         }
+        validate_inventory(inventory)?;
         let mut expected: BTreeSet<_> = inventory.iter().copied().collect();
         let mut store = Store::default();
         for _ in 0..count {
@@ -146,12 +159,10 @@ impl Store {
             if !expected.remove(&(identity, handle)) {
                 return Err(MetadataError::Inventory);
             }
-            store
-                .register_profile(identity, handle)
-                .map_err(|_| MetadataError::Inventory)?;
-            let profile = store
-                .profile_mut(identity)
-                .map_err(|_| MetadataError::Inventory)?;
+            // The inventory already established unique identities and handles.
+            let instance =
+                ProfileInstance::new(Arc::clone(&store.registration_owner), identity, handle);
+            let mut profile = Profile::locked(instance);
             for _ in 0..input.count()? {
                 let server = input.id()?;
                 let pin = PeerFingerprint::new(input.fixed()?);
@@ -187,9 +198,59 @@ impl Store {
                 }
                 profile.recents.push(server);
             }
+            store
+                .profiles_mut()
+                .map_err(|_| MetadataError::Inventory)?
+                .insert(identity, profile);
         }
         if !input.0.is_empty() {
             return Err(MetadataError::Format);
+        }
+        Ok(store)
+    }
+
+    /// Recover after native inventory changes committed but checkpoint failed.
+    /// All inputs require the same protection as [Self::reopen]. The native
+    /// journal must supply the exact net removals from the committed generation
+    /// and additions to the current inventory. Include a reused pair in both
+    /// lists when its registration changed. Never infer these lists from an
+    /// inventory mismatch. Resolve incomplete destruction or restore first.
+    /// Retain the journal until a fresh checkpoint commits successfully.
+    pub fn recover_inventory(
+        bytes: &[u8],
+        generation: Id,
+        current: &[(Id, Id)],
+        removed: &[(Id, Id)],
+        added: &[(Id, Id)],
+    ) -> Result<Self> {
+        if bytes.len() > MAX_METADATA_BYTES {
+            return Err(MetadataError::TooLarge);
+        }
+        if removed.len() > bytes.len() / MIN_PROFILE_BYTES || added.len() > current.len() {
+            return Err(MetadataError::Inventory);
+        }
+        validate_inventory(current)?;
+        let mut previous: BTreeSet<_> = current.iter().copied().collect();
+        for pair in added {
+            if !previous.remove(pair) {
+                return Err(MetadataError::Inventory);
+            }
+        }
+        for &pair in removed {
+            if !previous.insert(pair) {
+                return Err(MetadataError::Inventory);
+            }
+        }
+        let previous: Vec<_> = previous.into_iter().collect();
+        let mut store = Self::reopen(bytes, generation, &previous)?;
+        let owner = Arc::clone(&store.registration_owner);
+        let profiles = store.profiles_mut().map_err(|_| MetadataError::Inventory)?;
+        for (identity, _) in removed {
+            profiles.remove(identity);
+        }
+        for &(identity, handle) in added {
+            let instance = ProfileInstance::new(Arc::clone(&owner), identity, handle);
+            profiles.insert(identity, Profile::locked(instance));
         }
         Ok(store)
     }
