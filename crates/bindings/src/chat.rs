@@ -20,14 +20,20 @@
 use super::{Context, Cursor, Error as ControlError, Owner, Receipt, ReceiptId, Session, State};
 use std::fmt;
 use std::num::NonZeroU64 as Id;
+use ts6_session::chat::wire;
 use ts6_session::chat::{self, Chat};
 use ts6_session::control::{Control, Target};
 use ts6_session::ports::{AudioSource, Clock, Transport};
+use ts6_session::roster::Roster;
 
 pub use ts6_session::chat::{
     Error, Incoming, Membership, Payloads, Peer, Scope, MAX_ATTEMPTS, MAX_DRAFTS, MAX_HISTORY,
     MAX_PEERS, MAX_TEXT_BYTES,
 };
+pub use wire::{AuthenticatedNotification, Error as ChannelTextError, RosterChannelNotification};
+
+#[cfg(test)]
+mod wire_tests;
 
 #[derive(Debug)]
 pub struct View {
@@ -162,6 +168,37 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
         incoming: Incoming<'_>,
     ) -> Result<(), Error> {
         self.with_chat(|chat, control| chat.receive(control, scope, sequence, incoming))
+    }
+
+    /// Deliver authenticated channel text with its original Chat scope,
+    /// sequence and enter-view stamp. Chat membership must be supplied separately.
+    pub fn receive_roster_channel_text(
+        &self,
+        event: RosterChannelNotification<'_>,
+    ) -> Result<(), ChannelTextError> {
+        let mut state = self.lock();
+        let State {
+            owner,
+            chat,
+            roster,
+            ..
+        } = &mut *state;
+        let Owner::Open(control) = owner else {
+            return Err(ChannelTextError::Chat(ControlError::Closed.into()));
+        };
+        let chat = chat
+            .as_deref_mut()
+            .ok_or(ChannelTextError::Chat(ControlError::Unsupported.into()))?;
+        // Missing roster evidence still goes through the ordered Chat feed.
+        let mut empty_roster;
+        let roster = match roster {
+            Some(roster) => roster,
+            None => {
+                empty_roster = Roster::new(control);
+                &mut empty_roster
+            }
+        };
+        wire::receive_roster_channel_text(chat, control, roster, event)
     }
 
     /// Create one of at most [MAX_DRAFTS] single-use, placement-bound drafts.
