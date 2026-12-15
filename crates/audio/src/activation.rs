@@ -34,6 +34,7 @@ pub(crate) enum Decision {
 pub(crate) struct Gate {
     settings: VoiceActivation,
     frame_start_ms: u64,
+    expected_start_ms: u64,
     observed_start_ms: u64,
     last_slice: Option<(u64, usize)>,
     active: bool,
@@ -45,6 +46,7 @@ impl Gate {
         Self {
             settings,
             frame_start_ms: 0,
+            expected_start_ms: 0,
             observed_start_ms: 0,
             last_slice: None,
             active: false,
@@ -56,30 +58,28 @@ impl Gate {
     /// adjacent millisecond. Return the closest valid sample offset.
     fn offset(start: u64, samples: usize, timestamp: u64) -> Option<u64> {
         let per_ms = SAMPLE_RATE_HZ / 1_000;
-        let elapsed = timestamp.checked_sub(start)?;
-        let expected = elapsed.clamp((samples / per_ms) as u64, samples.div_ceil(per_ms) as u64);
-        (elapsed.abs_diff(expected) <= 1).then_some(expected)
+        // An extrapolated boundary can be one tick ahead of a real sample.
+        // Actual callback timestamps must still be monotonic (see below).
+        let elapsed = i128::from(timestamp) - i128::from(start);
+        let expected = elapsed.clamp((samples / per_ms) as i128, samples.div_ceil(per_ms) as i128);
+        (elapsed.abs_diff(expected) <= 1).then_some(expected as u64)
     }
 
     /// Check adjacent slices as well as accumulated timing within a frame.
     pub(crate) fn begin_slice(&mut self, timestamp: u64, pending: usize, length: usize) -> bool {
         if let Some((last, samples)) = self.last_slice {
-            if Self::offset(last, samples, timestamp).is_none() {
+            if timestamp < last || Self::offset(last, samples, timestamp).is_none() {
                 return false;
             }
-            // A rounded observation can shorten the current lifetime, but it
-            // must never refresh a frame that was already due to start.
-            if pending == 0 {
-                if self.frame_start_ms.abs_diff(timestamp) > 1 {
-                    return false;
-                }
-                self.frame_start_ms = self.frame_start_ms.min(timestamp);
-            }
-            let Some(offset) = Self::offset(self.frame_start_ms, pending, timestamp) else {
+            let Some(offset) = Self::offset(self.expected_start_ms, pending, timestamp) else {
                 return false;
             };
             self.observed_start_ms = timestamp.saturating_sub(offset);
+            if pending == 0 {
+                self.frame_start_ms = Self::align(self.frame_start_ms, timestamp);
+            }
         } else {
+            self.expected_start_ms = timestamp;
             self.observed_start_ms = timestamp;
             self.frame_start_ms = timestamp;
         }
@@ -91,15 +91,21 @@ impl Gate {
         self.frame_start_ms
     }
 
+    // Preserve the sample clock through rounding. Correct only accumulated
+    // drift beyond one tick, before buffering the first sample of a frame.
+    fn align(nominal: u64, observed: u64) -> u64 {
+        nominal.clamp(observed.saturating_sub(1), observed.saturating_add(1))
+    }
+
     pub(crate) fn decide(&mut self, pcm: &PcmFrame) -> Decision {
         let Some(next) = self.observed_start_ms.checked_add(FRAME_MS) else {
             return Decision::Close;
         };
-        if self.frame_start_ms.checked_add(FRAME_MS).is_none() {
+        let Some(nominal) = self.frame_start_ms.checked_add(FRAME_MS) else {
             return Decision::Close;
-        }
-        // Correct drift only at a frame boundary, never retime buffered PCM.
-        self.frame_start_ms = next;
+        };
+        self.frame_start_ms = Self::align(nominal, next);
+        self.expected_start_ms = next;
         self.observed_start_ms = next;
         // Compare squared RMS without division or rounding. Even i16::MIN
         // squares in i32, and the 960-sample sum is at most 960 * 2^30.
