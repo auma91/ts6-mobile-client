@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 
 pub mod resolver;
+pub mod welcome;
 
 #[cfg(test)]
 mod tests;

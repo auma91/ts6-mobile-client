@@ -30,6 +30,8 @@ Some inner trees, notably both iOS projects and Voelin, were inaccessible throug
 
 ## Desktop reference and the TS6 protocol library
 
+The [Rust welcome decoder](../crates/session/src/transport/welcome.rs) implements the initial channel view independently. See [scope and replay evidence](welcome.md). Authentication, subscriptions and live interoperability remain separate checks.
+
 Source review, December 14, 2026. Desktop reference at c9216c6 is a desktop benchmark. Its session waits for server state, joins muted and subscribes to channels. It checks the chat destination, encodes Opus, handles classic files and supports publishing and watching. Its desktop checks include UI smoke tests. The project reports experimental video interoperability with official peers. We inspected source only. No comparative speed, quality or compatibility result is established.
 
 The lockfile pins `@honeybbq/teamspeak` 1.0.0-beta.33. The corresponding [tagged client](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/client.ts#L642-L669) separates connection attempts from prior teardown. Its [voice tests](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/test/seam/live/client/voice-relay.integration.test.ts#L207-L229) check what a second client hears. Its [WebRTC test](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/test/seam/live/stream/webrtc.integration.test.ts#L98-L189) counts packets between library peers. Our [mobile comparison](verification.md#mobile-comparison) requires an official peer and usable decoded media.
