@@ -46,7 +46,8 @@ uses reason 8 and a shutdown message. The Rust adapter emits one fixed
 Keep the resulting `QuitDrain` until the backend closes. Poll in authenticated
 order with the original sequence numbers. Keep transport loss, kicks and
 bans on the existing failure path. Only a matching successful command result
-confirms acceptance. A rejection stops automatic reconnect. A timeout or
+confirms acceptance within the deadline. A matching rejection observed on
+the final poll still stops automatic reconnect if time runs out. A timeout or
 silent close leaves the remote outcome unknown. Check remote slot removal
 separately with a consenting observer on each supported server build.
 
