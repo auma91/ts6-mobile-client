@@ -67,6 +67,12 @@ impl Gate {
 
     /// Check adjacent slices as well as accumulated timing within a frame.
     pub(crate) fn begin_slice(&mut self, timestamp: u64, pending: usize, length: usize) -> bool {
+        // Check the entire slice before copying anything. A rounded frame
+        // anchor can fit even when this callback runs past the clock limit.
+        let duration_ms = length.div_ceil(SAMPLE_RATE_HZ / 1_000) as u64;
+        if timestamp.checked_add(duration_ms).is_none() {
+            return false;
+        }
         if let Some((last, samples)) = self.last_slice {
             if timestamp < last || Self::offset(last, samples, timestamp).is_none() {
                 return false;
