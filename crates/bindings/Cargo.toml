@@ -14,3 +14,4 @@ ts6-session = { path = "../session" }
 
 [dev-dependencies]
 ts6-session = { path = "../session", features = ["fixtures"] }
+ts6-store = { path = "../store" }
