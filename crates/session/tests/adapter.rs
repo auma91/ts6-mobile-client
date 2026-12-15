@@ -249,7 +249,7 @@ fn releasing_the_session_socket_ends_peer_authority() {
 
     trace.emit(EPOCH, Event::Release(SESSION_SOCKET));
     for event in [
-        Event::Disclose(peer, Disclosure::Proof),
+        Event::Disclose(peer, Disclosure::Proof, SESSION_SOCKET_ID),
         Event::Identify(peer, UNSIGNED),
         Event::PeerSeen(peer),
     ] {
@@ -570,7 +570,7 @@ fn only_authorized_metadata_can_enter() {
 fn rejects_proof_to_changed_peer() {
     let (mut trace, peer) = dialed();
     let policy = numeric_policy();
-    let proof = Event::Disclose(peer, Disclosure::Proof);
+    let proof = Event::Disclose(peer, Disclosure::Proof, SESSION_SOCKET_ID);
     rejects(&trace, &policy, proof, Trust);
     trace.emit(EPOCH, Event::PeerSeen(peer));
     let mut changed = trace.clone();
@@ -589,16 +589,16 @@ fn rejects_proof_to_changed_peer() {
         rejects(
             &trace,
             &policy,
-            Event::Disclose(different_target, disclosure),
+            Event::Disclose(different_target, disclosure, SESSION_SOCKET_ID),
             Trust,
         );
         rejects(
             &changed,
             &policy,
-            Event::Disclose(different_id, disclosure),
+            Event::Disclose(different_id, disclosure, SESSION_SOCKET_ID),
             Trust,
         );
-        trace.emit(EPOCH, Event::Disclose(peer, disclosure));
+        trace.emit(EPOCH, Event::Disclose(peer, disclosure, SESSION_SOCKET_ID));
     }
     changed.emit(EPOCH, Event::PeerSeen(peer));
     rejects(&changed, &policy, proof, Trust);
@@ -619,6 +619,92 @@ fn download_ticket() -> Ticket {
         },
         token: 1,
     }
+}
+
+#[test]
+fn rejects_disclosure_on_an_open_transfer_socket_at_the_session_endpoint() {
+    let (mut trace, peer) = dialed();
+    let policy = numeric_policy();
+    admit(&mut trace, EPOCH, peer, Phase::Ready);
+    let mut ticket = download_ticket();
+    ticket.key.target = peer.target;
+    let transfer_socket = 1;
+    trace.emit(EPOCH, Event::Grant(ticket.key, 10));
+    trace.emit(EPOCH, Event::Offer(ticket));
+    trace.emit(EPOCH, Event::DialTransfer(ticket, transfer_socket));
+    trace.emit(EPOCH, Event::Acquire(Resource::Socket(transfer_socket)));
+    trace.emit(EPOCH, Event::WriteToken(ticket, transfer_socket));
+
+    for disclosure in [
+        Disclosure::PublicIdentity,
+        Disclosure::Proof,
+        Disclosure::ServerPassword,
+        Disclosure::ChannelPassword,
+    ] {
+        rejects(
+            &trace,
+            &policy,
+            Event::Disclose(peer, disclosure, transfer_socket),
+            Trust,
+        );
+    }
+    rejects(
+        &trace,
+        &policy,
+        Event::Disclose(peer, Disclosure::ServerPassword, SESSION_SOCKET_ID),
+        Violation::Phase,
+    );
+    trace.emit(
+        EPOCH,
+        Event::Disclose(peer, Disclosure::ChannelPassword, SESSION_SOCKET_ID),
+    );
+    trace.emit(EPOCH, Event::Release(Resource::Socket(transfer_socket)));
+    close_dialed(&mut trace, true);
+    assert_eq!(trace.check(&policy), Ok(()));
+}
+
+#[test]
+fn server_password_is_one_shot_per_authorized_handshake() {
+    let (mut trace, peer) = dialed();
+    let policy = numeric_policy();
+    let first = Event::Disclose(peer, Disclosure::ServerPassword, SESSION_SOCKET_ID);
+    trace.emit(EPOCH, Event::PeerSeen(peer));
+    trace.emit(EPOCH, first);
+    trace.advance(1);
+    trace.emit(EPOCH, Event::PeerSeen(peer));
+    rejects(&trace, &policy, first, Violation::ServerPasswordReplay);
+    close_dialed(&mut trace, false);
+
+    let epoch = EPOCH + 1;
+    let socket = session_socket_id(epoch);
+    trace.emit(epoch, Event::Begin(Phase::Resolution));
+    trace.emit(epoch, Event::Resolved(Resolution::Endpoint(server())));
+    trace.emit(epoch, Event::Checkpoint(Phase::Handshake));
+    dial_session(&mut trace, epoch, server());
+    let next = Event::Disclose(peer, Disclosure::ServerPassword, socket);
+    let mut monitor = trace.replay(&policy).unwrap();
+    assert_eq!(monitor.observe(trace.stamp(EPOCH, first)), Err(Epoch));
+    assert_eq!(monitor.observe(trace.stamp(epoch, next)), Err(Trust));
+
+    for (event, expected) in [
+        (Event::PeerSeen(peer), Ok(())),
+        (first, Err(Trust)),
+        (next, Ok(())),
+        (next, Err(Violation::ServerPasswordReplay)),
+        (Event::Identify(peer, UNSIGNED), Ok(())),
+        (Event::Checkpoint(Phase::Ready), Ok(())),
+        (Event::CloseRequested, Ok(())),
+        (Event::Quit(socket), Ok(())),
+        (Event::Release(Resource::Socket(socket)), Ok(())),
+        (Event::Closed, Ok(())),
+    ] {
+        assert_eq!(
+            monitor.observe(trace.stamp(epoch, event)),
+            expected,
+            "{event:?}"
+        );
+    }
+    assert_eq!(monitor.finish(), Ok(()));
 }
 
 fn rejects_transfer(trace: &Recorder, policy: &Policy, ticket: Ticket) {
@@ -908,7 +994,7 @@ fn admitted_session_socket_lost_before_close_needs_no_quit() {
         rejects(
             &trace,
             &policy,
-            Event::Disclose(peer, Disclosure::Proof),
+            Event::Disclose(peer, Disclosure::Proof, SESSION_SOCKET_ID),
             Trust,
         );
         rejects(
@@ -995,7 +1081,7 @@ fn rejects_cancellation_leaks_and_late_actions_in_every_phase() {
         Event::Publish,
         Event::Send(peer),
         Event::Identify(peer, UNSIGNED),
-        Event::Disclose(peer, Disclosure::Proof),
+        Event::Disclose(peer, Disclosure::Proof, SESSION_SOCKET_ID),
         Event::Checkpoint(Phase::Ready),
         Event::Query(HOST),
         Event::DialSession(server(), SESSION_SOCKET_ID),

@@ -112,7 +112,8 @@ pub enum Event<'a> {
     DialOther(OtherRoute),
     PeerSeen(Peer),
     Identify(Peer, ClientMetadata<'a>),
-    Disclose(Peer, Disclosure),
+    /// The socket ID is taken from the attempted write at the port.
+    Disclose(Peer, Disclosure, u64),
     Send(Peer),
     Grant(TransferKey, u64),
     Revoke(TransferKey),
@@ -146,6 +147,7 @@ pub enum Violation {
     Route,
     Identification,
     Trust,
+    ServerPasswordReplay,
     Grant,
     TransferDial,
     TokenWrite,
@@ -227,6 +229,7 @@ struct Attempt {
     trusted_peer: Option<Peer>,
     peer_changed: bool,
     identified: bool,
+    server_password_submitted: bool,
     transfers: HashMap<u64, Transfer>,
     resources: HashMap<Resource, ResourceState>,
     close_requested_at: Option<u64>,
@@ -247,6 +250,7 @@ impl Attempt {
             trusted_peer: None,
             peer_changed: false,
             identified: false,
+            server_password_submitted: false,
             transfers: HashMap::new(),
             resources: HashMap::new(),
             close_requested_at: None,
@@ -500,11 +504,23 @@ impl<'a> Monitor<'a> {
                 attempt.check_peer(peer)?;
                 attempt.identified = true;
             }
-            Event::Disclose(peer, _) => {
+            Event::Disclose(peer, disclosure, socket) => {
                 if policy.identification.is_none() {
                     return Err(Violation::Identification);
                 }
+                if attempt.session_dial.map(|(_, id)| id) != Some(socket) {
+                    return Err(Violation::Trust);
+                }
                 attempt.check_peer(peer)?;
+                if disclosure == Disclosure::ServerPassword {
+                    if attempt.phase != Phase::Handshake {
+                        return Err(Violation::Phase);
+                    }
+                    if attempt.server_password_submitted {
+                        return Err(Violation::ServerPasswordReplay);
+                    }
+                    attempt.server_password_submitted = true;
+                }
             }
             Event::Send(peer) => {
                 attempt.check_peer(peer)?;
