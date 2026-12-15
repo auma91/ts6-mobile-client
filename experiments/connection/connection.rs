@@ -1,6 +1,7 @@
 //! One loopback Init1 exchange through unconfirmed agreement. No trust grant.
 #![forbid(unsafe_code)]
 
+pub mod channel;
 pub mod flow;
 
 use std::{net::SocketAddr, task::Poll};
@@ -253,6 +254,8 @@ impl<C: Clock> Handoff<'_, C> {
         result
     }
 }
+
+pub mod login;
 
 #[cfg(test)]
 mod tests;

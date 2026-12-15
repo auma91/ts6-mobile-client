@@ -493,6 +493,17 @@ impl Chat {
         Ok(())
     }
 
+    /// Read channel send authority from the last synchronized placement and
+    /// membership. Call sync first and refresh after every membership change.
+    pub fn can_send_channel(&self, scope: Scope) -> bool {
+        self.scope == scope
+            && scope.channel.is_some()
+            && self
+                .access
+                .as_ref()
+                .is_some_and(|access| require_permission(access.send_channel).is_ok())
+    }
+
     /// Create a single-use draft with immutable text and target. The caller can
     /// read or discard a stale draft and must select a fresh scope to compose again.
     pub fn draft<T: Transport, A: AudioSource, C: Clock>(
