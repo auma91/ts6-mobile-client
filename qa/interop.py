@@ -143,7 +143,7 @@ def sample(plans, profile):
     return trace
 
 
-def validate_trace(trace, plans):
+def validate_trace(trace, plans, *, allow_legacy_recovery=False):
     if (not has_fields(trace, {"schema", "profile", "cases"})
             or type(trace["schema"]) is not int or trace["schema"] != 1):
         raise InvalidInput
@@ -159,7 +159,10 @@ def validate_trace(trace, plans):
         for observation, step in zip(observations, steps):
             fields = {"step", "observed_ms", "snapshot"}
             recovery = case["case"] == "session" and step["step"] == "recovered"
-            if recovery:
+            measured_recovery = recovery and not (
+                allow_legacy_recovery and has_fields(observation, fields)
+            )
+            if measured_recovery:
                 fields.update(("restored_ms", "ready_ms"))
             if not has_fields(observation, fields) or observation["step"] != step["step"]:
                 raise InvalidInput
@@ -169,7 +172,7 @@ def validate_trace(trace, plans):
             if not has_fields(snapshot, step["expect"].keys()) or not all(
                     valid_field(*item) for item in snapshot.items()):
                 raise InvalidInput
-            if recovery:
+            if measured_recovery:
                 restored, ready = observation["restored_ms"], observation["ready_ms"]
                 if restored is not None and not (bounded_integer(restored) and step["at_ms"] <= restored <= observed_ms):
                     raise InvalidInput
@@ -197,9 +200,10 @@ def metrics_for(plans, cases):
     plan_steps = {plan["case"]: plan["steps"] for plan in plans}
     stimulus = next(step for step in plan_steps["session"] if step["step"] == "recovered")
     recovered = steps["session"]["recovered"]
+    ready_ms = recovered.get("ready_ms")
     recovery_ms = None
-    if recovered["snapshot"] == stimulus["expect"] and recovered["ready_ms"] is not None:
-        recovery_ms = recovered["ready_ms"] - recovered["restored_ms"]
+    if ready_ms is not None and recovered["snapshot"] == stimulus["expect"]:
+        recovery_ms = ready_ms - recovered["restored_ms"]
 
     def observed_increments(case, field):
         return counter_increments(obs["snapshot"][field] for obs in steps[case].values())
@@ -276,7 +280,7 @@ def main(args):
             if type(trace) is not dict or trace.get("profile") not in PROFILES:
                 raise InvalidInput
             plans = plans_for(load_catalogue(), trace["profile"])
-            validate_trace(trace, plans)
+            validate_trace(trace, plans, allow_legacy_recovery=True)
             report = compare(plans, trace)
             emit(report)
             return int(report["status"] == "mismatch")
