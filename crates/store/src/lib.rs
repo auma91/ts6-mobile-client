@@ -19,7 +19,7 @@
 //! Restored profiles start locked with empty local metadata.
 //!
 //! ```
-//! use ts6_session::control::{Context, Control, Error};
+//! use ts6_session::control::{Context, Control, ReadyError};
 //! use ts6_session::ports::{AudioSource, Clock, Transport};
 //! use ts6_session::ChannelId;
 //! use ts6_store::{KeyPort, PeerFingerprint, Store};
@@ -31,8 +31,9 @@
 //!     verified_peer: Option<PeerFingerprint>,
 //!     keys: &impl KeyPort,
 //!     (transport, audio, clock): (T, A, C),
-//! ) -> Result<Control<T, A, C>, Error> {
+//! ) -> Result<Control<T, A, C>, ReadyError<T>> {
 //!     let keys = store.connection_keys(context, verified_peer, keys);
+//!     // On rejection the caller retains the transport to drain any pending quit.
 //!     Control::ready(context, channel, &keys, transport, audio, clock)
 //! }
 //! ```

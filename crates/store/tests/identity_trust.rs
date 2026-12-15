@@ -169,7 +169,9 @@ fn admission_checks_peer_scope_and_lock_before_platform_unlock() {
             Audio(&stops),
             FixedClock,
         );
-        assert!(matches!(result, Err(Error::Unverified)));
+        let rejected = result.err().expect("unverified peer");
+        assert_eq!(rejected.error, Error::Unverified);
+        assert_eq!(*rejected.transport.attempts.borrow(), [unrelated]);
     }
     assert!(platform.calls.borrow().is_empty());
     assert_eq!(*attempts.borrow(), [unrelated]);
@@ -294,7 +296,9 @@ fn failed_platform_unlock_retires_only_attempted_epoch_and_requires_fresh_epoch(
         Audio(&stops),
         FixedClock,
     );
-    assert!(matches!(result, Err(Error::KeyUnavailable)));
+    let rejected = result.err().expect("key unavailable");
+    assert_eq!(rejected.error, Error::KeyUnavailable);
+    assert!(rejected.transport.attempts.borrow().is_empty());
     assert!(attempts.borrow().is_empty());
     assert_eq!(*disconnected.borrow(), [failed]);
 
