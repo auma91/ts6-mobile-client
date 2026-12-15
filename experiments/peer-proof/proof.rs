@@ -83,6 +83,15 @@ pub enum Error {
 /// Local work limit on decoded bytes. No license semantics are inferred.
 pub const MAX_LICENSE_BYTES: usize = 4096;
 
+/// Validate the encodings of independently configured public inputs before
+/// opening. This proves neither the source of a pin nor current key possession.
+/// Agreement must still verify the reply against these same inputs.
+pub fn validate_trust_inputs(pin: &[u8], authorized_root: &[u8; 32]) -> Result<(), Error> {
+    parse_omega(pin).ok_or(Error::InvalidKey)?;
+    license::decode(authorized_root)?;
+    Ok(())
+}
+
 /// Require a canonical TS3 key supplied independently of the reply. Success
 /// covers only the license bytes. Anyone can replay them with a different beta.
 pub fn check_license_signature(pin: Option<&[u8]>, reply: ServerReply<'_>) -> Result<(), Error> {

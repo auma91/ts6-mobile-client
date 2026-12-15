@@ -5,7 +5,7 @@ use ts6_peer_proof::OsDisposable;
 #[path = "tests/support/resolver.rs"]
 mod resolver;
 #[path = "tests/support/mod.rs"]
-mod support;
+pub(crate) mod support;
 use resolver::*;
 use support::*;
 

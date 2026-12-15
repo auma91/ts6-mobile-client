@@ -1,5 +1,5 @@
 # Standalone foreground Windows PowerShell 5.1 owner. See README for invocation.
-# The only child is the fixed offline validator. Neither child mode can do DNS.
+# The only child is the fixed offline validator. No child mode can do DNS.
 $ErrorActionPreference = 'Stop'
 $PSModuleAutoLoadingPreference = 'None'
 $ProgressPreference = $WarningPreference = $InformationPreference = 'SilentlyContinue'
@@ -14,7 +14,11 @@ function Confirm-OfflineAddress([string]$Text, [switch]$Answers) {
         $info.RedirectStandardInput = $true
         $info.RedirectStandardOutput = $true
         $info.RedirectStandardError = $true
-        if ($Answers) {
+        if ($Answers -and $prepareOpening) {
+            $info.Arguments = '--prepare-opening'
+            $code = 8
+            $expected = 'Direct route resolved. Authorized host build required. No server traffic or login.' + [char]10
+        } elseif ($Answers) {
             $info.Arguments = '--preview-answers'
             $code = 0
             $expected = ''
@@ -89,11 +93,14 @@ function Invoke-DirectPreview {
 }
 
 try {
-    if ($args.Count -or $ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage' -or
+    $prepareOpening = $args.Count -eq 1 -and $args[0] -ceq '-PrepareOpening'
+    if (($args.Count -and !$prepareOpening) -or $ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage' -or
         $PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1 -or
         ![Console]::IsInputRedirected -or ![Environment]::Is64BitProcess) { exit 1 }
     $argv = [Environment]::GetCommandLineArgs()
-    if ($argv.Length -ne 6 -or $argv[1] -ne '-NoLogo' -or $argv[2] -ne '-NoProfile' -or
+    if ($argv.Length -ne (6 + [int]$prepareOpening) -or
+        ($prepareOpening -and $argv[6] -cne '-PrepareOpening') -or
+        $argv[1] -ne '-NoLogo' -or $argv[2] -ne '-NoProfile' -or
         $argv[3] -ne '-NonInteractive' -or $argv[4] -ne '-File' -or $argv[5] -ne $PSCommandPath -or
         $PSHOME -ne ([Environment]::SystemDirectory + '\WindowsPowerShell\v1.0') -or
         [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName -ne ($PSHOME + '\powershell.exe')) { exit 1 }
@@ -106,5 +113,6 @@ try {
         if ([IO.File]::GetAttributes($connect) -band [IO.FileAttributes]::ReparsePoint) { exit 1 }
     }
     Invoke-DirectPreview
+    if ($prepareOpening) { exit 8 }
     exit 0
 } catch { exit 1 }
