@@ -2,13 +2,16 @@ package org.ts6mobile.feature
 
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
-import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -25,12 +28,13 @@ import org.junit.Test
 class ClientRecreationTest {
     @get:Rule
     val compose = createAndroidComposeRule<ComponentActivity>()
+    private var readImeBottom: (() -> Int)? = null
 
     @Test
     fun activityRecreationRetainsTheCallDraftAndPreferencesButDropsPendingConsent() {
         val adapter = RecordingSession()
         val scenario = compose.activityRule.scenario
-        val content: @Composable () -> Unit = { ClientApp(adapter) }
+        val content: @Composable () -> Unit = { TestClient(adapter) }
         scenario.onActivity { it.setContent(content = content) }
 
         compose.onNodeWithContentDescription("Profile, Kai").performClick()
@@ -46,9 +50,12 @@ class ClientRecreationTest {
         compose.onNodeWithContentDescription("Minimize demo call").performClick()
         compose.onNodeWithContentDescription("Messages").performClick()
         compose.onNodeWithText("Mira").performClick()
-        compose.onNode(hasSetTextAction()).performTextInput("Keep the lantern ready")
+        val draft = compose.onNode(composer and hasText("Keep the lantern ready"))
+        compose.onNode(composer).assertIsDisplayed().performTextInput("Keep the lantern ready")
+        draft.assertIsDisplayed()
         compose.onNode(expandCall).performClick()
-        compose.onNodeWithText("Share").performClick()
+        waitForImeToClose()
+        compose.openShareOptions()
         compose.onNodeWithText("Review demo consent").performScrollTo().performClick()
         val staleConsent = compose.runOnIdle { requireNotNull(adapter.state?.consent) }
 
@@ -65,7 +72,7 @@ class ClientRecreationTest {
         }
         compose.onNodeWithContentDescription("Minimize demo call").performClick()
         compose.onNodeWithText("Private chat · Demo").assertIsDisplayed()
-        compose.onNodeWithText("Keep the lantern ready").assertIsDisplayed()
+        draft.assertIsDisplayed()
         compose.onNodeWithContentDescription("Mic off. Unmute demo microphone").assertIsDisplayed()
         compose.onNodeWithContentDescription("Back").performClick()
         compose.onNodeWithContentDescription("Northstar server, demo online").performClick()
@@ -84,7 +91,7 @@ class ClientRecreationTest {
     fun stoppingTheActivityClearsShareAndMicAndDismissesPendingConsent() {
         val adapter = RecordingSession()
         val scenario = compose.activityRule.scenario
-        scenario.onActivity { it.setContent { ClientApp(adapter) } }
+        scenario.onActivity { it.setContent { TestClient(adapter) } }
         compose.onNodeWithContentDescription("Northstar server, demo online").performClick()
         compose.onNodeWithText("Campfire").performClick()
         compose.onNodeWithText("Join muted").performClick()
@@ -92,8 +99,9 @@ class ClientRecreationTest {
         compose.onNodeWithText("Allow demo microphone").performClick()
         compose.onNodeWithText("Done").performScrollTo().performClick()
         compose.onNodeWithText("Unmute").performClick()
+        compose.onNodeWithText("Demo mic is on").assertIsDisplayed()
 
-        compose.onNodeWithText("Share").performClick()
+        compose.openShareOptions()
         compose.onNodeWithText("Review demo consent").performScrollTo().performClick()
         val consent = compose.runOnIdle { requireNotNull(adapter.state?.consent) }
 
@@ -108,17 +116,35 @@ class ClientRecreationTest {
         }
 
         // The same call can start a share again after fresh consent.
-        compose.onNodeWithText("Share").performClick()
+        compose.openShareOptions()
         compose.onNodeWithText("Review demo consent").performScrollTo().performClick()
         compose.onNodeWithText("Start demo share").performScrollTo().performClick()
         compose.onNodeWithContentDescription("Stop sharing").assertIsDisplayed()
         compose.onNodeWithContentDescription("Open channel chat").performClick()
-        compose.onNode(hasSetTextAction()).performTextInput("Draft during share")
+        val draft = compose.onNode(composer and hasText("Draft during share"))
+        compose.onNode(composer).assertIsDisplayed().performTextInput("Draft during share")
+        draft.assertIsDisplayed()
 
         scenario.moveToState(Lifecycle.State.CREATED).moveToState(Lifecycle.State.RESUMED)
         compose.onNodeWithContentDescription("Stop sharing").assertDoesNotExist()
         compose.onNodeWithContentDescription("Mic off. Unmute demo microphone").assertIsDisplayed()
-        compose.onNodeWithText("Draft during share").assertIsDisplayed()
+        waitForImeToClose()
+        draft.assertIsDisplayed()
         compose.runOnIdle { assertEquals(Call(consent.room), requireNotNull(adapter.state).call) }
+    }
+
+    @Composable
+    private fun TestClient(adapter: SessionAdapter) {
+        val ime = WindowInsets.ime
+        val density = LocalDensity.current
+        SideEffect { readImeBottom = { ime.getBottom(density) } }
+        ClientApp(adapter)
+    }
+
+    private fun waitForImeToClose() {
+        // Window inset changes run on the device clock and can move targets after Compose idles.
+        compose.waitUntil(timeoutMillis = 5_000) {
+            compose.runOnUiThread { readImeBottom?.invoke() == 0 }
+        }
     }
 }

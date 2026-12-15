@@ -45,6 +45,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -57,6 +58,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+
+internal const val InboxSearchTag = "inbox-search"
+internal const val ChatSearchTag = "chat-search"
+internal const val ComposerTag = "message-composer"
 
 @Composable
 internal fun ServerRail(
@@ -216,7 +221,7 @@ internal fun Inbox(
     Column(Modifier.fillMaxSize()) {
         PageTitle("Messages", if (state.online) "Local demo" else "Local demo · Offline")
         val searchLabel = if (LocalDensity.current.fontScale >= 1.6f) "Search messages" else "Search on this device"
-        Finder(query, search, searchLabel, Modifier.padding(horizontal = 16.dp))
+        Finder(query, search, searchLabel, Modifier.padding(horizontal = 16.dp).testTag(InboxSearchTag))
         Column(Modifier.weight(1f).verticalScroll(scroll).padding(top = 12.dp, bottom = 12.dp)) {
             val connected = adapter.rooms.firstOrNull { it.id == state.call?.room }
             if (connected != null && query.isBlank()) {
@@ -484,7 +489,7 @@ internal fun Chat(
         if (searchOpen) {
             Finder(
                 query, { viewState.query = it }, "Search messages",
-                Modifier.padding(horizontal = 16.dp).focusRequester(searchFocus), short = short,
+                Modifier.padding(horizontal = 16.dp).focusRequester(searchFocus).testTag(ChatSearchTag), short = short,
             )
         }
         val showNotice = !online || !roomAccess
@@ -534,7 +539,7 @@ internal fun Chat(
             ) {
                 OutlinedTextField(
                     value = draft, onValueChange = edit, shape = corners,
-                    modifier = Modifier.weight(1f).semantics { if (short) contentDescription = "Message" },
+                    modifier = Modifier.weight(1f).testTag(ComposerTag).semantics { if (short) contentDescription = "Message" },
                     label = if (short) null else { { Text(if (largeType) "Message" else "Message ${thread.title}") } },
                     placeholder = if (short) { { Text("Message", style = fieldStyle) } } else null,
                     maxLines = if (short) 1 else 4,

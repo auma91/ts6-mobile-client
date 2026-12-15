@@ -36,6 +36,8 @@ import androidx.compose.runtime.retain.retain
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -122,6 +124,13 @@ private fun PreviewState.Content() {
     val page = navigation.last()
     var overlay by remember(this) { mutableStateOf<Overlay?>(null) }
     var shareOptions by remember(this) { mutableStateOf(ShareOptions()) }
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+
+    fun endTextInput() {
+        focus.clearFocus()
+        keyboard?.hide()
+    }
 
     fun showOverlay(target: Overlay?) {
         if (target != Overlay.ShareConsent) cancelConsent()
@@ -139,6 +148,7 @@ private fun PreviewState.Content() {
             submit(Intent.InterruptTransmission)
         }
         if (overlay == Overlay.Share || overlay == Overlay.ShareConsent) showOverlay(null)
+        endTextInput()
     }
 
     val activity = LocalActivity.current
@@ -167,9 +177,14 @@ private fun PreviewState.Content() {
         }
     }
 
-    fun showPage(target: Page) {
+    fun navigateTo(target: List<Page>) {
+        if (navigation != target) endTextInput()
         showOverlay(null)
-        if (navigation.last() != target) navigation = navigation + target
+        navigation = target
+    }
+
+    fun showPage(target: Page) {
+        navigateTo(if (navigation.last() == target) navigation else navigation + target)
     }
 
     fun openChat(id: ThreadId) {
@@ -182,8 +197,7 @@ private fun PreviewState.Content() {
     }
 
     fun goBack() {
-        showOverlay(null)
-        if (navigation.size > 1) navigation = navigation.dropLast(1)
+        navigateTo(if (navigation.size > 1) navigation.dropLast(1) else navigation)
     }
 
     fun openRoom(room: Room) {
@@ -195,8 +209,7 @@ private fun PreviewState.Content() {
     fun leave() {
         submit(Intent.Leave)
         watchDemo = false
-        showOverlay(null)
-        navigation = navigation.filterNot { it == Page.Stage }
+        navigateTo(navigation.filterNot { it == Page.Stage })
     }
 
     fun toggleMic() {
@@ -259,19 +272,12 @@ private fun PreviewState.Content() {
                                 online = session.online,
                                 inVoice = call != null,
                                 unread = adapter.threads.filter { it.id !in session.read }.sumOf { it.unread },
-                                openInbox = {
-                                    showOverlay(null)
-                                    navigation = listOf(Page.Inbox)
-                                },
-                                openServer = {
-                                    showOverlay(null)
-                                    navigation = listOf(Page.Inbox, Page.Tree)
-                                },
+                                openInbox = { navigateTo(listOf(Page.Inbox)) },
+                                openServer = { navigateTo(listOf(Page.Inbox, Page.Tree)) },
                                 add = { showOverlay(Overlay.About) },
                                 openProfile = {
                                     profileTab = ProfileTab.Profile
-                                    navigation = navigation.filterNot { it == Page.Settings || it == Page.Profile }
-                                    showPage(Page.Profile)
+                                    navigateTo(navigation.filterNot { it == Page.Settings || it == Page.Profile } + Page.Profile)
                                 },
                             )
                         }
@@ -298,14 +304,14 @@ private fun PreviewState.Content() {
                                     selectedRoom, ::openRoom, ::openChat,
                                     { showOverlay(Overlay.Connection) }, { showOverlay(Overlay.Person(it)) },
                                 )
-                                is Page.Chat -> {
+                                is Page.Chat -> BoxWithConstraints(Modifier.fillMaxSize()) {
                                     val thread = page.thread
                                     Chat(
                                         thread = adapter.threads.first { it.id == thread },
                                         viewState = conversations.getValue(thread),
                                         messages = adapter.messages(session, thread),
                                         online = session.online, draft = drafts[thread].orEmpty(),
-                                        short = short,
+                                        short = maxHeight < 360.dp,
                                         roomAccess = adapter.rooms.none { it.thread == thread && it.id != session.call?.room },
                                         edit = { drafts = drafts + (thread to it) },
                                         send = {
@@ -353,8 +359,7 @@ private fun PreviewState.Content() {
                                     openConnection = { showOverlay(Overlay.Connection) },
                                     openIdentity = {
                                         profileTab = ProfileTab.Identities
-                                        navigation = navigation.filterNot { it == Page.Settings }
-                                        showPage(Page.Profile)
+                                        navigateTo(navigation.filterNot { it == Page.Settings })
                                     },
                                     back = ::goBack,
                                 )
@@ -374,11 +379,14 @@ private fun PreviewState.Content() {
                 contentColor = p.ink,
             ) {
                 if (call != null && activeRoom != null) {
-                    CallStrip(
-                        server = adapter.serverName, room = activeRoom, call = call, elapsed = elapsed,
-                        expand = ::openStage,
-                        mic = ::toggleMic, stop = ::stopShare, leave = ::leave,
-                    )
+                    BoxWithConstraints {
+                        val largeType = LocalDensity.current.fontScale >= 1.6f
+                        CallStrip(
+                            server = adapter.serverName, room = activeRoom, call = call, elapsed = elapsed,
+                            expand = ::openStage, mic = ::toggleMic, stop = ::stopShare, leave = ::leave,
+                            compact = maxHeight < 360.dp || (maxWidth < 440.dp && largeType),
+                        )
+                    }
                 }
                 when (visibleOverlay) {
                     is Overlay.Join -> JoinSheet(
@@ -411,8 +419,10 @@ private fun PreviewState.Content() {
                         room = requireNotNull(activeRoom), options = shareOptions,
                         update = { shareOptions = it }, close = ::dismiss,
                         choose = {
-                            submit(Intent.RequestShare(shareOptions))
-                            if (session.consent != null) showOverlay(Overlay.ShareConsent)
+                            if (overlay == Overlay.Share) {
+                                submit(Intent.RequestShare(shareOptions))
+                                if (session.consent != null) showOverlay(Overlay.ShareConsent)
+                            }
                         },
                     )
                     Overlay.ShareConsent -> session.consent?.let { consent ->
@@ -454,10 +464,7 @@ private fun PreviewState.Content() {
                         name = it
                         showOverlay(null)
                     }
-                    Overlay.About -> DemoAboutSheet(adapter.serverName, ::dismiss) {
-                        showOverlay(null)
-                        navigation = listOf(Page.Inbox, Page.Tree)
-                    }
+                    Overlay.About -> DemoAboutSheet(adapter.serverName, ::dismiss) { navigateTo(listOf(Page.Inbox, Page.Tree)) }
                 }
             }
         }

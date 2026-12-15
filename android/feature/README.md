@@ -1,6 +1,6 @@
 # Android demo feature
 
-`org.ts6mobile.feature.ClientApp()` opens the native Material 3 Compose preview. Northstar, its conversations and its media are deterministic synthetic data. The demo keeps state in memory and uses locally drawn illustrations. Activity recreation retains the call, conversation, drafts, selection and preferences in memory. It cancels pending share consent. A fresh process starts a new demo.
+`org.ts6mobile.feature.ClientApp()` opens the native Material 3 Compose preview. Northstar, its conversations and its media are deterministic synthetic data. The demo keeps state in memory and uses locally drawn illustrations. Locking the device or stopping the activity ends the simulated share, clears pending share consent and turns off the demo microphone. The call and drafts stay in memory. Starting another share requires fresh consent. Activity recreation also retains the conversation, selection and preferences. A fresh process starts a new demo.
 
 ## Try the preview
 

@@ -12,6 +12,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertHeightIsAtLeast
@@ -19,9 +20,12 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
-import androidx.compose.ui.test.isDisplayed
-import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDisplayed
+import androidx.compose.ui.test.junit4.ComposeTestRule
+import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -44,12 +48,12 @@ class ClientFlowTest {
         openCampfire()
         compose.onNodeWithText("Your mic is off").assertIsDisplayed()
 
-        compose.onNodeWithText("Share").performClick()
+        compose.openShareOptions()
         compose.onNodeWithText("Review demo consent").performScrollTo().performClick()
         compose.onNodeWithText("Cancel").performScrollTo().performClick()
         compose.onNodeWithContentDescription("Stop sharing").assertDoesNotExist()
 
-        compose.onNodeWithText("Share").performClick()
+        compose.openShareOptions()
         compose.onNodeWithText("Review demo consent").performScrollTo().performClick()
         compose.onNodeWithText("Start demo share").performScrollTo().performClick()
         compose.onNodeWithContentDescription("Open channel chat").performClick()
@@ -75,7 +79,7 @@ class ClientFlowTest {
             }
         }
         openCampfire()
-        compose.onNodeWithText("Share").performClick()
+        compose.openShareOptions()
         compose.onNodeWithText("One app").performScrollTo().performClick()
         compose.onNodeWithText("Review demo consent").performScrollTo().performClick()
         compose.onNodeWithText("Start demo share").performScrollTo().performClick()
@@ -99,13 +103,14 @@ class ClientFlowTest {
         assertEquals(source.getUnclippedBoundsInRoot(), source.getBoundsInRoot())
         compose.onNodeWithText("Mic off", useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithContentDescription("Back").assertIsDisplayed()
-        compose.onNode(hasSetTextAction()).performTextInput("Bring a lantern")
+        compose.onNode(composer).assertIsDisplayed().performTextInput("Bring a lantern")
         compose.onNodeWithContentDescription("Search this conversation").performClick()
-        compose.onNode(hasSetTextAction()).performTextInput("Count")
-        compose.onNodeWithText("Count").assertIsDisplayed()
+        val chatSearch = hasTestTag(ChatSearchTag) and hasSetTextAction()
+        compose.onNode(chatSearch).assertIsDisplayed().performTextInput("Count")
+        compose.onNode(chatSearch and hasText("Count")).assertIsDisplayed()
         stop.assertIsDisplayed()
         compose.onNodeWithContentDescription("Close chat search").performClick()
-        compose.onNodeWithText("Bring a lantern").assertIsDisplayed()
+        compose.onNode(composer and hasText("Bring a lantern")).assertIsDisplayed()
         send.performClick()
         assertEquals("Bring a lantern", compose.runOnIdle { adapter.state?.sent?.values?.single()?.single()?.body })
         compose.runOnIdle { viewport.value = 256.dp }
@@ -140,7 +145,7 @@ class ClientFlowTest {
         compose.onNodeWithContentDescription("Minimize demo call").performClick()
         compose.onNodeWithContentDescription("Messages").performClick()
         compose.onNodeWithText("Mira").performClick()
-        compose.onNode(hasSetTextAction()).performTextInput("Bring the map")
+        compose.onNode(composer).assertIsDisplayed().performTextInput("Bring the map")
 
         compose.onNode(expandCall).performClick()
         compose.onNodeWithContentDescription("Open channel chat").performClick()
@@ -149,7 +154,7 @@ class ClientFlowTest {
         compose.onNodeWithContentDescription("Minimize demo call").performClick()
 
         compose.onNodeWithText("Private chat · Demo").assertIsDisplayed()
-        compose.onNodeWithText("Bring the map").assertIsDisplayed()
+        compose.onNode(composer and hasText("Bring the map")).assertIsDisplayed()
         compose.onNodeWithContentDescription("Mic off. Unmute demo microphone").assertIsDisplayed()
     }
 
@@ -208,7 +213,7 @@ class ClientFlowTest {
         compose.onNodeWithText("Summit").performScrollTo().performClick()
         compose.onNodeWithText("Join muted").performScrollTo().performClick()
         compose.onNodeWithContentDescription("Open channel chat").performClick()
-        compose.onNode(hasSetTextAction()).performTextInput("Found the trailhead")
+        compose.onNode(composer).assertIsDisplayed().performTextInput("Found the trailhead")
         compose.onNodeWithContentDescription("Send demo message").performClick()
         assertEquals(summitThread, compose.runOnIdle { sentTo })
     }
@@ -245,11 +250,11 @@ class ClientFlowTest {
     @Test
     fun inboxSearchAndComposerKeepTheSelectedConversation() {
         compose.setContent { ClientApp() }
-        compose.onNode(hasSetTextAction()).performTextInput("Mir")
+        compose.onNode(hasTestTag(InboxSearchTag) and hasSetTextAction()).performTextInput("Mir")
         compose.onNodeWithText("Jonah").assertDoesNotExist()
         compose.onNodeWithText("Mira").performClick()
-        compose.onNodeWithText("Private chat · Demo").assertIsDisplayed()
-        compose.onNode(hasSetTextAction()).performTextInput("Meet near the lodge")
+        compose.onNode(hasText("Mira") and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)).assertIsDisplayed()
+        compose.onNode(composer).assertIsDisplayed().performTextInput("Meet near the lodge")
         compose.onNodeWithContentDescription("Send demo message").performClick()
         // IME resizing runs on the device clock, outside Compose's test clock.
         compose.waitUntil(timeoutMillis = 5_000) {
@@ -281,10 +286,18 @@ class ClientFlowTest {
     }
 
     private fun openShareConsent() {
-        compose.onNodeWithText("Share").performClick()
+        compose.openShareOptions()
         compose.onNodeWithText("Review demo consent").performScrollTo().performClick()
         compose.onNodeWithText("Confirm demo share").assertIsDisplayed()
     }
+}
+
+internal val composer = hasTestTag(ComposerTag) and hasSetTextAction()
+
+internal fun ComposeTestRule.openShareOptions() {
+    onNodeWithText("Share").assertIsDisplayed().performClick()
+    // A modal sheet has its own window, whose attachment can outlast Compose idleness.
+    waitUntil(timeoutMillis = 5_000) { onNodeWithText("Share screen").isDisplayed() }
 }
 
 internal val expandCall = SemanticsMatcher("expand demo call") {
