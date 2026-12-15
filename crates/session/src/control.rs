@@ -34,27 +34,59 @@ pub struct AudioCapture {
     generation: u64,
 }
 
+// Only uniqueness is shared across owners. Never wrap and reissue an old value.
+fn next_generation(last: &AtomicU64) -> Result<u64, Error> {
+    last.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        value.checked_add(1)
+    })
+    .map(|previous| previous + 1)
+    .map_err(|_| Error::Busy)
+}
+
 impl AudioCapture {
     fn allocate(context: Context) -> Result<Self, Error> {
-        // Only uniqueness is shared across control instances. Each source owns its gate.
         static LAST: AtomicU64 = AtomicU64::new(0);
-        let previous = LAST
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                value.checked_add(1)
-            })
-            .map_err(|_| Error::Busy)?;
         Ok(Self {
             context,
-            generation: previous + 1,
+            generation: next_generation(&LAST)?,
         })
     }
 }
 
+/// A candidate until admitted by `Control`. Copy the full snapshot context
+/// when creating commands or registering callbacks. Never retag delayed work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Context {
     pub server: Id,
     pub identity: Id,
     pub epoch: Id,
+    instance: u64,
+}
+
+impl Context {
+    /// Describe the synchronized candidate for `Control::ready` or `Control::reconnect`.
+    pub const fn new(server: Id, identity: Id, epoch: Id) -> Self {
+        Self {
+            server,
+            identity,
+            epoch,
+            instance: 0,
+        }
+    }
+
+    fn admit(self, keys: &impl KeyPort, transport: &mut impl Transport) -> Result<Self, Error> {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        // The caller may have copied a previous snapshot, even from another owner.
+        let candidate = Self::new(self.server, self.identity, self.epoch);
+        let instance = keys
+            .unlock_for_attempt(candidate)
+            .and_then(|_| next_generation(&LAST))
+            .inspect_err(|_| transport.disconnect(candidate))?;
+        Ok(Self {
+            instance,
+            ..candidate
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -373,6 +405,7 @@ enum Write {
 
 impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
     /// Take ownership of synchronized transport at a confirmed placement.
+    /// On success, bind the adapter to the newly issued `snapshot().context`.
     pub fn ready(
         context: Context,
         channel: ChannelId,
@@ -382,8 +415,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         clock: C,
     ) -> Result<Self, Error> {
         audio.stop_and_purge();
-        keys.unlock_for_attempt(context)
-            .inspect_err(|_| transport.disconnect(context))?;
+        let context = context.admit(keys, &mut transport)?;
         let mut room = Session::default();
         room.apply(context.epoch.get(), Event::Ready(channel));
         let view = View {
@@ -1058,6 +1090,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
     }
 
     /// Admit a synchronized transport context at an epoch newer than every prior attempt.
+    /// On success, bind new callbacks to the newly issued `snapshot().context`.
     pub fn reconnect(
         &mut self,
         context: Context,
@@ -1078,9 +1111,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
             return Err(Error::Stale);
         }
         self.highest_attempted_epoch = context.epoch;
-        keys.unlock_for_attempt(context)
-            .inspect_err(|_| self.transport.disconnect(context))?;
-        self.state.context = context;
+        self.state.context = context.admit(keys, &mut self.transport)?;
         self.sequence = 0;
         self.last_id = 0;
         self.history.clear();
