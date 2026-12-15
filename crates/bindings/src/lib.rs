@@ -362,7 +362,21 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
     }
 }
 
-impl<B: Backend, D: Clock, A: AudioSource, C: Clock> Session<&RefCell<Driver<B, D>>, A, C> {
+impl<'a, B: Backend, D: Clock, A: AudioSource, C: Clock> Session<&'a RefCell<Driver<B, D>>, A, C> {
+    /// Open only after the setup driver's Ready event. Release the poll borrow
+    /// first and retain the driver to drain quit or collect a rejected handoff.
+    /// Cancel an unbound attempt with [Driver::cancel_setup]. Once published,
+    /// use [Session::close] to revoke capture and close the session.
+    pub fn open_driver(
+        driver: &'a RefCell<Driver<B, D>>,
+        candidate: Context,
+        keys: &impl KeyPort,
+        audio: A,
+        clock: C,
+    ) -> Result<Self, Error> {
+        Driver::ready(driver, candidate, keys, audio, clock).map(Self::open)
+    }
+
     /// Bind the synchronized driver before publishing the new scope to subscribers.
     pub fn reconnect_driver(
         &self,
