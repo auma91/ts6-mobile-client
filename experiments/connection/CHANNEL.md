@@ -47,8 +47,14 @@ No callback runs between that sample and the write.
 The guard checks placement, send permission and the weak request reference.
 Losing send permission alone still permits reads, ACKs and disconnect.
 
-During quit, the tighter of the session and closing deadlines bounds each
-new socket operation. After a receive or ACK, a valid but expired clock
+Each read or write carries the earliest applicable absolute cutoff from
+the framing layer. The socket checks it after the final authority sample.
+This includes the last outstanding receipt window even when sending an
+ACK for unrelated input. If that window closes first, retire the transport
+without acknowledging input that the owner must discard.
+
+During quit the closing deadline can shorten this window. After a receive
+or ACK, a valid but expired clock
 sample still reaches the terminal drain so it can retain an authenticated
 denial. Expiry cannot authorize another write or confirm a late success.
 Withdrawal, changed scope and clock reversal still invalidate the result.

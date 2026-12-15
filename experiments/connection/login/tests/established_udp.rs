@@ -237,7 +237,9 @@ fn withdrawal_scope_and_clock_changes_block_even_a_previously_checked_write() {
                 _ => {}
             }
             live.set((fault != "cancel").then_some(changed));
-            assert!(port.send_to(sealed[0].as_bytes(), binding.peer).is_err());
+            assert!(port
+                .send_to(sealed[0].as_bytes(), binding.peer, END)
+                .is_err());
             live.set(Some(original));
             assert!(port.sample().is_none());
             quiet(&server);
@@ -273,12 +275,12 @@ fn refuses_foreign_destinations_and_truncated_input() {
         let result = UdpPort::new(other, addr, &setup, auth, binding, END, sample);
         assert_eq!(result.err(), Some(Error::Stale));
         let mut port = UdpPort::new(socket, local, &setup, auth, binding, END, sample).unwrap();
-        assert!(port.send_to(b"test", local).is_err());
+        assert!(port.send_to(b"test", local, END).is_err());
         quiet(&server);
         for (size, capacity) in [(501, 501), (800, 501), (500, 499)] {
             let mut buf = [0; 501];
             assert_eq!(server.send(&vec![1; size]).unwrap(), size);
-            wait(|| match port.recv_from(&mut buf[..capacity]) {
+            wait(|| match port.recv_from(&mut buf[..capacity], END) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
                 Err(_) => Some(()),
                 Ok(_) => panic!("released a truncated packet"),
@@ -333,7 +335,9 @@ fn expiry_during_final_authority_sample_prevents_the_write() {
         armed.set(true);
         let mut framing = frames();
         let sealed = framing.seal_command(b"test").unwrap();
-        assert!(port.send_to(sealed[0].as_bytes(), binding.peer).is_err());
+        assert!(port
+            .send_to(sealed[0].as_bytes(), binding.peer, END)
+            .is_err());
         assert_eq!(live.get().now, END);
         quiet(&server);
         assert!(port.sample().is_none());
@@ -360,20 +364,20 @@ impl Port for Edge<'_> {
         self.udp.sample()
     }
 
-    fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    fn recv_from(&mut self, buf: &mut [u8], cutoff: Duration) -> io::Result<(usize, SocketAddr)> {
         self.operation.set(Operation::Read);
-        let result = self.udp.recv_from(buf);
+        let result = self.udp.recv_from(buf, cutoff);
         self.operation.set(Operation::Idle);
         result
     }
 
-    fn send_to(&mut self, bytes: &[u8], peer: SocketAddr) -> io::Result<usize> {
+    fn send_to(&mut self, bytes: &[u8], peer: SocketAddr, cutoff: Duration) -> io::Result<usize> {
         self.operation.set(if channel::is_command(bytes)? {
             Operation::Command
         } else {
             Operation::Ack
         });
-        let result = self.udp.send_to(bytes, peer);
+        let result = self.udp.send_to(bytes, peer, cutoff);
         self.operation.set(Operation::Idle);
         result
     }
@@ -436,6 +440,12 @@ fn quit_denial_survives_session_expiry_only_with_live_authority() {
     }
 }
 
+#[test]
+#[ignore = "coordinator only: opens IPv4 loopback sockets"]
+fn final_receipt_cutoff_prevents_a_late_notification_ack() {
+    channel_edge("retry cutoff");
+}
+
 fn channel_edge(fault: &str) {
     use ts6_session::{control::Control, ports::mock::MockKey};
     use Operation::*;
@@ -484,7 +494,9 @@ fn channel_edge(fault: &str) {
         let sender = Route::capture(auth.token(), &mut chat, &control).unwrap();
         assert!(listener != sender && listener.same_placement(sender));
         route.set(Some(sender));
-        reply = if matches!(fault, "late ack" | "listen only") {
+        reply = if fault == "retry cutoff" {
+            packet(31, 0x22, b"notifytextmessage msg=test")
+        } else if matches!(fault, "late ack" | "listen only") {
             packet(31, 0x22, b"error id=0 msg=ok return_code=1")
         } else {
             packet(31, 0x22, b"error id=2568 msg=denied return_code=1")
@@ -517,6 +529,7 @@ fn channel_edge(fault: &str) {
                 }
                 (Read | Command | Ack, _, "listen only") => route.set(Some(listener)),
                 (Ack, 2, "expire after ack") => set_time(END),
+                (Ack, 1, "retry cutoff") => set_time(Duration::from_millis(751)),
                 (Ack, 2, "cancel after ack") => live.set(None),
                 (Ack, 2, "rebind after ack") => {
                     let mut changed = live.get().unwrap();
@@ -561,6 +574,31 @@ fn channel_edge(fault: &str) {
             chat.send(&mut control, draft, id(1)).unwrap();
             assert!(slot.take().unwrap().step().is_err());
             assert_eq!(request.take().is_some(), fault != "drop in current");
+            quiet(&server);
+            return;
+        }
+        if fault == "retry cutoff" {
+            slot.replace(Some(channel));
+            let draft = chat
+                .draft(&control, scope, Target::Channel(id(4)), "pending")
+                .unwrap();
+            chat.send(&mut control, draft, id(1)).unwrap();
+            let mut channel = slot.take().unwrap();
+            for ms in [1, 251, 501] {
+                set_time(Duration::from_millis(ms));
+                assert!(matches!(channel.step(), Ok(channel::Step::Progress)));
+                assert_eq!(read(&server)[12], 0x22);
+            }
+            set_time(Duration::from_millis(750));
+            samples.set(0);
+            assert_eq!(server.send(&reply).unwrap(), reply.len());
+            let error = wait(|| match channel.step() {
+                Ok(channel::Step::IdleUntil(_)) => None,
+                Err(error) => Some(error),
+                _ => panic!("notification crossed the retry deadline"),
+            });
+            assert_eq!(error, established::Error::RetryLimit);
+            assert_eq!(live.get().unwrap().now, Duration::from_millis(751));
             quiet(&server);
             return;
         }
