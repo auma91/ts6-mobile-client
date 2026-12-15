@@ -32,10 +32,10 @@ class InteropTests(unittest.TestCase):
         self.assertNotIn(CANARY.encode(), result.stderr)
         self.assertIn(result.stderr.strip(), (
             b"Rejected interoperability input.",
-            b"Usage: interop.py sample {ts3|ts6} or interop.py compare [FILE]",
+            b"Usage: interop.py {sample|replay} {ts3|ts6} or interop.py compare [FILE]",
         ))
 
-    def test_both_profiles_replay_deterministically(self):
+    def test_both_sample_profiles_compare_deterministically(self):
         for profile in ("ts3", "ts6"):
             with self.subTest(profile=profile):
                 sample = self.sample(profile)
