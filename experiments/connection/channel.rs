@@ -1,6 +1,7 @@
 //! Nonshipping channel text for one externally admitted, settled placement.
 //! This module cannot authenticate a peer or turn opening material into a session.
 
+use crate::login::Continuation;
 use std::{
     cell::{Cell, RefCell},
     io,
@@ -26,7 +27,7 @@ use ts6_session::{
     control::{Command, Context, Control, Error, Outcome, Phase},
     ports::{AudioSource, Clock, Transport},
     roster::{Roster, Stamp},
-    transport::{Authentication, Frame, SetupToken},
+    transport::{welcome::Welcome, Authentication, Frame, SetupToken},
     ChannelId,
 };
 
@@ -66,8 +67,43 @@ impl Registration {
         payloads: Payloads,
         frames: CommandsWithAcks,
         deadline: Duration,
-        mut port: P,
+        port: P,
     ) -> Result<Channel<P>, established::Error> {
+        let state = Rc::new(IoState::default());
+        let (checked, route) = self.checked(issued, port, &state, None)?;
+        let wire = Established::new(frames, self.binding, deadline, checked)?;
+        Ok(self.channel(wire, route, state, last_sequence, payloads))
+    }
+
+    /// Consume the original login on the same Backend connection. Before
+    /// finishing login, drive [crate::login::Login::step] until
+    /// [crate::login::Login::settled] confirms the last clientinit receipt.
+    /// After independent admission, publish the settled [Route] and supply
+    /// the exact `bind_context` value. Failure retires both owners without I/O.
+    /// Publish any admitted member view before pumping the channel. Drop the
+    /// channel on an intervening gap to revoke the unpublished witness.
+    pub fn continue_login<P: ChannelPort>(
+        mut self,
+        issued: Context,
+        payloads: Payloads,
+        login: Continuation<P>,
+    ) -> Result<Channel<P>, established::Error> {
+        let (transport, welcome, last_sequence) =
+            login.into_channel_parts(self.setup, self.binding)?;
+        let state = Rc::new(IoState::default());
+        let (wire, route) = transport.wrap_port(self.binding, |port| {
+            self.checked(issued, port, &state, Some(welcome))
+        })?;
+        Ok(self.channel(wire, route, state, last_sequence, payloads))
+    }
+
+    fn checked<P: ChannelPort>(
+        &mut self,
+        issued: Context,
+        mut port: P,
+        state: &Rc<IoState>,
+        welcome: Option<Welcome>,
+    ) -> Result<(Checked<P>, Route), established::Error> {
         let route = port.route().ok_or(established::Error::Cancelled)?;
         if route.setup != self.setup
             || route.context != issued
@@ -79,14 +115,24 @@ impl Registration {
         self.outcomes
             .bind_context(issued)
             .map_err(|_| established::Error::Stale)?;
-        let state = Rc::new(IoState::default());
         let checked = Checked {
             port,
             route,
             state: state.clone(),
+            _welcome: welcome,
         };
-        let wire = Established::new(frames, self.binding, deadline, checked)?;
-        Ok(Channel {
+        Ok((checked, route))
+    }
+
+    fn channel<P>(
+        self,
+        wire: Established<Checked<P>>,
+        route: Route,
+        state: Rc<IoState>,
+        last_sequence: NonZeroU64,
+        payloads: Payloads,
+    ) -> Channel<P> {
+        Channel {
             wire: Some(wire),
             binding: self.binding,
             route,
@@ -96,7 +142,7 @@ impl Registration {
             outcomes: self.outcomes,
             blocked: false,
             flight: false,
-        })
+        }
     }
 }
 
@@ -177,6 +223,8 @@ struct Checked<P> {
     port: P,
     route: Route,
     state: Rc<IoState>,
+    // Dropping the decoder revokes the original membership witness.
+    _welcome: Option<Welcome>,
 }
 
 impl<P: ChannelPort> Port for Checked<P> {
