@@ -13,6 +13,7 @@ path = "connection.rs"
 [dependencies]
 getrandom = "=0.2.17"
 sha2 = { version = "=0.10.9", default-features = false }
+ts6-audio = { path = "../../crates/audio" }
 ts6-session = { path = "../../crates/session" }
 ts6-peer-proof = { path = "../peer-proof" }
 ts6-command-frames = { path = "../command-frames" }
