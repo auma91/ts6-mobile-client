@@ -61,7 +61,11 @@ impl LegacyRecords {
             candidate.register_profile(identity, handle)?;
         }
         for &(scope, fingerprint) in &self.peers {
-            candidate.confirm_peer(scope, None, fingerprint)?;
+            let review = candidate.prepare_peer(scope, fingerprint)?;
+            if review.previous().is_some() {
+                return Err(StoreError::TrustConflict);
+            }
+            candidate.confirm_peer(review)?;
         }
         for (scope, bookmark) in &self.bookmarks {
             let row = Bookmark::new(bookmark.id, bookmark.endpoint.clone());

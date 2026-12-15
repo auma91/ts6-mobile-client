@@ -2,6 +2,7 @@
 //! The transport and device ports run outside a real-time callback.
 use crate::files::ApprovedTransfer;
 use crate::ports::{Admission, AudioSource, Clock, KeyPort, Transport};
+use crate::transport::KeyRequest;
 use crate::{ChannelId, Event, RequestId, Session, Share};
 use std::collections::VecDeque;
 use std::num::NonZeroU64 as Id;
@@ -74,32 +75,39 @@ impl Context {
             instance: 0,
         }
     }
+}
 
+impl KeyRequest {
     fn admit(
         self,
         previous: Option<Context>,
         channel: ChannelId,
         keys: &impl KeyPort,
         transport: &mut impl Transport,
-    ) -> Result<Self, Error> {
+    ) -> Result<Context, Error> {
         static LAST: AtomicU64 = AtomicU64::new(0);
         // The caller may have copied a previous snapshot, even from another owner.
-        let candidate = Self::new(self.server, self.identity, self.epoch);
-        let result = keys
-            .unlock_for_attempt(candidate)
-            .and_then(|_| next_generation(&LAST))
-            .and_then(|instance| {
-                let issued = Self {
-                    instance,
-                    ..candidate
-                };
-                transport.bind_scope(Admission {
-                    previous,
-                    channel,
-                    issued,
-                })?;
-                Ok(issued)
-            });
+        let context = self.context;
+        let candidate = Context::new(context.server, context.identity, context.epoch);
+        let result = if self.token.is_some() {
+            keys.unlock_for_connection(&self)
+        } else {
+            keys.unlock_for_attempt(candidate)
+        }
+        .and_then(|_| next_generation(&LAST))
+        .and_then(|instance| {
+            let issued = Context {
+                instance,
+                ..candidate
+            };
+            transport.bind_scope(Admission {
+                previous,
+                channel,
+                issued,
+                token: self.token,
+            })?;
+            Ok(issued)
+        });
         result.map_err(|error| {
             transport.disconnect(candidate);
             if transport.terminal_failure(candidate) {
@@ -478,9 +486,10 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         clock: C,
     ) -> Result<Self, ReadyError<T>> {
         audio.stop_and_purge();
+        let mut request = KeyRequest::new(context);
         let admission = transport
-            .check_attempt(None, context, channel)
-            .and_then(|()| context.admit(None, channel, keys, &mut transport));
+            .check_attempt(None, &mut request, channel)
+            .and_then(|()| request.admit(None, channel, keys, &mut transport));
         let context = match admission {
             Ok(issued) => issued,
             Err(error) => return Err(ReadyError { error, transport }),
@@ -1258,12 +1267,13 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         {
             return Err(Error::Stale);
         }
+        let mut request = KeyRequest::new(context);
         let issued = self
             .transport
-            .check_attempt(Some(old), context, channel)
+            .check_attempt(Some(old), &mut request, channel)
             .and_then(|()| {
                 self.highest_attempted_epoch = context.epoch;
-                context.admit(Some(old), channel, keys, &mut self.transport)
+                request.admit(Some(old), channel, keys, &mut self.transport)
             })
             .map_err(|error| {
                 // A denial belongs to the candidate, but ends the previous
