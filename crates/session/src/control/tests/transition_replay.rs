@@ -4,13 +4,14 @@ use std::collections::BTreeMap;
 const V3: &str = include_str!("../../../../../fixtures/session-v3.tsv");
 const V4: &str = include_str!("../../../../../fixtures/session-v4.tsv");
 const V5: &str = include_str!("../../../../../fixtures/session-v5.tsv");
+const V6: &str = include_str!("../../../../../fixtures/session-v6.tsv");
 
 fn drain(client: &Client, mut cursor: Cursor, projection: PermissionProjection) -> String {
     let final_state = client.snapshot();
     if client.next_batch(cursor, 1) == Batch::Resync {
         assert!(
             cursor.context != final_state.context
-                || (matches!(projection, PermissionProjection::WithOutcomes)
+                || (projection.includes_outcomes()
                     && final_state.revision - cursor.revision > HISTORY as u64)
         );
         return "resync".into();
@@ -126,6 +127,11 @@ impl Replay {
                 context: context(epoch),
                 ..command(a, Intent::StopShare)
             }),
+            "old_schema" => client.submit(Command {
+                schema: b.try_into().unwrap(),
+                context: context(epoch),
+                ..command(a, choose_source(client))
+            }),
             "overflow" => {
                 for _ in 0..a {
                     client.interrupt();
@@ -186,7 +192,7 @@ impl Replay {
     }
 }
 
-fn replay(version: u8, vectors: &str, projection: PermissionProjection) -> Vec<String> {
+fn replay(version: u8, vectors: &str, mut projection: PermissionProjection) -> Vec<String> {
     let mut replay = Replay::new();
     let mut trace = Vec::new();
     for (index, row) in vectors.lines().skip(1).enumerate() {
@@ -205,6 +211,11 @@ fn replay(version: u8, vectors: &str, projection: PermissionProjection) -> Vec<S
             result.map_or_else(|error| (error as u16, "-".into()), |probe| (0, probe));
         let snapshot = encode(&replay.client, error, projection);
         let deltas = drain(&replay.client, cursor, projection);
+        if let PermissionProjection::ReportedOutcomes(_) = projection {
+            projection = PermissionProjection::ReportedOutcomes(
+                projection.broadcast_result(replay.client.snapshot().view),
+            );
+        }
         let actual = format!("{snapshot}\t{probe}\t{deltas}");
         assert_eq!(actual, f[4..].join("\t"), "line {} {action}", index + 2);
         println!("TS6\t{version}\t{actual}");
@@ -230,9 +241,22 @@ fn replay_v4_checks_capability_reasons_and_evidence() {
 
 #[test]
 fn replay_v5_checks_request_outcomes_through_resync() {
-    let first = replay(5, V5, PermissionProjection::WithOutcomes);
+    let first = replay(5, V5, PermissionProjection::ReportedOutcomes(None));
     assert_eq!(first.len(), 52);
-    assert_eq!(first, replay(5, V5, PermissionProjection::WithOutcomes));
+    assert_eq!(
+        first,
+        replay(5, V5, PermissionProjection::ReportedOutcomes(None))
+    );
+}
+
+#[test]
+fn replay_v6_recovers_broadcast_receipts_through_resync_and_reconnect() {
+    let first = replay(6, V6, PermissionProjection::RecoverableOutcomes);
+    assert_eq!(first.len(), 41);
+    assert_eq!(
+        first,
+        replay(6, V6, PermissionProjection::RecoverableOutcomes)
+    );
 }
 
 #[test]
