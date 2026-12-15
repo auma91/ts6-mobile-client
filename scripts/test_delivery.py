@@ -149,6 +149,29 @@ class Delivery(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(flow.Hold):
                 flow.check_record(record, 12, HEAD, BASE)
 
+    def test_one_review_lands_and_existing_pairs_keep_their_count(self):
+        for count, label in ((1, "1 independent review passed"), (2, "2 independent reviews passed")):
+            with self.subTest(count=count), patch.object(flow, "api", wraps=self.fake) as api:
+                record = {**self.record, "reviews": self.record["reviews"][:count]}
+                self.pr["isDraft"] = True
+                self.calls.clear()
+                flow.deliver(12, HEAD, BASE, record, True)
+                self.assertEqual(self.calls, ["ready", "review", "merge"])
+                descriptions = [c.kwargs["description"] for c in api.call_args_list
+                                if c.kwargs.get("state") == "success"]
+                self.assertEqual(len(descriptions), 1)
+                self.assertIn(label, descriptions[0])
+
+    def test_single_review_requires_independence_and_current_evidence(self):
+        review = self.record["reviews"][0]
+        for change in ({"worker": " WRITER "}, {"guard_verified": False}, {"result": "WAIT"},
+                       {"head": BASE}, {"base": HEAD}, {"report": " "}, {"findings": ["open"]}):
+            record = {**self.record, "reviews": [{**review, **change}]}
+            with self.subTest(change=change), patch.object(flow, "api") as api:
+                with self.assertRaises(flow.Hold):
+                    flow.deliver(12, HEAD, BASE, record, True)
+                api.assert_not_called()
+
     def test_conflicts_reviews_and_wrong_target(self):
         for change in ({"baseRefName": "dev"}, {"headRefOid": BASE}, {"baseRefOid": HEAD},
                        {"mergeable": "CONFLICTING"}, {"mergeable": "UNKNOWN"},

@@ -21,7 +21,8 @@ This table overrides every row of PStack’s `plugins/pstack/models.json` for th
 | `arena runners` | Two independent GPT-6.2 Sol seats at high, brief each separately |
 | `arena cross-judge pool` | Empty. Report the cross-family phase as skipped and retain the separate scoring pass |
 | `swarm workers` | GPT-6.2 Sol at medium for routine work and high for complex work, including experiments and verification |
-| `interrogate reviewers` | Two blind GPT-6.2 Sol reviewers at high. Record that the panel uses one model family |
+| `delivery review` | One independent GPT-6.2 Sol reviewer at high. Skip panel workflows for routine delivery. |
+| `interrogate reviewers` | Use a separate panel only for an explicitly requested adversarial exercise. Keep reviewers on GPT-6.2 Sol at high. |
 | `thermos reviewers` | GPT-6.2 Sol at high if the role is explicitly enabled. The skill is disabled in this repo |
 | `no-comments reviewer` | GPT-6.2 Sol at medium if the role is explicitly enabled. The skill is disabled in this repo |
 

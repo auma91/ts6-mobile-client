@@ -124,8 +124,10 @@ def check_record(record, number, head, base):
             and all(nonempty(i) for i in record["implementation"]), "Missing implementer identities")
     people = {i.strip().casefold() for i in record["implementation"]}
     reports = set()
-    require(len(record["reviews"]) == 2, "Two blind Sol reviews required")
-    for review in record["reviews"]:
+    reviews = record["reviews"]
+    # Existing pairs remain valid only when both reports pass.
+    require(isinstance(reviews, list) and reviews, "An independent Sol review is required")
+    for review in reviews:
         reviewer = review["worker"].strip().casefold()
         require(reviewer and reviewer not in people, "Duplicate reviewer or self-review")
         people.add(reviewer)
@@ -135,7 +137,7 @@ def check_record(record, number, head, base):
                 and review["guard_verified"] is True, "Unverified reviewer routing")
         require(nonempty(review["report"]), "Missing independent report")
         reports.add(hashlib.sha256(review["report"].strip().encode()).hexdigest())
-    require(len(reports) == 2, "Duplicate report")
+    require(len(reports) == len(reviews), "Duplicate report")
     return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
 
 
@@ -187,9 +189,11 @@ def deliver(number, head, base, record=None, land=False):
     # inconclusive result, including a lost response to the status POST.
     status_path = f"statuses/{head}"
     url = f"https://github.com/{REPO}/pull/{number}"
+    count = len(record["reviews"])
+    label = "review" if count == 1 else "reviews"
     try:
         attestation = api(status_path, "POST", state="success", context=CONTEXT,
-                          description=f"PR #{number} | 2 independent reviews passed | base {base[:10]} | record {digest[:16]}",
+                          description=f"PR #{number} | {count} independent {label} passed | base {base[:10]} | record {digest[:16]}",
                           target_url=url)
         review_id = attestation.get("id")
         require(type(review_id) is int and review_id > 0, "Review attestation unconfirmed")
