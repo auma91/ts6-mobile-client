@@ -1,7 +1,7 @@
 use std::num::NonZeroU64;
 use ts6_audio::{
-    playback, Mixer, PacketAdmission, SpeakerGain, FRAME_MS, FRAME_SAMPLES, JITTER_DELAY_MS,
-    MAX_SPEAKERS,
+    playback, JitterStats, Mixer, PacketAdmission, SpeakerGain, FRAME_MS, FRAME_SAMPLES,
+    JITTER_DELAY_MS, MAX_SPEAKERS,
 };
 
 fn id(n: u64) -> NonZeroU64 {
@@ -88,6 +88,144 @@ fn late_packet_and_missed_worker_deadlines_do_not_replay() {
     assert!(mixer.mix_due(220, &mut output));
     assert_eq!(output, [0; FRAME_SAMPLES]);
     assert_eq!(mixer.stats(speaker).unwrap().missed_deadlines, 7);
+}
+
+#[test]
+fn stalled_worker_accepts_the_next_due_packet_before_mixing() {
+    let mut mixer = Mixer::new(0);
+    let speaker = id(1);
+    mixer.set_gain(speaker, SpeakerGain::UNITY);
+    mixer.push(speaker, 0, [100; FRAME_SAMPLES], 0);
+    let mut output = [0; FRAME_SAMPLES];
+    assert!(mixer.mix_due(40, &mut output));
+    assert_eq!(output, [100; FRAME_SAMPLES]);
+
+    let admission = mixer.push(speaker, 9, [900; FRAME_SAMPLES], 210);
+    assert!(mixer.mix_due(220, &mut output));
+    assert_eq!(admission, Some(PacketAdmission::Queued));
+    assert_eq!(output, [900; FRAME_SAMPLES]);
+    assert_eq!(
+        mixer.stats(speaker).unwrap(),
+        JitterStats {
+            missed_deadlines: 8,
+            ..JitterStats::default()
+        }
+    );
+}
+
+#[test]
+fn stalled_worker_keeps_current_and_upcoming_frames_during_continuous_arrivals() {
+    let mut mixer = Mixer::new(0);
+    let speaker = id(1);
+    mixer.set_gain(speaker, SpeakerGain::UNITY);
+    let mut output = [0; FRAME_SAMPLES];
+    for sequence in 0..=11 {
+        let time = u64::from(sequence) * FRAME_MS;
+        let pcm = [100 + sequence as i16; FRAME_SAMPLES];
+        assert_eq!(
+            mixer.push(speaker, sequence, pcm, time),
+            Some(PacketAdmission::Queued),
+            "sequence {sequence}"
+        );
+        if time == 40 {
+            assert!(mixer.mix_due(time, &mut output));
+            assert_eq!(output, [100; FRAME_SAMPLES]);
+        }
+    }
+
+    for (time, sample) in [(220, 109), (240, 110), (260, 111)] {
+        assert!(mixer.mix_due(time, &mut output));
+        assert_eq!(output, [sample; FRAME_SAMPLES]);
+        assert!(!mixer.mix_due(time, &mut output));
+    }
+    assert_eq!(
+        mixer.stats(speaker).unwrap(),
+        JitterStats {
+            missed_deadlines: 8,
+            ..JitterStats::default()
+        }
+    );
+}
+
+#[test]
+fn arrival_between_ticks_preserves_the_scheduled_mix_for_both_speakers() {
+    let mut mixer = Mixer::new(0);
+    let mut output = [0; FRAME_SAMPLES];
+    for speaker in [id(1), id(2)] {
+        mixer.set_gain(speaker, SpeakerGain::UNITY);
+        mixer.push(speaker, 0, [100; FRAME_SAMPLES], 0);
+    }
+    assert!(mixer.mix_due(40, &mut output));
+    mixer.push(id(1), 8, [800; FRAME_SAMPLES], 160);
+    mixer.push(id(2), 8, [20; FRAME_SAMPLES], 160);
+
+    // At 210 ms tick 200 is still playable, but its admission deadline passed.
+    for (sequence, expected) in [
+        (9, PacketAdmission::Queued),
+        (9, PacketAdmission::Duplicate),
+        (8, PacketAdmission::Late),
+        (16, PacketAdmission::OutsideWindow),
+    ] {
+        assert_eq!(
+            mixer.push(id(1), sequence, [900; FRAME_SAMPLES], 210),
+            Some(expected)
+        );
+    }
+    assert!(mixer.mix_due(219, &mut output));
+    assert_eq!(output, [820; FRAME_SAMPLES]);
+    assert!(mixer.mix_due(220, &mut output));
+    assert_eq!(output, [910; FRAME_SAMPLES]);
+    assert_eq!(
+        mixer.stats(id(1)).unwrap(),
+        JitterStats {
+            missed_deadlines: 7,
+            duplicate_frames: 1,
+            late_frames: 1,
+            outside_window_frames: 1,
+            ..JitterStats::default()
+        }
+    );
+    assert_eq!(
+        mixer.stats(id(2)).unwrap(),
+        JitterStats {
+            missed_deadlines: 7,
+            lost_frames: 1,
+            concealed_frames: 1,
+            ..JitterStats::default()
+        }
+    );
+}
+
+#[test]
+fn stalled_first_mix_expires_old_slots_and_reorder_across_sequence_wraps() {
+    let mut mixer = Mixer::new(0);
+    let speaker = id(1);
+    mixer.set_gain(speaker, SpeakerGain::UNITY);
+    mixer.push(speaker, u16::MAX - 2, [100; FRAME_SAMPLES], 0);
+    mixer.push(speaker, 0, [200; FRAME_SAMPLES], 20);
+
+    // The new tick has the same sequence as an old buffered packet.
+    let missed = (1_u64 << 32) + 3;
+    let due = JITTER_DELAY_MS + missed * FRAME_MS;
+    assert_eq!(
+        mixer.push(speaker, u16::MAX, [300; FRAME_SAMPLES], due),
+        Some(PacketAdmission::Late)
+    );
+    assert_eq!(
+        mixer.push(speaker, 0, [400; FRAME_SAMPLES], due),
+        Some(PacketAdmission::Queued)
+    );
+    let mut output = [0; FRAME_SAMPLES];
+    assert!(mixer.mix_due(due, &mut output));
+    assert_eq!(output, [400; FRAME_SAMPLES]);
+    assert_eq!(
+        mixer.stats(speaker).unwrap(),
+        JitterStats {
+            missed_deadlines: missed,
+            late_frames: 1,
+            ..JitterStats::default()
+        }
+    );
 }
 
 #[test]
