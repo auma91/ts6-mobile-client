@@ -70,6 +70,34 @@ live authentication, interoperability or server admission.
 cargo test --offline --locked -j2 --lib login::tests::established_udp:: -- --ignored
 ```
 
+## Observe initial self mute
+
+For a quiet authenticated test session, use the optional
+[post-welcome update](login/mute.rs) before channel handoff.
+Keep capture closed throughout. After Driver accepts the complete tree,
+call [MuteBinding::prepare](../../crates/session/src/transport/welcome/mute.rs)
+on that Driver before Control admission. This consumes the private own slot
+from the accepted tree once. Call `bind` only after successful admission
+with the new Control context. Discard the binding on interruption.
+
+Pass the settled login continuation and the resulting `SelfMute` to
+`mute::Pending::begin`. The completion sequence must still match.
+Sample the current authorized Control snapshot on this serialized owner.
+The existing port must also enforce live authorization and the deadline
+at every I/O. Return no snapshot on withdrawal or loss. Keep stepping with
+the next original command sequence. Only `Update` consumes a sequence.
+An unrelated command, a gap or an early response ends this limited exchange.
+Recheck visibility after any update.
+
+Local capture closure, command queueing, packet receipt and the observed
+input flag are distinct. Only the admitted slot's explicit input flag
+changes the observation. Finish once the request drains and the most
+recent own observation is muted. A premature finish consumes the owner.
+Keep the returned continuation on its original connection and revalidate
+placement before further use. Retire the observation on teardown or any
+gap in the authenticated stream. Never infer mute from join, the cause
+of a change or continuing mute from this post-welcome sample.
+
 ## From login to channel text
 
 Drive `Login::step` in order. A true `settled()` confirms a complete tree,
