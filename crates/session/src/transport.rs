@@ -36,7 +36,7 @@
 //! Live use still requires cleared identification, trust, egress, cancellation
 //! and stock-peer evidence per docs/protocol-provenance.md.
 use crate::control::{Command, Context, Control, Error, Intent, Update, RECEIPT_CAPACITY, SCHEMA};
-use crate::files::ApprovedTransfer;
+use crate::files::{egress::Negotiation, ApprovedTransfer};
 use crate::ports::{Admission, AudioSource, Clock, KeyPort, Transport};
 use crate::{ChannelId, RequestId};
 use std::cell::RefCell;
@@ -347,6 +347,16 @@ pub trait Backend {
         connection: &mut Self::Connection,
         command: Command,
     ) -> Result<Self::Request, Error>;
+    /// Bind the callback to this request before sending. Seal the observed
+    /// response with it before reporting a positive acknowledgement.
+    fn send_transfer(
+        &mut self,
+        _connection: &mut Self::Connection,
+        _command: Command,
+        _negotiation: Negotiation,
+    ) -> Result<Self::Request, Error> {
+        Err(Error::Unsupported)
+    }
     /// Initiate one best-effort quit. Further polls may only drive its drain.
     fn quit(&mut self, connection: &mut Self::Connection, deadline_ms: u64) -> Result<(), Failure>;
     fn poll_quit(&mut self, connection: &mut Self::Connection) -> Poll<Result<(), Failure>>;
@@ -1120,7 +1130,11 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         }
     }
 
-    fn enqueue_write(&mut self, command: Command) -> Result<(), Error> {
+    fn enqueue_write(
+        &mut self,
+        command: Command,
+        negotiation: Option<Negotiation>,
+    ) -> Result<(), Error> {
         if command.schema != SCHEMA {
             return Err(Error::Schema);
         }
@@ -1158,7 +1172,11 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         {
             return Err(Error::Busy);
         }
-        let operation = match self.backend.send(connection, command) {
+        let result = match negotiation {
+            Some(callback) => self.backend.send_transfer(connection, command, callback),
+            None => self.backend.send(connection, command),
+        };
+        let operation = match result {
             Err(Error::Closed) => {
                 self.retain_failure(command.context);
                 return Err(Error::Closed);
@@ -1216,11 +1234,11 @@ impl<B: Backend, C: Clock> Transport for Driver<B, C> {
         if matches!(command.intent, Intent::NegotiateTransfer { .. }) {
             return Err(Error::Unsupported);
         }
-        self.enqueue_write(command)
+        self.enqueue_write(command, None)
     }
 
     fn enqueue_transfer(&mut self, approved: ApprovedTransfer) -> Result<(), Error> {
-        self.enqueue_write(approved.command())
+        self.enqueue_write(approved.command(), approved.into_negotiation())
     }
 
     fn complete(&mut self, context: Context, id: RequestId) {
