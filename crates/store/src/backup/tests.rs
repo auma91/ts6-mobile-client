@@ -1,3 +1,5 @@
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
 use super::*;
 use crate::{Bookmark, KeyPort, LegacyRecords, PeerFingerprint, ProfileDestructionPort, Scope};
 use crate::{MigrationError, SessionRetirementPort};
@@ -49,6 +51,7 @@ struct Platform {
     interrupted_commit: Option<ProfileInstance>,
     interrupt_commit: bool,
     fail_cleanup: bool,
+    panic_at: Option<Step>,
     calls: Vec<Step>,
 }
 
@@ -62,6 +65,7 @@ impl BackupPort for Platform {
             return Err(error);
         }
         self.authenticated = true;
+        assert_ne!(self.panic_at, Some(Step::Authenticate), "synthetic panic");
         Ok(())
     }
 
@@ -84,6 +88,7 @@ impl BackupPort for Platform {
             return Err(BackupPortError::WrongPassphrase);
         }
         self.staged = selected_identity;
+        assert_ne!(self.panic_at, Some(Step::Stage), "synthetic panic");
         if let Some(error) = self.stage_error {
             return Err(error);
         }
@@ -120,8 +125,9 @@ impl BackupPort for Platform {
                 assert_eq!(profile.identity(), *identity);
                 assert_eq!(Some(profile.handle()), self.restored_handle);
                 self.material.push((profile.clone(), marker));
-                if self.interrupt_commit {
+                if self.interrupt_commit || self.panic_at == Some(Step::Commit) {
                     self.interrupted_commit = Some(profile.clone());
+                    assert_ne!(self.panic_at, Some(Step::Commit), "synthetic panic");
                     return Err(BackupPortError::Interrupted);
                 }
             }
@@ -140,7 +146,9 @@ impl BackupPort for Platform {
         if let Some(profile) = self.interrupted_commit.take() {
             self.destroy_material(&profile).unwrap();
         }
+        self.authenticated = false;
         self.staged = None;
+        assert_ne!(self.panic_at, Some(Step::Cleanup), "synthetic panic");
         self.selected = None;
         Ok(())
     }
@@ -367,6 +375,156 @@ fn failed_commit_reserves_the_restore_until_scoped_cleanup_succeeds() {
 }
 
 #[test]
+fn restore_keeps_recovery_when_authentication_panics() {
+    check_early_restore_panic(Step::Authenticate, &[Step::Authenticate]);
+}
+
+#[test]
+fn restore_keeps_recovery_when_verification_panics() {
+    check_early_restore_panic(Step::Stage, &[Step::Authenticate, Step::Stage]);
+}
+
+fn check_early_restore_panic(step: Step, expected_calls: &[Step]) {
+    let mut store = Store::default();
+    let reference = store.prepare_identity_restore(id(1)).unwrap();
+    let mut platform = Platform {
+        selected: Some(reference.clone()),
+        artifact: Some(9),
+        restored_handle: Some(id(2)),
+        panic_at: Some(step),
+        ..Platform::default()
+    };
+
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        store.confirm_backup(&reference, &mut platform)
+    }))
+    .is_err());
+    assert_eq!(platform.calls, expected_calls);
+    assert!(platform.authenticated || platform.staged == Some(9));
+    assert_eq!(store.pending_backup_cleanup(), Some(&reference));
+    assert_eq!(
+        store.prepare_identity_restore(id(3)),
+        Err(StoreError::BackupCleanupPending.into())
+    );
+    assert_eq!(
+        store.register_profile(id(1), id(3)),
+        Err(StoreError::BackupCleanupPending)
+    );
+    assert_eq!(
+        store.confirm_backup(&reference, &mut platform),
+        Err(BackupError::StaleReference)
+    );
+
+    platform.calls.clear();
+    platform.panic_at = None;
+    store
+        .retry_backup_cleanup(&reference, &mut platform)
+        .unwrap();
+    assert_eq!(platform.calls, [Step::Cleanup]);
+    assert!(!platform.authenticated);
+    assert!(platform.staged.is_none());
+    assert!(platform.material.is_empty());
+    assert!(store.pending_backup_cleanup().is_none());
+    store.register_profile(id(1), id(2)).unwrap();
+}
+
+#[test]
+fn restore_reservations_survive_commit_and_cleanup_panics_without_republication() {
+    let mut store = Store::default();
+    store.register_profile(id(3), id(4)).unwrap();
+    let existing = store.profile_instance(id(3)).unwrap();
+    let reference = store.prepare_identity_restore(id(1)).unwrap();
+    let mut platform = Platform {
+        selected: Some(reference.clone()),
+        artifact: Some(9),
+        restored_handle: Some(id(2)),
+        material: vec![(existing.clone(), 8)],
+        panic_at: Some(Step::Commit),
+        ..Platform::default()
+    };
+
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        store.confirm_backup(&reference, &mut platform)
+    }))
+    .is_err());
+    assert_eq!(
+        platform.calls,
+        [Step::Authenticate, Step::Stage, Step::Commit]
+    );
+    let partial = platform.interrupted_commit.clone().unwrap();
+    assert_eq!(
+        platform.material,
+        [(existing.clone(), 8), (partial.clone(), 9)]
+    );
+    let recovery = store.pending_backup_cleanup().cloned().unwrap();
+    assert_eq!(recovery, reference);
+    assert_eq!(
+        store.register_profile(id(5), id(2)),
+        Err(StoreError::BackupCleanupPending)
+    );
+
+    platform.panic_at = Some(Step::Cleanup);
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        store.retry_backup_cleanup(&recovery, &mut platform)
+    }))
+    .is_err());
+    assert_eq!(platform.material, [(existing.clone(), 8)]);
+    assert_eq!(store.pending_backup_cleanup(), Some(&reference));
+    assert_eq!(
+        store.profile_instance(id(1)),
+        Err(StoreError::MissingProfile)
+    );
+    assert_eq!(
+        store.register_profile(id(1), id(5)),
+        Err(StoreError::BackupCleanupPending)
+    );
+    assert_eq!(
+        store.register_profile(id(5), id(2)),
+        Err(StoreError::BackupCleanupPending)
+    );
+    store.register_profile(id(5), id(6)).unwrap();
+    let foreign = Store::default().prepare_identity_restore(id(1)).unwrap();
+    assert_eq!(
+        store.retry_backup_cleanup(&foreign, &mut platform),
+        Err(BackupError::StaleReference)
+    );
+    assert_eq!(
+        store.confirm_backup(&reference, &mut platform),
+        Err(BackupError::StaleReference)
+    );
+
+    platform.panic_at = None;
+    store
+        .retry_backup_cleanup(&recovery, &mut platform)
+        .unwrap();
+    assert!(store.pending_backup_cleanup().is_none());
+    let retry = store.prepare_identity_restore(id(1)).unwrap();
+    platform.selected = Some(retry.clone());
+    store.confirm_backup(&retry, &mut platform).unwrap();
+    assert!(store.pending_backup_cleanup().is_none());
+    assert_eq!(
+        store.confirm_backup(&retry, &mut platform),
+        Err(BackupError::StaleReference)
+    );
+    let restored = store.profile_instance(id(1)).unwrap();
+    assert_ne!(restored, partial);
+    assert_eq!(platform.material, [(existing, 8), (restored, 9)]);
+    assert_eq!(
+        platform.calls,
+        [
+            Step::Authenticate,
+            Step::Stage,
+            Step::Commit,
+            Step::Cleanup,
+            Step::Cleanup,
+            Step::Authenticate,
+            Step::Stage,
+            Step::Commit,
+        ]
+    );
+}
+
+#[test]
 fn export_rejects_locked_foreign_cancelled_and_replaced_registrations() {
     let mut store = Store::default();
     let (scope, peer) = unlocked_profile(&mut store);
@@ -536,6 +694,8 @@ fn migration_and_native_consent_gate_export_and_commit_never_overwrites() {
             Err(BackupError::Platform(error))
         );
         assert_eq!(platform.calls, [Step::Authenticate]);
+        assert!(store.pending_backup_cleanup().is_none());
+        assert!(!platform.authenticated);
         assert_eq!(
             store.confirm_backup(&reference, &mut platform),
             Err(BackupError::StaleReference)
