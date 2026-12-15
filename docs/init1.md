@@ -35,16 +35,18 @@ The packet starts with the 13-byte client header, original big-endian revision a
 
 HoneyBBQ's [opening handshake](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/handshake/crypt-handshake.ts#L135-L190) and [public point encoding](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/crypto/identity.ts) define the step-4 wire layout. Its [client initialization](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/handshake.ts#L105-L141) has a desktop default. The user identity represents a person on the server. The signed version identifies the client build.
 
-The mobile port requires an explicit build descriptor with a platform, version, nonzero wire revision and a structurally valid signature. It uses only the revision in the opening datagrams. The caller must independently verify the origin, rights and authenticity of build metadata. Tests use invented bytes with no standing outside the fixtures.
+The Rust client requires an explicit build descriptor with a platform, version, nonzero wire revision and a structurally valid signature. It uses only the revision in the opening datagrams. The caller must independently verify the origin, rights and authenticity of build metadata. Tests use invented bytes with no standing outside the fixtures.
 
-Before live use, establish a truthful authorized mobile build and a reviewed way to check the peer before disclosing a saved identity or proof. Verify credential handling separately. Preserve destination approval, trust and consent gates. Verify step-4 acceptance, key establishment and authenticated session framing against the [protocol requirements](protocol-provenance.md). Do not infer TS6 capabilities from a shared setup sequence.
+A regular descriptor must match the executable target, even on loopback. A Windows build uses `ClientPlatform::Windows`. Unsupported targets have no default. A mismatch consumes the one-use resolver approval and fails before the first datagram. Only tests and the explicit `fixtures` feature expose `ClientBuild::loopback_fixture`. This constructor confines invented mobile descriptors to loopback. Discard fixture data when the test ends.
+
+Before live use, establish a truthful authorized build for the actual host and a reviewed way to check the peer before disclosing a saved identity or proof. Verify credential handling separately. Preserve destination approval, trust and consent gates. Verify step-4 acceptance, key establishment and authenticated session framing against the [protocol requirements](protocol-provenance.md). Do not infer TS6 capabilities from a shared setup sequence.
 
 ## Verification and provenance
 
 ```powershell
 cargo test --locked --offline -p ts6-session --lib init1 -j 3
 cargo clippy --locked --offline -p ts6-session --lib -j 3 -- -D warnings -D clippy::unwrap_used
-cargo run --offline --locked -p ts6-session --release --example init1_loopback
+cargo run --offline --locked -p ts6-session --release --features fixtures --example init1_loopback
 ```
 
 The [socket-free puzzle tests](../crates/session/src/transport/init1/puzzle_tests.rs) use synthetic inputs. For positive levels the independent Python oracle is `pow(int.from_bytes(x, "big"), 1 << level, int.from_bytes(n, "big")).to_bytes(64, "big")`. The vectors cover full-width odd and even divisors and shorter significant lengths. Level zero has a separate unreduced test.
