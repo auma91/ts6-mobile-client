@@ -16,11 +16,13 @@ use std::task::{Context as TaskContext, Poll, Waker};
 use ts6_session::chat::Chat;
 use ts6_session::control::{Control, Intent, Phase, HISTORY};
 use ts6_session::ports::{AudioSource, Clock, KeyPort, Transport};
+use ts6_session::roster::Roster;
 use ts6_session::transport::{Backend, Driver};
 
 pub mod chat;
 #[cfg(feature = "native-audio")]
 mod duplex;
+pub mod roster;
 
 pub use ts6_session::control::{
     Batch, Change, Command, Context, Cursor, Error, Receipt, ReceiptId, Room, Snapshot, Update,
@@ -96,6 +98,7 @@ pub struct Session<T: Transport, A: AudioSource, C: Clock> {
 struct State<T: Transport, A: AudioSource, C: Clock> {
     owner: Owner<T, A, C>,
     chat: Option<Box<Chat>>,
+    roster: Option<Roster>,
     subscribed: bool,
     resync_after_cancel: bool,
     waiter: Option<Waker>,
@@ -133,6 +136,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
             state: Mutex::new(State {
                 owner,
                 chat: None,
+                roster: None,
                 subscribed: false,
                 resync_after_cancel: false,
                 waiter: None,
@@ -302,7 +306,9 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
             };
             let waiter = state.waiter.take();
             let chat = state.chat.take();
+            let roster = state.roster.take();
             drop(state);
+            drop(roster);
             let snapshot = self.finish_close(control, waiter);
             drop(chat);
             Poll::Ready(snapshot)
@@ -360,13 +366,22 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
     ) -> Result<R, E> {
         let (result, waiter, closed_control) = {
             let mut state = self.lock();
-            let State { owner, chat, .. } = &mut *state;
+            let State {
+                owner,
+                chat,
+                roster,
+                ..
+            } = &mut *state;
             let Owner::Open(control) = owner else {
                 return Err(Error::Closed.into());
             };
             let before = control.snapshot().cursor();
             let result = apply(control, chat.as_deref_mut());
             let after = control.snapshot();
+            // Both reconnect entry points publish the newly admitted context here.
+            if after.view.phase != Phase::Ready || after.context != before.context {
+                *roster = None;
+            }
             // A rejected operation may also retire the session during teardown.
             if after.view.phase == Phase::Closed {
                 let closed = Owner::Closed(Box::new(Recovery::read(control)));
