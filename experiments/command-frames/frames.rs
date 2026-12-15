@@ -1,6 +1,7 @@
 //! Established Command framing and a separate untrusted opening receiver.
 #![forbid(unsafe_code)]
 
+pub mod acks;
 pub mod opening;
 
 use aes::Aes128;
@@ -13,8 +14,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 type CommandCipher = Eax<Aes128, U8>;
 
-const COMMAND: u8 = 2;
-const MODERN_COMMAND: u8 = 0x20 | COMMAND;
+const MODERN_COMMAND: u8 = 0x20 | 2;
 const BOUNDARY: u8 = MODERN_COMMAND | 0x10;
 const DATAGRAM_LIMIT: usize = 500;
 const TAG_LEN: usize = 8;
@@ -27,6 +27,14 @@ const FRAGMENT_LIMIT: usize = COMMAND_LIMIT.div_ceil(CLIENT_PAYLOAD);
 enum Direction {
     FromServer = 0x30,
     FromClient = 0x31,
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum PacketKind {
+    Command = MODERN_COMMAND,
+    Boundary = BOUNDARY,
+    Ack = 6,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -50,6 +58,13 @@ pub struct Position {
 }
 
 impl Position {
+    fn check_capacity(mut next: Option<Self>, count: usize) -> Result<(), FrameError> {
+        for _ in 0..count {
+            next = next.ok_or(FrameError::Exhausted)?.successor();
+        }
+        Ok(())
+    }
+
     fn successor(self) -> Option<Self> {
         let (packet_id, wrapped) = self.packet_id.overflowing_add(1);
         Some(Self {
@@ -111,8 +126,18 @@ impl CommandFrames {
     }
 
     fn derive(&self, direction: Direction, pos: Position) -> (CommandCipher, Zeroizing<[u8; 16]>) {
+        self.derive_for(direction, pos, PacketKind::Command)
+    }
+
+    fn derive_for(
+        &self,
+        direction: Direction,
+        pos: Position,
+        kind: PacketKind,
+    ) -> (CommandCipher, Zeroizing<[u8; 16]>) {
+        // Only the low type nibble participates in derivation. Flags are AAD.
         let mut digest = Sha256::new()
-            .chain_update([direction as u8, COMMAND])
+            .chain_update([direction as u8, kind as u8 & 0x0f])
             .chain_update(pos.generation.to_be_bytes())
             .chain_update(self.iv.as_slice())
             .finalize();
@@ -132,7 +157,7 @@ impl CommandFrames {
         if command.is_empty() || command.len() > CLIENT_PAYLOAD {
             return Err(FrameError::InvalidLength);
         }
-        self.seal_packet(command, MODERN_COMMAND)
+        self.seal_packet(command, PacketKind::Command)
     }
 
     /// Seal a whole command. Retain the ordered datagrams for exact retransmission.
@@ -143,32 +168,43 @@ impl CommandFrames {
         let chunks = command.chunks(CLIENT_PAYLOAD);
         let count = chunks.len();
         // Prove every position exists before using the first nonce.
-        let mut next = self.outbound;
-        for _ in 0..count {
-            next = next.ok_or(self.closed_error())?.successor();
-        }
+        Position::check_capacity(self.outbound, count).map_err(|_| self.closed_error())?;
 
         let mut packets = Vec::with_capacity(count);
         for (i, chunk) in chunks.enumerate() {
             let boundary = count > 1 && (i == 0 || i + 1 == count);
-            let header = if boundary { BOUNDARY } else { MODERN_COMMAND };
-            packets.push(self.seal_packet(chunk, header)?);
+            let kind = if boundary {
+                PacketKind::Boundary
+            } else {
+                PacketKind::Command
+            };
+            packets.push(self.seal_packet(chunk, kind)?);
         }
         Ok(packets)
     }
 
-    fn seal_packet(&mut self, command: &[u8], flagged: u8) -> Result<Datagram, FrameError> {
-        const OVERHEAD: usize = TAG_LEN + CLIENT_HEADER_LEN;
-
+    fn seal_packet(&mut self, command: &[u8], kind: PacketKind) -> Result<Datagram, FrameError> {
         // An unexpected encryption error must never make this nonce reusable.
         let pos = self.outbound.take().ok_or(self.closed_error())?;
-        let (cipher, nonce) = self.derive(Direction::FromClient, pos);
-        let mut frame = Zeroizing::new(Vec::with_capacity(OVERHEAD + command.len()));
+        let packet = self.encrypt_packet(pos, kind, command)?;
+        self.outbound = pos.successor();
+        Ok(packet)
+    }
+
+    fn encrypt_packet(
+        &self,
+        pos: Position,
+        kind: PacketKind,
+        payload: &[u8],
+    ) -> Result<Datagram, FrameError> {
+        const OVERHEAD: usize = TAG_LEN + CLIENT_HEADER_LEN;
+        let (cipher, nonce) = self.derive_for(Direction::FromClient, pos, kind);
+        let mut frame = Zeroizing::new(Vec::with_capacity(OVERHEAD + payload.len()));
         frame.extend_from_slice(&[0; TAG_LEN]);
         frame.extend_from_slice(&pos.packet_id.to_be_bytes());
         frame.extend_from_slice(&self.client_id.to_be_bytes());
-        frame.push(flagged);
-        frame.extend_from_slice(command);
+        frame.push(kind as u8);
+        frame.extend_from_slice(payload);
 
         let (prefix, body) = frame.split_at_mut(OVERHEAD);
         let (tag, header) = prefix.split_at_mut(TAG_LEN);
@@ -176,7 +212,6 @@ impl CommandFrames {
             .encrypt_in_place_detached((&*nonce).into(), header, body)
             .map_err(|_| FrameError::EncryptionFailed)?;
         tag.copy_from_slice(&mac);
-        self.outbound = pos.successor();
         Ok(Datagram(frame))
     }
 

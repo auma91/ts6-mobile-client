@@ -5,6 +5,9 @@ use std::net::SocketAddr;
 use ts6_session::ports::Clock;
 use ts6_session::transport::{init1::Response, Attempt, Failure};
 
+mod clientek;
+pub use clientek::{DisposableClientEk, UdpClientEk};
+
 /// A fresh sample from the serialized setup owner. Unix seconds are for the
 /// license window. The original Init1 clock supplies the monotonic deadline.
 pub struct ActiveSetup {
@@ -16,21 +19,43 @@ pub struct ActiveSetup {
 /// Unconfirmed material for one still-active setup. A replay can produce it.
 /// Drop on cancellation. Neither this value nor its material is peer evidence.
 pub struct CandidateSession<'a> {
+    origin: ts6_session::transport::init1::ResponseOrigin,
     material: SessionMaterial,
-    check: Box<dyn FnOnce(Attempt, SocketAddr) -> Result<u64, Error> + 'a>,
+    client_point: ([u8; 32], [u8; 32]),
+    alpha: [u8; 10],
+    beta: [u8; 54],
+    check: Box<dyn FnMut(Attempt, SocketAddr) -> Result<u64, Error> + 'a>,
 }
 
 impl CandidateSession<'_> {
     /// Consume even on failure. Pass the attempt and endpoint receiving the
     /// material. Use a successful result immediately on that same setup.
     pub fn into_material(
-        self,
+        mut self,
         active: Attempt,
         endpoint: SocketAddr,
     ) -> Result<SessionMaterial, Error> {
-        let now = (self.check)(active, endpoint)?;
-        self.material.check_window(now)?;
+        self.recheck(active, endpoint)?;
         Ok(self.material)
+    }
+
+    /// Inspect synchronously while the candidate owns the live setup sampler.
+    /// A change during inspection invalidates the result. Keep the callback
+    /// free of side effects since the final check cannot undo them.
+    pub fn with_material(
+        mut self,
+        active: Attempt,
+        endpoint: SocketAddr,
+        inspect: impl FnOnce(&SessionMaterial),
+    ) -> Result<(), Error> {
+        self.recheck(active, endpoint)?;
+        inspect(&self.material);
+        self.recheck(active, endpoint)
+    }
+
+    fn recheck(&mut self, active: Attempt, endpoint: SocketAddr) -> Result<(), Error> {
+        let now = (self.check)(active, endpoint)?;
+        self.material.check_window(now)
     }
 }
 
@@ -52,6 +77,7 @@ pub fn derive_candidate<'a, C: Clock + 'a>(
     mut activation: impl FnMut() -> Option<ActiveSetup> + 'a,
 ) -> Result<CandidateSession<'a>, Error> {
     check_activation(&mut activation, attempt, source)?;
+    let origin = response.origin();
     let expansion = response
         .into_expansion(attempt, source, command)
         .map_err(Error::Init1)?;
@@ -75,7 +101,11 @@ pub fn derive_candidate<'a, C: Clock + 'a>(
         },
     )?;
     Ok(CandidateSession {
+        origin,
         material,
+        client_point: *expansion.client_point(),
+        alpha: inputs.alpha,
+        beta: inputs.beta,
         check: Box::new(move |active, endpoint| {
             check_scope(attempt, source, active, endpoint)?;
             let now = check_activation(&mut activation, active, endpoint)?;

@@ -10,6 +10,8 @@ use ts6_session::{
     ChannelId,
 };
 
+pub mod playout;
+
 pub const MAX_OPUS_BYTES: usize = 484;
 const OPUS_VOICE: u8 = 4;
 const CLIENT_HEADER_BYTES: usize = 3;
@@ -227,6 +229,17 @@ impl<'a> Room<'a> {
         lookup: impl FnOnce(NonZeroU16) -> Option<MappedSpeaker>,
         deliver: impl FnOnce(MemberId, u16, Speech<'_>) -> R,
     ) -> Result<R, Error> {
+        self.receive_mapped(packet, lookup, |speaker, sequence, speech| {
+            deliver(speaker.member, sequence, speech)
+        })
+    }
+
+    fn receive_mapped<R>(
+        &self,
+        packet: IncomingPacket<'_>,
+        lookup: impl FnOnce(NonZeroU16) -> Option<MappedSpeaker>,
+        deliver: impl FnOnce(MappedSpeaker, u16, Speech<'_>) -> R,
+    ) -> Result<R, Error> {
         let origin = packet.origin;
         if origin.scope != self.scope {
             return Err(Error::StaleScope);
@@ -242,7 +255,7 @@ impl<'a> Room<'a> {
         {
             return Err(Error::UnmappedSpeaker);
         }
-        Ok(deliver(origin.sender, packet.sequence, packet.speech))
+        Ok(deliver(speaker, packet.sequence, packet.speech))
     }
 
     /// Encode and send one admitted PCM frame through the existing capture

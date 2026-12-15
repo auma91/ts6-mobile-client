@@ -1,5 +1,5 @@
 use super::*;
-use crate::{capture_source, CaptureRegistrations, Mixer, PacketAdmission, SpeakerGain};
+use crate::{capture_source, CaptureRegistrations};
 use std::cell::Cell;
 use ts6_session::{
     control::{Capability, Command, Evidence, Intent, Permissions, SCHEMA},
@@ -12,7 +12,7 @@ type Session = Control<MockTransport, CaptureSource, FakeClock>;
 const VOICE: [u8; 8] = [0xab, 0xcd, 0x12, 0x34, 4, 0x01, 0x02, 0x03];
 const END: [u8; 5] = [0xff, 0xff, 0x12, 0x34, 4];
 
-fn id(n: u64) -> NonZeroU64 {
+pub(super) fn id(n: u64) -> NonZeroU64 {
     NonZeroU64::new(n).unwrap()
 }
 
@@ -20,7 +20,7 @@ fn slot(n: u16) -> NonZeroU16 {
     NonZeroU16::new(n).unwrap()
 }
 
-fn member(n: u64, room: u64) -> Member {
+pub(super) fn member(n: u64, room: u64) -> Member {
     Member {
         id: MemberId(id(n)),
         channel: id(room),
@@ -29,15 +29,15 @@ fn member(n: u64, room: u64) -> Member {
     }
 }
 
-struct Fixture {
-    control: Session,
-    roster: Roster,
-    local: LocalSlot,
+pub(super) struct Fixture {
+    pub(super) control: Session,
+    pub(super) roster: Roster,
+    pub(super) local: LocalSlot,
     registrations: CaptureRegistrations,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let candidate = Context::new(id(1), id(2), id(3));
         let key = MockKey {
             server: candidate.server,
@@ -97,7 +97,7 @@ impl Fixture {
         fixture
     }
 
-    fn replace(&mut self, sequence: u64, members: &[Member]) {
+    pub(super) fn replace(&mut self, sequence: u64, members: &[Member]) {
         self.roster
             .replace(
                 &self.control,
@@ -111,7 +111,7 @@ impl Fixture {
             .unwrap();
     }
 
-    fn command(&mut self, request: u64, intent: Intent) {
+    pub(super) fn command(&mut self, request: u64, intent: Intent) {
         self.control
             .submit(Command {
                 schema: SCHEMA,
@@ -130,7 +130,7 @@ impl Fixture {
     }
 }
 
-fn mapping(scope: Scope, slot: NonZeroU16, member: u64) -> MappedSpeaker {
+pub(super) fn mapping(scope: Scope, slot: NonZeroU16, member: u64) -> MappedSpeaker {
     MappedSpeaker {
         scope,
         slot,
@@ -631,6 +631,7 @@ fn invalid_encoder_results_and_ring_closure_never_send() {
 
 #[test]
 fn synthetic_decoder_hands_pcm_to_existing_mixer_by_stable_id() {
+    use crate::{Mixer, PacketAdmission, SpeakerGain};
     let mut f = Fixture::new();
     let room = Room::current(&f.control, &mut f.roster, f.local).unwrap();
     let scope = room.scope();
