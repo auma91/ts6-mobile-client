@@ -1,6 +1,8 @@
 //! Nonshipping backend transition after independent peer and identity verification.
 //! There is no path here from opening agreement or disposable proof inspection.
 
+pub mod udp;
+
 use std::{cell::RefCell, num::NonZeroU64, time::Duration};
 use ts6_command_frames::established::{self, Binding, Established, Port, Submission};
 use ts6_session::{
@@ -80,7 +82,44 @@ struct Guard<A> {
 }
 
 impl<A: FnMut() -> Option<Current>> Guard<A> {
+    fn new(
+        setup: &SetupBinding,
+        auth: &Authentication,
+        binding: Binding,
+        deadline: Duration,
+        current: A,
+    ) -> Result<Self, Error> {
+        if binding.epoch != auth.context().epoch.get()
+            || setup.context() != auth.context()
+            || !setup.matches(auth.token())
+            || !setup.matches_endpoint(binding.peer)
+        {
+            return Err(Error::Stale);
+        }
+        let mut guard = Self {
+            expected: Current {
+                binding,
+                context: auth.context(),
+                token: auth.token(),
+                fingerprint: setup.fingerprint(),
+                now: Duration::ZERO,
+            },
+            deadline,
+            current,
+        };
+        guard.check()?;
+        Ok(guard)
+    }
+
     fn check(&mut self) -> Result<(), Error> {
+        self.refresh()?;
+        if self.expected.now >= self.deadline {
+            return Err(Error::Expired);
+        }
+        Ok(())
+    }
+
+    fn refresh(&mut self) -> Result<(), Error> {
         let live = (self.current)().ok_or(Error::Cancelled)?;
         let expected = &mut self.expected;
         if live.token != expected.token
@@ -92,9 +131,6 @@ impl<A: FnMut() -> Option<Current>> Guard<A> {
         }
         if live.now < expected.now {
             return Err(Error::ClockReversed);
-        }
-        if live.now >= self.deadline {
-            return Err(Error::Expired);
         }
         *expected = live;
         Ok(())
@@ -164,25 +200,7 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
             setup,
             deadline,
         } = session;
-        if binding.epoch != auth.context().epoch.get()
-            || setup.context() != auth.context()
-            || !setup.matches(auth.token())
-            || !setup.matches_endpoint(binding.peer)
-        {
-            return Err(Error::Stale);
-        }
-        let mut guard = Guard {
-            expected: Current {
-                binding,
-                context: auth.context(),
-                token: auth.token(),
-                fingerprint: setup.fingerprint(),
-                now: Duration::ZERO,
-            },
-            deadline,
-            current,
-        };
-        guard.check()?;
+        let mut guard = Guard::new(&setup, auth, binding, deadline, current)?;
 
         // Both synchronous encode callbacks need the same exclusive owner.
         let owner = RefCell::new(transport);
