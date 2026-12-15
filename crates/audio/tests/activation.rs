@@ -145,7 +145,7 @@ fn fragmented_capture_tolerates_rounding_and_caps_the_longest_tail() {
     burst[..FRAME_SAMPLES].fill(1000);
     assert_eq!(input.capture(&burst[..1], 0), 0);
     assert_eq!(input.capture(&burst[1..], 0), 2);
-    for expected in [0, 19] {
+    for expected in [0, 20] {
         assert_eq!(sender.transmit_next(&owner, 40, |_, ts| ts), Some(expected));
     }
     for time in [40, 60, 80, 100] {
@@ -154,6 +154,155 @@ fn fragmented_capture_tolerates_rounding_and_caps_the_longest_tail() {
     }
     assert_eq!(input.capture(&[1; FRAME_SAMPLES], 120), 0);
     assert!(sender.is_closed());
+}
+
+#[test]
+fn a_slow_device_clock_does_not_close_a_continuous_talk_burst() {
+    for sign in [-1i64, 1] {
+        let (owner, mut input, mut sender) = armed(config(0));
+        for index in 0..=2000 {
+            let timestamp = (20 * index + sign * (index / 500)) as u64;
+            assert_eq!(
+                input.capture(&[1000; FRAME_SAMPLES], timestamp),
+                1,
+                "frame {index}"
+            );
+            let sent = sender
+                .transmit_next(&owner, timestamp + 20, |_, ts| ts)
+                .unwrap();
+            // Nominal frame time survives one tick of rounding in either
+            // direction. At the next tick, correct accumulated drift.
+            let correction = (index / 500 - 1).max(0);
+            assert_eq!(sent, (20 * index + sign * correction) as u64);
+            assert!(sent.abs_diff(timestamp) <= 1);
+        }
+    }
+}
+
+#[test]
+fn drifting_fragmented_streams_stay_open_across_frame_boundaries() {
+    for rate in [9999u64, 10001] {
+        for length in [47usize, 191, 481, 959, 975] {
+            let (owner, mut input, mut sender) = armed(config(0));
+            let mut count = 0;
+            let mut samples = 0;
+            while samples < FRAME_SAMPLES * 1200 {
+                let timestamp = (samples as u64 * rate + 4999) / 480_000;
+                let published = input.capture(&[1000; 975][..length], timestamp);
+                assert!(
+                    !sender.is_closed(),
+                    "rate {rate} length {length} samples {samples}"
+                );
+                for _ in 0..published {
+                    assert!(sender
+                        .transmit_next(&owner, timestamp + 21, |_, _| ())
+                        .is_some());
+                    count += 1;
+                }
+                samples += length;
+            }
+            assert_eq!(count, samples / FRAME_SAMPLES);
+        }
+    }
+}
+
+#[test]
+fn quiet_frames_do_not_authorize_a_clock_reset_before_onset() {
+    for next in [20, 40, 63, 1000] {
+        let (owner, mut input, mut sender) = armed(config(0));
+        assert_eq!(input.capture(&[0; FRAME_SAMPLES], 40), 0);
+        assert_eq!(input.capture(&[1000; FRAME_SAMPLES], next), 0);
+        assert!(sender.is_closed());
+        assert_blocked(&owner, &mut sender, next + 20);
+    }
+}
+
+#[test]
+fn early_slice_near_clock_origin_cannot_hide_a_rewind_by_saturation() {
+    let (owner, mut input, mut sender) = armed(config(0));
+    let half = [1000; FRAME_SAMPLES / 2];
+    assert_eq!(input.capture(&half, 1), 0);
+    assert_eq!(input.capture(&half, 9), 0);
+    assert!(sender.is_closed());
+    assert_blocked(&owner, &mut sender, 21);
+}
+
+#[test]
+fn contiguous_with_the_origin_is_not_enough_if_adjacent_slices_have_a_gap() {
+    let (owner, mut input, mut sender) = armed(config(0));
+    assert_eq!(input.capture(&[1000; 481], 0), 0);
+    assert_eq!(input.capture(&[1000; 192], 9), 0);
+    assert_eq!(input.capture(&[1000; 287], 16), 0);
+    assert!(sender.is_closed());
+    assert_blocked(&owner, &mut sender, 40);
+}
+
+#[test]
+fn a_fractional_slice_can_precede_the_predicted_frame_by_one_tick() {
+    let (owner, mut input, mut sender) = armed(config(0));
+    let loud = [1000; FRAME_SAMPLES];
+    assert_eq!(input.capture(&loud[..24], 0), 0);
+    for i in 0..11 {
+        assert_eq!(input.capture(&loud, i * FRAME_MS), 1);
+        assert!(sender
+            .transmit_next(&owner, i * FRAME_MS + 21, |_, _| ())
+            .is_some());
+    }
+    assert_eq!(input.capture(&loud[..937], 220), 1);
+    assert_eq!(input.capture(&loud[..959], 239), 1);
+    assert!(!sender.is_closed());
+    for _ in 0..2 {
+        assert!(sender.transmit_next(&owner, 260, |_, _| ()).is_some());
+    }
+}
+
+#[test]
+fn one_tick_of_clock_rounding_cannot_change_the_second_frame_deadline() {
+    for split in [19, 20, 21] {
+        for now in [100, 101] {
+            let (owner, mut input, mut sender) = armed(config(0));
+            input.capture(&[1000; 480], 0);
+            input.capture(&[1000; 480], 10);
+            input.capture(&[1000; 960], split);
+            assert_eq!(
+                sender.transmit_next(&owner, now, |_, ts| ts),
+                (now == 100).then_some(20)
+            );
+        }
+    }
+}
+
+#[test]
+fn an_extra_callback_cannot_extend_a_frame_deadline_by_one_millisecond() {
+    for split in [false, true] {
+        let (owner, mut input, mut sender) = armed(config(0));
+        input.capture(&[1000; 480], 0);
+        if split {
+            input.capture(&[1000; 480], 10);
+            input.capture(&[1000; 960], 21);
+        } else {
+            input.capture(&[1000; 1440], 10);
+        }
+        assert!(!sender.is_closed());
+        assert_blocked(&owner, &mut sender, 101);
+        assert_eq!(sender.stats().expired_frames, 2);
+    }
+}
+
+#[test]
+fn every_split_preserves_the_inclusive_send_deadline() {
+    let samples = [1000; FRAME_SAMPLES * 2];
+    for split in 0..=samples.len() {
+        let (owner, mut input, mut sender) = armed(config(0));
+        input.capture(&samples[..split], 0);
+        input.capture(&samples[split..], (split / 48) as u64);
+        assert_eq!(
+            sender.transmit_next(&owner, MAX_CAPTURE_AGE_MS + 20, |_, ts| ts),
+            Some(20),
+            "split {split}"
+        );
+        assert_eq!(sender.stats().expired_frames, 1);
+    }
 }
 
 #[test]

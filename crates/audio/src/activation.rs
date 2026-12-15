@@ -34,6 +34,9 @@ pub(crate) enum Decision {
 pub(crate) struct Gate {
     settings: VoiceActivation,
     frame_start_ms: u64,
+    expected_start_ms: u64,
+    observed_start_ms: u64,
+    last_slice: Option<(u64, usize)>,
     active: bool,
     remaining: u8,
 }
@@ -43,32 +46,67 @@ impl Gate {
         Self {
             settings,
             frame_start_ms: 0,
+            expected_start_ms: 0,
+            observed_start_ms: 0,
+            last_slice: None,
             active: false,
             remaining: 0,
         }
     }
 
-    /// Compare the device timestamp once, before accepting even one sample.
-    /// Advance the frame clock by exact frame durations, never by adding an
-    /// offset to a fragment timestamp that has already been rounded down.
-    pub(crate) fn begin_slice(&mut self, timestamp: u64, pending: usize) -> bool {
-        if !self.active && pending == 0 {
-            self.frame_start_ms = timestamp;
-        }
-        let offset_ms = (pending / (SAMPLE_RATE_HZ / 1_000)) as u64;
-        self.frame_start_ms
-            .checked_add(offset_ms)
-            .is_some_and(|expected| expected.abs_diff(timestamp) <= 1)
+    /// An integer timestamp at a fractional offset can fall on either
+    /// adjacent millisecond. Return the closest valid sample offset.
+    fn offset(start: u64, samples: usize, timestamp: u64) -> Option<u64> {
+        let per_ms = SAMPLE_RATE_HZ / 1_000;
+        // An extrapolated boundary can be one tick ahead of a real sample.
+        // Actual callback timestamps must still be monotonic (see below).
+        let elapsed = i128::from(timestamp) - i128::from(start);
+        let expected = elapsed.clamp((samples / per_ms) as i128, samples.div_ceil(per_ms) as i128);
+        (elapsed.abs_diff(expected) <= 1).then_some(expected as u64)
     }
 
-    pub(crate) fn decide(&mut self, pcm: &PcmFrame, timestamp: u64) -> Decision {
-        let Some(next) = self.frame_start_ms.checked_add(FRAME_MS) else {
+    /// Check adjacent slices as well as accumulated timing within a frame.
+    pub(crate) fn begin_slice(&mut self, timestamp: u64, pending: usize, length: usize) -> bool {
+        if let Some((last, samples)) = self.last_slice {
+            if timestamp < last || Self::offset(last, samples, timestamp).is_none() {
+                return false;
+            }
+            let Some(offset) = Self::offset(self.expected_start_ms, pending, timestamp) else {
+                return false;
+            };
+            self.observed_start_ms = timestamp.saturating_sub(offset);
+            if pending == 0 {
+                self.frame_start_ms = Self::align(self.frame_start_ms, timestamp);
+            }
+        } else {
+            self.expected_start_ms = timestamp;
+            self.observed_start_ms = timestamp;
+            self.frame_start_ms = timestamp;
+        }
+        self.last_slice = Some((timestamp, length));
+        true
+    }
+
+    pub(crate) fn frame_start(&self) -> u64 {
+        self.frame_start_ms
+    }
+
+    // Preserve the sample clock through rounding. Correct only accumulated
+    // drift beyond one tick, before buffering the first sample of a frame.
+    fn align(nominal: u64, observed: u64) -> u64 {
+        nominal.clamp(observed.saturating_sub(1), observed.saturating_add(1))
+    }
+
+    pub(crate) fn decide(&mut self, pcm: &PcmFrame) -> Decision {
+        let Some(next) = self.observed_start_ms.checked_add(FRAME_MS) else {
             return Decision::Close;
         };
-        if timestamp.checked_add(FRAME_MS).is_none() {
+        let Some(nominal) = self.frame_start_ms.checked_add(FRAME_MS) else {
             return Decision::Close;
-        }
-        self.frame_start_ms = next;
+        };
+        self.frame_start_ms = Self::align(nominal, next);
+        self.expected_start_ms = next;
+        self.observed_start_ms = next;
         // Compare squared RMS without division or rounding. Even i16::MIN
         // squares in i32, and the 960-sample sum is at most 960 * 2^30.
         let energy: u64 = pcm.iter().map(|&s| i32::from(s).pow(2) as u64).sum();
