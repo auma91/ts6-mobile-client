@@ -577,6 +577,153 @@ fn echo_requires_explicit_exact_correlation_and_does_not_complete_the_write() {
 }
 
 #[test]
+fn timed_out_private_echo_correlates_on_either_side_of_receipt_release() {
+    for release_before_echo in [false, true] {
+        let mut f = Fixture::new();
+        f.allow(1);
+        let text = "private late echo";
+        let draft = f.draft(Target::Peer(PEER), text);
+        let receipt = f.send(draft, 1).unwrap();
+
+        f.clock.0.set(ACK_TIMEOUT_MS);
+        f.control.tick();
+        f.chat.sync(&f.control).unwrap();
+        assert_eq!(f.last().outcome(), Outcome::Uncertain);
+        assert_eq!(f.last().echo_sequence(), None);
+        assert_eq!(f.chat.history().count(), 0);
+
+        if release_before_echo {
+            f.chat.acknowledge_attempt(&mut f.control, receipt).unwrap();
+        }
+        assert_eq!(f.chat.accepted_without_echo().count(), 0);
+        assert_eq!(
+            f.receive(2, PEER, Target::Peer(LOCAL), text, Some(receipt)),
+            Err(WRONG)
+        );
+        assert_eq!(
+            f.receive(3, LOCAL, Target::Peer(OTHER), text, Some(receipt)),
+            Err(WRONG)
+        );
+        assert_eq!(
+            f.receive(4, LOCAL, Target::Peer(PEER), "changed", Some(receipt)),
+            Err(WRONG)
+        );
+        assert_eq!(f.chat.history().count(), 0);
+        assert_eq!(
+            f.receive(5, LOCAL, Target::Peer(PEER), text, Some(receipt)),
+            Ok(()),
+            "release_before_echo = {release_before_echo}"
+        );
+        if !release_before_echo {
+            assert_eq!(f.last().outcome(), Outcome::Uncertain);
+            assert_eq!(f.last().echo_sequence(), Some(id(5)));
+            f.chat.acknowledge_attempt(&mut f.control, receipt).unwrap();
+        }
+        assert_eq!(f.chat.attempts().count(), 0);
+        assert_eq!(f.chat.accepted_without_echo().count(), 0);
+        assert_eq!(f.chat.history().next().unwrap().echo(), Some(receipt));
+        assert_eq!(
+            f.receive(6, LOCAL, Target::Peer(PEER), text, Some(receipt)),
+            Err(DUPLICATE)
+        );
+        assert_eq!(f.chat.history().count(), 1);
+        assert_eq!(f.send(draft, 2), Err(WRONG));
+        assert_eq!(f.seen.borrow().len(), 1);
+    }
+}
+
+#[test]
+fn released_uncertain_echoes_are_bounded_independently_and_cannot_replay() {
+    let mut f = Fixture::new();
+    f.allow(1);
+    let peer = Target::Peer(PEER);
+    let accepted = f.draft(peer, "accepted");
+    let accepted = f.send(accepted, 1).unwrap();
+    f.event(Update::Ack(accepted.request, true)).unwrap();
+    f.chat
+        .acknowledge_attempt(&mut f.control, accepted)
+        .unwrap();
+
+    let text = "uncertain";
+    let mut ids = Vec::new();
+    for request in 2..=MAX_HISTORY as u64 + 2 {
+        let draft = f.draft(peer, text);
+        let receipt = f.send(draft, request).unwrap();
+        f.clock.0.set((request - 1) * ACK_TIMEOUT_MS);
+        f.control.tick();
+        f.chat.acknowledge_attempt(&mut f.control, receipt).unwrap();
+        ids.push(receipt);
+    }
+    assert_eq!(f.chat.attempts().count(), 0);
+    assert_eq!(
+        f.chat
+            .accepted_without_echo()
+            .map(Attempt::identity)
+            .collect::<Vec<_>>(),
+        [accepted]
+    );
+    assert_eq!(f.receive(2, LOCAL, peer, text, Some(ids[0])), Err(UNKNOWN));
+    f.receive(3, LOCAL, peer, text, Some(ids[1])).unwrap();
+    f.receive(4, LOCAL, peer, "accepted", Some(accepted))
+        .unwrap();
+    for sequence in 5..5 + MAX_HISTORY as u64 {
+        f.receive(sequence, PEER, Target::Server, "history filler", None)
+            .unwrap();
+    }
+    assert_eq!(
+        f.receive(5 + MAX_HISTORY as u64, LOCAL, peer, text, Some(ids[1])),
+        Err(UNKNOWN)
+    );
+    assert!(f.chat.history().all(|message| message.echo().is_none()));
+    assert_eq!(f.seen.borrow().len(), ids.len() + 1);
+}
+
+#[test]
+fn released_uncertain_echoes_cannot_cross_a_reconnect_with_reused_request_ids() {
+    let mut f = Fixture::new();
+    f.allow(1);
+    let peer = Target::Peer(PEER);
+    let text = "same private text";
+    let draft = f.draft(peer, text);
+    let old = f.send(draft, 1).unwrap();
+    f.clock.0.set(ACK_TIMEOUT_MS);
+    f.control.tick();
+    f.chat.acknowledge_attempt(&mut f.control, old).unwrap();
+    let draft = f.draft(peer, text);
+    let interrupted = f.send(draft, 2).unwrap();
+    f.event(Update::Lost).unwrap();
+    f.scope = f
+        .chat
+        .reconnect(
+            &mut f.control,
+            Context::new(f.keys.server, f.keys.identity, id(2)),
+            ROOM,
+            &f.keys,
+        )
+        .unwrap();
+    f.chat
+        .acknowledge_attempt(&mut f.control, interrupted)
+        .unwrap();
+    assert!(f.chat.uncertain.is_empty());
+
+    f.allow(1);
+    let draft = f.draft(peer, text);
+    let fresh = f.send(draft, 1).unwrap();
+    assert_eq!(old.request, fresh.request);
+    assert_ne!(old.context, fresh.context);
+    assert_eq!(f.receive(2, LOCAL, peer, text, Some(old)), Err(WRONG));
+    assert_eq!(
+        f.receive(3, LOCAL, peer, text, Some(interrupted)),
+        Err(WRONG)
+    );
+    assert_eq!(f.chat.history().count(), 0);
+    f.receive(4, LOCAL, peer, text, Some(fresh)).unwrap();
+    assert_eq!(f.chat.history().next().unwrap().echo(), Some(fresh));
+    assert_eq!(f.last().outcome(), Outcome::Pending);
+    assert_eq!(f.seen.borrow().len(), 3);
+}
+
+#[test]
 fn failed_enqueue_after_handoff_keeps_uncertainty_and_never_retries() {
     let mut f = Fixture::new();
     f.allow(1);
