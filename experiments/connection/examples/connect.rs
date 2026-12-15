@@ -1,8 +1,10 @@
-//! Socket-free address check and coordinator-only synthetic exchange.
+//! Offline check, opt-in DNS preview and coordinator-only synthetic exchange.
 #![forbid(unsafe_code)]
 
 #[path = "connect/address_check.rs"]
 mod address_check;
+#[path = "connect/resolve.rs"]
+mod resolve;
 #[path = "../tests/support/mod.rs"]
 mod support;
 
@@ -41,6 +43,7 @@ enum Mode {
 enum Command {
     Loopback(Mode),
     CheckAddress,
+    ResolveAddress,
 }
 
 fn parse(mut args: impl Iterator<Item = OsString>) -> Option<Command> {
@@ -52,6 +55,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Option<Command> {
     }
     let mode = match flag.to_str()? {
         "--check-address" => return Some(Command::CheckAddress),
+        "--resolve-address" => return Some(Command::ResolveAddress),
         "--cancel" => Mode::Cancel,
         "--timeout" => Mode::Timeout,
         "--recover" => Mode::Recover,
@@ -345,9 +349,13 @@ fn main() -> ExitCode {
             let code = address_check::run(std::io::stdin().lock(), std::io::stdout().lock());
             return ExitCode::from(code);
         }
+        Some(Command::ResolveAddress) => {
+            let code = resolve::run(std::io::stdin().lock(), std::io::stdout().lock());
+            return ExitCode::from(code);
+        }
         Some(Command::Loopback(mode)) => mode,
         None => {
-            eprintln!("usage: connect [--check-address | --cancel | --timeout | --recover | --wrong-pin]");
+            eprintln!("usage: connect [--check-address | --resolve-address | --cancel | --timeout | --recover | --wrong-pin]");
             return ExitCode::from(2);
         }
     };
@@ -401,7 +409,12 @@ fn peer_replays_exact_retries_and_requires_evidence_of_cookie_loss() {
 fn rejects_unknown_or_combined_options() {
     assert!(parse([OsString::from("--address")].into_iter()).is_none());
     assert!(parse(["--recover", "--timeout"].map(OsString::from).into_iter()).is_none());
-    assert!(parse(["--check-address", "--cancel"].map(OsString::from).into_iter()).is_none());
+    assert!(parse(
+        ["--check-address", "--cancel"]
+            .map(OsString::from)
+            .into_iter()
+    )
+    .is_none());
     assert!(parse(
         ["--check-address", "server.example:9987"]
             .map(OsString::from)
@@ -415,6 +428,12 @@ fn rejects_unknown_or_combined_options() {
 fn address_check_is_opt_in() {
     assert!(parse(std::iter::empty()) == Some(Command::Loopback(Mode::Normal)));
     assert!(parse([OsString::from("--check-address")].into_iter()) == Some(Command::CheckAddress));
+    assert!(
+        parse([OsString::from("--resolve-address")].into_iter()) == Some(Command::ResolveAddress)
+    );
+    for extra in ["--check-address", "--recover", "server.example:9987"] {
+        assert!(parse(["--resolve-address", extra].map(OsString::from).into_iter()).is_none());
+    }
 }
 
 #[test]
