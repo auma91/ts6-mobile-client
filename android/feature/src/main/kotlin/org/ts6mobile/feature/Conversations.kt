@@ -36,15 +36,26 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
@@ -437,6 +448,8 @@ internal fun Chat(
     var followSend by remember(viewState) { mutableStateOf(false) }
     var focusSearch by remember(viewState) { mutableStateOf(false) }
     val searchFocus = remember(viewState) { FocusRequester() }
+    val draftFocus = remember(viewState) { FocusRequester() }
+    var restoreDraftFocus by remember(viewState) { mutableStateOf(false) }
     val list = remember(viewState) {
         LazyListState(viewState.firstVisibleItemIndex, viewState.firstVisibleItemScrollOffset)
     }
@@ -473,13 +486,38 @@ internal fun Chat(
             focusSearch = false
         }
     }
+    // On short screens the draft is absent during search. Wait for it to return.
+    LaunchedEffect(searchOpen, restoreDraftFocus) {
+        if (restoreDraftFocus && !searchOpen) {
+            draftFocus.requestFocus()
+            restoreDraftFocus = false
+        }
+    }
     LaunchedEffect(viewState, messages.size) {
         if (followSend && matching.isNotEmpty()) {
             followSend = false
             list.scrollToItem(0)
         }
     }
-    Column(Modifier.fillMaxSize()) {
+    Column(
+        Modifier.fillMaxSize().onPreviewKeyEvent { event ->
+            if (event.type != KeyEventType.KeyDown || event.isAltPressed || event.isMetaPressed) {
+                return@onPreviewKeyEvent false
+            }
+            when {
+                event.key == Key.F && event.isCtrlPressed && !event.isShiftPressed -> {
+                    if (searchOpen) searchFocus.requestFocus() else toggleSearch()
+                    true
+                }
+                event.key == Key.Escape && searchOpen -> {
+                    restoreDraftFocus = true
+                    toggleSearch()
+                    true
+                }
+                else -> false
+            }
+        },
+    ) {
         if (short && !inlineEditor) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 GlyphButton(Glyph.Back, "Back", back)
@@ -561,22 +599,34 @@ internal fun Chat(
                 verticalAlignment = if (inlineEditor) Alignment.CenterVertically else Alignment.Bottom,
             ) {
                 if (inlineEditor) GlyphButton(Glyph.Back, "Back", back)
-                OutlinedTextField(
-                    value = draft, onValueChange = edit, shape = corners,
-                    modifier = Modifier.weight(1f).testTag(ComposerTag).semantics {
-                        if (inlineEditor) {
-                            contentDescription = "Message ${thread.title}"
-                            if (accessNotice != null) stateDescription = accessNotice
-                        } else if (short) contentDescription = "Message"
-                    },
-                    label = if (short) null else { { Text(if (largeType) "Message" else "Message ${thread.title}") } },
-                    placeholder = if (short) {
-                        { Text("Message", style = fieldStyle, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                    } else null,
-                    singleLine = short,
-                    maxLines = if (short) 1 else 4,
-                    textStyle = fieldStyle,
-                )
+                // Recreate only the editor on access change. Drop the old IME session
+                // while the conversation owner retains the unsent draft.
+                key(roomAccess) {
+                    OutlinedTextField(
+                        value = draft, onValueChange = edit, shape = corners,
+                        modifier = Modifier.weight(1f).focusRequester(draftFocus).testTag(ComposerTag).onPreviewKeyEvent { event ->
+                            // Multiline text fields otherwise insert a tab into the draft.
+                            if (event.type == KeyEventType.KeyDown && event.key == Key.Tab &&
+                                !event.isAltPressed && !event.isCtrlPressed && !event.isMetaPressed
+                            ) {
+                                focus.moveFocus(if (event.isShiftPressed) FocusDirection.Previous else FocusDirection.Next)
+                                true
+                            } else false
+                        }.semantics {
+                            if (inlineEditor) {
+                                contentDescription = "Message ${thread.title}"
+                                if (accessNotice != null) stateDescription = accessNotice
+                            } else if (short) contentDescription = "Message"
+                        },
+                        label = if (short) null else { { Text(if (largeType) "Message" else "Message ${thread.title}") } },
+                        placeholder = if (short) {
+                            { Text("Message", style = fieldStyle, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        } else null,
+                        // Keep the IME input type stable while its own insets resize the chat.
+                        maxLines = if (short) 1 else 4,
+                        textStyle = fieldStyle,
+                    )
+                }
                 val sendMessage: () -> Unit = {
                     followSend = query.isBlank() && !list.canScrollBackward
                     send()
