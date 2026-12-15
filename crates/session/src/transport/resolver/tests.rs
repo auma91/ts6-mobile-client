@@ -2,7 +2,7 @@ use super::*;
 use crate::control::{Command, Context, Error};
 use crate::ports::Transport;
 use crate::transport::{
-    AuthenticatedPeer, Backend, Driver, Event, FailureOrigin, Frame, Phase, SetupToken,
+    AuthenticatedPeer, Authentication, Backend, Driver, Event, FailureOrigin, Frame, Phase,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -152,7 +152,7 @@ impl Backend for Adapter {
     fn poll_peer(&mut self, _: &mut ()) -> Poll<Result<AuthenticatedPeer, Failure>> {
         unreachable!()
     }
-    fn authenticate(&mut self, _: &mut (), _: Context, _: SetupToken) -> Result<(), Failure> {
+    fn authenticate(&mut self, _: &mut (), _: &Authentication) -> Result<(), Failure> {
         unreachable!()
     }
     fn bind_context(&mut self, _: &mut (), _: Context) {
