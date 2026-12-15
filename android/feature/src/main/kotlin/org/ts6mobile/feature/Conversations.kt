@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.BoxWithConstraintsScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -56,6 +57,7 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -225,20 +227,45 @@ internal fun Finder(
     )
 }
 
-// A landscape IME can leave room for only one row. Keep the focused
-// field mounted when moving results alongside it during a resize.
+// Keep both focus targets mounted while the keyboard changes the available height.
+@Composable
+private fun SearchLayout(
+    modifier: Modifier,
+    searching: Boolean = true,
+    controls: @Composable () -> Unit,
+    results: @Composable BoxWithConstraintsScope.() -> Unit,
+) {
+    Layout(
+        modifier = modifier,
+        content = {
+            Column { controls() }
+            BoxWithConstraints(content = results)
+        },
+    ) { children, limits ->
+        val width = limits.maxWidth
+        val height = limits.maxHeight
+        val beside = searching && height < 144.dp.roundToPx() && width >= 480.dp.roundToPx()
+        val fieldWidth = if (beside) width / 2 else width
+        val field = children[0].measure(Constraints(minWidth = fieldWidth, maxWidth = fieldWidth, maxHeight = height))
+        val x = if (beside) fieldWidth else 0
+        val y = if (beside) 0 else field.height
+        val list = children[1].measure(Constraints.fixed(width - x, height - y))
+        layout(width, height) {
+            field.placeRelative(0, 0)
+            list.placeRelative(x, y)
+        }
+    }
+}
+
 @Composable
 internal fun SearchPane(
     controls: @Composable (short: Boolean) -> Unit,
     results: @Composable (Modifier, short: Boolean) -> Unit,
 ) = BoxWithConstraints(Modifier.fillMaxSize()) {
     val short = maxHeight < 240.dp
-    val beside = maxHeight < 144.dp && maxWidth >= 480.dp
-    Column(Modifier.fillMaxWidth(if (beside) 0.5f else 1f).fillMaxHeight()) {
-        controls(short)
-        if (!beside) results(Modifier.weight(1f), short)
+    SearchLayout(Modifier.fillMaxSize(), controls = { controls(short) }) {
+        results(Modifier.fillMaxSize(), short)
     }
-    if (beside) results(Modifier.align(Alignment.CenterEnd).fillMaxWidth(0.5f).fillMaxHeight(), short)
 }
 
 @Composable
@@ -475,8 +502,8 @@ internal fun Chat(
     val p = LocalPalette.current
     val short = viewportHeight < 360.dp
     // Keep navigation and the active field on one row when the IME leaves little height.
-    val inlineEditor = viewportHeight < 128.dp
     val searchOpen = viewState.searchOpen
+    val inlineEditor = viewportHeight < 128.dp || (searchOpen && viewportHeight < 180.dp)
     val query = viewState.query
     var followSend by remember(viewState) { mutableStateOf(false) }
     var focusSearch by remember(viewState) { mutableStateOf(false) }
@@ -573,27 +600,26 @@ internal fun Chat(
             leading = { GlyphButton(Glyph.Back, "Back", back) },
             trailing = { GlyphButton(searchGlyph, searchLabel, toggleSearch) },
         )
-        if (searchOpen) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = if (inlineEditor) 0.dp else 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (inlineEditor) GlyphButton(Glyph.Back, "Back", back)
-                Finder(
-                    query, { viewState.query = it }, "Search messages",
-                    Modifier.weight(1f).focusRequester(searchFocus).testTag(ChatSearchTag),
-                    short = short, showSearchIcon = !inlineEditor,
-                )
-                if (inlineEditor) GlyphButton(searchGlyph, searchLabel, toggleSearch)
+        SearchLayout(Modifier.weight(1f).fillMaxWidth(), searching = searchOpen, controls = {
+            if (searchOpen) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = if (inlineEditor) 0.dp else 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (inlineEditor) GlyphButton(Glyph.Back, "Back", back)
+                    Finder(
+                        query, { viewState.query = it }, "Search messages",
+                        Modifier.weight(1f).focusRequester(searchFocus).testTag(ChatSearchTag),
+                        short = short, showSearchIcon = !inlineEditor,
+                    )
+                    if (inlineEditor) GlyphButton(searchGlyph, searchLabel, toggleSearch)
+                }
             }
-        }
-        if (!short && accessNotice != null) ChatAccessNotice(accessNotice, online)
-        if (!inlineEditor) Rule()
-        // Anchor at the newest message when the IME changes the viewport.
-        // Stable IDs keep the reader on the same message after scrolling up.
-        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-            // Reclaim the list when the viewport can show a readable portion of a message.
-            if (maxHeight >= 48.dp) {
+            if (!short && accessNotice != null) ChatAccessNotice(accessNotice, online)
+            if (!inlineEditor) Rule()
+        }) {
+            // Keep filtered history scrollable even when only part of a row fits.
+            if (maxHeight >= 48.dp || (searchOpen && maxHeight > 0.dp)) {
                 // Keep message widths steady as the inline jump button appears and disappears.
                 val inlineJumpSpace = if (inlineEditor && query.isBlank()) 48.dp else 0.dp
                 LazyColumn(
