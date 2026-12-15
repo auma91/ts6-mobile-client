@@ -2,9 +2,15 @@ use super::*;
 use std::{cell::Cell, num::NonZeroU64};
 use ts6_peer_proof::OsDisposable;
 
+#[path = "tests/support/resolver.rs"]
+mod resolver;
 #[path = "tests/support/mod.rs"]
 mod support;
+use resolver::*;
 use support::*;
+
+#[path = "flow_tests.rs"]
+mod flow_tests;
 
 fn deframer() -> Deframer {
     Deframer::Passive(OpeningReceiver::new(FIRST_ID, KEY, NONCE))
@@ -75,7 +81,7 @@ fn signed_fragments_reach_agreement_in_memory() {
         .expect("fixture preview");
     assert!(opening.outbound().expect("hello").is_some());
     assert!(opening
-        .receive(attempt, endpoint, &cookie())
+        .receive(attempt, endpoint, &cookie(RANDOM))
         .expect("cookie")
         .is_none());
     assert!(opening.outbound().expect("echo").is_some());
@@ -122,4 +128,18 @@ fn signed_fragments_reach_agreement_in_memory() {
         .into_material(attempt, endpoint)
         .expect("live candidate");
     assert!(material.session_iv().iter().any(|&b| b != 0));
+}
+
+#[test]
+fn acknowledgements_bind_both_ids_and_the_tag() {
+    let mut receiver = OpeningWithAcks::new(FIRST_ID, u16::MAX, 0x231, KEY, NONCE);
+    for (id, frame) in [u16::MAX, 0].into_iter().zip(frames()) {
+        let (_, packet) = receiver.receive(&frame).expect("fixture");
+        let mut ack = packet.as_bytes().to_vec();
+        assert!(valid_ack(&ack, id, id));
+        assert!(!valid_ack(&ack, id, id.wrapping_add(1)));
+        assert!(!valid_ack(&ack, id.wrapping_add(1), id));
+        ack[0] ^= 1;
+        assert!(!valid_ack(&ack, id, id));
+    }
 }

@@ -1,7 +1,10 @@
 //! Coordinator only. Both sockets bind ephemeral IPv4 loopback ports.
 #![forbid(unsafe_code)]
 
+#[path = "support/resolver.rs"]
+mod resolver;
 mod support;
+use resolver::*;
 use std::{
     cell::Cell,
     io::ErrorKind,
@@ -12,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use support::*;
+use ts6_connection_probe::flow::{Cause, Config, Flow, FlowError, Stage};
 use ts6_connection_probe::{AckConfig, Inputs, Probe};
 use ts6_peer_proof::{ActiveSetup, DisposableClientEk, Error, OsDisposable, UdpClientEk};
 use ts6_session::transport::{
@@ -51,6 +55,67 @@ fn send(server: &UdpSocket, peer: SocketAddr, bytes: &[u8]) {
     );
 }
 
+#[test]
+#[ignore = "coordinator only: opens IPv4 loopback sockets"]
+fn flow_releases_bound_port_on_cancel_drop_and_timeout() {
+    let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("loopback peer");
+    let endpoint = server.local_addr().expect("fixture endpoint");
+    let build = build();
+    let pin = omega(PIN_SEED);
+    let root = point(7);
+    for epoch in 1..=3 {
+        let attempt = Attempt {
+            server: NonZeroU64::MIN,
+            epoch: NonZeroU64::new(epoch).unwrap(),
+        };
+        let ms = Cell::new(0);
+        let config = Config {
+            endpoint,
+            build: &build,
+            inputs: Inputs {
+                first_id: FIRST_ID,
+                placeholder_key: KEY,
+                placeholder_nonce: NONCE,
+                pin: &pin,
+                authorized_root: &root,
+            },
+            acks: AckConfig {
+                first_ack_id: u16::MAX,
+                client_id: 0x231,
+            },
+            approve: &|id, addr| ((id, addr) == (attempt, endpoint)).then_some(RANDOM),
+            active: &|| {
+                Some(ActiveSetup {
+                    attempt,
+                    endpoint,
+                    unix_seconds: NOW,
+                })
+            },
+        };
+        let mut flow = Flow::new(config, attempt, Time(&ms), DEADLINE);
+        for stage in [Stage::Resolve, Stage::Approve, Stage::Bind] {
+            assert_eq!(flow.stage(), stage);
+            assert!(flow.poll().is_pending());
+        }
+        let port = flow.opening_addr().expect("bound");
+        match epoch {
+            1 => flow.cancel(),
+            2 => drop(flow),
+            _ => {
+                ms.set(DEADLINE);
+                assert_eq!(
+                    flow.poll(),
+                    Poll::Ready(Err(FlowError {
+                        stage: Stage::Opening,
+                        cause: Cause::Transport(Failure::Timeout),
+                    }))
+                );
+            }
+        }
+        assert!(UdpSocket::bind(port).is_ok(), "client socket still held");
+    }
+}
+
 fn issue<'a>(
     server: &UdpSocket,
     attempt: Attempt,
@@ -64,7 +129,7 @@ fn issue<'a>(
         .expect("loopback approval");
     let mut opening = UdpOpening::bind(approved).expect("loopback client");
     let peer = opening.local_addr().expect("original port");
-    let cookie = cookie();
+    let cookie = cookie(RANDOM);
     let challenge = challenge();
     for (step, reply) in [(0, &cookie), (2, &challenge)] {
         let request = drive(|| {
@@ -102,25 +167,6 @@ fn issue<'a>(
     assert!(request[18..250] == challenge[12..]);
     assert!(request[314..].starts_with(b"clientinitiv alpha="));
     (issued, key)
-}
-
-fn check_ack(packet: &[u8], id: u16, command: u16) {
-    use aes::Aes128;
-    use eax::{
-        aead::{consts::U8, AeadInPlace, KeyInit},
-        Eax,
-    };
-
-    assert_eq!(packet.len(), 15);
-    let (tag, rest) = packet.split_at(8);
-    let (header, payload) = rest.split_at(5);
-    let [hi, lo] = id.to_be_bytes();
-    assert_eq!(header, [hi, lo, 0x02, 0x31, 6]);
-    let mut decoded = payload.to_vec();
-    Eax::<Aes128, U8>::new((&KEY).into())
-        .decrypt_in_place_detached((&NONCE).into(), header, &mut decoded, tag.into())
-        .expect("ACK tag");
-    assert_eq!(decoded, command.to_be_bytes());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -233,7 +279,7 @@ fn issued_socket_to_scoped_candidate() {
                 })
             };
             let ack = receive_ack();
-            check_ack(&ack, u16::MAX, FIRST_ID);
+            assert!(valid_ack(&ack, u16::MAX, FIRST_ID));
             // Simulate loss of the first ACK. A retry must not use another ID.
             send(&server, peer, &first);
             assert_eq!(receive_ack(), ack);
@@ -247,7 +293,7 @@ fn issued_socket_to_scoped_candidate() {
         let result = drive(|| probe.poll());
         if acknowledge {
             let ack = drive(|| packet(&server, peer));
-            check_ack(&ack, 0, FIRST_ID.wrapping_add(1));
+            assert!(valid_ack(&ack, 0, FIRST_ID.wrapping_add(1)));
         } else {
             assert!(packet(&server, peer).is_pending());
         }
