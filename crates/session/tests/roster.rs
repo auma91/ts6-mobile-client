@@ -286,34 +286,87 @@ fn local_movement_and_talk_capability_follow_control() {
 }
 
 #[test]
+fn newer_stale_departure_requires_a_fresh_baseline() {
+    let mut f = Fixture::ready();
+    f.apply(2, Update::Joined(member(2, 20))).unwrap();
+    let delayed = f.stamp(3);
+    let left = Update::Left {
+        member: member_id(2),
+        channel: id(20),
+    };
+
+    f.client.interrupt();
+    assert_eq!(f.row(2), member(2, 20));
+    assert_eq!(
+        f.roster.apply(&f.client, delayed, left.clone()),
+        Err(Error::Stale)
+    );
+    let view = f.snapshot();
+    assert!(view.membership.is_none());
+    assert_eq!(view.channel, id(10));
+    assert!(view.rooms.is_some());
+
+    assert_eq!(f.replace(3, &[member(1, 10)]), Err(Error::Duplicate));
+    assert_eq!(
+        f.apply(4, Update::Joined(member(3, 20))),
+        Err(Error::Resync)
+    );
+    f.replace(5, &[member(1, 10)]).unwrap();
+
+    // A delayed replay of either kind must leave the newer baseline intact.
+    assert_eq!(f.roster.apply(&f.client, delayed, left), Err(Error::Stale));
+    assert_eq!(
+        f.roster.replace(
+            &f.client,
+            delayed,
+            member_id(1),
+            &[member(1, 10), member(2, 20)]
+        ),
+        Err(Error::Stale)
+    );
+    assert_eq!(f.snapshot().membership.unwrap().members.len(), 1);
+    f.apply(6, Update::Joined(member(3, 20))).unwrap();
+    assert_eq!(f.row(3), member(3, 20));
+}
+
+#[test]
 fn ordering_and_instance_checks_precede_mutation_and_loss_needs_a_fresh_roster() {
     let mut f = Fixture::ready();
     let first = f.stamp(1);
-    let delayed = f.stamp(2);
+    let foreign = f.stamp(20);
     let mut replacement = Fixture::ready();
     let join = Update::Joined(member(2, 20));
     assert_eq!(
         f.roster.apply(&f.client, first, join.clone()),
         Err(Error::Duplicate)
     );
+    replacement.client.interrupt();
     assert_eq!(
         replacement
             .roster
-            .apply(&replacement.client, delayed, join.clone()),
+            .apply(&replacement.client, foreign, join.clone()),
         Err(Error::Stale)
     );
     assert_eq!(
         f.roster
-            .apply(&replacement.client, replacement.stamp(2), join.clone()),
+            .apply(&replacement.client, replacement.stamp(20), join.clone()),
         Err(Error::Stale)
     );
     assert_eq!(replacement.snapshot().membership.unwrap().sequence, 1);
+    replacement.apply(2, join.clone()).unwrap();
 
+    let mut wrong_schema = f.stamp(20);
+    wrong_schema.cursor.schema += 1;
     f.client.interrupt();
-    assert_eq!(
-        f.roster.apply(&f.client, delayed, join.clone()),
-        Err(Error::Stale)
-    );
+    let mut future = f.stamp(20);
+    future.cursor.revision += 1;
+    // Neither invalid stamp can discard membership or consume sequence 20.
+    for stamp in [future, wrong_schema] {
+        assert_eq!(
+            f.roster.apply(&f.client, stamp, join.clone()),
+            Err(Error::Stale)
+        );
+    }
     assert_eq!(f.snapshot().membership.unwrap().sequence, 1);
     assert_eq!(f.apply(3, join.clone()), Err(Error::Resync));
     assert!(f.snapshot().membership.is_none());
@@ -344,6 +397,112 @@ fn ordering_and_instance_checks_precede_mutation_and_loss_needs_a_fresh_roster()
     f.replace(1, &[member(1, 10)]).unwrap();
     f.client.close();
     assert!(matches!(f.roster.snapshot(&f.client), Err(Error::Closed)));
+}
+
+#[test]
+fn baseline_respects_confirmed_room_counts_and_allows_partial_visibility() {
+    let mut f = Fixture::ready();
+    let rooms = [
+        Room {
+            visible: Some(2),
+            ..room(10, None)
+        },
+        Room {
+            visible: Some(0),
+            ..room(20, Some(10))
+        },
+        room(30, None),
+    ];
+    f.tree(2, &rooms).unwrap();
+    for (sequence, members) in [
+        (2, vec![member(1, 10), member(2, 20)]),
+        (3, vec![member(1, 10), member(2, 10), member(3, 10)]),
+    ] {
+        assert_eq!(f.replace(sequence, &members), Err(Error::InvalidMember));
+        let view = f.snapshot();
+        assert_eq!(view.rooms, Some(rooms.as_slice()));
+        assert!(view.membership.is_none());
+    }
+
+    f.replace(4, &[member(1, 10), member(2, 30)]).unwrap();
+    assert_eq!(f.row(2), member(2, 30));
+    assert_eq!(f.snapshot().rooms, Some(rooms.as_slice()));
+}
+
+#[test]
+fn joins_and_moves_cannot_exceed_confirmed_room_counts() {
+    let mut f = Fixture::ready();
+    let rooms = [
+        room(10, None),
+        Room {
+            visible: Some(0),
+            ..room(20, Some(10))
+        },
+        Room {
+            visible: Some(1),
+            ..room(30, None)
+        },
+    ];
+    f.tree(2, &rooms).unwrap();
+    let move_to = |to| Update::Moved {
+        member: member_id(2),
+        from: id(10),
+        to: id(to),
+    };
+    let baseline = [member(1, 10), member(2, 10), member(3, 30)];
+    for (sequence, update) in [
+        (2, Update::Joined(member(4, 20))),
+        (4, move_to(20)),
+        (6, Update::Joined(member(4, 30))),
+        (8, move_to(30)),
+    ] {
+        f.replace(sequence, &baseline).unwrap();
+        assert_eq!(f.apply(sequence + 1, update), Err(Error::InvalidMember));
+        let view = f.snapshot();
+        assert_eq!(view.rooms, Some(rooms.as_slice()));
+        assert!(view.membership.is_none());
+    }
+
+    f.replace(10, &baseline).unwrap();
+    f.apply(
+        11,
+        Update::Left {
+            member: member_id(3),
+            channel: id(30),
+        },
+    )
+    .unwrap();
+    f.apply(12, move_to(30)).unwrap();
+    assert_eq!(f.row(2), member(2, 30));
+    assert_eq!(f.snapshot().rooms, Some(rooms.as_slice()));
+}
+
+#[test]
+fn occupancy_conflict_hides_membership_and_preserves_confirmed_local_placement() {
+    let mut f = Fixture::ready();
+    let mut rooms = [room(10, None), room(20, Some(10))];
+    rooms[1].visible = Some(0);
+    f.tree(2, &rooms).unwrap();
+    f.replace(2, &[member(1, 10)]).unwrap();
+
+    f.control(3, ControlUpdate::Placement(id(20)));
+    let moved = Update::Moved {
+        member: member_id(1),
+        from: id(10),
+        to: id(20),
+    };
+    assert_eq!(f.apply(3, moved), Err(Error::InvalidMember));
+    let view = f.snapshot();
+    assert_eq!(view.channel, id(20));
+    assert_eq!(view.rooms, Some(rooms.as_slice()));
+    assert!(view.membership.is_none());
+    assert_eq!(f.replace(4, &[member(1, 20)]), Err(Error::InvalidMember));
+
+    rooms[1].visible = Some(1);
+    f.tree(4, &rooms).unwrap();
+    f.replace(5, &[member(1, 20)]).unwrap();
+    assert_eq!(f.row(1), member(1, 20));
+    assert_eq!(f.snapshot().rooms, Some(rooms.as_slice()));
 }
 
 #[test]

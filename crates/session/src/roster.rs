@@ -4,7 +4,7 @@
 use crate::control::{self, Batch, Capability, Context, Control, Cursor, Phase, Room, HISTORY};
 use crate::ports::{AudioSource, Clock, Transport};
 use crate::ChannelId;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroU64;
 
@@ -83,6 +83,7 @@ pub enum Update {
 /// Capture the current Control cursor when serializing an authoritative
 /// observation, after any related Control updates. Keep it on delayed work.
 /// The roster's sequence advances once per observation within this context.
+/// A newer observation rejected for an older cursor invalidates membership.
 /// A full snapshot can establish a new baseline at any newer sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
@@ -106,7 +107,8 @@ pub enum Error {
 pub struct Membership<'a> {
     pub sequence: u64,
     pub local: MemberId,
-    /// Members reported by the server. Absence does not establish an empty room.
+    /// Members reported by the server. Room counts bound these rows, which
+    /// may show only a subset of occupants.
     pub members: &'a BTreeMap<MemberId, Member>,
 }
 
@@ -194,18 +196,23 @@ impl Roster {
         if members.len() > MAX_MEMBERS {
             return Err(Error::Capacity);
         }
-        let rooms: BTreeSet<_> = current
+        let mut remaining_by_room: BTreeMap<_, _> = current
             .rooms
             .ok_or(Error::Resync)?
             .iter()
-            .map(|room| room.id)
+            .map(|room| (room.id, room.visible))
             .collect();
         let mut rows = BTreeMap::new();
         for member in members {
-            if !rooms.contains(&member.channel) || rows.contains_key(&member.id) {
+            let remaining = remaining_by_room
+                .get_mut(&member.channel)
+                .ok_or(Error::InvalidMember)?;
+            if let Some(remaining) = remaining {
+                *remaining = remaining.checked_sub(1).ok_or(Error::InvalidMember)?;
+            }
+            if rows.insert(member.id, member.clone()).is_some() {
                 return Err(Error::InvalidMember);
             }
-            rows.insert(member.id, member.clone());
         }
         if rows.get(&local).map(|member| member.channel) != Some(current.channel) {
             return Err(Error::InvalidMember);
@@ -278,15 +285,27 @@ impl Roster {
         stamp: Stamp,
     ) -> Result<Current<'a>, Error> {
         let current = self.current(control)?;
-        if stamp.cursor != current.control.cursor() {
+        let cursor = current.control.cursor();
+        let sequence = stamp.sequence.get();
+        if stamp.cursor != cursor {
+            if stamp.cursor.context == cursor.context
+                && stamp.cursor.schema == cursor.schema
+                && stamp.cursor.revision < cursor.revision
+                && sequence > self.sequence
+            {
+                // A newer observation was lost. Advance the watermark so a
+                // resync must include it and a delayed retry cannot apply it.
+                self.sequence = sequence;
+                self.members = None;
+            }
             return Err(Error::Stale);
         }
-        if stamp.sequence.get() <= self.sequence {
+        if sequence <= self.sequence {
             return Err(Error::Duplicate);
         }
         // Consume a rejected in-scope observation so delayed retries cannot
         // become valid against a later baseline.
-        self.sequence = stamp.sequence.get();
+        self.sequence = sequence;
         Ok(current)
     }
 }
@@ -318,10 +337,10 @@ impl Members {
     }
 
     fn apply(&mut self, rooms: &[Room], update: Update) -> Result<(), Error> {
-        let known = |channel| rooms.iter().any(|room| room.id == channel);
         match update {
             Update::Joined(member) => {
-                if !known(member.channel) || self.rows.contains_key(&member.id) {
+                if self.rows.contains_key(&member.id) || !self.can_add_member(rooms, member.channel)
+                {
                     return Err(Error::InvalidMember);
                 }
                 if self.rows.len() == MAX_MEMBERS {
@@ -337,7 +356,7 @@ impl Members {
                 self.rows.remove(&member);
             }
             Update::Moved { member, from, to } => {
-                if from == to || !known(to) {
+                if from == to || !self.can_add_member(rooms, to) {
                     return Err(Error::InvalidMember);
                 }
                 let row = self.in_room(member, from)?;
@@ -351,6 +370,20 @@ impl Members {
             } => self.in_room(member, channel)?.talk_power = state,
         }
         Ok(())
+    }
+
+    fn can_add_member(&self, rooms: &[Room], channel: ChannelId) -> bool {
+        let Some(room) = rooms.iter().find(|room| room.id == channel) else {
+            return false;
+        };
+        room.visible.is_none_or(|visible| {
+            let listed = self
+                .rows
+                .values()
+                .filter(|row| row.channel == channel)
+                .count();
+            listed < visible as usize
+        })
     }
 
     fn in_room(&mut self, member: MemberId, channel: ChannelId) -> Result<&mut Member, Error> {
