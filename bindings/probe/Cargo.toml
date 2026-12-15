@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "ts6-probe"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["cdylib"]
+path = "probe.rs"
+
+[[bin]]
+name = "generate"
+path = "generate.rs"
+required-features = ["generator"]
+
+[dependencies]
+ts6-bindings = { path = "../../crates/bindings" }
+ts6-session = { path = "../../crates/session", features = ["fixtures"] }
+uniffi = { version = "=0.30.0", default-features = false }
+
+[features]
+generator = ["uniffi/cli", "uniffi/cargo-metadata"]
