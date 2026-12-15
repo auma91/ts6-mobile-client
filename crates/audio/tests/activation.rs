@@ -342,6 +342,28 @@ fn a_split_cannot_grant_a_second_tick_of_continuity_tolerance() {
 }
 
 #[test]
+fn a_fragment_must_fit_on_the_clock_even_when_the_frame_anchor_fits() {
+    for queued in [false, true] {
+        let (owner, mut input, mut sender) = armed(config(1));
+        if queued {
+            assert_eq!(input.capture(&[1000; FRAME_SAMPLES], u64::MAX - 40), 1);
+        }
+        assert_eq!(input.capture(&[1000; 481], u64::MAX - 20), 0);
+        assert!(!sender.is_closed());
+        assert_eq!(input.capture(&[1000; 479], u64::MAX - 8), 0);
+        assert!(sender.is_closed());
+        assert_blocked(&owner, &mut sender, u64::MAX);
+    }
+    let (owner, mut input, mut sender) = armed(config(1));
+    assert_eq!(input.capture(&[1000; 481], u64::MAX - 20), 0);
+    assert_eq!(input.capture(&[1000; 479], u64::MAX - 10), 1);
+    assert_eq!(
+        sender.transmit_next(&owner, u64::MAX, |_, ts| ts),
+        Some(u64::MAX - 20)
+    );
+}
+
+#[test]
 fn an_old_onset_cannot_enable_quiet_audio_after_a_clock_gap_or_wrap() {
     for (start, next) in [(0, 1000), (40, 20), (u64::MAX - 39, u64::MAX - 19)] {
         let (owner, mut input, mut sender) = armed(config(5));
