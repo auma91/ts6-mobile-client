@@ -14,6 +14,15 @@ use std::sync::Arc;
 
 const ENTER: &[u8] = b"notifycliententerview";
 
+// Classify even a missing or malformed body before validating the row.
+// Prefix matches on other command names must still reach setup error handling.
+fn command_name(bytes: &[u8]) -> &[u8] {
+    bytes
+        .split(u8::is_ascii_whitespace)
+        .next()
+        .unwrap_or_default()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Stale,
@@ -98,8 +107,7 @@ impl Collector {
         if !self.advance(sequence) {
             return;
         }
-        let kind = bytes.split(|&byte| byte == b' ').next().unwrap_or_default();
-        let invalid = match kind {
+        let invalid = match command_name(bytes) {
             b"notifyclientmoved" | b"notifyclientleftview" => true,
             ENTER => !self
                 .rows
@@ -223,7 +231,7 @@ impl Welcome {
         }
         if let Some(members) = &mut self.members {
             if members.tree_finished {
-                if !members.boundary_seen && command.starts_with(b"notifycliententerview ") {
+                if !members.boundary_seen && command_name(command) == ENTER {
                     members.observe(sequence, command);
                     return Ok(Step::Collecting);
                 }
