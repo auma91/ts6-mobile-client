@@ -571,6 +571,8 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         A: crate::ports::DuplexAudio,
     {
         self.check_context(cursor.context)?;
+        self.tick();
+        self.check_context(cursor.context)?;
         if cursor != self.state.cursor() {
             return Err(Error::Stale);
         }
@@ -1131,8 +1133,17 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         // Playback must already be silent when due work or room retirement
         // calls a synchronous transport port. Reject stale events above.
         let retire_room = match update {
-            Update::Placement(channel) | Update::MoveConfirmed(_, channel) => {
+            Update::Placement(channel) => view.channel != Some(channel),
+            Update::MoveConfirmed(id, channel) => {
                 view.channel != Some(channel)
+                    || self
+                        .pending_move()
+                        .is_some_and(|(pending, target)| pending == id && target != channel)
+            }
+            Update::Ack(id, false) | Update::MoveDenied(id, _) => {
+                self.pending_move().is_some_and(|(pending, target)| {
+                    pending == id && (self.move_acknowledged || view.channel == Some(target))
+                })
             }
             Update::Interrupted | Update::Lost => true,
             _ => false,
@@ -1253,6 +1264,10 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
 
     pub fn tick(&mut self) {
         let now = self.clock.now_ms();
+        // A due data cancellation may itself block before move teardown.
+        if self.move_deadline.is_some_and(|time| now >= time) {
+            self.audio.stop_playback();
+        }
         // At the same deadline, retire data writes before move teardown.
         while let Some((_, write)) = [
             (self.message_deadline, Write::Message),

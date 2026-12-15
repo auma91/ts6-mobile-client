@@ -328,10 +328,10 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
         self.state.lock().expect("session control owner panicked")
     }
 
-    fn change(
+    fn change<R>(
         &self,
-        apply: impl FnOnce(&mut Control<T, A, C>) -> Result<(), Error>,
-    ) -> Result<(), Error> {
+        apply: impl FnOnce(&mut Control<T, A, C>) -> Result<R, Error>,
+    ) -> Result<R, Error> {
         let (result, waiter, closed_control) = {
             let mut state = self.lock();
             let Owner::Open(control) = &mut state.owner else {
