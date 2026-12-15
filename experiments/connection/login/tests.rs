@@ -417,60 +417,86 @@ fn non_loopback_platform_mismatch_blocks_policy_and_input() {
         (ClientPlatform::Android, cfg!(target_os = "android")),
         (ClientPlatform::Ios, cfg!(target_os = "ios")),
     ] {
-        let setup = Cell::new(None);
-        let queue = RefCell::new(VecDeque::new());
         let wire = Wire::default();
         let policy = Cell::new(false);
-        start(Lab {
-            peer: remote.peer,
-            setup: &setup,
-            frames: &queue,
-            bridge: None,
-            run: Some(|setup, auth: &Authentication| {
-                let build = ClientBuild::new(platform, "Synthetic", &[42; 64], 1).unwrap();
-                let result = Login::start(
-                    wire.session_for(setup, auth, remote),
-                    auth,
-                    &build,
-                    "test",
-                    || wire.live.get(),
-                    |_, _, _| {
-                        policy.set(true);
-                        false
-                    },
-                    |_| panic!("unapproved build reached input"),
-                );
-                assert_eq!(
-                    result.err(),
-                    Some(Error::Encode(client_init::Error::Unauthorized))
-                );
-            }),
+        with_verified_peer(remote.peer, |setup, auth| {
+            let build = ClientBuild::new(platform, "Synthetic", &[42; 64], 1).unwrap();
+            let result = Login::start(
+                wire.session_for(setup, auth, remote),
+                auth,
+                &build,
+                "test",
+                || wire.live.get(),
+                |_, _, _| {
+                    policy.set(true);
+                    false
+                },
+                |_| panic!("unapproved build reached input"),
+            );
+            assert_eq!(
+                result.err(),
+                Some(Error::Encode(client_init::Error::Unauthorized))
+            );
         });
         assert_eq!(policy.get(), matches_host);
         assert!(wire.writes.borrow().is_empty());
     }
 }
 
-#[test]
-fn loopback_fixture_cannot_retarget_a_bound_peer() {
-    check(|setup, auth| {
-        let wire = Wire::default();
-        let setup = setup.bind_endpoint(([192, 0, 2, 1], 9987).into()).unwrap();
-        let result = Login::start(
-            wire.session(setup, auth),
-            auth,
-            &build(),
-            "test",
-            || wire.live.get(),
-            |_, _, _| panic!("retargeted setup reached policy"),
-            |_| panic!("retargeted setup reached input"),
-        );
-        assert_eq!(
-            result.err(),
-            Some(Error::Encode(client_init::Error::StaleSetup))
-        );
-        assert!(wire.writes.borrow().is_empty());
+fn with_verified_peer(peer: SocketAddr, run: impl FnOnce(SetupBinding, &Authentication)) {
+    let setup = Cell::new(None);
+    let queue = RefCell::new(VecDeque::new());
+    start(Lab {
+        peer,
+        setup: &setup,
+        frames: &queue,
+        bridge: None,
+        run: Some(run),
     });
+}
+
+#[test]
+fn direct_encoder_checks_the_driver_route_before_requesting_input() {
+    with_verified_peer(([192, 0, 2, 1], 9987).into(), |setup, auth| {
+        let foreign = if cfg!(target_os = "android") {
+            ClientPlatform::Windows
+        } else {
+            ClientPlatform::Android
+        };
+        let build = ClientBuild::new(foreign, "Synthetic", &[42; 64], 1).unwrap();
+        assert_eq!(
+            client_init::encode(
+                auth,
+                setup,
+                &build,
+                "test",
+                |_, _, _| panic!("foreign platform reached policy"),
+                |_| panic!("foreign platform reached input"),
+                |_| panic!("foreign platform emitted a command"),
+            ),
+            Err(client_init::Error::Unauthorized)
+        );
+    });
+}
+
+#[test]
+fn matching_loopback_port_and_current_cannot_retarget_a_verified_peer() {
+    for peer in [([192, 0, 2, 1], 9987).into(), ([127, 0, 0, 1], 9988).into()] {
+        with_verified_peer(peer, |setup, auth| {
+            let wire = Wire::default();
+            let result = Login::start(
+                wire.session(setup, auth),
+                auth,
+                &build(),
+                "test",
+                || wire.live.get(),
+                |_, _, _| panic!("retargeted setup reached policy"),
+                |_| panic!("retargeted setup reached input"),
+            );
+            assert_eq!(result.err(), Some(Error::Stale));
+            assert!(wire.writes.borrow().is_empty());
+        });
+    }
 }
 
 #[test]

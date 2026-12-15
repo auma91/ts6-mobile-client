@@ -33,7 +33,7 @@ pub struct SetupBinding {
     context: Context,
     token: SetupToken,
     fingerprint: PeerFingerprint,
-    endpoint: Option<SocketAddr>,
+    endpoint: SocketAddr,
 }
 
 impl SetupBinding {
@@ -50,15 +50,9 @@ impl SetupBinding {
         self.fingerprint
     }
 
-    /// Supply the authenticated transport's exact peer. The owner must check
-    /// that same route before providing input and submitting the command.
-    /// Without a route, encoding always requires the executable's platform.
-    pub fn bind_endpoint(mut self, endpoint: SocketAddr) -> Result<Self, Error> {
-        if endpoint.port() == 0 || self.endpoint.is_some_and(|bound| bound != endpoint) {
-            return Err(Error::StaleSetup);
-        }
-        self.endpoint = Some(endpoint);
-        Ok(self)
+    /// Compare the transport peer with the exact route verified by the driver.
+    pub fn matches_endpoint(&self, endpoint: SocketAddr) -> bool {
+        self.endpoint == endpoint
     }
 }
 
@@ -75,7 +69,7 @@ impl VerifiedPeer {
             context: self.context(),
             token: self.token,
             fingerprint: self.fingerprint(),
-            endpoint: None,
+            endpoint: self.endpoint,
         })
     }
 }

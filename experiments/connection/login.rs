@@ -167,6 +167,7 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
         if binding.epoch != auth.context().epoch.get()
             || setup.context() != auth.context()
             || !setup.matches(auth.token())
+            || !setup.matches_endpoint(binding.peer)
         {
             return Err(Error::Stale);
         }
@@ -189,7 +190,7 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
         let mut submission = None;
         let result = client_init::encode(
             auth,
-            setup.bind_endpoint(binding.peer).map_err(Error::Encode)?,
+            setup,
             build,
             hardware_id,
             authorize,

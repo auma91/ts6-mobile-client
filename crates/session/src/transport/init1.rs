@@ -87,8 +87,8 @@ impl<'a> ClientBuild<'a> {
 
     /// Only an approved loopback route may carry a foreign fixture platform.
     /// Matching the executable target grants no build or peer authorization.
-    pub(super) fn matches_platform(&self, endpoint: Option<SocketAddr>) -> bool {
-        endpoint.is_some_and(|addr| addr.ip().is_loopback())
+    pub(super) fn matches_platform(&self, endpoint: SocketAddr) -> bool {
+        endpoint.ip().is_loopback()
             || ClientPlatform::for_target(std::env::consts::OS) == Some(self.platform)
     }
 
