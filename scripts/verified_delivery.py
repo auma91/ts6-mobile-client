@@ -15,6 +15,7 @@ import time
 REPO = "auma91/ts6-mobile-client"
 OWNER = "auma91"
 CONTEXT = "ts6/independent-review"
+REVIEW_STATES = ("error", "failure", "pending", "success")
 ACTIONS = 15368
 OID = re.compile("[0-9a-f]{40}")
 QUERY = """query($n:Int!) {
@@ -75,11 +76,18 @@ def check_pr(pr, head, base):
 def check_rules(rules):
     require(any(rule["type"] == "pull_request" and rule["parameters"]["required_review_thread_resolution"]
                 for rule in rules), "Required PR protection missing")
-    checks = {(item["context"], item.get("integration_id"))
-              for r in rules if r["type"] == "required_status_checks"
-              and r["parameters"]["strict_required_status_checks_policy"]
-              for item in r["parameters"]["required_status_checks"]}
-    require(("repository-setup", ACTIONS) in checks and any(name == CONTEXT for name, _ in checks),
+    strict_checks = set()
+    for rule in rules:
+        if rule["type"] != "required_status_checks":
+            continue
+        parameters = rule["parameters"]
+        for item in parameters["required_status_checks"]:
+            context, integration = item["context"], item.get("integration_id")
+            if context.casefold() == CONTEXT:
+                require(context == CONTEXT and integration is None, "Unexpected required review check context or app")
+            if parameters["strict_required_status_checks_policy"] is True:
+                strict_checks.add((context, integration))
+    require({("repository-setup", ACTIONS), (CONTEXT, None)} <= strict_checks,
             "Required checks or strict up-to-date policy missing")
 
 
@@ -89,7 +97,7 @@ def check_runs(runs, head, required):
     for run in runs["check_runs"]:
         require(run["head_sha"] == head and run["status"] == "completed"
                 and run["conclusion"] == "success", "A check is pending or did not pass")
-        require(run["name"] != CONTEXT, "Unexpected duplicate review check")
+        require(run["name"].casefold() != CONTEXT, "Unexpected duplicate review check")
         if run["app"]["id"] == ACTIONS:
             passed.add(run["name"])
     require(required <= passed, "Missing required Actions checks: " + ", ".join(sorted(required - passed)))
@@ -97,7 +105,7 @@ def check_runs(runs, head, required):
 
 def confirm_review_status(status, state):
     require(isinstance(status, dict) and type(status.get("id")) is int and status["id"] > 0
-            and status.get("context") == CONTEXT and status.get("state") == state,
+            and status.get("context") == CONTEXT and state in REVIEW_STATES and status.get("state") == state,
             "Review attestation unconfirmed")
     creator = status.get("creator")
     require(isinstance(creator, dict) and creator.get("login") == OWNER, "Unexpected review publisher")
@@ -118,30 +126,35 @@ def check_statuses(head, review_id):
                 and nonempty(status.get("context")), "Current status unconfirmed")
         require(status["id"] not in seen_ids, "Duplicate current status ID")
         seen_ids.add(status["id"])
-        if status["context"] == CONTEXT:
+        if status["context"].casefold() == CONTEXT:
+            require(status["context"] == CONTEXT, "Unexpected review context spelling")
             require(review is None, "Duplicate current review attestation")
             review = status
         else:
             require(status.get("state") == "success", "External status is pending or failed")
-    if review is None:
-        require(review_id is None, "Current review attestation is missing")
-        return
-
-    status_id, state = review["id"], review.get("state")
-    require(state in ("error", "failure", "pending", "success"), "Current review attestation unconfirmed")
-    require(review_id is None or (status_id == review_id and state == "success"),
-            "Current review attestation was superseded")
-
-    # Only full status records include creator. The history is newest first.
+    # GitHub groups combined statuses by context without regard to case. The
+    # full history is newest first and exposes hidden spellings and publishers.
     history = api(f"commits/{head}/statuses?per_page=100")
     require(isinstance(history, list) and len(history) < 100, "Incomplete full status list")
     require(all(isinstance(status, dict) and type(status.get("id")) is int and status["id"] > 0
                 and nonempty(status.get("context")) for status in history), "Unconfirmed full status list")
+    reviews = [status for status in history if status["context"].casefold() == CONTEXT]
+    for status in reviews:
+        require(status["context"] == CONTEXT, "Unexpected review context spelling in status history")
+        confirm_review_status(status, status.get("state"))
+    if review is None:
+        require(review_id is None and not reviews, "Current review attestation is missing")
+        return None
+
+    status_id, state = review["id"], review.get("state")
+    require(state in REVIEW_STATES, "Current review attestation unconfirmed")
+    require(review_id is None or (status_id == review_id and state == "success"),
+            "Current review attestation was superseded")
     matches = [status for status in history if status["id"] == status_id]
     require(len(matches) == 1, "Full review attestation is missing or duplicated")
-    latest = next((status for status in history if status["context"] == CONTEXT), None)
-    require(matches[0] is latest, "Full review attestation does not match the current review")
-    confirm_review_status(matches[0], state)
+    require(reviews and matches[0] is reviews[0] and reviews[0]["state"] == state,
+            "Full review attestation does not match the current review")
+    return status_id
 
 
 def nonempty(value):
@@ -184,7 +197,6 @@ def check_base(base):
 
 
 def verify(number, head, base, review_id=None):
-    check_rules(api("rules/branches/master"))
     comparison = api(f"compare/{base}...{head}?per_page=1")
     require(comparison["status"] == "ahead" and comparison["merge_base_commit"]["sha"] == base,
             "Refresh from master and repeat verification")
@@ -197,18 +209,36 @@ def verify(number, head, base, review_id=None):
         if path in paths:
             required.add(job)
     check_runs(api(f"commits/{head}/check-runs?per_page=100"), head, required)
-    check_statuses(head, review_id)
+    current_review_id = check_statuses(head, review_id)
+    check_rules(api("rules/branches/master"))
     pr = pull(number)
     check_pr(pr, head, base)
     check_base(base)
-    return pr
+    return pr, current_review_id
+
+
+def confirm_merge(number, head, base, result):
+    require(isinstance(result, dict) and result.get("merged") is True, "Merge unconfirmed")
+    sha = result.get("sha")
+    require(isinstance(sha, str) and OID.fullmatch(sha), "Merge commit SHA unconfirmed")
+    commit = api(f"git/commits/{sha}")
+    require(isinstance(commit, dict) and commit.get("sha") == sha, "Merge commit unconfirmed")
+    parents = commit.get("parents")
+    require(isinstance(parents, list) and all(isinstance(parent, dict) for parent in parents)
+            and [parent.get("sha") for parent in parents] == [base, head],
+            "Merge commit parents differ from the reviewed base and head. Inspect GitHub before retry.")
+    merged = api(f"pulls/{number}")
+    require(isinstance(merged, dict) and merged.get("merged") is True
+            and merged.get("merge_commit_sha") == sha and isinstance(merged.get("head"), dict)
+            and merged["head"].get("sha") == head, "Check merge result before board updates")
+    return sha
 
 
 def deliver(number, head, base, record=None, land=False):
     require(number > 0 and OID.fullmatch(head) and OID.fullmatch(base), "Use full head and master SHAs")
     require(not land or record is not None, "Cannot merge without independent review")
     digest = check_record(record, number, head, base) if record is not None else None
-    pr = verify(number, head, base)
+    pr, _ = verify(number, head, base)
     if not land:
         print("Read-only checks passed.", "Review record validated." if digest else "Review record still required.")
         return
@@ -220,7 +250,7 @@ def deliver(number, head, base, record=None, land=False):
         ready = api("graphql", "POST", query=mutation, variables={"id": pr["id"]})
         changed = ready["data"]["markPullRequestReadyForReview"]["pullRequest"]
         require(changed["isDraft"] is False and changed["headRefOid"] == head, "PR changed on promotion")
-    pr = verify(number, head, base)
+    pr, previous_review_id = verify(number, head, base)
     require(pr["isDraft"] is False, "PR returned to draft")
     # GitHub attaches a status to the head alone. Withdraw it on any
     # inconclusive result, including a lost response to the status POST.
@@ -233,6 +263,7 @@ def deliver(number, head, base, record=None, land=False):
                           description=f"PR #{number} | {count} independent {label} passed | base {base[:10]} | record {digest[:16]}",
                           target_url=url)
         review_id = confirm_review_status(attestation, "success")
+        require(review_id != previous_review_id, "New review attestation reused the previous status ID")
         # GitHub can briefly report BLOCKED while the required status propagates.
         for attempt in range(3):
             if attempt:
@@ -244,15 +275,14 @@ def deliver(number, head, base, record=None, land=False):
             if merge_state != "BLOCKED":
                 break
         require(merge_state == "CLEAN", "GitHub did not report a clean merge state")
-        # Recheck all gates after propagation. GitHub enforces the strict base rule at merge time.
-        current = verify(number, head, base, review_id=review_id)
+        # GitHub enforces strict up-to-date protection, but PUT pins only the
+        # head. Master can still move after the final read. Confirm both actual
+        # merge parents before reporting success. Withdrawal cannot undo a merge.
+        current, _ = verify(number, head, base, review_id=review_id)
         require(current["isDraft"] is False, "PR returned to draft")
         require(current.get("mergeStateStatus") == "CLEAN", "GitHub did not report a clean merge state")
         result = api(f"pulls/{number}/merge", "PUT", sha=head, merge_method="merge")
-        require(result["merged"] is True and OID.fullmatch(result["sha"]), "Merge unconfirmed")
-        merged = api(f"pulls/{number}")
-        require(merged["merged"] is True and merged["head"]["sha"] == head
-                and merged["merge_commit_sha"] == result["sha"], "Check merge result before board updates")
+        merge_sha = confirm_merge(number, head, base, result)
     except (Exception, KeyboardInterrupt):
         try:
             withdrawal = api(status_path, "POST", state="failure", context=CONTEXT,
@@ -261,7 +291,7 @@ def deliver(number, head, base, record=None, land=False):
         except Exception as exc:
             raise Hold("Could not confirm review withdrawal. Inspect the PR and status before retry.") from exc
         raise
-    print(f"Merged #{number} at {result['sha']}. Verify master CI and issue acceptance before marking Done.")
+    print(f"Merged #{number} at {merge_sha}. Verify master CI and issue acceptance before marking Done.")
 
 
 def main():
