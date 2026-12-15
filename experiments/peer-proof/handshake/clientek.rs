@@ -14,7 +14,7 @@ use ts6_session::transport::init1::udp::{UdpIssuedResponse, UdpStep4};
 use ts6_session::{
     ports::Clock,
     transport::{
-        init1::{DisposableProvider, DisposablePublic, Response, SolvedChallenge},
+        init1::{DisposableProvider, DisposablePublic, Response, ResponseOrigin, SolvedChallenge},
         Attempt, Failure,
     },
 };
@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 /// Local counterpart to one step-4 response. Drop both on any setup failure
 /// or cancellation. No persisted identity, key export or arbitrary signing.
 pub struct DisposableClientEk {
+    origin: ResponseOrigin,
     attempt: Attempt,
     endpoint: SocketAddr,
     key: SigningKey,
@@ -88,7 +89,11 @@ impl<C: Clock + Clone> UdpClientEk<C> {
             Err(Error::Init1(Failure::InvalidState)),
         );
         Poll::Ready(DisposableClientEk::finish(
-            response, generated, attempt, endpoint,
+            response,
+            generated,
+            attempt,
+            endpoint,
+            UdpIssuedResponse::origin,
         ))
     }
 }
@@ -117,7 +122,9 @@ impl DisposableClientEk {
             generated: Err(Error::Init1(Failure::InvalidState)),
         };
         let response = solved.into_response(attempt, endpoint, &mut provider);
-        Self::finish(response, provider.generated, attempt, endpoint)
+        Self::finish(response, provider.generated, attempt, endpoint, |r| {
+            Ok(r.origin())
+        })
     }
 
     fn finish<T>(
@@ -125,6 +132,7 @@ impl DisposableClientEk {
         generated: Result<(SigningKey, [u8; 10]), Error>,
         attempt: Attempt,
         endpoint: SocketAddr,
+        origin: impl FnOnce(&T) -> Result<ResponseOrigin, Failure>,
     ) -> Result<(T, Self), Error> {
         // Only InvalidState represents a provider returning None. The session's
         // deadline check after fresh takes precedence even when entropy failed.
@@ -132,9 +140,11 @@ impl DisposableClientEk {
             (Err(Failure::InvalidState), Err(error)) => return Err(error),
             (response, generated) => (response.map_err(Error::Init1)?, generated?),
         };
+        let origin = origin(&response).map_err(Error::Init1)?;
         Ok((
             response,
             Self {
+                origin,
                 attempt,
                 endpoint,
                 key,
@@ -176,11 +186,15 @@ impl DisposableClientEk {
         inspect: impl FnOnce(&[u8]),
     ) -> Result<(), Error> {
         let Self {
+            origin,
             attempt,
             endpoint,
             key,
             alpha,
         } = self;
+        if !origin.matches(&candidate.origin) {
+            return Err(Error::Init1(Failure::InvalidState));
+        }
         let verifier = *key.verifying_key();
         let (x, y) = &candidate.client_point;
         let issued = EncodedPoint::from_affine_coordinates(x.into(), y.into(), false);

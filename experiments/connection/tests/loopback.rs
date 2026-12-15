@@ -130,6 +130,7 @@ enum Case {
     Proof,
     CrossedProof,
     CancelProof,
+    ExpireDuringProof,
     WrongPin,
     CancelPending,
     CancelHandoff,
@@ -152,6 +153,7 @@ fn issued_socket_to_scoped_candidate() {
         Proof,
         CrossedProof,
         CancelProof,
+        ExpireDuringProof,
         WrongPin,
         CancelPending,
         CancelHandoff,
@@ -172,7 +174,7 @@ fn issued_socket_to_scoped_candidate() {
             epoch: NonZeroU64::new(index as u64 + 1).expect("epoch"),
         };
         let ms = Cell::new(0);
-        let signing = matches!(case, Proof | CrossedProof | CancelProof);
+        let signing = matches!(case, Proof | CrossedProof | CancelProof | ExpireDuringProof);
         let (issued, key) = issue(&server, attempt, Time(&ms), signing);
         let peer = issued.local_addr().expect("original port");
         let pin = omega(if case == WrongPin {
@@ -190,7 +192,15 @@ fn issued_socket_to_scoped_candidate() {
         };
         let current = Cell::new(Some(attempt));
         let unix = Cell::new(NOW);
+        let remaining = Cell::new(None::<u8>);
         let sample = || {
+            if let Some(n) = remaining.get() {
+                if n == 1 {
+                    ms.set(DEADLINE);
+                    return None;
+                }
+                remaining.set(Some(n - 1));
+            }
             Some(ActiveSetup {
                 attempt: current.get()?,
                 endpoint,
@@ -256,6 +266,10 @@ fn issued_socket_to_scoped_candidate() {
         let handoff = result.expect("candidate");
         if let Some(key) = key {
             let expected = match case {
+                ExpireDuringProof => {
+                    remaining.set(Some(4));
+                    Err(Error::Init1(Failure::Timeout))
+                }
                 CancelProof => {
                     current.set(None);
                     Err(Error::SetupExpiredOrChanged)

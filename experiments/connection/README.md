@@ -55,7 +55,10 @@ the proof, authorizes a saved identity or establishes server trust.
 
 The coordinator test checks this path after ACK rollover, cancellation
 before proof inspection, and a mismatched key from a different socket
-deliberately assigned identical attempt and endpoint labels.
+deliberately assigned identical attempt and endpoint labels. Each step 4
+also carries a unique local response identity. The proof lab rejects even
+a second issuance with identical point and alpha. The final socket deadline
+check takes precedence when proof inspection reports an error at expiry.
 
 ## Evidence and limits
 
