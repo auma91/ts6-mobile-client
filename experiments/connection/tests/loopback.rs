@@ -96,6 +96,9 @@ enum Case {
     ExpireSocket,
     ExpireLicense,
     Overrun,
+    CancelInspect,
+    ChangeInspect,
+    ExpireInspect,
 }
 
 #[test]
@@ -111,6 +114,9 @@ fn issued_socket_to_scoped_candidate() {
         ExpireSocket,
         ExpireLicense,
         Overrun,
+        CancelInspect,
+        ChangeInspect,
+        ExpireInspect,
     ];
     for (index, case) in cases.into_iter().enumerate() {
         let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("loopback server");
@@ -183,17 +189,30 @@ fn issued_socket_to_scoped_candidate() {
             called = true;
             assert!(material.ephemeral_public().iter().any(|&b| b != 0));
             assert!(material.session_iv().iter().any(|&b| b != 0));
-            if case == Overrun {
-                ms.set(DEADLINE);
+            match case {
+                Overrun => ms.set(DEADLINE),
+                CancelInspect => current.set(None),
+                ChangeInspect => current.set(Some(Attempt {
+                    epoch: attempt.epoch.saturating_add(1),
+                    ..attempt
+                })),
+                ExpireInspect => unix.set(NOW + 50),
+                _ => {}
             }
         });
-        assert_eq!(called, matches!(case, Success | Overrun));
+        assert_eq!(
+            called,
+            matches!(
+                case,
+                Success | Overrun | CancelInspect | ChangeInspect | ExpireInspect
+            )
+        );
         let expected = match case {
             Success => Ok(()),
-            CancelHandoff => Err(Error::SetupExpiredOrChanged),
-            StaleHandoff => Err(Error::Init1(Failure::Stale)),
+            CancelHandoff | CancelInspect => Err(Error::SetupExpiredOrChanged),
+            StaleHandoff | ChangeInspect => Err(Error::Init1(Failure::Stale)),
             ExpireSocket | Overrun => Err(Error::Init1(Failure::Timeout)),
-            ExpireLicense => Err(Error::InvalidWindow),
+            ExpireLicense | ExpireInspect => Err(Error::InvalidWindow),
             _ => unreachable!(),
         };
         assert_eq!(outcome, expected);

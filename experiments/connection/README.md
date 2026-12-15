@@ -32,8 +32,7 @@ on the strength of this result.**
    attempt, datagram source and complete command. Every ready result is
    terminal. Never retry ambiguous setup or switch framing modes.
 5. Consume `Handoff::with_material` immediately. It checks the held socket,
-   consumes the candidate with a fresh activation and license-window check,
-   and checks the socket again before and after the callback. The callback
+   live activation and both clocks before and after inspection. The callback
    receives a synchronous borrow for bounded local inspection only. Never
    copy, retain or log the material. A timeout cannot interrupt the callback
    or undo side effects. The socket and candidate cannot be recovered after
@@ -68,7 +67,8 @@ conflicting copies, and drive a signed two-block fixture through duplicate
 handling, packet-ID rollover and in-memory agreement. They do not exercise
 the UDP driver.
 
-The [coordinator test](tests/loopback.rs) compiled and was **ignored**.
+The [coordinator test](tests/loopback.rs) is ignored by default and was
+run separately in debug and release.
 Only the coordinator should run it with explicit loopback consent.
 
 ```powershell
@@ -79,5 +79,5 @@ It uses an IPv4 literal with DNS disabled, ephemeral loopback ports, the
 real resolver and UDP opening, a synthetic cookie and challenge, and
 `OsDisposable` for step 4. It sends the signed fixture in two initial EAX
 frames and checks one-shot handoff, wrong pin, cancellation, changed epoch,
-socket and license expiry, and callback overrun. Neither test path
+socket and license expiry, including changes during inspection. Neither test path
 establishes server interoperability, key confirmation or peer trust.
