@@ -29,6 +29,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,7 +51,9 @@ import kotlin.time.TimeSource
 internal sealed interface Page {
     data object Inbox : Page
     data object Tree : Page
-    data class Chat(val thread: ThreadId, val firstUnreadMessageId: String?) : Page
+    class Chat(val thread: ThreadId, firstUnreadMessageId: String?) : Page {
+        var firstUnreadMessageId by mutableStateOf(firstUnreadMessageId)
+    }
     data object Stage : Page
     data object Profile : Page
     data object Settings : Page
@@ -320,11 +323,22 @@ private fun PreviewState.Content() {
                                 )
                                 is Page.Chat -> BoxWithConstraints(Modifier.fillMaxSize()) {
                                     val thread = page.thread
+                                    val conversation = adapter.threads.first { it.id == thread }
+                                    val messages = adapter.messages(session, thread)
+                                    val anchor = page.firstUnreadMessageId
+                                    val availableUnreadId = if (anchor == null && conversation.unreadCount(session) > 0) {
+                                        messages.firstOrNull { it.isUnreadIncoming }?.id
+                                    } else {
+                                        null
+                                    }
+                                    if (availableUnreadId != null) {
+                                        SideEffect { page.firstUnreadMessageId = availableUnreadId }
+                                    }
                                     Chat(
-                                        thread = adapter.threads.first { it.id == thread },
+                                        thread = conversation,
                                         viewState = conversations.getValue(thread),
-                                        messages = adapter.messages(session, thread),
-                                        firstUnreadMessageId = page.firstUnreadMessageId,
+                                        messages = messages,
+                                        firstUnreadMessageId = anchor ?: availableUnreadId,
                                         online = session.online, draft = drafts[thread].orEmpty(),
                                         viewportHeight = maxHeight,
                                         roomAccess = adapter.rooms.none { it.thread == thread && it.id != session.call?.room },

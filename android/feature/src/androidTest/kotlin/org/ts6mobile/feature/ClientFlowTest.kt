@@ -534,16 +534,16 @@ class ClientFlowTest {
         compose.setContent { ClientApp(adapter) }
         val mira = compose.onNode(hasText("Mira") and SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "2 unread"))
         val divider = compose.onNodeWithText("Unread messages")
+        val availableUnread = compose.onNodeWithText("Count me in!")
 
         mira.performClick()
         compose.onNodeWithText("We’re meeting in Campfire.").assertIsDisplayed()
+        availableUnread.assertDoesNotExist()
         divider.assertDoesNotExist()
-        compose.onNodeWithContentDescription("Back").performClick()
 
         compose.runOnIdle { showOneUnread.value = true }
-        mira.performClick()
+        availableUnread.assertIsDisplayed()
         divider.assertIsDisplayed()
-        val availableUnread = compose.onNodeWithText("Count me in!")
         assertTrue(divider.getUnclippedBoundsInRoot().bottom < availableUnread.getUnclippedBoundsInRoot().top)
         compose.onNodeWithContentDescription("Back").performClick()
         mira.assertIsDisplayed()
