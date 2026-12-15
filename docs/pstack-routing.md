@@ -2,11 +2,33 @@
 
 Apply this repo’s routing to every PStack delegation, including nested spawns, challengers, and reviewers. The trusted project’s [Codex config](../.codex/config.toml) and [agent role](../.codex/agents/ts6-sol.toml) pin GPT-6.2 Sol. Codex 0.177.4 listed it with medium and high reasoning. GPT-6.3 Sol was absent from the signed-in model catalog. Use GPT-6.3 Astra in a separate, explicitly selected principal session for major architecture or planning decisions.
 
-Use the OpenAI provider and an explicit `spawn_agent` call with `agent_type: "ts6-sol"`, `model: "gpt-6.2-sol"`, `reasoning_effort: "medium"` or `"high"`, and `fork_turns: "none"`. Always supply the fork mode explicitly. Give the worker a scoped brief. This applies even when the parent is Astra, and each child that delegates repeats these fields. Start at four concurrent workers across sessions and increase to six then eight only under [verified delivery](delivery.md). Count reviewers in the same pool. Maximum delegation depth is two.
+Use the OpenAI provider and an explicit `spawn_agent` call with `agent_type: "ts6-sol"`, `model: "gpt-6.2-sol"`, `reasoning_effort: "medium"` or `"high"`, and `fork_turns: "none"`. Always supply the fork mode explicitly. Give the worker a scoped brief. This applies even when the parent is Astra, and each child that delegates repeats these fields. The checked-in default is four subagents per session with a maximum depth of two. A scoped principal launch allows eight. The coordinator counts workers across processes, including nested work.
 
-Run from the trusted primary checkout root with `scripts/run_pstack.py`. Check `/hooks` for **Checking Sol routing** and trust this repo’s hook after reviewing it. The launcher checks trust before enabling the filtered PStack catalogue and native subagents, and selects the OpenAI provider for the session. Codex custom agents inherit the parent’s provider. Start fan-out only when the host exposes explicit model and effort fields and the pinned Sol model is available. On a failed check, rejected model, or capacity error, stop dispatching and report the blocker.
+Run from the trusted primary checkout root with `scripts/run_pstack.py`. Check `/hooks` for **Checking Sol routing** and trust this repo’s hook after reviewing it. The launcher checks trust before enabling the filtered PStack catalogue and native subagents, and selects the OpenAI provider for the session. Codex custom agents inherit the parent’s provider. Start fan-out only when the host exposes explicit model and effort fields and the pinned Sol model is available. Stop dispatch on a failed verification or model mismatch. On capacity errors use the pool recovery procedure.
+
+## Windows worker pool
+
+One coordinator owns the count across all worktrees. Include pending launches, active writers, independent reviewers and nested workers. A coordinator that writes counts as a writer. Recount at dispatch and completion, reserve before launching, and release only after confirming completion. No duplicate work or overlapping file ownership. Continue the current Windows session without a restart. The running CLI keeps its original per-session limit. Use existing independent worktree sessions within the shared allowance.
+
+Use the [capacity calculator](../scripts/worker_pool.py) before each wave. Replace the example counts with observations. Ready work excludes current assignments. Reviews due counts individual reviewers. Complex work is the eligible subset of ready coding. Count all running builds separately.
+
+```powershell
+python scripts/worker_pool.py --writers 2 --reviewers 2 --ready 4 --reviews-due 0 --astra-writers 0 --complex-ready 1 --builds 1 --clean-batches 4 --failures 0 --verified --astra-verified
+```
+
+Only set verification flags after confirming routing and sandbox. This reports admission limits. The coordinator dispatches the actual work. Prioritize reviews, then fill only useful independent slots. Start at four, allow six after two clean batches and eight after four. Count prior confirmed batches in the same session. On overload reset the clean count and wait for the reported backoff. Recheck routing before resuming. A failed guard or sandbox check stops new work.
+
+Windows samples CPU, available RAM and free checkout space. At 60%, 75% and 90% CPU, or under 12, 8 and 4 GiB available RAM, reduce the ceiling to six, four and zero new admissions respectively. The same limits apply below 40, 20 and 10 GiB free disk. Use the lowest limit. Without host readings cap at four. Limit heavy local builds to two across all workers, allow one active Android worker across coding, builds, emulator checks and review, and never terminate running work to shrink the pool.
+
+### Direct coding sessions
+
+Reserve at most two slots for distinct, exceptionally complex implementation tasks, such as Rust protocol lifetime or audio concurrency. Use GPT-6.3 Astra High directly in a restricted linked worktree with delegation disabled. Prefer one direct writer over adding a supervisor for it. Use GPT-6.2 Sol High for all other Windows implementation and for the single independent review of each change. Run the review alongside CI and keep the same reviewer for fixes. See [verified delivery](delivery.md). Native subagent routing stays Sol-only, including when the coordinator is Astra. Keep the Mac phase on its existing policy.
+
+If Astra is unavailable, confirm that its writer has stopped or never started. Preserve its changes and reassign that slot explicitly to verified GPT-6.2 Sol High. Never substitute Astra for Sol or change an active writer in place. Do not use a fallback to work around a trust, sandbox, model mismatch or permission failure.
 
 ## Upstream role overrides
+
+For Session 3, the Windows pool rules above take precedence over the role defaults below. Use High for every implementation and independent review.
 
 This table overrides every row of PStack’s `plugins/pstack/models.json` for this repository. The Codex port’s `setup-pstack` ordinarily writes user-level instructions, so the repo instructions and native agent configuration carry the policy here.
 
