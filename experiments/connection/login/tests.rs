@@ -13,8 +13,9 @@ use ts6_session::{
     ports::{AudioSource, Clock, KeyPort},
     roster::{MemberId, Roster},
     transport::{
-        init1::MobileOs, Attempt, AuthenticatedPeer, Backend, Driver, Event, Failure,
-        FailureOrigin, Incoming, KeyRequest, VerifiedPeer,
+        init1::{ClientPlatform, MobileOs},
+        Attempt, AuthenticatedPeer, Backend, Driver, Event, Failure, FailureOrigin, Incoming,
+        KeyRequest, VerifiedPeer,
     },
 };
 
@@ -78,6 +79,7 @@ fn assert_client_init(bytes: &[u8]) {
     let body = client_command(bytes, START.packet_id);
     let command = std::str::from_utf8(&body).unwrap();
     assert!(command.starts_with(r"clientinit client_nickname=Synthetic\stest "));
+    assert!(command.contains(" client_platform=Android "));
     assert!(command.contains(" client_input_hardware=0 "));
     assert!(command.contains(" client_key_offset=17 "));
     assert!(command.ends_with(" hwid=test"));
@@ -95,7 +97,7 @@ fn binding() -> Binding {
     Binding {
         session: 19,
         epoch: 3,
-        peer: ([192, 0, 2, 1], 9987).into(),
+        peer: ([127, 0, 0, 1], 9987).into(),
     }
 }
 
@@ -149,8 +151,17 @@ impl ChannelPort for &Wire {
 
 impl Wire {
     fn session(&self, setup: SetupBinding, auth: &Authentication) -> Session<&Self> {
+        self.session_for(setup, auth, binding())
+    }
+
+    fn session_for(
+        &self,
+        setup: SetupBinding,
+        auth: &Authentication,
+        binding: Binding,
+    ) -> Session<&Self> {
         self.live.set(Some(Current {
-            binding: binding(),
+            binding,
             context: context(),
             token: auth.token(),
             fingerprint: PeerFingerprint::new([5; 32]),
@@ -158,8 +169,8 @@ impl Wire {
         }));
         Session {
             setup,
-            transport: Established::new(frames(), binding(), END, self).unwrap(),
-            binding: binding(),
+            transport: Established::new(frames(), binding, END, self).unwrap(),
+            binding,
             deadline: END,
         }
     }
@@ -261,6 +272,7 @@ struct Bridge<'a> {
 
 // Use the real Driver to issue opaque evidence even for identical candidates.
 struct Lab<'a, F> {
+    peer: SocketAddr,
     setup: &'a Cell<Option<SetupBinding>>,
     frames: &'a RefCell<VecDeque<Frame>>,
     bridge: Option<&'a Bridge<'a>>,
@@ -280,11 +292,11 @@ impl<F: FnOnce(SetupBinding, &Authentication)> Backend for Lab<'_, F> {
         &mut self,
         op: &mut Attempt,
     ) -> Poll<Result<(Attempt, SocketAddr), Failure>> {
-        Poll::Ready(Ok((*op, binding().peer)))
+        Poll::Ready(Ok((*op, self.peer)))
     }
 
     fn acquire(&mut self, epoch: NonZeroU64, endpoint: SocketAddr) -> Result<(), Failure> {
-        assert_eq!((epoch, endpoint), (context().epoch, binding().peer));
+        assert_eq!((epoch, endpoint), (context().epoch, self.peer));
         Ok(())
     }
 
@@ -292,7 +304,7 @@ impl<F: FnOnce(SetupBinding, &Authentication)> Backend for Lab<'_, F> {
         Poll::Ready(Ok(AuthenticatedPeer {
             epoch: context().epoch,
             server: context().server,
-            endpoint: binding().peer,
+            endpoint: self.peer,
             fingerprint: PeerFingerprint::new([5; 32]),
         }))
     }
@@ -338,10 +350,11 @@ fn start<F: FnOnce(SetupBinding, &Authentication)>(
     lab: Lab<'_, F>,
 ) -> (Driver<Lab<'_, F>, Fixed>, Keys) {
     let setup = lab.setup;
+    let peer = lab.peer;
     let mut driver = Driver::new(lab, Fixed);
     driver.start(context(), None).unwrap();
     assert!(matches!(driver.poll(), Some((_, Event::Resolved(_)))));
-    driver.approve(context(), binding().peer).unwrap();
+    driver.approve(context(), peer).unwrap();
     assert!(matches!(driver.poll(), Some((_, Event::Verified))));
     let mut peer = driver.take_verified_peer(context()).unwrap();
     setup.set(peer.take_client_init_binding());
@@ -358,6 +371,7 @@ fn authenticated(
     let queue = RefCell::new(VecDeque::new());
     let members = Cell::new(None);
     let lab = Lab {
+        peer: binding().peer,
         setup: &setup,
         frames: &queue,
         bridge: None,
@@ -389,6 +403,73 @@ fn check(run: impl FnOnce(SetupBinding, &Authentication)) {
     authenticated(false, |setup, auth, _| {
         run(setup, auth);
         None
+    });
+}
+
+#[test]
+fn non_loopback_platform_mismatch_blocks_policy_and_input() {
+    let remote = Binding {
+        peer: ([192, 0, 2, 1], 9987).into(),
+        ..binding()
+    };
+    for (platform, matches_host) in [
+        (ClientPlatform::Windows, cfg!(target_os = "windows")),
+        (ClientPlatform::Android, cfg!(target_os = "android")),
+        (ClientPlatform::Ios, cfg!(target_os = "ios")),
+    ] {
+        let setup = Cell::new(None);
+        let queue = RefCell::new(VecDeque::new());
+        let wire = Wire::default();
+        let policy = Cell::new(false);
+        start(Lab {
+            peer: remote.peer,
+            setup: &setup,
+            frames: &queue,
+            bridge: None,
+            run: Some(|setup, auth: &Authentication| {
+                let build = ClientBuild::new(platform, "Synthetic", &[42; 64], 1).unwrap();
+                let result = Login::start(
+                    wire.session_for(setup, auth, remote),
+                    auth,
+                    &build,
+                    "test",
+                    || wire.live.get(),
+                    |_, _, _| {
+                        policy.set(true);
+                        false
+                    },
+                    |_| panic!("unapproved build reached input"),
+                );
+                assert_eq!(
+                    result.err(),
+                    Some(Error::Encode(client_init::Error::Unauthorized))
+                );
+            }),
+        });
+        assert_eq!(policy.get(), matches_host);
+        assert!(wire.writes.borrow().is_empty());
+    }
+}
+
+#[test]
+fn loopback_fixture_cannot_retarget_a_bound_peer() {
+    check(|setup, auth| {
+        let wire = Wire::default();
+        let setup = setup.bind_endpoint(([192, 0, 2, 1], 9987).into()).unwrap();
+        let result = Login::start(
+            wire.session(setup, auth),
+            auth,
+            &build(),
+            "test",
+            || wire.live.get(),
+            |_, _, _| panic!("retargeted setup reached policy"),
+            |_| panic!("retargeted setup reached input"),
+        );
+        assert_eq!(
+            result.err(),
+            Some(Error::Encode(client_init::Error::StaleSetup))
+        );
+        assert!(wire.writes.borrow().is_empty());
     });
 }
 
@@ -851,6 +932,7 @@ fn handoff(case: &str, rejection: Option<established::Error>, change: Option<&[u
     let queue = RefCell::new(VecDeque::new());
     let pending = Cell::new(None);
     let (mut driver, keys) = start(Lab {
+        peer: binding().peer,
         setup: &setup,
         frames: &queue,
         bridge: Some(&bridge),

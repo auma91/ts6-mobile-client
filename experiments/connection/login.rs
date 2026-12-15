@@ -189,7 +189,7 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
         let mut submission = None;
         let result = client_init::encode(
             auth,
-            setup,
+            setup.bind_endpoint(binding.peer).map_err(Error::Encode)?,
             build,
             hardware_id,
             authorize,

@@ -428,6 +428,9 @@ impl<D: PlatformDns, C: Clock> Resolver<D, C> {
         C: Clone,
     {
         let (approved, deadline) = self.take_route(epoch, endpoint)?;
+        if !build.matches_platform(Some(approved)) {
+            return Err(Failure::InvalidState);
+        }
         Ok(super::init1::Opening::new(
             self.clock.clone(),
             Attempt {
