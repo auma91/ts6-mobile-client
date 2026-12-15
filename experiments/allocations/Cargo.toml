@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "ts6-audio-allocations"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[[test]]
+name = "callbacks"
+path = "callbacks.rs"
+harness = false
+
+[dev-dependencies]
+ts6-audio = { path = "../../crates/audio" }
+ts6-session = { path = "../../crates/session", features = ["fixtures"] }
