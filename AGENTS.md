@@ -6,6 +6,8 @@ Read [product scope](docs/product.md), [design](DESIGN.md), [architecture](docs/
 
 Keep [research](docs/research.md) separate. Never publish private references, captures, identities, credentials or proprietary code. Check provenance and redistribution rights before adopting dependencies or generated data.
 
+Keep comparison-only desktop research private. Never include the designated benchmark client's name, aliases, links or identifiers in files, branches, commit messages, issues or PRs. Cite the protocol or library directly. Preserve required notices and exclude any material that cannot meet both rules.
+
 Use Conventional Commits (`type: subject` or `type(scope): subject`) and the `$conventional-commit-message` skill when available. Keep the full header to 72 characters or fewer. Start the subject with an imperative verb, skip the trailing period, and add a body only when it explains something the header cannot.
 
 Use `$ts6-project-workflow` for planning and tracking project work. [BACKLOG.md](BACKLOG.md) links to the GitHub Project and issue tracker.
