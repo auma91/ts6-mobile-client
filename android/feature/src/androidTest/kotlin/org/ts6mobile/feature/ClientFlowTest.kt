@@ -256,6 +256,55 @@ class ClientFlowTest {
     }
 
     @Test
+    fun compactInboxShowsDeviceAudioWhileSharing() {
+        val height = mutableStateOf(512.dp)
+        compose.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(1f, fontScale = 1.5f)) {
+                Box(Modifier.size(600.dp, height.value).consumeWindowInsets(WindowInsets.safeDrawing.union(WindowInsets.ime))) {
+                    ClientApp()
+                }
+            }
+        }
+        openCampfire()
+        compose.openShareOptions()
+        compose.onNodeWithText("Device audio").performScrollTo().performClick()
+        compose.onNodeWithText("Review demo consent").performScrollTo().performClick()
+        compose.onNodeWithText("Start demo share").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Minimize demo call").performClick()
+        compose.onNodeWithContentDescription("Messages").performClick()
+        val audio = compose.onNodeWithText("Audio on", useUnmergedTree = true)
+        compose.runOnIdle { height.value = 220.dp }
+        audio.assertIsDisplayed()
+        compose.runOnIdle { height.value = 144.dp }
+        compose.onNode(hasTestTag(InboxSearchTag) and hasSetTextAction()).performTextInput("Mir")
+        audio.assertIsDisplayed()
+        assertEquals(audio.getUnclippedBoundsInRoot(), audio.getBoundsInRoot())
+        compose.onNodeWithContentDescription("Stop sharing").assertIsDisplayed().performClick()
+        audio.assertDoesNotExist()
+    }
+
+    @Test
+    fun conversationSearchShowsMatchesAboveTheLandscapeKeyboard() {
+        val height = mutableStateOf(304.dp)
+        compose.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(1f, fontScale = 1.5f)) {
+                Box(Modifier.size(600.dp, height.value).consumeWindowInsets(WindowInsets.safeDrawing.union(WindowInsets.ime))) {
+                    ClientApp()
+                }
+            }
+        }
+        compose.onNodeWithText("Mira").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Search this conversation").performClick()
+        val search = compose.onNode(hasTestTag(ChatSearchTag) and hasSetTextAction())
+        search.performTextInput("hike")
+        compose.runOnIdle { height.value = 92.dp }
+        search.assertIsFocused().assertTextContains("hike")
+        compose.onNodeWithText("Same group for the next hike?").assertIsDisplayed()
+        search.performKeyInput { pressKey(Key.Escape) }
+        compose.onNode(composer).assertIsFocused()
+    }
+
+    @Test
     fun tinyPrivateChatKeepsTheRecipientVisibleWhileSendingDuringAShare() {
         val adapter = RecordingSession()
         val viewport = mutableStateOf(640.dp)

@@ -124,7 +124,7 @@ private fun CompactCallControls(
             } else {
                 Text(share.source.label, color = p.live, style = statusStyle)
             }
-            if (!tight) {
+            if (!tight || share != null) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         when {
