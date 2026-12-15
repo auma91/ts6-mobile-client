@@ -18,7 +18,8 @@ try {
 $primary = Split-Path -Parent $common
 $runtime = Join-Path $primary '.tools/pstack'
 npm install --prefix "$runtime" --no-save --package-lock=false @openai/codex@0.177.4 bun@1.4.5
-$runtimeBin = (Resolve-Path (Join-Path $runtime 'node_modules/.bin')).Path
+$runtimeBin = (Resolve-Path -LiteralPath (Join-Path $runtime 'node_modules/.bin') -ErrorAction SilentlyContinue).Path
+if (!$runtimeBin) { throw 'Restore the pinned npm tools before updating PATH' }
 $env:Path = "$runtimeBin;$env:Path"
 codex --version
 bun --version

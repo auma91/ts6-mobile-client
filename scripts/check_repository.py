@@ -1,5 +1,6 @@
 """Verify the checked-in repository setup without a GitHub login or a model call."""
 
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 import tomllib
 from unittest.mock import MagicMock, patch
 
@@ -115,15 +117,16 @@ def check_windows_bootstrap():
     if sys.platform != "win32":
         return
     bootstrap = (ROOT / "docs/engineering-setup.md").read_text(encoding="utf-8").split("```powershell\n", 1)[1]
-    setup = bootstrap.split("\nnpm install", 1)[0]
+    setup, install = bootstrap.split("\nnpm install", 1)
+    runtime_bin = install.split("\n", 1)[1].split("\n$env:Path", 1)[0]
     script = r"""
 $ErrorActionPreference = 'Stop'
 function git {
     & $env:TS6_TEST_PYTHON $env:TS6_TEST_GIT
 }
 $bootstrap = {
-""" + setup + r"""
-    $runtime
+""" + setup + "\n" + runtime_bin + r"""
+    $runtime, $runtimeBin
 }
 $original = [Console]::OutputEncoding
 try {
@@ -131,8 +134,12 @@ try {
         $legacy = [System.Text.Encoding]::GetEncoding($codePage)
         [Console]::OutputEncoding = $legacy
         $env:TS6_TEST_EXIT = '0'
-        if ((& $bootstrap) -cne (Join-Path (Split-Path -Parent $env:TS6_TEST_COMMON) '.tools/pstack')) {
+        $runtime, $runtimeBin = & $bootstrap
+        if ($runtime -cne (Join-Path (Split-Path -Parent $env:TS6_TEST_COMMON) '.tools/pstack')) {
             throw "Bootstrap misdecoded the Git path under console code page $codePage"
+        }
+        if ($runtimeBin -cne $env:TS6_TEST_RUNTIME_BIN) {
+            throw "Bootstrap selected $runtimeBin instead of $env:TS6_TEST_RUNTIME_BIN"
         }
         if ([Console]::OutputEncoding.CodePage -ne $codePage) { throw 'Bootstrap changed the console encoding' }
         $env:TS6_TEST_EXIT = '1'
@@ -144,14 +151,27 @@ try {
         }
         if ([Console]::OutputEncoding.CodePage -ne $codePage) { throw 'Bootstrap changed the console encoding after Git failed' }
     }
+    $env:TS6_TEST_EXIT = '0'
+    $env:TS6_TEST_COMMON = $env:TS6_TEST_MISSING_COMMON
+    try {
+        $null = & $bootstrap
+        throw 'Bootstrap accepted a missing runtime directory'
+    } catch {
+        if ($_.Exception.Message -ne 'Restore the pinned npm tools before updating PATH') { throw }
+    }
 } finally {
     [Console]::OutputEncoding = $original
 }
 """
     with TemporaryDirectory(dir=ROOT) as directory:
-        script_path = Path(directory) / "check-bootstrap.ps1"
+        fixture = Path(directory)
+        primary = fixture / "[TS6] checkout \u96ea"
+        runtime_bin = Path(".tools/pstack/node_modules/.bin")
+        for checkout in (primary, fixture / "T checkout \u96ea", fixture / "T missing \u96ea"):
+            (checkout / runtime_bin).mkdir(parents=True)
+        script_path = fixture / "check-bootstrap.ps1"
         script_path.write_text(script, encoding="utf-8-sig")
-        git_path = Path(directory) / "mock-git.py"
+        git_path = fixture / "mock-git.py"
         git_path.write_text(
             "import os, sys\n"
             "sys.stdout.buffer.write(os.environ['TS6_TEST_COMMON'].encode('utf-8') + b'\\n')\n"
@@ -159,7 +179,8 @@ try {
         )
         env = {
             **os.environ, "TS6_TEST_PYTHON": sys.executable, "TS6_TEST_GIT": str(git_path),
-            "TS6_TEST_COMMON": str(Path(directory) / "primary checkout \u96ea" / ".git"),
+            "TS6_TEST_COMMON": str(primary / ".git"), "TS6_TEST_RUNTIME_BIN": str(primary / runtime_bin),
+            "TS6_TEST_MISSING_COMMON": str(fixture / "[TS6] missing \u96ea" / ".git"),
         }
         result = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-File", str(script_path)],
@@ -186,13 +207,13 @@ def check_launcher_preflight():
     )
     for status, response in cases:
         process = MagicMock()
-        process.stdout = [
+        process.stdin = StringIO()
+        process.stdout = StringIO("\n".join((
             json.dumps({"id": 1, "result": {}}),
             json.dumps({"id": 2, **response}),
             json.dumps({"id": 3, "result": {"data": [{"model": "gpt-6.2-sol"}]}}),
-        ]
-        with patch.object(run_pstack.subprocess, "Popen") as popen, patch.object(run_pstack.threading, "Timer"):
-            popen.return_value.__enter__.return_value = process
+        )))
+        with patch.object(run_pstack.subprocess, "Popen", return_value=process):
             try:
                 actual, available = run_pstack.preflight(["synthetic-runtime"], {})
             except SystemExit as error:
@@ -201,6 +222,7 @@ def check_launcher_preflight():
             else:
                 check(available == {"gpt-6.2-sol"}, "preflight reads the model catalog")
                 check(status == actual, f"hook preflight expected {status}, got {actual}")
+        check(process.stdin.closed, "preflight closes its input")
     linked = ROOT / "synthetic writer"
     sources = {expected, linked / ".codex/hooks.json"}
     check(run_pstack.hook_status([{"hooks": [hook]}], linked, sources) == "trusted",
@@ -208,6 +230,30 @@ def check_launcher_preflight():
     other_hook = {**hook, "sourcePath": str(linked / "other/hooks.json")}
     check(run_pstack.hook_status([{"hooks": [hook, other_hook]}], linked, sources) == "source mismatch",
           "the verified primary hook does not excuse an unexpected dispatch source")
+
+
+def check_preflight_timeout():
+    timeout = 1
+    with TemporaryDirectory(dir=ROOT) as directory:
+        ready = Path(directory) / "child-started"
+        wrapper = (
+            "import pathlib, subprocess, sys\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(3)'], stdout=sys.stdout)\n"
+            "pathlib.Path(sys.argv[1]).touch()\n"
+            "child.wait()\n"
+        )
+        with patch.object(run_pstack, "PREFLIGHT_TIMEOUT", timeout):
+            started = time.monotonic()
+            try:
+                run_pstack.preflight([sys.executable, "-c", wrapper, str(ready)], os.environ.copy())
+            except SystemExit as error:
+                check("preflight is unverified" in str(error) and "timed out" in str(error),
+                      f"inherited pipe should fail closed on timeout, got {error}")
+            else:
+                check(False, "preflight accepted a wrapper that never answered")
+            elapsed = time.monotonic() - started
+        check(ready.is_file(), "the synthetic wrapper started its stdout-holding child")
+        check(elapsed < 2.5, f"inherited stdout kept preflight blocked for {elapsed:.2f}s with a {timeout}s timeout")
 
 
 def check_linked_launcher():
@@ -322,6 +368,7 @@ if __name__ == "__main__":
     check_launcher_path()
     check_windows_bootstrap()
     check_launcher_preflight()
+    check_preflight_timeout()
     check_linked_launcher()
     check_repository_files()
     print("Repository configuration, Sol guard, launcher and bootstrap probes, board link, and local-file exclusions verified.")
