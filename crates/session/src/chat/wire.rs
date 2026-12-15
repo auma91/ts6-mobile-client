@@ -3,11 +3,13 @@
 use super::{Chat, Incoming, Payloads, Scope, MAX_TEXT_BYTES};
 use crate::control::{self, Command, Context, Control, Intent, Target};
 use crate::ports::{AudioSource, Clock, Transport};
-use crate::roster::MAX_NAME_BYTES;
+use crate::roster::{Roster, Stamp, MAX_NAME_BYTES};
 use crate::ChannelId;
 use std::borrow::Cow;
 use std::num::{NonZeroU16, NonZeroU64};
 
+#[cfg(test)]
+mod roster_tests;
 #[cfg(test)]
 mod tests;
 
@@ -90,6 +92,24 @@ pub struct AuthenticatedNotification<'a> {
     pub bytes: &'a [u8],
 }
 
+/// A channel notification paired with the roster evidence at authenticated ingress.
+pub struct RosterChannelNotification<'a> {
+    notification: AuthenticatedNotification<'a>,
+    stamp: Option<Stamp>,
+}
+
+impl<'a> RosterChannelNotification<'a> {
+    /// Pair the incoming notification with the original stamp of the completed
+    /// enter view covering it. Use `None` if no such view is authoritative.
+    /// Queue this value as a unit and preserve the stamp through delivery.
+    pub fn at_ingress(notification: AuthenticatedNotification<'a>, stamp: Option<Stamp>) -> Self {
+        Self {
+            notification,
+            stamp,
+        }
+    }
+}
+
 /// Identity established by the adapter for a slot at the original event.
 pub struct SlotIdentity<'a> {
     pub chat_uid: NonZeroU64,
@@ -121,20 +141,76 @@ pub fn receive_channel_text<'slots, T: Transport, A: AudioSource, C: Clock>(
     notification: AuthenticatedNotification<'_>,
     resolve: impl FnOnce(Scope, NonZeroU64, NonZeroU16) -> Option<SlotIdentity<'slots>>,
 ) -> Result<(), Error> {
-    let AuthenticatedNotification {
-        context,
-        scope,
-        sequence,
-        bytes,
-    } = notification;
-    if context != scope.boundary.context {
+    let (channel, decoded) = begin_channel_text(chat, control, &notification)?;
+    let sender = resolve(notification.scope, notification.sequence, decoded.slot)
+        .ok_or(Error::UnmappedSender)?;
+    project_channel_text(chat, &notification, channel, decoded, sender)
+}
+
+/// Route channel text using the authenticated enter-view binding captured at
+/// ingress. The adapter supplies Chat membership and permissions separately.
+pub fn receive_roster_channel_text<T: Transport, A: AudioSource, C: Clock>(
+    chat: &mut Chat,
+    control: &Control<T, A, C>,
+    roster: &mut Roster,
+    event: RosterChannelNotification<'_>,
+) -> Result<(), Error> {
+    let RosterChannelNotification {
+        notification,
+        stamp,
+    } = event;
+    if stamp.is_some_and(|stamp| {
+        stamp.cursor.context != notification.context
+            || stamp.cursor.schema != notification.scope.boundary.schema
+    }) {
+        return Err(Error::Chat(control::Error::Stale.into()));
+    }
+    let (channel, decoded) = begin_channel_text(chat, control, &notification)?;
+    let stamp = stamp.ok_or(Error::UnmappedSender)?;
+    let view = roster
+        .snapshot(control)
+        .map_err(|_| Error::UnmappedSender)?;
+    let membership = view.membership.ok_or(Error::UnmappedSender)?;
+    if view.channel != channel || chat.local != Some(membership.local.0) {
+        return Err(Error::Chat(super::Error::InvalidMembership));
+    }
+    let sender = roster
+        .resolve_slot(control, stamp, decoded.slot)
+        .filter(|sender| sender.member.channel == channel)
+        .ok_or(Error::UnmappedSender)?;
+    project_channel_text(
+        chat,
+        &notification,
+        channel,
+        decoded,
+        SlotIdentity {
+            chat_uid: sender.member.id.0,
+            wire_uid: Some(sender.server_uid()),
+        },
+    )
+}
+
+fn begin_channel_text<'a, T: Transport, A: AudioSource, C: Clock>(
+    chat: &mut Chat,
+    control: &Control<T, A, C>,
+    notification: &AuthenticatedNotification<'a>,
+) -> Result<(ChannelId, DecodedNotification<'a>), Error> {
+    if notification.context != notification.scope.boundary.context {
         return Err(Error::Chat(control::Error::Stale.into()));
     }
     let channel = chat
-        .begin_receive(control, scope, sequence)
+        .begin_receive(control, notification.scope, notification.sequence)
         .map_err(Error::Chat)?;
-    let decoded = decode_notification(bytes)?;
-    let sender = resolve(scope, sequence, decoded.slot).ok_or(Error::UnmappedSender)?;
+    Ok((channel, decode_notification(notification.bytes)?))
+}
+
+fn project_channel_text(
+    chat: &mut Chat,
+    notification: &AuthenticatedNotification<'_>,
+    channel: ChannelId,
+    decoded: DecodedNotification<'_>,
+    sender: SlotIdentity<'_>,
+) -> Result<(), Error> {
     if decoded
         .claimed_uid
         .as_deref()
@@ -143,9 +219,9 @@ pub fn receive_channel_text<'slots, T: Transport, A: AudioSource, C: Clock>(
         return Err(Error::UnmappedSender);
     }
     chat.project_incoming(
-        scope,
+        notification.scope,
         channel,
-        sequence,
+        notification.sequence,
         Incoming {
             sender: sender.chat_uid,
             recipient: Target::Channel(channel),
