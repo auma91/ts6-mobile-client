@@ -16,7 +16,9 @@ mod exchange;
 mod handshake;
 mod license;
 pub use exchange::{derive_exchange, ExchangeInputs, SessionMaterial};
-pub use handshake::{derive_candidate, ActiveSetup, CandidateSession};
+pub use handshake::{
+    derive_candidate, ActiveSetup, CandidateSession, DisposableClientEk, UdpClientEk,
+};
 
 /// Stateless. No identity input, cached secret or fallback entropy source.
 pub struct OsDisposable;
