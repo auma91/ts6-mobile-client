@@ -17,10 +17,16 @@ pub(super) struct Probe {
 impl Probe {
     pub(super) fn encode(&self, authentication: &Authentication) -> Result<(), Failure> {
         let binding = self.binding.take().expect("clientinit setup binding");
-        let build = ClientBuild::new(MobileOs::Android, "Fixture Mobile", &[1; 64], 7).unwrap();
+        let build = ClientBuild::loopback_fixture(MobileOs::Android, "Fixture Mobile", &[1; 64], 7)
+            .unwrap();
         client_init::encode(
             authentication,
-            binding,
+            (binding, || Some(client_init::LiveSetup {
+                context: authentication.context(),
+                token: authentication.token(),
+                fingerprint: self.pin,
+                endpoint: super::endpoint(),
+            })),
             &build,
             "fixture/app",
             |setup, build, identifier| {
