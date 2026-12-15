@@ -13,7 +13,7 @@ FIXTURES = ROOT / "fixtures"
 def verify_inputs():
     manifest = (FIXTURES / "session.sha256").read_text(encoding="utf-8").splitlines()
     paths = sorted(FIXTURES.glob("session-v*.tsv"))
-    if [p.name for p in paths] != [f"session-v{version}.tsv" for version in range(1, 6)]:
+    if [p.name for p in paths] != [f"session-v{version}.tsv" for version in range(1, 7)]:
         raise SystemExit("Unexpected fixture set")
     hashes = []
     for path in paths:
@@ -99,6 +99,8 @@ def check_kotlin_rejections(command, trace):
     expiry, acceptance = deltas.split("|")
     overflow = next(line for line in lines if line.startswith("5\t0\t7\t") and line.endswith("\tresync"))
     stale = next(line for line in lines if line.startswith("5\t2\t7\t") or line.startswith("5\t2\t8\t"))
+    share_overflow = next(line for line in lines if line.startswith("6\t0\t7\t") and line.endswith("\tresync"))
+    share_reconnect = next(line for line in lines if line.startswith("6\t0\t8\t") and line.endswith("\tresync"))
     corruptions = [
         ("false acknowledgement", "uncertain", "accepted"),
         ("missing timeout error", "3\t13\t7\t3\treconnecting", "3\t0\t7\t3\treconnecting"),
@@ -118,6 +120,12 @@ def check_kotlin_rejections(command, trace):
         ("missing broadcast result after overflow", overflow, overflow.replace("\t7:5:1\t", "\t-\t")),
         ("capture reopened after overflow", overflow, overflow.replace("\toff\t", "\tlive\t")),
         ("stale command outcome admitted", stale, stale.replace("5\t2\t", "5\t0\t", 1)),
+        ("missing earlier broadcast receipt after overflow", share_overflow,
+         share_overflow.replace("7:1:10:broadcast:2,", "")),
+        ("missing interrupted broadcast receipt on reconnect", share_reconnect,
+         share_reconnect.replace(",7:8:10:broadcast:5", "")),
+        ("interrupted broadcast recorded as started", "\t7:3:5\t", "\t7:3:1\t"),
+        ("old schema source choice admitted", "6\t1\t7\t2\t", "6\t0\t7\t2\t"),
     ]
     for label, original, replacement in corruptions:
         corrupted = trace.replace(original, replacement, 1)

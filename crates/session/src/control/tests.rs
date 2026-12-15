@@ -173,7 +173,8 @@ fn legacy_capability(c: Capability) -> char {
 enum PermissionProjection {
     Legacy,
     WithEvidence,
-    WithOutcomes,
+    ReportedOutcomes(Option<BroadcastReceipt>),
+    RecoverableOutcomes,
 }
 
 impl PermissionProjection {
@@ -185,11 +186,26 @@ impl PermissionProjection {
                 legacy_capability(talk),
                 legacy_capability(broadcast)
             ),
-            Self::WithEvidence | Self::WithOutcomes => format!(
+            Self::WithEvidence | Self::ReportedOutcomes(_) | Self::RecoverableOutcomes => format!(
                 "{},{}",
                 encode_capability(talk),
                 encode_capability(broadcast)
             ),
+        }
+    }
+
+    fn includes_outcomes(self) -> bool {
+        matches!(self, Self::ReportedOutcomes(_) | Self::RecoverableOutcomes)
+    }
+
+    fn broadcast_result(self, view: View) -> Option<BroadcastReceipt> {
+        if let Self::ReportedOutcomes(previous) = self {
+            // Schema 4 exposed only callbacks, keeping the last one through interruptions.
+            view.broadcast_result
+                .filter(|result| result.outcome != BroadcastOutcome::Interrupted)
+                .or(previous)
+        } else {
+            view.broadcast_result
         }
     }
 }
@@ -216,12 +232,14 @@ fn receipt(value: Option<Receipt>) -> String {
             draft,
         } if draft == command.id => channel,
         Intent::Transfer { channel, file } if file == command.id => channel,
+        Intent::ChooseSource(generation) => generation.channel.unwrap(),
         _ => panic!("unexpected receipt"),
     };
     let status = match outcome {
         Outcome::MoveDenied(reason) => {
             format!("denied:{}:{}", reason as u16, reason.retry() as u16)
         }
+        Outcome::Broadcast(outcome) => format!("broadcast:{}", outcome as u16),
         _ => format!("{outcome:?}").to_ascii_lowercase(),
     };
     format!(
@@ -256,20 +274,23 @@ fn encode(client: &Client, error: u16, projection: PermissionProjection) -> Stri
         fields[..3].join("\t"),
         fields[3..].join("\t")
     );
-    if matches!(projection, PermissionProjection::WithOutcomes) {
-        let terminal = client.terminal_receipts(state.cursor()).unwrap();
+    if projection.includes_outcomes() {
+        let terminal = client
+            .terminal_receipts(state.cursor())
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|result| {
+                matches!(projection, PermissionProjection::RecoverableOutcomes)
+                    || !matches!(result.outcome, Outcome::Broadcast(_))
+            })
+            .map(|result| receipt(Some(result)))
+            .collect::<Vec<_>>();
         encoded.push('\t');
         if terminal.is_empty() {
             encoded.push('-');
         } else {
-            encoded.push_str(
-                &terminal
-                    .iter()
-                    .copied()
-                    .map(|result| receipt(Some(result)))
-                    .collect::<Vec<_>>()
-                    .join(","),
-            );
+            encoded.push_str(&terminal.join(","));
         }
     }
     encoded
@@ -297,8 +318,8 @@ fn project(v: View, tree_revision: u64, projection: PermissionProjection) -> Vec
         receipt(v.message),
         receipt(v.transfer),
     ];
-    if matches!(projection, PermissionProjection::WithOutcomes) {
-        fields.push(v.broadcast_result.map_or_else(
+    if projection.includes_outcomes() {
+        fields.push(projection.broadcast_result(v).map_or_else(
             || "-".into(),
             |result| {
                 format!(
@@ -552,6 +573,50 @@ fn overflow_resync_recovers_pending_outcome_and_fresh_deltas() {
 }
 
 #[test]
+fn overflow_recovers_each_broadcast_choice_outcome() {
+    let mut client = open();
+    input(&mut client, context(7), "permissions", 10, 2).unwrap();
+    let cursor = client.snapshot().cursor();
+    let outcomes = [BroadcastOutcome::Canceled, BroadcastOutcome::Failed];
+    let receipts = outcomes.map(|outcome| {
+        let choice = command(client.last_id + 1, choose_source(&client));
+        client.submit(choice).unwrap();
+        client
+            .update(
+                choice.context,
+                client.sequence + 1,
+                Update::BroadcastCompleted(choice.id, outcome),
+            )
+            .unwrap();
+        Receipt {
+            command: choice,
+            outcome: Outcome::Broadcast(outcome),
+        }
+    });
+    for _ in 0..HISTORY {
+        client.interrupt();
+    }
+    assert_eq!(client.next_batch(cursor, HISTORY), Batch::Resync);
+    let state = client.snapshot();
+    assert_eq!(state.view.share, Share::Off);
+    assert_eq!(
+        state.view.broadcast_result,
+        Some(BroadcastReceipt {
+            identity: ReceiptId {
+                context: context(7),
+                request: id(2)
+            },
+            outcome: BroadcastOutcome::Failed,
+        })
+    );
+    assert_eq!(
+        client.terminal_receipts(state.cursor()).unwrap(),
+        receipts,
+        "resync must recover both completed choices in their original context",
+    );
+}
+
+#[test]
 fn overflow_resync_distinguishes_a_failed_broadcast_request_from_stop() {
     let mut failed = open();
     let mut stopped = open();
@@ -581,7 +646,164 @@ fn overflow_resync_distinguishes_a_failed_broadcast_request_from_stop() {
             outcome: BroadcastOutcome::Unconfirmed,
         })
     );
-    assert_eq!(stopped.snapshot().view.broadcast_result, None);
+    assert_eq!(
+        stopped.snapshot().view.broadcast_result,
+        Some(BroadcastReceipt {
+            identity: ReceiptId {
+                context: context(7),
+                request: id(1),
+            },
+            outcome: BroadcastOutcome::Interrupted,
+        })
+    );
+}
+
+#[test]
+fn invalidation_finishes_pending_choices_and_preserves_completed_ones() {
+    let epoch = context(7);
+    for action in [
+        "stop",
+        "move",
+        "placement",
+        "revoke",
+        "local",
+        "event",
+        "lost",
+        "close",
+    ] {
+        for completion in [
+            None,
+            Some(BroadcastOutcome::Started),
+            Some(BroadcastOutcome::Canceled),
+        ] {
+            let mut client = open();
+            input(&mut client, epoch, "permissions", 10, 2).unwrap();
+            let choice = command(1, choose_source(&client));
+            client.submit(choice).unwrap();
+            assert!(client
+                .terminal_receipts(client.snapshot().cursor())
+                .unwrap()
+                .is_empty());
+            if let Some(outcome) = completion {
+                client
+                    .update(epoch, 2, Update::BroadcastCompleted(choice.id, outcome))
+                    .unwrap();
+            }
+            match action {
+                "stop" => client.submit(command(2, Intent::StopShare)).unwrap(),
+                "move" => client.submit(command(2, Intent::Move(id(20)))).unwrap(),
+                "placement" => client.update(epoch, 3, Update::Placement(id(20))).unwrap(),
+                "revoke" => input(&mut client, epoch, "permissions", 10, 1).unwrap(),
+                "local" => client.interrupt(),
+                "event" => client.update(epoch, 3, Update::Interrupted).unwrap(),
+                "lost" => client.update(epoch, 3, Update::Lost).unwrap(),
+                "close" => client.close(),
+                _ => unreachable!(),
+            }
+            let before = client.snapshot();
+            let outcome = completion.unwrap_or(BroadcastOutcome::Interrupted);
+            let receipt = Receipt {
+                command: choice,
+                outcome: Outcome::Broadcast(outcome),
+            };
+            assert_eq!(before.view.share, Share::Off, "{action}, {completion:?}");
+            assert_eq!(
+                before.view.broadcast_result,
+                Some(BroadcastReceipt {
+                    identity: receipt.identity(),
+                    outcome
+                })
+            );
+            assert_eq!(
+                client.terminal_receipts(before.cursor()).unwrap(),
+                &[receipt]
+            );
+            let late_error = match action {
+                "lost" => Error::NotReady,
+                "close" => Error::Closed,
+                _ => Error::WrongTarget,
+            };
+            assert_eq!(
+                client.update(epoch, 4, Update::BroadcastResult(choice.id, true)),
+                Err(late_error)
+            );
+            assert_eq!(client.snapshot(), before);
+            client.interrupt();
+            assert_eq!(
+                client
+                    .terminal_receipts(client.snapshot().cursor())
+                    .unwrap(),
+                &[receipt]
+            );
+        }
+    }
+}
+
+#[test]
+fn choices_share_the_receipt_budget_with_writes_and_stops_bypass_it() {
+    let mut client = open();
+    let epoch = context(7);
+    input(&mut client, epoch, "permissions", 10, 2).unwrap();
+    let send = |n| {
+        command(
+            n,
+            Intent::Send {
+                target: Target::Server,
+                draft: id(n),
+            },
+        )
+    };
+    let full = RECEIPT_CAPACITY as u64;
+    for n in 1..full {
+        client.submit(send(n)).unwrap();
+        input(&mut client, epoch, "ack", n, 1).unwrap();
+    }
+    client.submit(send(full)).unwrap();
+    let choice = command(full + 1, choose_source(&client));
+    let before = client.snapshot();
+    assert_eq!(client.submit(choice), Err(Error::Busy));
+    assert_eq!(client.snapshot(), before);
+    input(&mut client, epoch, "ack", full, 1).unwrap();
+    let before = client.snapshot();
+    assert_eq!(client.submit(choice), Err(Error::Busy));
+    assert_eq!(client.snapshot(), before);
+    let receipts = client.terminal_receipts(before.cursor()).unwrap();
+    assert_eq!(receipts.len(), RECEIPT_CAPACITY);
+    client.acknowledge_receipt(receipts[0].identity()).unwrap();
+
+    client.submit(choice).unwrap();
+    assert_eq!(client.transport.sent, full);
+    assert!(client.transport.queued.is_empty());
+    let before = client.snapshot();
+    assert_eq!(client.submit(send(full + 2)), Err(Error::Busy));
+    assert_eq!(
+        client.acknowledge_receipt(ReceiptId {
+            context: epoch,
+            request: choice.id
+        }),
+        Err(Error::WrongTarget)
+    );
+    assert_eq!(client.snapshot(), before);
+    client.submit(command(1, Intent::StopShare)).unwrap();
+    let receipts = client
+        .terminal_receipts(client.snapshot().cursor())
+        .unwrap();
+    assert_eq!(receipts.len(), RECEIPT_CAPACITY);
+    assert_eq!(
+        receipts.last(),
+        Some(&Receipt {
+            command: choice,
+            outcome: Outcome::Broadcast(BroadcastOutcome::Interrupted)
+        })
+    );
+    assert_eq!(client.submit(send(full + 2)), Err(Error::Busy));
+    client
+        .acknowledge_receipt(ReceiptId {
+            context: epoch,
+            request: choice.id,
+        })
+        .unwrap();
+    client.submit(send(full + 2)).unwrap();
 }
 
 #[test]
@@ -1369,7 +1591,8 @@ fn late_move_confirmation_applies_placement_without_reopening_its_receipt() {
         .update(epoch, 3, Update::MicPermission(true))
         .unwrap();
     client.submit(command(2, press(&client))).unwrap();
-    client.submit(command(3, choose_source(&client))).unwrap();
+    let choice = command(3, choose_source(&client));
+    client.submit(choice).unwrap();
     client
         .update(epoch, 4, Update::BroadcastResult(id(3), true))
         .unwrap();
@@ -1418,7 +1641,14 @@ fn late_move_confirmation_applies_placement_without_reopening_its_receipt() {
     assert_eq!(message.outcome, Outcome::Uncertain);
     assert_eq!(
         client.terminal_receipts(after.cursor()).unwrap(),
-        &[movement, message]
+        &[
+            movement,
+            Receipt {
+                command: choice,
+                outcome: Outcome::Broadcast(BroadcastOutcome::Started)
+            },
+            message
+        ]
     );
     assert_eq!(after.revision, before.revision + 1);
     assert_eq!(

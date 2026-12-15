@@ -8,22 +8,22 @@ private val reasonCodes = setOf("1", "2")
 private val moveRetryCodes = mapOf("1" to "1", "2" to "2", "3" to "2", "4" to "3", "5" to "4")
 private val broadcastCodes = setOf("1", "2", "3", "4")
 
-private fun receiptIdentity(encoded: String, epoch: ULong, terminal: Boolean = false): Pair<ULong, ULong> {
+private fun receiptIdentity(encoded: String, epoch: ULong, allowBroadcast: Boolean = false): Pair<ULong, ULong> {
     val fields = encoded.split(':')
-    check(fields.size == 4 || fields.size == 6)
+    check(fields.size in 4..6)
     val requestEpoch = fields[0].toULong()
     val request = fields[1].toULong()
     check(requestEpoch in 1uL..epoch && request != 0uL && fields[2].toULong() != 0uL)
     val status = fields[3]
-    check(status in setOf("pending", "accepted", "denied", "uncertain", "aborted"))
-    if (terminal) check(status != "pending")
-    if (fields.size == 6) {
-        check(status == "denied" && moveRetryCodes[fields[4]] == fields[5])
+    when (fields.size) {
+        4 -> check(status in setOf("pending", "accepted", "denied", "uncertain", "aborted"))
+        5 -> check(allowBroadcast && status == "broadcast" && (fields[4] in broadcastCodes || fields[4] == "5"))
+        6 -> check(status == "denied" && moveRetryCodes[fields[4]] == fields[5])
     }
     return requestEpoch to request
 }
 
-private fun verifyOutcomes(epoch: ULong, share: String, movement: String, broadcast: String) {
+private fun verifyOutcomes(version: Int, epoch: ULong, share: String, movement: String, broadcast: String) {
     if (movement != "-") receiptIdentity(movement, epoch)
     if (broadcast == "-") {
         check(share != "live")
@@ -32,14 +32,23 @@ private fun verifyOutcomes(epoch: ULong, share: String, movement: String, broadc
     val fields = broadcast.split(':')
     check(fields.size == 3)
     val requestEpoch = fields[0].toULong()
-    check(requestEpoch in 1uL..epoch && fields[1].toULong() != 0uL && fields[2] in broadcastCodes)
+    check(requestEpoch in 1uL..epoch && fields[1].toULong() != 0uL)
+    check(fields[2] in broadcastCodes || (version >= 6 && fields[2] == "5"))
     if (share == "live") check(requestEpoch == epoch && fields[2] == "1")
 }
 
-private fun verifyTerminalReceipts(encoded: String, epoch: ULong) {
+private fun verifyTerminalReceipts(version: Int, encoded: String, epoch: ULong, latestBroadcast: String) {
     if (encoded == "-") return
-    val identities = encoded.split(',').map { receiptIdentity(it, epoch, terminal = true) }
+    val receipts = encoded.split(',')
+    val identities = receipts.map { receiptIdentity(it, epoch, allowBroadcast = version >= 6) }
     check(identities.size <= 64 && identities.toSet().size == identities.size)
+    receipts.forEach { receipt ->
+        val fields = receipt.split(':')
+        check(fields[3] != "pending")
+        if (latestBroadcast.startsWith("${fields[0]}:${fields[1]}:")) {
+            check(fields[3] == "broadcast" && latestBroadcast == "${fields[0]}:${fields[1]}:${fields[4]}")
+        }
+    }
 }
 
 private fun isAvailable(encoded: String): Boolean {
@@ -95,7 +104,7 @@ private fun verifyDeltas(version: Int, cursor: Cursor, next: Cursor, row: List<S
         check(fields.size == if (version >= 5) 11 else 10)
         check(fields[0].toULong() == cursor.revision + index.toULong() + 1u)
         verifyGates(version, fields[1], fields[4], fields[5], fields[6])
-        if (version >= 5) verifyOutcomes(next.epoch, fields[6], fields[7], fields[10])
+        if (version >= 5) verifyOutcomes(version, next.epoch, fields[6], fields[7], fields[10])
         if (index == deltas.lastIndex) {
             // Deltas include the tree revision. Tree rows are fetched separately.
             val viewEnd = if (version >= 5) 14 else 13
@@ -119,15 +128,15 @@ private fun verify(version: Int, trace: List<List<String>>) {
             when (version) {
                 1 -> check(next.revision in cursor.revision..cursor.revision + 1u)
                 2 -> check(next.revision >= cursor.revision)
-                3, 4, 5 -> verifyDeltas(version, cursor, next, row)
+                3, 4, 5, 6 -> verifyDeltas(version, cursor, next, row)
             }
             if (version >= 2) {
                 verifyGates(version, row[3], row[7], row[8], row[9])
                 if (next.epoch != cursor.epoch) check(row[8][1] == '0' && row[9] == "off")
             }
             if (version >= 5) {
-                verifyOutcomes(next.epoch, row[9], row[10], row[13])
-                verifyTerminalReceipts(row[14], next.epoch)
+                verifyOutcomes(version, next.epoch, row[9], row[10], row[13])
+                verifyTerminalReceipts(version, row[14], next.epoch, row[13])
             }
             cursor = next
         }
@@ -140,6 +149,6 @@ fun main() {
         keySelector = { it.first().toInt() },
         valueTransform = { it.drop(1) },
     )
-    check(traces.keys == setOf(1, 2, 3, 4, 5))
+    check(traces.keys == setOf(1, 2, 3, 4, 5, 6))
     traces.forEach { (version, rows) -> verify(version, rows) }
 }

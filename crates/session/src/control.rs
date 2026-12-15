@@ -12,9 +12,9 @@ mod tests;
 #[cfg(any(test, feature = "fixtures"))]
 use crate::ports::mock::{FakeClock, MockAudio, MockTransport};
 
-pub const SCHEMA: u32 = 4;
+pub const SCHEMA: u32 = 5;
 pub const HISTORY: usize = 64;
-/// Pending writes reserve capacity until their terminal receipts are acknowledged.
+/// Pending writes and source choices reserve capacity until their receipts are acknowledged.
 pub const RECEIPT_CAPACITY: usize = 64;
 pub const ACK_TIMEOUT_MS: u64 = 5_000;
 
@@ -236,6 +236,7 @@ pub enum Outcome {
     /// Local transfer cleanup completed. Server completion and rollback remain unverified.
     Aborted,
     MoveDenied(MoveDenial),
+    Broadcast(BroadcastOutcome),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,6 +248,8 @@ pub enum BroadcastOutcome {
     Failed = 3,
     /// A legacy callback said startup did not complete.
     Unconfirmed = 4,
+    /// The source choice was invalidated before startup completed.
+    Interrupted = 5,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -347,6 +350,7 @@ pub struct Control<T: Transport, A: AudioSource, C: Clock> {
     room: Session,
     history: VecDeque<Change>,
     terminal: Vec<Receipt>,
+    pending_choice: Option<Command>,
     tree: Vec<Room>,
     last_id: u64,
     sequence: u64,
@@ -412,6 +416,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
             room,
             history: VecDeque::with_capacity(HISTORY),
             terminal: Vec::with_capacity(RECEIPT_CAPACITY),
+            pending_choice: None,
             tree: Vec::new(),
             last_id: 0,
             sequence: 0,
@@ -552,6 +557,10 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         view.channel = room.channel;
         view.microphone_open = room.microphone_open;
         view.share = room.share;
+        // Callbacks retire the choice before applying the result to the room.
+        if self.pending_choice.is_some() && room.share == Share::Off {
+            self.finish_broadcast(BroadcastOutcome::Interrupted);
+        }
         if matches!(
             event,
             Event::Ready(_)
@@ -606,7 +615,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         Ok(())
     }
 
-    /// An Ok result admits a command. Only a matching event confirms a write.
+    /// An Ok result admits a command. Only a matching event confirms a write or startup.
     pub fn submit(&mut self, command: Command) -> Result<(), Error> {
         use Intent::*;
         if command.schema != SCHEMA {
@@ -716,7 +725,10 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                     return Err(Error::Busy);
                 }
                 before.permissions.broadcast.require()?;
+                self.require_receipt_space()?;
                 self.apply(Event::ChooseSource(id));
+                debug_assert_eq!(self.state.view.share, Share::Choosing(id));
+                self.pending_choice = Some(command);
             }
             StopShare => self.apply(Event::StopShare),
         }
@@ -725,16 +737,39 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         Ok(())
     }
 
-    fn enqueue_write(&mut self, command: Command) -> Result<(), Error> {
+    fn require_receipt_space(&self) -> Result<(), Error> {
         let view = self.state.view;
         let pending = [view.movement, view.message, view.transfer]
             .into_iter()
             .filter(|receipt| is_pending(*receipt))
-            .count();
+            .count()
+            + usize::from(self.pending_choice.is_some());
         if self.terminal.len() + pending >= RECEIPT_CAPACITY {
             return Err(Error::Busy);
         }
+        Ok(())
+    }
+
+    fn enqueue_write(&mut self, command: Command) -> Result<(), Error> {
+        self.require_receipt_space()?;
         self.transport.enqueue(command)
+    }
+
+    fn finish_broadcast(&mut self, outcome: BroadcastOutcome) {
+        let command = self
+            .pending_choice
+            .take()
+            .expect("a broadcast outcome needs an admitted source choice");
+        let receipt = Receipt {
+            command,
+            outcome: Outcome::Broadcast(outcome),
+        };
+        debug_assert!(self.terminal.len() < RECEIPT_CAPACITY);
+        self.terminal.push(receipt);
+        self.state.view.broadcast_result = Some(BroadcastReceipt {
+            identity: receipt.identity(),
+            outcome,
+        });
     }
 
     fn ack_deadline(&self) -> u64 {
@@ -951,17 +986,11 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                     Update::BroadcastResult(_, true) => BroadcastOutcome::Started,
                     _ => BroadcastOutcome::Unconfirmed,
                 };
+                self.finish_broadcast(outcome);
                 self.apply(Event::BroadcastResult(
                     id,
                     outcome == BroadcastOutcome::Started,
                 ));
-                self.state.view.broadcast_result = Some(BroadcastReceipt {
-                    identity: ReceiptId {
-                        context,
-                        request: id,
-                    },
-                    outcome,
-                });
             }
             Update::Interrupted => self.apply(Event::Interrupted),
             Update::Lost => self.end(Phase::Reconnecting),
