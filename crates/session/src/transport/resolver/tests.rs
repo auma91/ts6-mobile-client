@@ -14,11 +14,7 @@ fn id(n: u64) -> NonZeroU64 {
 }
 
 fn context(epoch: u64) -> Context {
-    Context {
-        server: id(1),
-        identity: id(2),
-        epoch: id(epoch),
-    }
+    Context::new(id(1), id(2), id(epoch))
 }
 
 fn addr(port: u16) -> SocketAddr {
@@ -157,7 +153,10 @@ impl Backend for Adapter {
     fn authenticate(&mut self, _: &mut (), _: Context) -> Result<(), Failure> {
         unreachable!()
     }
-    fn poll_frame(&mut self, _: &mut ()) -> Poll<Result<Frame, Failure>> {
+    fn bind_context(&mut self, _: &mut (), _: Context) {
+        unreachable!()
+    }
+    fn poll_frame(&mut self, _: &mut ()) -> Poll<Result<Frame, (Context, Failure)>> {
         unreachable!()
     }
     fn send(&mut self, _: &mut (), _: Command) -> Result<(), Error> {
