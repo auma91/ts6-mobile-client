@@ -1349,6 +1349,11 @@ fn unsafe_entries_after_member_completion_retire_login_before_the_receipt() {
 fn post_tree_local_ambiguous_or_malformed_events_retire_login() {
     for change in [
         &b"notifyclientleftview clid=7"[..],
+        b"notifycliententerview clid=7 ctid=9 client_nickname=Self client_type=0 client_unique_identifier=self",
+        b"notifycliententerview clid=8 ctid=4|clid=07 ctid=9",
+        b"notifycliententerview clid=8 clid=7 ctid=9",
+        b"notifycliententerview clid=7 ctid=4",
+        b"notifycliententerview ctid=9",
         b"notifyclientmoved clid=7 ctid=9",
         b"notifyclientleftview clid=8|clid=7",
         b"notifyclientmoved clid=8 ctid=4|clid=7 ctid=9",
