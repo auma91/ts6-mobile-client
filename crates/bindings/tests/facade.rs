@@ -716,6 +716,7 @@ struct HostTransport {
     inner: MockTransport,
     on_disconnect: Option<Box<dyn FnOnce(Context) + Send>>,
     on_drop: Option<Box<dyn FnOnce() + Send>>,
+    terminal_on_disconnect: bool,
 }
 
 impl Transport for HostTransport {
@@ -736,6 +737,10 @@ impl Transport for HostTransport {
         if let Some(callback) = self.on_disconnect.take() {
             callback(context);
         }
+    }
+
+    fn terminal_failure(&self, _: Context) -> bool {
+        self.terminal_on_disconnect && self.inner.disconnects > 0
     }
 }
 
@@ -764,6 +769,71 @@ fn host_session(transport: HostTransport) -> HostSession {
 }
 
 #[test]
+fn terminal_transport_loss_closes_the_facade_and_preserves_recovery() {
+    bounded(|| {
+        let (dropped, disposed) = mpsc::channel();
+        let session = Arc::<HostSession>::new_cyclic(|weak| {
+            let weak = weak.clone();
+            host_session(HostTransport {
+                inner: MockTransport::default(),
+                on_disconnect: None,
+                on_drop: Some(Box::new(move || {
+                    if let Some(session) = weak.upgrade() {
+                        dropped.send(session.recover()).unwrap();
+                    }
+                })),
+                terminal_on_disconnect: true,
+            })
+        });
+        start_capture(&session);
+        let context = session.snapshot().context;
+        let pending = send(context, 2);
+        session.submit(pending).unwrap();
+
+        let mut subscriber = session.subscribe().unwrap();
+        let mut wait = subscriber.next_batch(session.snapshot().cursor(), 1);
+        let (waker, waking, release) = pausing_waker();
+        assert!(poll(&mut wait, &waker).is_pending());
+        let (batch, admission, recovery, disposal) = thread::scope(|scope| {
+            let producer = scope.spawn(|| session.update(context, 3, Update::Lost));
+            waking.recv_timeout(TIMEOUT).unwrap();
+            let batch = poll(&mut wait, &waker);
+            let admission = session.subscribe().err();
+            let recovery = session.recover();
+            let disposal = disposed.try_recv();
+            release.send(()).unwrap();
+            assert_eq!(producer.join().unwrap(), Ok(()));
+            (batch, admission, recovery, disposal)
+        });
+
+        let closed = recovery.snapshot;
+        assert_eq!(closed.view.phase, Phase::Closed);
+        assert!(!closed.view.microphone_open);
+        assert_eq!(batch, Poll::Ready(Err(Error::Closed)));
+        assert_eq!(admission, Some(Error::Closed));
+        assert_eq!(disposal, Err(mpsc::TryRecvError::Empty));
+        assert_eq!(disposed.try_recv().unwrap(), recovery);
+        assert_eq!(ready(session.close()), closed);
+        assert_eq!(session.tree(closed.cursor()).unwrap(), []);
+
+        drop(wait);
+        assert_eq!(
+            ready(subscriber.next_batch(closed.cursor(), 1)),
+            Err(Error::Closed)
+        );
+        let [receipt] = recovery.terminal_receipts[..] else {
+            panic!("the pending write must have a terminal receipt");
+        };
+        assert_eq!(receipt.command, pending);
+        assert_eq!(receipt.outcome, Outcome::Uncertain);
+        subscriber.acknowledge_receipt(receipt.identity()).unwrap();
+        assert!(session.recover().terminal_receipts.is_empty());
+        drop(subscriber);
+        assert!(matches!(session.subscribe(), Err(Error::Closed)));
+    });
+}
+
+#[test]
 fn transport_drop_joins_a_worker_reporting_a_late_update() {
     bounded(|| {
         let (registration, registered) = mpsc::channel();
@@ -787,6 +857,7 @@ fn transport_drop_joins_a_worker_reporting_a_late_update() {
                 })),
                 inner: MockTransport::default(),
                 on_disconnect: None,
+                terminal_on_disconnect: false,
             })
         });
         let context = session.snapshot().context;
@@ -823,6 +894,7 @@ fn disconnect_can_reenter_while_a_competing_close_waits_for_the_final_snapshot()
                     assert_eq!(notified.0.load(Ordering::Relaxed), 1);
                     subscriber_finished.recv_timeout(TIMEOUT).unwrap();
                 })),
+                terminal_on_disconnect: false,
             })
         });
         let context = session.snapshot().context;
