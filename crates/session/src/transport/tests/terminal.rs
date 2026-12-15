@@ -60,7 +60,7 @@ fn synchronous_and_polled_setup_denials_retire_even_when_returning_at_deadline()
                 if matches!(stage, Phase::Verified | Phase::Authenticating) {
                     verify(&mut driver, &lab);
                     if stage == Phase::Authenticating {
-                        driver.authenticate(context()).unwrap();
+                        driver.authenticate(context(), &keys()).unwrap();
                     }
                 }
                 if expired {
@@ -73,7 +73,7 @@ fn synchronous_and_polled_setup_denials_retire_even_when_returning_at_deadline()
                 let result = match stage {
                     Phase::Closed => driver.start(context(), None),
                     Phase::AwaitingApproval => driver.approve(context(), address()),
-                    Phase::Verified => driver.authenticate(context()),
+                    Phase::Verified => driver.authenticate(context(), &keys()),
                     _ => {
                         match stage {
                             Phase::Resolving => lab.resolved.set(Some(Err(reason))),
@@ -424,7 +424,7 @@ fn failed_authentication_checks_queued_denials_and_allows_only_transient_retry()
             time.0.set(SETUP_TIMEOUT_MS - 1);
             lab.expire_on_callback.set(Some(time));
         }
-        assert_eq!(driver.authenticate(context()), Err(expected));
+        assert_eq!(driver.authenticate(context(), &keys()), Err(expected));
         assert_eq!(lab.live.get(), 0);
         if expected.is_terminal() {
             retired(&mut driver, &lab, context(), expected);
