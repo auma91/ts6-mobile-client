@@ -40,12 +40,14 @@ impl<'a> LoopbackAuthorization<'a> {
         unix_seconds: u32,
         nonce: [u8; 4],
     ) -> Result<AuthorizedOpening<C>, Failure> {
+        if !resolver.matches_server(attempt.server) {
+            return Err(Failure::Stale);
+        }
         loopback_bind(endpoint)?;
-        // Use the authorized descriptor itself. The codec only retains the
-        // revision, so comparing an existing codec's revision would be weaker.
+        // The codec retains only the revision. Use the authorized descriptor
+        // itself when creating the opening from the exact epoch and preview.
         let opening =
             resolver.begin_init1(attempt.epoch, endpoint, self.build, unix_seconds, nonce)?;
-        check_scope(&opening, attempt, endpoint)?;
         Ok(AuthorizedOpening { opening })
     }
 }
@@ -82,7 +84,7 @@ impl<C: Clock> PuzzleHandoff<C> {
 
 impl<C: Clock> UdpOpening<C> {
     /// Bind one ephemeral loopback socket in the approved address family.
-    /// Sending starts on the first owner poll.
+    /// The owner polls the receive queue before the first send of each step.
     pub fn bind(authorized: AuthorizedOpening<C>) -> Result<Self, Failure> {
         let mut opening = authorized.opening;
         let local = loopback_bind(opening.endpoint)?;
@@ -192,32 +194,13 @@ impl<C: Clock, S: Datagram> Exchange<C, S> {
 
     fn poll_challenge(&mut self) -> Result<Option<Challenge>, Failure> {
         let attempt = self.opening.attempt;
-        let state = self.opening.state;
-        let retry_at = self.opening.retry_at;
-        if let Some((endpoint, payload)) = self.opening.outbound()? {
-            match self.socket.send_to(payload, endpoint) {
-                Ok(sent) if sent == payload.len() => {}
-                Err(error)
-                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
-                {
-                    // The codec advances on offer. Restore the unsent step so
-                    // it can be offered again and cannot accept a reply early.
-                    self.opening.state = state;
-                    self.opening.retry_at = retry_at;
-                }
-                _ => return Err(Failure::Lost),
-            }
-        }
-        self.opening.now()?;
-        if matches!(self.opening.state, State::Hello | State::Echo) {
-            return Ok(None);
-        }
-
+        let first_send = matches!(self.opening.state, State::Hello | State::Echo);
         for _ in 0..MAX_RECEIVES_PER_POLL {
+            self.opening.now()?;
             let received = self.socket.recv_from(&mut self.buffer);
             self.opening.now()?;
             match received {
-                Ok((len, source)) if len <= MAX_OPENING_DATAGRAM => {
+                Ok((len, source)) if !first_send && len <= MAX_OPENING_DATAGRAM => {
                     let challenge = self.opening.receive(attempt, source, &self.buffer[..len])?;
                     if challenge.is_some() || self.opening.state == State::Echo {
                         return Ok(challenge);
@@ -225,10 +208,42 @@ impl<C: Clock, S: Datagram> Exchange<C, S> {
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    self.send()?;
+                    return Ok(None);
+                }
                 Err(_) => return Err(Failure::Lost),
             }
         }
+        // A first send needs an empty-queue observation on this turn. For an
+        // already sent step, process replies first and keep retries bounded.
+        if !first_send {
+            self.send()?;
+        }
         Ok(None)
+    }
+
+    fn send(&mut self) -> Result<(), Failure> {
+        let state = self.opening.state;
+        let retry_at = self.opening.retry_at;
+        let Some((endpoint, payload)) = self.opening.outbound()? else {
+            return Ok(());
+        };
+        let len = payload.len();
+        let sent = self.socket.send_to(payload, endpoint);
+        self.opening.now()?;
+        match sent {
+            Ok(sent) if sent == len => Ok(()),
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+            {
+                // The codec advances on offer. Restore the state and timer so
+                // an unsent first packet must drain the queue again next turn.
+                self.opening.state = state;
+                self.opening.retry_at = retry_at;
+                Ok(())
+            }
+            _ => Err(Failure::Lost),
+        }
     }
 }

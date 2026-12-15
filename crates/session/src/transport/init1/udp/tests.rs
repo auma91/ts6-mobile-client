@@ -48,6 +48,7 @@ struct Io {
     send_outcomes: VecDeque<io::Result<usize>>,
     incoming: VecDeque<io::Result<(Vec<u8>, SocketAddr)>>,
     receives: usize,
+    advance_time_on_receive: Option<(Time, u64)>,
     dropped: bool,
 }
 
@@ -63,6 +64,9 @@ impl Datagram for FakeSocket {
     fn recv_from(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         let mut io = self.0.borrow_mut();
         io.receives += 1;
+        if let Some((time, now)) = io.advance_time_on_receive.take() {
+            time.0.set(now);
+        }
         let (packet, source) = io
             .incoming
             .pop_front()
@@ -202,8 +206,79 @@ fn authorization_uses_exact_build_and_one_use_approved_route() {
 }
 
 #[test]
+fn wrong_server_same_epoch_leaves_the_preview_available() {
+    let mut resolver = resolver(&Time::default());
+    resolve(&mut resolver);
+    let build = ClientBuild::new(MobileOs::Ios, "Fixture", &[9; 64], 1).unwrap();
+    let wrong_server = Attempt {
+        server: NonZeroU64::new(2).unwrap(),
+        ..ATTEMPT
+    };
+    assert!(matches!(
+        LoopbackAuthorization::for_build(&build).begin(
+            &mut resolver,
+            wrong_server,
+            ENDPOINT,
+            120,
+            NONCE,
+        ),
+        Err(Failure::Stale)
+    ));
+    assert!(LoopbackAuthorization::for_build(&build)
+        .begin(&mut resolver, ATTEMPT, ENDPOINT, 120, NONCE)
+        .is_ok());
+}
+
+#[test]
+fn drops_cookie_queued_before_the_first_hello() {
+    let mut fixture = Fixture::new();
+    fixture.queue(cookie(), ENDPOINT);
+    assert!(fixture.poll().is_pending());
+    assert!(fixture.poll().is_pending());
+    assert_eq!(fixture.io.borrow().sends.len(), 1);
+    fixture.queue(cookie(), ENDPOINT);
+    assert!(fixture.poll().is_pending());
+    assert!(fixture.poll().is_pending());
+    assert_eq!(fixture.io.borrow().sends[1].0[17], 2);
+}
+
+#[test]
+fn drains_challenge_queued_with_the_cookie_before_the_first_echo() {
+    let mut fixture = Fixture::new();
+    assert!(fixture.poll().is_pending());
+    fixture.queue(cookie(), ENDPOINT);
+    fixture.queue(challenge(), ENDPOINT);
+    assert!(fixture.poll().is_pending());
+    assert!(fixture.poll().is_pending());
+    assert_eq!(fixture.io.borrow().sends[1].0[17], 2);
+    fixture.queue(challenge(), ENDPOINT);
+    assert!(matches!(fixture.poll(), Poll::Ready(Ok(_))));
+}
+
+#[test]
+fn drains_again_after_an_unsent_first_echo() {
+    for error in [ErrorKind::WouldBlock, ErrorKind::Interrupted] {
+        let mut fixture = Fixture::new();
+        assert!(fixture.poll().is_pending());
+        fixture.queue(cookie(), ENDPOINT);
+        assert!(fixture.poll().is_pending());
+        fixture
+            .io
+            .borrow_mut()
+            .send_outcomes
+            .push_back(Err(error.into()));
+        assert!(fixture.poll().is_pending());
+        fixture.queue(challenge(), ENDPOINT);
+        assert!(fixture.poll().is_pending(), "unsent echo: {error:?}");
+        fixture.queue(challenge(), ENDPOINT);
+        assert!(matches!(fixture.poll(), Poll::Ready(Ok(_))));
+    }
+}
+
+#[test]
 fn filters_packets_and_hands_off_the_same_socket_with_puzzle() {
     let mut fixture = Fixture::new();
+    assert!(fixture.poll().is_pending());
     fixture.queue(cookie(), WRONG_PORT);
     let mut wrong_nonce = cookie();
     *wrong_nonce.last_mut().unwrap() ^= 1;
@@ -212,6 +287,7 @@ fn filters_packets_and_hands_off_the_same_socket_with_puzzle() {
     fixture.queue(cookie(), ENDPOINT);
     assert!(fixture.poll().is_pending());
     assert_eq!(fixture.io.borrow().sends.len(), 1);
+    assert!(fixture.poll().is_pending());
 
     fixture.queue(challenge(), WRONG_PORT);
     fixture.queue(cookie(), ENDPOINT);
@@ -248,15 +324,25 @@ fn filters_packets_and_hands_off_the_same_socket_with_puzzle() {
 #[test]
 fn bounds_each_poll_and_retries_only_the_current_step_until_the_original_deadline() {
     let mut fixture = Fixture::new();
+    assert!(fixture.poll().is_pending());
+    fixture.time.0.set(RETRY_MS - 1);
+    assert!(fixture.poll().is_pending());
+    assert_eq!(fixture.io.borrow().sends.len(), 1);
+    fixture.time.0.set(RETRY_MS);
+    assert!(fixture.poll().is_pending());
+    assert_eq!(fixture.io.borrow().sends.len(), 2);
+
+    let previous_receives = fixture.io.borrow().receives;
     for _ in 0..=MAX_RECEIVES_PER_POLL {
         fixture.queue(vec![], ENDPOINT);
     }
     fixture.queue(cookie(), ENDPOINT);
     assert!(fixture.poll().is_pending());
-    assert_eq!(fixture.io.borrow().receives, MAX_RECEIVES_PER_POLL);
+    assert_eq!(
+        fixture.io.borrow().receives - previous_receives,
+        MAX_RECEIVES_PER_POLL
+    );
     assert_eq!(fixture.io.borrow().incoming.len(), 2);
-    // Give the hello time to retry before the ready cookie reaches the codec.
-    fixture.time.0.set(RETRY_MS);
     assert!(fixture.poll().is_pending());
     assert!(fixture.poll().is_pending());
     fixture.time.0.set(2 * RETRY_MS - 1);
@@ -278,30 +364,91 @@ fn bounds_each_poll_and_retries_only_the_current_step_until_the_original_deadlin
 }
 
 #[test]
-fn send_backpressure_does_not_accept_a_reply_or_delay_the_unsent_step() {
+fn drains_again_after_an_unsent_first_hello() {
+    for error in [ErrorKind::WouldBlock, ErrorKind::Interrupted] {
+        let mut fixture = Fixture::new();
+        fixture
+            .io
+            .borrow_mut()
+            .send_outcomes
+            .push_back(Err(error.into()));
+        assert!(fixture.poll().is_pending());
+        fixture.queue(cookie(), ENDPOINT);
+        assert!(fixture.poll().is_pending());
+        assert!(fixture.poll().is_pending());
+        {
+            let io = fixture.io.borrow();
+            assert_eq!(io.sends.len(), 2);
+            assert_eq!(io.sends[0], io.sends[1]);
+        }
+        fixture.queue(cookie(), ENDPOINT);
+        assert!(fixture.poll().is_pending());
+        assert!(fixture.poll().is_pending());
+        assert_eq!(fixture.io.borrow().sends[2].0[17], 2);
+    }
+}
+
+#[test]
+fn first_sends_wait_for_an_empty_queue_within_the_receive_budget() {
+    for step in [0, 2] {
+        let mut fixture = Fixture::new();
+        if step == 2 {
+            assert!(fixture.poll().is_pending());
+            fixture.queue(cookie(), ENDPOINT);
+            assert!(fixture.poll().is_pending());
+        }
+        let previous_sends = fixture.io.borrow().sends.len();
+        let previous_receives = fixture.io.borrow().receives;
+        for _ in 0..=MAX_RECEIVES_PER_POLL {
+            fixture.queue(vec![], ENDPOINT);
+        }
+        assert!(fixture.poll().is_pending());
+        {
+            let io = fixture.io.borrow();
+            assert_eq!(io.sends.len(), previous_sends);
+            assert_eq!(io.receives - previous_receives, MAX_RECEIVES_PER_POLL);
+            assert_eq!(io.incoming.len(), 1);
+        }
+        assert!(fixture.poll().is_pending());
+        assert_eq!(fixture.io.borrow().sends[previous_sends].0[17], step);
+    }
+}
+
+#[test]
+fn expiry_during_the_receive_call_prevents_first_send_or_handoff() {
+    for send_echo in [false, true] {
+        let mut fixture = Fixture::new();
+        if send_echo {
+            assert!(fixture.poll().is_pending());
+            fixture.queue(cookie(), ENDPOINT);
+            assert!(fixture.poll().is_pending());
+            assert!(fixture.poll().is_pending());
+            fixture.queue(challenge(), ENDPOINT);
+        }
+        let previous_sends = fixture.io.borrow().sends.len();
+        fixture.io.borrow_mut().advance_time_on_receive = Some((fixture.time.clone(), DEADLINE));
+        assert!(matches!(fixture.poll(), Poll::Ready(Err(Failure::Timeout))));
+        let io = fixture.io.borrow();
+        assert_eq!(io.sends.len(), previous_sends);
+        assert!(io.dropped);
+    }
+}
+
+#[test]
+fn handles_legitimate_replies_queued_when_the_retry_comes_due() {
     let mut fixture = Fixture::new();
-    fixture
-        .io
-        .borrow_mut()
-        .send_outcomes
-        .push_back(Err(ErrorKind::WouldBlock.into()));
+    assert!(fixture.poll().is_pending());
+    fixture.time.0.set(RETRY_MS);
     fixture.queue(cookie(), ENDPOINT);
     assert!(fixture.poll().is_pending());
-    assert_eq!(fixture.io.borrow().receives, 0);
+    assert_eq!(fixture.io.borrow().sends.len(), 1);
     assert!(fixture.poll().is_pending());
-    fixture
-        .io
-        .borrow_mut()
-        .send_outcomes
-        .push_back(Err(ErrorKind::Interrupted.into()));
+    fixture.time.0.set(2 * RETRY_MS);
     fixture.queue(challenge(), ENDPOINT);
-    assert!(fixture.poll().is_pending());
-    assert_eq!(fixture.io.borrow().receives, 1);
     assert!(matches!(fixture.poll(), Poll::Ready(Ok(_))));
     let io = fixture.io.borrow();
-    assert_eq!(io.sends[0], io.sends[1]);
-    assert_eq!(io.sends[2], io.sends[3]);
-    assert!(io.dropped);
+    assert_eq!(io.sends.len(), 2);
+    assert_eq!((io.sends[0].0[17], io.sends[1].0[17]), (0, 2));
 }
 
 #[test]
@@ -356,7 +503,9 @@ fn failed_io_or_invalid_challenge_closes_the_port() {
     assert!(fixture.io.borrow().dropped);
 
     let mut fixture = Fixture::new();
+    assert!(fixture.poll().is_pending());
     fixture.queue(cookie(), ENDPOINT);
+    assert!(fixture.poll().is_pending());
     assert!(fixture.poll().is_pending());
     let mut malformed = challenge();
     malformed[SERVER_HEADER.len() + 1 + 64..SERVER_HEADER.len() + 1 + 128].fill(0);
@@ -371,9 +520,11 @@ fn failed_io_or_invalid_challenge_closes_the_port() {
 #[test]
 fn puzzle_preserves_the_same_deadline_after_handoff() {
     let mut fixture = Fixture::new();
+    assert!(fixture.poll().is_pending());
     fixture.queue(cookie(), ENDPOINT);
     assert!(fixture.poll().is_pending());
     fixture.time.0.set(DEADLINE - 1);
+    assert!(fixture.poll().is_pending());
     fixture.queue(challenge(), ENDPOINT);
     let Poll::Ready(Ok((socket, mut puzzle))) = fixture.poll() else {
         panic!("expected timely handoff")
