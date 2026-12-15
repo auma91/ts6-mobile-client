@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::roster::{MemberId, WelcomeMembers, WelcomeOutcome};
 use std::cell::RefCell;
 use std::fmt;
 use std::future::{poll_fn, Future};
@@ -127,6 +128,10 @@ impl<T: Transport, A: AudioSource, C: Clock> Owner<T, A, C> {
 impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
     /// Transfer ownership of a session created by [Control::ready].
     pub fn open(control: Control<T, A, C>) -> Self {
+        Self::open_with_roster(control, None)
+    }
+
+    fn open_with_roster(control: Control<T, A, C>, roster: Option<Roster>) -> Self {
         let owner = if control.snapshot().view.phase == Phase::Closed {
             Owner::Closed(Box::new(Recovery::read(&control)))
         } else {
@@ -136,7 +141,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
             state: Mutex::new(State {
                 owner,
                 chat: None,
-                roster: None,
+                roster,
                 subscribed: false,
                 resync_after_cancel: false,
                 waiter: None,
@@ -364,6 +369,17 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
         &self,
         apply: impl FnOnce(&mut Control<T, A, C>, Option<&mut Chat>) -> Result<R, E>,
     ) -> Result<R, E> {
+        self.change_with_handoff(|control, chat, _| apply(control, chat))
+    }
+
+    fn change_with_handoff<R, E: From<Error>>(
+        &self,
+        apply: impl FnOnce(
+            &mut Control<T, A, C>,
+            Option<&mut Chat>,
+            &mut Option<Roster>,
+        ) -> Result<R, E>,
+    ) -> Result<R, E> {
         let (result, waiter, closed_control) = {
             let mut state = self.lock();
             let State {
@@ -376,11 +392,14 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
                 return Err(Error::Closed.into());
             };
             let before = control.snapshot().cursor();
-            let result = apply(control, chat.as_deref_mut());
+            let mut next_roster = None;
+            let result = apply(control, chat.as_deref_mut(), &mut next_roster);
             let after = control.snapshot();
-            // Both reconnect entry points publish the newly admitted context here.
-            if after.view.phase != Phase::Ready || after.context != before.context {
+            if after.view.phase != Phase::Ready {
                 *roster = None;
+            } else if after.context != before.context {
+                // Publish the new context and its own baseline before waking readers.
+                *roster = next_roster;
             }
             // A rejected operation may also retire the session during teardown.
             if after.view.phase == Phase::Closed {
@@ -428,6 +447,34 @@ impl<'a, B: Backend, D: Clock, A: AudioSource, C: Clock> Session<&'a RefCell<Dri
         Driver::ready(driver, candidate, keys, audio, clock).map(Self::open)
     }
 
+    /// Like [Self::open_driver], with an optional completed visibility view.
+    /// The returned outcome describes membership at the first issued cursor.
+    pub fn open_driver_with_members(
+        driver: &'a RefCell<Driver<B, D>>,
+        candidate: Context,
+        keys: &impl KeyPort,
+        audio: A,
+        clock: C,
+        members: WelcomeMembers<impl FnMut(&str) -> Option<MemberId>>,
+    ) -> Result<(Self, WelcomeOutcome), Error> {
+        let WelcomeMembers {
+            completed,
+            local,
+            lookup,
+        } = members;
+        let ready = Driver::ready_with_members(driver, candidate, keys, audio, clock, completed)?;
+        let mut roster = None;
+        let outcome = roster::publish_welcome(
+            driver,
+            &ready.control,
+            &mut roster,
+            ready.members,
+            local,
+            lookup,
+        );
+        Ok((Self::open_with_roster(ready.control, roster), outcome))
+    }
+
     /// Bind the synchronized driver before publishing the new scope to subscribers.
     pub fn reconnect_driver(
         &self,
@@ -441,6 +488,41 @@ impl<'a, B: Backend, D: Clock, A: AudioSource, C: Clock> Session<&'a RefCell<Dri
                 .map(|_| ())
                 .map_err(chat::control_error),
             None => Driver::reconnect(driver, candidate, keys, control),
+        })
+    }
+
+    /// Bind the original driver and publish a fresh roster under the same lock.
+    /// Chat resumes in the new scope and requires independent authorization.
+    pub fn reconnect_driver_with_members(
+        &self,
+        driver: &RefCell<Driver<B, D>>,
+        candidate: Context,
+        keys: &impl KeyPort,
+        members: WelcomeMembers<impl FnMut(&str) -> Option<MemberId>>,
+    ) -> Result<WelcomeOutcome, Error> {
+        let WelcomeMembers {
+            completed,
+            local,
+            lookup,
+        } = members;
+        self.change_with_handoff(|control, chat, next_roster| {
+            let admitted = match chat {
+                Some(chat) => chat
+                    .reconnect_driver_with_members(control, driver, candidate, keys, completed)
+                    .map(|(_, admitted)| admitted)
+                    .map_err(chat::control_error)?,
+                None => {
+                    Driver::reconnect_with_members(driver, candidate, keys, control, completed)?
+                }
+            };
+            Ok(roster::publish_welcome(
+                driver,
+                control,
+                next_roster,
+                admitted,
+                local,
+                lookup,
+            ))
         })
     }
 }

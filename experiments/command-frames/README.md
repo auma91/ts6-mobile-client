@@ -179,6 +179,51 @@ distinguished from a fresh ACK for a reused ID. Abandon the session on such
 ambiguity, failed sends, expired deadlines, exhausted retry budgets or endpoint
 changes. The caller bounds time and retries, including replies to duplicates.
 
+### Bounded established I/O (#10 and #12)
+
+Use [`established::Established`](established.rs) only **after independent peer
+authentication**. Move a fresh, unused `CommandsWithAcks` into `new` with the
+original `Binding` (session, epoch and complete numeric `SocketAddr`), an
+absolute monotonic deadline and an exclusive nonblocking `Port`. An existing
+outstanding batch is rejected. The caller must ensure fresh keys, positions
+and a clean receive path. Opening traffic and candidate agreement cannot
+establish these preconditions.
+
+- Implement `Port::sample` with the current binding and monotonic `Duration`
+  from the same origin as the deadline. Return `None` on cancellation or
+  uncertainty. Pass the initiating binding to every call. Scope and time are
+  checked around I/O and before releasing results. Cancellation cannot undo
+  a completed write. Drop immediately on teardown, including between turns.
+  Every error closes the owner. Reconnect requires a new epoch, port and
+  fresh framing owner. There is no reset, phase fallback or request retry.
+- `submit` seals one opaque batch without I/O. `Queued` means only that the
+  owner holds it. `Busy` and `InvalidLength` queue nothing. After submission,
+  call `step` on the serialized owner. Each turn attempts at most one receive
+  and one send. Report the actual source and whole datagram length, allowing
+  the 501-byte buffer to expose oversize input. Never trim input to 500 bytes.
+- Schedule another turn after `Progress`, `Receipt` or `Command`. For
+  `IdleUntil`, wake on readability, new work or the indicated absolute time.
+  For `BlockedUntil`, suspend reads until that time. Cancellation always wins.
+  Every accepted server fragment gets its ACK first. A blocked ACK retains
+  at most one reply and any complete plaintext. Exact repeats within the
+  framing cache get the original ACK without another delivery, up to 270
+  duplicate replies total per owner.
+- Input drains one datagram per turn before command writes. Only a receive
+  returning `WouldBlock` permits a command write. The owner checks actual
+  completed writes separately from sealed positions. An authenticated match
+  for a still-unsent fragment closes the owner without releasing a receipt.
+  `Receipt` reports a packet ID and whether the batch has drained. Only the
+  application can correlate a separate `return_code` in a delivered command.
+  Loss of that response leaves the application outcome uncertain.
+- First sends follow wire order. Then the oldest outstanding packet is
+  eligible for exact retransmission. Each packet has three write attempts
+  spaced 250 ms apart, including `WouldBlock` and interrupted sends. A final
+  successful Command write allows 250 ms for receipt. ACK writes stop on
+  success. Short writes and other I/O errors are terminal. These are local
+  lab limits. The original deadline also covers incomplete input, continuous
+  inbound traffic that can starve sends, and blocked replies. No queue repairs
+  gaps in either stream. The ACK target ambiguity above still applies.
+
 ## Established wire assumptions
 
 Integers are big-endian. The entire datagram is limited to 500 bytes and consists
@@ -253,5 +298,6 @@ cargo clippy --offline --locked --all-targets -j2 -- -D warnings
 ```
 
 These synthetic checks establish no peer identity, authorization, handshake
-correctness or live interoperability. There is no field decoder, retry
-scheduler, rate limiting or session lifecycle integration.
+correctness or live interoperability. The [I/O tests](established/tests.rs)
+use a scripted port and clock. There is no field decoder, production socket
+adapter, congestion control or application session integration.
