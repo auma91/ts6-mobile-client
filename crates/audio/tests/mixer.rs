@@ -1,3 +1,5 @@
+mod profile;
+
 use std::num::NonZeroU64;
 use ts6_audio::{
     playback, JitterStats, Mixer, PacketAdmission, SpeakerGain, FRAME_MS, FRAME_SAMPLES,
@@ -285,31 +287,7 @@ fn seeded_jitter_and_three_percent_loss_keep_the_playout_cadence() {
     let mut mixer = Mixer::new(0);
     let speaker = id(1);
     mixer.set_gain(speaker, SpeakerGain::UNITY);
-    let mut seed = 42_u32;
-    let mut random = || {
-        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        seed >> 16
-    };
-    let mut lost = [false; FRAMES as usize];
-    // Keep lost frames apart so each has one audible predecessor.
-    for block in 0..FRAMES as usize / 100 {
-        for offset in [10, 40, 70] {
-            lost[block * 100 + offset + random() as usize % 20] = true;
-        }
-    }
-    let mut packets: Vec<_> = (0..FRAMES)
-        .filter(|sequence| !lost[usize::from(*sequence)])
-        .map(|sequence| {
-            let jitter = if sequence == 0 {
-                0
-            } else {
-                u64::from(random() % 31)
-            };
-            (u64::from(sequence) * FRAME_MS + jitter, sequence)
-        })
-        .collect();
-    packets.sort_unstable();
-    assert!(packets.windows(2).any(|pair| pair[0].1 > pair[1].1));
+    let (lost, packets) = profile::arrivals(FRAMES, 42);
     let mut packets = packets.into_iter().peekable();
     let mut output = [0; FRAME_SAMPLES];
     for time in 0..JITTER_DELAY_MS + u64::from(FRAMES) * FRAME_MS {
