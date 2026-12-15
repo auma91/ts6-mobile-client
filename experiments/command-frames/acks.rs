@@ -1,8 +1,8 @@
 //! Opt-in regular Command ACKs for one established session only.
 
 use super::{
-    CommandFrames, Datagram, Direction, FrameError, PacketKind, Plaintext, Position, CLIENT_PAYLOAD,
-    COMMAND_LIMIT, FRAGMENT_LIMIT, SERVER_HEADER_LEN, TAG_LEN,
+    CommandFrames, Datagram, Direction, FrameError, PacketKind, Plaintext, Position,
+    CLIENT_PAYLOAD, COMMAND_LIMIT, FRAGMENT_LIMIT, SERVER_HEADER_LEN, TAG_LEN,
 };
 use eax::aead::AeadInPlace;
 use std::collections::VecDeque;
