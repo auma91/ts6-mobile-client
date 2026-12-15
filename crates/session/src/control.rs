@@ -150,7 +150,7 @@ pub enum Update {
     Permissions(ChannelId, Permissions),
     MicPermission(bool),
     Ack(RequestId, bool),
-    /// An adapter may deliver a positive ACK and its authoritative placement together.
+    /// Authoritative placement bundled with a positive ACK for a move request.
     MoveConfirmed(RequestId, ChannelId),
     /// True only after both picker consent and negotiated media startup.
     BroadcastResult(RequestId, bool),
@@ -164,6 +164,7 @@ pub enum Outcome {
     Accepted,
     Denied,
     Uncertain,
+    /// Local transfer cleanup completed. Server completion and rollback remain unverified.
     Aborted,
 }
 
@@ -277,17 +278,18 @@ enum Write {
 }
 
 impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
-    /// Begin at the adapter's synchronization barrier with a confirmed placement.
+    /// Take ownership of synchronized transport at a confirmed placement.
     pub fn ready(
         context: Context,
         channel: ChannelId,
         keys: &impl KeyPort,
-        transport: T,
+        mut transport: T,
         mut audio: A,
         clock: C,
     ) -> Result<Self, Error> {
         audio.stop_and_purge();
-        keys.unlock(context.server, context.identity)?;
+        keys.unlock(context.server, context.identity)
+            .inspect_err(|_| transport.disconnect(context))?;
         let mut room = Session::default();
         room.apply(context.epoch.get(), Event::Ready(channel));
         let view = View {
@@ -763,11 +765,14 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
     }
 
     /// Sequence is the adapter's ordered event ID within the current epoch.
+    /// An unmatched move ACK returns `WrongTarget` after applying its placement.
     pub fn update(&mut self, context: Context, sequence: u64, update: Update) -> Result<(), Error> {
         self.check_event(context, sequence)?;
         let view = self.state.view;
         let closes_mic = match update {
-            Update::Placement(channel) => view.channel != Some(channel),
+            Update::Placement(channel) | Update::MoveConfirmed(_, channel) => {
+                view.channel != Some(channel)
+            }
             Update::Permissions(channel, permissions) => {
                 view.channel == Some(channel) && permissions.talk != Capability::Available
             }
@@ -825,6 +830,8 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
             Update::MoveConfirmed(id, channel) => {
                 let Some((_, target)) = self.pending_move().filter(|(pending, _)| *pending == id)
                 else {
+                    self.place(channel);
+                    self.publish_view(before);
                     return Err(Error::WrongTarget);
                 };
                 if target != channel {
@@ -902,6 +909,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         // Keep same-epoch deltas available through shutdown. Reconnect clears them.
     }
 
+    /// Admit a synchronized transport context for a newer epoch after link loss.
     pub fn reconnect(
         &mut self,
         context: Context,
@@ -921,7 +929,8 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         {
             return Err(Error::Stale);
         }
-        keys.unlock(context.server, context.identity)?;
+        keys.unlock(context.server, context.identity)
+            .inspect_err(|_| self.transport.disconnect(context))?;
         self.state.context = context;
         self.sequence = 0;
         self.last_id = 0;

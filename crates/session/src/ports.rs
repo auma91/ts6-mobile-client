@@ -12,7 +12,9 @@ pub trait Transport {
     fn enqueue(&mut self, command: Command) -> Result<(), Error>;
     /// Retire only the matching request after its normalized acknowledgement.
     fn complete(&mut self, context: Context, id: RequestId);
+    /// Retire matching local work. Server completion and rollback remain unverified.
     fn cancel(&mut self, context: Context, id: RequestId);
+    /// Tear down only the connection associated with this context.
     fn disconnect(&mut self, context: Context);
 }
 
