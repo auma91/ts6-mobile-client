@@ -147,9 +147,28 @@ fn installs_full_commands_and_keeps_identity_when_slots_change() {
 }
 
 #[test]
+fn accepts_bare_optional_fields_as_empty_values() {
+    let mut f = Fixture::new();
+    let payload = format!(
+        "{LOCAL} client_meta_data client_away_message= client_badges|{PEER} client_away_message client_meta_data= client_badges="
+    );
+    f.receive(1, payload).unwrap();
+    let membership = f.roster.snapshot(&f.control).unwrap().membership.unwrap();
+    assert_eq!(membership.members.len(), 2);
+    assert_eq!(
+        membership.members[&MemberId(id(101))].name.as_str(),
+        "Local"
+    );
+    assert_eq!(
+        membership.members[&MemberId(id(102))].name.as_str(),
+        "\u{c9}cho | /\\s"
+    );
+}
+
+#[test]
 fn rejects_malformed_commands_without_partial_publication() {
     let mut f = Fixture::new();
-    let malformed = [
+    let mut malformed = vec![
         "".into(),
         format!("{LOCAL}|"),
         format!("{LOCAL}||{PEER}"),
@@ -159,7 +178,10 @@ fn rejects_malformed_commands_without_partial_publication() {
         format!("{LOCAL}\nnotifycliententerview {PEER}"),
         format!("{LOCAL} clid=7"),
         format!("{LOCAL} client_database_id=1 client_database_id=2"),
-        format!("{LOCAL} client_database_id"),
+        format!("{LOCAL} client_badges client_badges="),
+        format!("{LOCAL} client_badges=example client_badges"),
+        format!("{LOCAL}  client_badges"),
+        format!("{LOCAL} bad-key"),
         format!("{LOCAL} bad-key=1"),
         format!(r"{LOCAL} ignored=\q"),
         LOCAL.replace("clid=7", "clid=+7"),
@@ -168,18 +190,29 @@ fn rejects_malformed_commands_without_partial_publication() {
         LOCAL.replace("ctid=10", "ctid=18446744073709551616"),
         LOCAL.replace("ctid=10", "ctid=0"),
         LOCAL.replace("ctid=10", "cid=10"),
-        LOCAL.replace(" client_type=0", ""),
         LOCAL.replace("client_type=0", "client_type=2"),
         LOCAL.replace("Local", r"bad\q"),
         LOCAL.replace("Local", "bad\\"),
         LOCAL.replace("Local", r"bad\nname"),
         LOCAL.replace("Local", r"\s"),
-        LOCAL.replace(" client_unique_identifier=local=", ""),
-        LOCAL.replace("local=", ""),
         LOCAL.replace("local=", r"local\s="),
         format!("{LOCAL}|{}", PEER.replace("clid=8", "clid=07")),
         format!("{LOCAL}|{}", QUERY.replace("clid=9", "clid=7")),
     ];
+    for (key, value) in [
+        ("clid", "7"),
+        ("ctid", "10"),
+        ("client_nickname", "Local"),
+        ("client_type", "0"),
+        ("client_unique_identifier", "local="),
+    ] {
+        let required = format!(" {key}={value}");
+        malformed.extend([
+            LOCAL.replace(&required, ""),
+            LOCAL.replace(&required, &format!(" {key}")),
+            LOCAL.replace(&required, &format!(" {key}=")),
+        ]);
+    }
     for (index, body) in malformed.iter().enumerate() {
         let sequence = index as u64 * 2 + 1;
         f.receive(sequence, LOCAL).unwrap();
@@ -308,47 +341,59 @@ fn uses_existing_roster_checks_for_tree_placement_and_occupancy() {
 }
 
 #[test]
-fn rejects_mixed_batches_and_stale_frames_before_resolving_identities() {
+fn mixed_batch_consumes_sequence_and_invalidates_membership_before_lookup() {
     let mut f = Fixture::new();
-    let other = Fixture::new();
-    let delayed = f.batch(2);
-    let delayed_stamp = delayed.stamp;
-    let no_lookup = |_: &str| panic!("rejected batch must not resolve a UID");
-    f.receive(1, LOCAL).unwrap();
-    let foreign = other.batch(3);
-    let foreign_stamp = foreign.stamp;
     let peer = entry(PEER);
-    for stale in [foreign_stamp, delayed_stamp] {
-        let batch = f.batch(3);
-        let stamp = batch.stamp;
-        assert_eq!(
-            f.roster.replace_from_enter_view(
-                &f.control,
-                batch,
-                [command(stamp, LOCAL), command(stale, &peer)],
-                no_lookup
-            ),
-            Err(Error::Roster(roster::Error::Stale))
-        );
-    }
+    let first_stamp = f.batch(1).stamp;
+    f.receive_batch(1, [LOCAL.as_bytes(), peer.as_bytes()])
+        .unwrap();
+    assert_eq!(
+        f.roster
+            .snapshot(&f.control)
+            .unwrap()
+            .membership
+            .unwrap()
+            .members
+            .len(),
+        2
+    );
+    let batch = f.batch(2);
+    let stamp = batch.stamp;
     assert_eq!(
         f.roster.replace_from_enter_view(
             &f.control,
-            foreign,
-            [command(foreign_stamp, LOCAL)],
-            no_lookup
+            batch,
+            [command(stamp, LOCAL), command(first_stamp, &peer)],
+            |_| panic!("mixed batch must not resolve a UID")
         ),
         Err(Error::Roster(roster::Error::Stale))
     );
-    let duplicate = f.batch(1);
-    let duplicate_stamp = duplicate.stamp;
+    assert!(f.roster.snapshot(&f.control).unwrap().membership.is_none());
     assert_eq!(
-        f.roster.replace_from_enter_view(
-            &f.control,
-            duplicate,
-            [command(duplicate_stamp, LOCAL)],
-            no_lookup
-        ),
+        f.receive_batch(2, [LOCAL.as_bytes(), peer.as_bytes()]),
+        Err(Error::Roster(roster::Error::Duplicate))
+    );
+    f.receive_batch(3, [LOCAL.as_bytes(), peer.as_bytes()])
+        .unwrap();
+}
+
+#[test]
+fn rejects_foreign_duplicate_and_stale_batches_before_reading_commands() {
+    let mut f = Fixture::new();
+    let other = Fixture::new();
+    let delayed = f.batch(2);
+    let no_commands = || std::iter::from_fn(|| panic!("rejected batch must not read a command"));
+    let no_lookup = |_: &str| panic!("rejected batch must not resolve a UID");
+    f.receive(1, LOCAL).unwrap();
+    assert_eq!(
+        f.roster
+            .replace_from_enter_view(&f.control, other.batch(3), no_commands(), no_lookup),
+        Err(Error::Roster(roster::Error::Stale))
+    );
+    let duplicate = f.batch(1);
+    assert_eq!(
+        f.roster
+            .replace_from_enter_view(&f.control, duplicate, no_commands(), no_lookup),
         Err(Error::Roster(roster::Error::Duplicate))
     );
     assert!(f.roster.snapshot(&f.control).unwrap().membership.is_some());
@@ -356,12 +401,8 @@ fn rejects_mixed_batches_and_stale_frames_before_resolving_identities() {
         .update(f.control.snapshot().context, 2, Update::Placement(id(20)))
         .unwrap();
     assert_eq!(
-        f.roster.replace_from_enter_view(
-            &f.control,
-            delayed,
-            [command(delayed_stamp, LOCAL)],
-            no_lookup
-        ),
+        f.roster
+            .replace_from_enter_view(&f.control, delayed, no_commands(), no_lookup),
         Err(Error::Roster(roster::Error::Stale))
     );
     let local_after_move = LOCAL.replace("ctid=10", "ctid=20");
