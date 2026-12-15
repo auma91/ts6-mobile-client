@@ -14,6 +14,8 @@ path = "proof.rs"
 curve25519-dalek = { version = "=4.1.3", default-features = false, features = ["zeroize"] }
 getrandom = "=0.2.17"
 p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa"] }
+# Only for the protocol's public identity level calculation.
+sha1 = { version = "=0.10.7", default-features = false }
 sha2 = { version = "=0.10.9", default-features = false }
 ts6-session = { path = "../../crates/session" }
 zeroize = "=1.9.2"
