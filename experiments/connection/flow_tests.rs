@@ -46,6 +46,39 @@ fn config<'a>(
 }
 
 #[test]
+fn withdrawal_during_resolver_timeout_prevents_retry() {
+    #[derive(Clone)]
+    struct Withdraw<'a>(&'a Cell<usize>);
+    impl ts6_session::ports::Clock for Withdraw<'_> {
+        fn now_ms(&self) -> u64 {
+            self.0.set(self.0.get() + 1);
+            if self.0.get() < 3 {
+                0
+            } else {
+                10
+            }
+        }
+    }
+    let reads = Cell::new(0);
+    let build = build();
+    let active = || (reads.get() < 3).then(|| sample(FIRST, endpoint()));
+    let mut flow = Flow::new(
+        config(&build, &active, &|_, _| None),
+        FIRST,
+        Withdraw(&reads),
+        10,
+    );
+    assert_eq!(
+        flow.poll(),
+        Poll::Ready(Err(FlowError {
+            stage: Stage::Resolve,
+            cause: Cause::Cancelled,
+        }))
+    );
+    assert!(flow.retry(DEADLINE).is_none());
+}
+
+#[test]
 fn preview_is_exact_and_approval_is_required_before_bind() {
     let build = build();
     let ms = Cell::new(0);
