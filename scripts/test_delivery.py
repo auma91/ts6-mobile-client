@@ -2,6 +2,7 @@
 from copy import deepcopy
 import json
 from pathlib import Path
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -30,12 +31,15 @@ class Delivery(unittest.TestCase):
         self.pr = dict(state="OPEN", id="node", isDraft=True, headRefOid=HEAD, baseRefOid=BASE,
                        headRepository={"nameWithOwner": flow.REPO}, author={"login": flow.OWNER},
                        baseRefName="master", headRefName="codex/demo", mergeable="MERGEABLE",
-                       reviewDecision=None, autoMergeRequest=None, reviewRequests={"totalCount": 0},
+                       mergeStateStatus="BLOCKED", reviewDecision=None, autoMergeRequest=None,
+                       reviewRequests={"totalCount": 0},
                        reviewThreads=deepcopy(empty), latestReviews=deepcopy(empty))
         self.runs = [{"head_sha": HEAD, "name": name, "status": "completed", "conclusion": "success",
                       "app": {"id": flow.ACTIONS}} for name in ("repository-setup", "session-contract")]
         self.root = ["Cargo.toml"]
         self.master = BASE
+        self.login = flow.OWNER
+        self.statuses = []
         self.calls = []
 
     def fake(self, path, method="GET", **data):
@@ -48,7 +52,7 @@ class Delivery(unittest.TestCase):
         if path == "git/ref/heads/master":
             return {"object": {"sha": self.master}}
         if path == "user":
-            return {"login": flow.OWNER}
+            return {"login": self.login}
         if path == "rules/branches/master":
             return RULES
         if path == f"compare/{BASE}...{HEAD}?per_page=1":
@@ -58,14 +62,19 @@ class Delivery(unittest.TestCase):
         if path == f"commits/{HEAD}/check-runs?per_page=100":
             return {"check_runs": self.runs, "total_count": len(self.runs)}
         if path == f"commits/{HEAD}/status?per_page=100":
-            return {"statuses": []}
+            return {"statuses": self.statuses}
         if path == f"statuses/{HEAD}":
             self.assertEqual(method, "POST")
             self.assertEqual(data["context"], flow.CONTEXT)
             self.assertNotIn("test fixture", str(data))
             self.assertIn(data["state"], ("success", "failure"))
-            self.calls.append("review" if data["state"] == "success" else "hold")
-            return {}
+            success = data["state"] == "success"
+            self.calls.append("review" if success else "hold")
+            self.pr["mergeStateStatus"] = "CLEAN" if success else "BLOCKED"
+            status = {"id": len(self.calls), "context": flow.CONTEXT, "state": data["state"],
+                      "creator": {"login": flow.OWNER}}
+            self.statuses = [item for item in self.statuses if item["context"] != flow.CONTEXT] + [status]
+            return status
         if path == "pulls/12/merge":
             self.assertEqual((method, data["sha"]), ("PUT", HEAD))
             self.calls.append("merge")
@@ -74,12 +83,56 @@ class Delivery(unittest.TestCase):
             return {"merged": True, "head": {"sha": HEAD}, "merge_commit_sha": MERGED}
         self.fail(path)
 
+    def fake_gh(self, command, *, input, **kwargs):
+        self.assertEqual(command[:5], ["gh", "api", "--hostname", "github.com", "--method"])
+        method, endpoint, *flags = command[5:]
+        self.assertEqual(flags, ["--input", "-"] if input is not None else [])
+        data = json.loads(input) if input is not None else {}
+        if endpoint == "graphql":
+            self.assertEqual(method, "POST")
+            if data["query"].startswith("query"):
+                self.assertIn("mergeStateStatus", data["query"])
+            path = endpoint
+        elif endpoint == "user":
+            self.assertEqual((method, data), ("GET", {}))
+            path = endpoint
+        else:
+            prefix = "repos/auma91/ts6-mobile-client/"
+            self.assertTrue(endpoint.startswith(prefix), endpoint)
+            path = endpoint.removeprefix(prefix)
+            self.assertNotEqual(path, "user")
+        result = self.fake(path, method, **data)
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(result))
+
     def test_dry_run_then_exact_merge(self):
-        with patch.object(flow, "api", self.fake):
+        with patch.object(flow.subprocess, "run", side_effect=self.fake_gh) as run:
             flow.deliver(12, HEAD, BASE, self.record)
             self.assertEqual(self.calls, [])
             flow.deliver(12, HEAD, BASE, self.record, True)
             self.assertEqual(self.calls, ["ready", "review", "merge"])
+        requests = [tuple(call.args[0][5:7]) for call in run.call_args_list]
+        repo = "repos/auma91/ts6-mobile-client"
+        start = requests.index(("POST", f"{repo}/statuses/{HEAD}"))
+        stop = requests.index(("PUT", f"{repo}/pulls/12/merge"))
+        self.assertIn(("GET", "user"), requests[:start])
+        for endpoint in ("rules/branches/master", f"commits/{HEAD}/check-runs?per_page=100",
+                         f"commits/{HEAD}/status?per_page=100", "git/ref/heads/master"):
+            self.assertIn(("GET", f"{repo}/{endpoint}"), requests[start + 1:stop])
+        self.assertEqual(requests[stop - 2:stop], [("POST", "graphql"), ("GET", f"{repo}/git/ref/heads/master")])
+
+    def test_wrong_identity_never_mutates(self):
+        self.login = "different-account"
+        with patch.object(flow.subprocess, "run", side_effect=self.fake_gh) as run:
+            with self.assertRaisesRegex(flow.Hold, "Wrong coordinator account"):
+                flow.deliver(12, HEAD, BASE, self.record, True)
+        self.assertEqual(run.call_args.args[0], ["gh", "api", "--hostname", "github.com", "--method", "GET", "user"])
+        self.assertEqual(self.calls, [])
+
+    def test_user_is_repository_scoped_for_other_methods(self):
+        with patch.object(flow.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="{}")) as run:
+            flow.api("user", "POST")
+        self.assertEqual(run.call_args.args[0], ["gh", "api", "--hostname", "github.com", "--method", "POST",
+                                                "repos/auma91/ts6-mobile-client/user"])
 
     def test_bad_record_never_contacts_github(self):
         for field, value in (("pr", 13), ("head", BASE), ("base", HEAD), ("scope", "release"),
@@ -143,6 +196,92 @@ class Delivery(unittest.TestCase):
             flow.deliver(12, HEAD, BASE, self.record, True)
         self.assertEqual(self.calls, ["ready", "review", "hold"])
 
+    def test_blocked_merge_state_can_clear_after_attestation(self):
+        def delayed(path, *args, **kwargs):
+            result = self.fake(path, *args, **kwargs)
+            if kwargs.get("state") == "success":
+                self.pr["mergeStateStatus"] = "BLOCKED"
+            return result
+
+        def propagate(seconds):
+            self.pr["mergeStateStatus"] = "CLEAN"
+
+        with patch.object(flow, "api", delayed), patch.object(flow.time, "sleep", side_effect=propagate) as sleep:
+            flow.deliver(12, HEAD, BASE, self.record, True)
+        sleep.assert_called_once_with(1)
+        self.assertEqual(self.calls, ["ready", "review", "merge"])
+
+    def test_missing_unknown_or_blocked_merge_state_withdraws_attestation(self):
+        for state in (None, "UNKNOWN", "DIRTY", "UNSTABLE", "BLOCKED"):
+            def unavailable(path, *args, **kwargs):
+                result = self.fake(path, *args, **kwargs)
+                if kwargs.get("state") == "success":
+                    if state is None:
+                        self.pr.pop("mergeStateStatus")
+                    else:
+                        self.pr["mergeStateStatus"] = state
+                return result
+
+            self.calls.clear()
+            self.pr["isDraft"] = True
+            with self.subTest(state=state), patch.object(flow, "api", unavailable), patch.object(flow.time, "sleep") as sleep:
+                with self.assertRaisesRegex(flow.Hold, "clean merge state"):
+                    flow.deliver(12, HEAD, BASE, self.record, True)
+                self.assertEqual(sleep.call_count, 2 if state == "BLOCKED" else 0)
+                self.assertEqual(self.calls, ["ready", "review", "hold"])
+
+    def test_final_pr_can_change_after_first_clean_state(self):
+        for change in ({"headRefOid": MERGED}, {"baseRefOid": MERGED}, {"isDraft": True},
+                       {"isDraft": None}, {"mergeStateStatus": "BLOCKED"}):
+            def race(path, *args, **kwargs):
+                if path == "rules/branches/master" and "review" in self.calls:
+                    self.pr.update(change)
+                return self.fake(path, *args, **kwargs)
+
+            self.calls.clear()
+            self.pr.update(headRefOid=HEAD, baseRefOid=BASE, isDraft=True, mergeStateStatus="BLOCKED")
+            with self.subTest(change=change), patch.object(flow, "api", race), self.assertRaises(flow.Hold):
+                flow.deliver(12, HEAD, BASE, self.record, True)
+            self.assertEqual(self.calls, ["ready", "review", "hold"])
+
+    def test_rules_and_checks_are_revalidated_after_attestation(self):
+        runs = f"commits/{HEAD}/check-runs?per_page=100"
+        statuses = f"commits/{HEAD}/status?per_page=100"
+        cases = (
+            ("rules/branches/master", [], "Required PR protection"),
+            (runs, {"check_runs": [], "total_count": 0}, "Missing required Actions checks"),
+            (runs, {"check_runs": [{**self.runs[0], "head_sha": BASE}], "total_count": 1}, "did not pass"),
+            (runs, {"check_runs": [{**self.runs[0], "status": "queued"}], "total_count": 1}, "pending"),
+            (statuses, {"statuses": [{"context": "external", "state": "failure"}]}, "External status"),
+            (statuses, {"statuses": []}, "attestation is missing"),
+        )
+        for endpoint, replacement, reason in cases:
+            def race(path, *args, **kwargs):
+                if path == endpoint and "review" in self.calls:
+                    return replacement
+                return self.fake(path, *args, **kwargs)
+
+            self.calls.clear()
+            self.pr["isDraft"] = True
+            with self.subTest(reason=reason), patch.object(flow, "api", race), self.assertRaisesRegex(flow.Hold, reason):
+                flow.deliver(12, HEAD, BASE, self.record, True)
+            self.assertEqual(self.calls, ["ready", "review", "hold"])
+
+    def test_superseded_or_wrong_publisher_attestation_blocks_merge(self):
+        for change, reason in (({"id": 999}, "superseded"), ({"state": "failure"}, "superseded"),
+                               ({"creator": {"login": "different-account"}}, "Unexpected review publisher")):
+            def race(path, *args, **kwargs):
+                result = self.fake(path, *args, **kwargs)
+                if path == f"commits/{HEAD}/status?per_page=100" and "review" in self.calls:
+                    return {"statuses": [{**result["statuses"][0], **change}]}
+                return result
+
+            self.calls.clear()
+            self.pr["isDraft"] = True
+            with self.subTest(change=change), patch.object(flow, "api", race), self.assertRaisesRegex(flow.Hold, reason):
+                flow.deliver(12, HEAD, BASE, self.record, True)
+            self.assertEqual(self.calls, ["ready", "review", "hold"])
+
     def test_failed_merge_withdraws_success_and_never_retries(self):
         def reject(path, *args, **kwargs):
             result = self.fake(path, *args, **kwargs)
@@ -162,7 +301,6 @@ class Delivery(unittest.TestCase):
         with patch.object(flow, "api", timeout), self.assertRaises(TimeoutError):
             flow.deliver(12, HEAD, BASE, self.record, True)
         self.assertEqual(self.calls, ["ready", "review", "hold"])
-
 
     def test_missing_failed_and_spoofed_ci(self):
         for change in ({"app": {"id": 0}}, {"conclusion": "failure"}, {"status": "queued"},

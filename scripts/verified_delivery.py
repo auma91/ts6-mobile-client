@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 REPO = "auma91/ts6-mobile-client"
 OWNER = "auma91"
@@ -20,7 +21,7 @@ QUERY = """query($n:Int!) {
   repository(owner:"auma91", name:"ts6-mobile-client") {
     pullRequest(number:$n) {
       id state isDraft headRefOid baseRefOid baseRefName headRefName
-      author {login} headRepository {nameWithOwner} mergeable reviewDecision
+      author {login} headRepository {nameWithOwner} mergeable mergeStateStatus reviewDecision
       autoMergeRequest {enabledAt}
       reviewThreads(first:100) {nodes {isResolved} pageInfo {hasNextPage}}
       latestReviews(first:100) {nodes {state} pageInfo {hasNextPage}}
@@ -40,8 +41,8 @@ def require(condition, reason):
 
 
 def api(path, method="GET", **data):
-    cmd = ["gh", "api", "--hostname", "github.com", "--method", method,
-           "graphql" if path == "graphql" else f"repos/{REPO}/{path}"]
+    endpoint = path if path == "graphql" or (method == "GET" and path == "user") else f"repos/{REPO}/{path}"
+    cmd = ["gh", "api", "--hostname", "github.com", "--method", method, endpoint]
     if data:
         cmd += ["--input", "-"]
     result = subprocess.run(cmd, input=json.dumps(data) if data else None, capture_output=True,
@@ -82,7 +83,7 @@ def check_rules(rules):
             "Required checks or strict up-to-date policy missing")
 
 
-def check_runs(runs, statuses, head, required):
+def check_runs(runs, statuses, head, required, review_id=None):
     require(runs["total_count"] == len(runs["check_runs"]) and len(statuses["statuses"]) < 100,
             "Incomplete check list")
     passed = set()
@@ -93,11 +94,17 @@ def check_runs(runs, statuses, head, required):
         if run["app"]["id"] == ACTIONS:
             passed.add(run["name"])
     require(required <= passed, "Missing required Actions checks: " + ", ".join(sorted(required - passed)))
+    review_passed = False
     for status in statuses["statuses"]:
         if status["context"] == CONTEXT:
             require(status["creator"]["login"] == OWNER, "Unexpected review publisher")
+            if review_id is not None:
+                require(status["id"] == review_id and status["state"] == "success",
+                        "Current review attestation was superseded")
+                review_passed = True
         else:
             require(status["state"] == "success", "External status is pending or failed")
+    require(review_id is None or review_passed, "Current review attestation is missing")
 
 
 def nonempty(value):
@@ -137,9 +144,7 @@ def check_base(base):
             "master changed. Refresh the branch and repeat review.")
 
 
-def verify(number, head, base):
-    pr = pull(number)
-    check_pr(pr, head, base)
+def verify(number, head, base, review_id=None):
     check_rules(api("rules/branches/master"))
     comparison = api(f"compare/{base}...{head}?per_page=1")
     require(comparison["status"] == "ahead" and comparison["merge_base_commit"]["sha"] == base,
@@ -153,7 +158,9 @@ def verify(number, head, base):
         if path in paths:
             required.add(job)
     check_runs(api(f"commits/{head}/check-runs?per_page=100"),
-               api(f"commits/{head}/status?per_page=100"), head, required)
+               api(f"commits/{head}/status?per_page=100"), head, required, review_id)
+    pr = pull(number)
+    check_pr(pr, head, base)
     check_base(base)
     return pr
 
@@ -173,22 +180,34 @@ def deliver(number, head, base, record=None, land=False):
         }"""
         ready = api("graphql", "POST", query=mutation, variables={"id": pr["id"]})
         changed = ready["data"]["markPullRequestReadyForReview"]["pullRequest"]
-        require(not changed["isDraft"] and changed["headRefOid"] == head, "PR changed on promotion")
+        require(changed["isDraft"] is False and changed["headRefOid"] == head, "PR changed on promotion")
     pr = verify(number, head, base)
-    require(not pr["isDraft"], "PR returned to draft")
+    require(pr["isDraft"] is False, "PR returned to draft")
     # GitHub attaches a status to the head alone. Withdraw it on any
     # inconclusive result, including a lost response to the status POST.
     status_path = f"statuses/{head}"
     url = f"https://github.com/{REPO}/pull/{number}"
     try:
-        api(status_path, "POST", state="success", context=CONTEXT,
-            description=f"PR #{number} | 2 independent reviews passed | base {base[:10]} | record {digest[:16]}",
-            target_url=url)
-        current = pull(number)
-        check_pr(current, head, base)
-        require(not current["isDraft"], "PR returned to draft")
-        # GitHub's strict up-to-date rule must remain active during this race.
-        check_base(base)
+        attestation = api(status_path, "POST", state="success", context=CONTEXT,
+                          description=f"PR #{number} | 2 independent reviews passed | base {base[:10]} | record {digest[:16]}",
+                          target_url=url)
+        review_id = attestation.get("id")
+        require(type(review_id) is int and review_id > 0, "Review attestation unconfirmed")
+        # GitHub can briefly report BLOCKED while the required status propagates.
+        for attempt in range(3):
+            if attempt:
+                time.sleep(1)
+            current = pull(number)
+            check_pr(current, head, base)
+            require(current["isDraft"] is False, "PR returned to draft")
+            merge_state = current.get("mergeStateStatus")
+            if merge_state != "BLOCKED":
+                break
+        require(merge_state == "CLEAN", "GitHub did not report a clean merge state")
+        # Recheck all gates after propagation. GitHub enforces the strict base rule at merge time.
+        current = verify(number, head, base, review_id=review_id)
+        require(current["isDraft"] is False, "PR returned to draft")
+        require(current.get("mergeStateStatus") == "CLEAN", "GitHub did not report a clean merge state")
         result = api(f"pulls/{number}/merge", "PUT", sha=head, merge_method="merge")
         require(result["merged"] is True and OID.fullmatch(result["sha"]), "Merge unconfirmed")
         merged = api(f"pulls/{number}")
