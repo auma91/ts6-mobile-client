@@ -4,7 +4,17 @@
 
 ## Reviewed Windows engine
 
-Use [`73dbce9`](https://github.com/auma91/ts6-mobile-client/commit/73dbce97096833c27d8f3618b53d9ad404589dec) as the implementation on [`codex/windows-integration`](https://github.com/auma91/ts6-mobile-client/tree/codex/windows-integration). [Repository setup](https://github.com/auma91/ts6-mobile-client/actions/runs/49555362394), [offline interoperability](https://github.com/auma91/ts6-mobile-client/actions/runs/49555362255) and [Android preview](https://github.com/auma91/ts6-mobile-client/actions/runs/49555362409) passed on this revision.
+Use [449ecfbdb3eeceb5b32301fcaeab5be62c9109e1](https://github.com/auma91/ts6-mobile-client/commit/449ecfbdb3eeceb5b32301fcaeab5be62c9109e1) on [codex/windows-integration](https://github.com/auma91/ts6-mobile-client/tree/codex/windows-integration) for the Rust replay. [Repository setup](https://github.com/auma91/ts6-mobile-client/actions/runs/49570087997), [offline interoperability](https://github.com/auma91/ts6-mobile-client/actions/runs/49570088497) and [Android preview](https://github.com/auma91/ts6-mobile-client/actions/runs/49570088183) passed on this revision.
+
+The coordinator verified 390 workspace tests in each of debug and release using locked, offline Cargo commands with all features enabled. Strict Clippy and Rustdoc, contracts, the Windows release build, both Android Rust targets and 51 Python QA tests also passed. All nine Rust binding chat tests passed in each of 30 release runs.
+
+Chat is opt-in on the Rust `Session` via `enable_chat`. Read `chat_view` for chat-only updates, which leave the control cursor unchanged and do not wake batch waits. Reconnect requires a fresh scope and membership before sending. Old feeds and drafts are rejected. An exact late echo can match a send marked uncertain after timeout, even after receipt release. The Rust path never resends automatically. Acknowledgements and echoes give no proof of recipient delivery. [Earlier chat review](https://github.com/auma91/ts6-mobile-client/issues/12#issuecomment-7739031193).
+
+The split-frame clock preserves the first sample timestamp across callback fragments. Chat, voice and interoperability replay evidence uses synthetic peers or fixtures. [Earlier split-frame clock review](https://github.com/auma91/ts6-mobile-client/issues/6#issuecomment-7738498889).
+
+### Earlier Windows engine evidence
+
+The earlier implementation at [`73dbce9`](https://github.com/auma91/ts6-mobile-client/commit/73dbce97096833c27d8f3618b53d9ad404589dec) is on [`codex/windows-integration`](https://github.com/auma91/ts6-mobile-client/tree/codex/windows-integration). [Repository setup](https://github.com/auma91/ts6-mobile-client/actions/runs/49555362394), [offline interoperability](https://github.com/auma91/ts6-mobile-client/actions/runs/49555362255) and [Android preview](https://github.com/auma91/ts6-mobile-client/actions/runs/49555362409) passed on that revision.
 
 - **Session.** Reviewed changes revoke old-room capture, retire transports after key failure, bound cancellation and support direct entry and profile recovery. [Session tests](https://github.com/auma91/ts6-mobile-client/issues/10#issuecomment-7736630337) use synthetic peers. [Chat](https://github.com/auma91/ts6-mobile-client/issues/12#issuecomment-7736938878) exchanges private text between two Rust sessions. Releasing a receipt preserves accepted text for a matching echo. Acknowledgement alone cannot establish delivery.
 - **Voice.** [The activation tests](https://github.com/auma91/ts6-mobile-client/issues/6#issuecomment-7737188383) cover 24 cases including fractional callbacks and send deadlines. The [Windows libopus 1.6.1 verifier](../experiments/opus/README.md) passed three tests. Two Rust sessions sent 1,000 frames each at 32 kbit/s over local UDP. Each datagram matched the peer's bytes before decoding. Tones, setup and timing were synthetic. This leaves TeamSpeak framing, speech quality and device latency open.
@@ -21,14 +31,14 @@ ac4c5110da505b7cba9b2bae39b6003fec75605e8296b07b68ba620fbbb884a3  probe-debug.ap
 
 ## Reproduce the engine and room-change regression
 
-The [additional binding test](https://github.com/auma91/ts6-mobile-client/commit/f3f0c0f02c5f2d705f7fc899e6b28d10ae4da48a) brings the total to 375 tests in each profile. It runs activation alongside playback, changes rooms with queued and partial audio, checks for old-room leakage and verifies fresh playback. Only the test file differs from the implementation above. The Android demo and the binding fixture have separate build instructions.
+The earlier [additional binding test](https://github.com/auma91/ts6-mobile-client/commit/f3f0c0f02c5f2d705f7fc899e6b28d10ae4da48a) brought the total to 375 tests in each profile. It runs activation alongside playback, changes rooms with queued and partial audio, checks for old-room leakage and verifies fresh playback. Only the test file differs from the earlier implementation at `73dbce9`. The Android demo and the binding fixture have separate build instructions.
 
-Use a fresh trusted clone. Start with [Mac setup](macos-setup.md) and [model routing](pstack-routing.md). Keep this handoff open separately. The revision below includes the regression and predates this update.
+Use a fresh trusted clone. Start with [Mac setup](macos-setup.md) and [model routing](pstack-routing.md). Keep this handoff open separately. The replay revision below includes the room-change regression.
 
 ```sh
 set -eu
 git fetch origin codex/windows-integration
-revision=f3f0c0f02c5f2d705f7fc899e6b28d10ae4da48a
+revision=449ecfbdb3eeceb5b32301fcaeab5be62c9109e1
 git merge-base --is-ancestor "$revision" origin/codex/windows-integration
 git switch --detach "$revision"
 test -z "$(git status --porcelain)"
