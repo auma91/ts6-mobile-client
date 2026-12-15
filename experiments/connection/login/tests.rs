@@ -1,4 +1,5 @@
 use super::*;
+use crate::channel::{self, Channel, ChannelPort, Ingress, Registration, Route};
 use aes::Aes128;
 use eax::{
     aead::{consts::U8, AeadInPlace, KeyInit},
@@ -7,8 +8,10 @@ use eax::{
 use std::{cell::Cell, collections::VecDeque, io, net::SocketAddr, task::Poll};
 use ts6_command_frames::{acks::CommandsWithAcks, Position};
 use ts6_session::{
-    control::{AudioCapture, Command, Error as ControlError},
+    chat::{Chat, Membership, Payloads},
+    control::{AudioCapture, Capability, Command, Error as ControlError, Evidence, Target, Update},
     ports::{AudioSource, Clock, KeyPort},
+    roster::{MemberId, Roster},
     transport::{
         init1::MobileOs, Attempt, AuthenticatedPeer, Backend, Driver, Event, Failure,
         FailureOrigin, Incoming, KeyRequest, VerifiedPeer,
@@ -116,10 +119,32 @@ fn input(auth: &Authentication) -> Result<ClientInput<'static>, client_init::Err
 #[derive(Default)]
 struct Wire {
     live: Cell<Option<Current>>,
+    route: Cell<Option<Route>>,
+    withdraw_route: Cell<bool>,
+    sequence: Cell<Option<NonZeroU64>>,
     reads: RefCell<VecDeque<Vec<u8>>>,
     writes: RefCell<Vec<Vec<u8>>>,
     cancel_on_receive: Cell<bool>,
     block_write: Cell<Option<usize>>,
+}
+
+impl ChannelPort for &Wire {
+    fn route(&mut self) -> Option<Route> {
+        if self.withdraw_route.get() {
+            self.route.take()
+        } else {
+            self.route.get()
+        }
+    }
+
+    fn ingress(&mut self) -> Option<Ingress> {
+        Some(Ingress {
+            route: self.route.get()?,
+            sequence: self.sequence.get()?,
+            chat_sequence: id(2),
+            stamp: None,
+        })
+    }
 }
 
 impl Wire {
@@ -228,17 +253,24 @@ impl AudioSource for Fixed {
     fn stop_and_purge(&mut self) {}
 }
 
+struct Bridge<'a> {
+    wire: &'a Wire,
+    issued: Cell<Option<Context>>,
+    channel: RefCell<Option<Channel<&'a Wire>>>,
+}
+
 // Use the real Driver to issue opaque evidence even for identical candidates.
 struct Lab<'a, F> {
     setup: &'a Cell<Option<SetupBinding>>,
     frames: &'a RefCell<VecDeque<Frame>>,
+    bridge: Option<&'a Bridge<'a>>,
     run: Option<F>,
 }
 
 impl<F: FnOnce(SetupBinding, &Authentication)> Backend for Lab<'_, F> {
     type Resolution = Attempt;
     type Connection = ();
-    type Request = ();
+    type Request = channel::Request;
 
     fn resolve(&mut self, attempt: Attempt, _: u64) -> Result<Attempt, Failure> {
         Ok(attempt)
@@ -270,7 +302,11 @@ impl<F: FnOnce(SetupBinding, &Authentication)> Backend for Lab<'_, F> {
         Ok(())
     }
 
-    fn bind_context(&mut self, _: &mut (), _: Context) {}
+    fn bind_context(&mut self, _: &mut (), issued: Context) {
+        if let Some(bridge) = self.bridge {
+            bridge.issued.set(Some(issued));
+        }
+    }
 
     fn poll_frame(&mut self, _: &mut ()) -> Poll<Result<Frame, (FailureOrigin, Failure)>> {
         self.frames
@@ -279,8 +315,14 @@ impl<F: FnOnce(SetupBinding, &Authentication)> Backend for Lab<'_, F> {
             .map_or(Poll::Pending, |frame| Poll::Ready(Ok(frame)))
     }
 
-    fn send(&mut self, _: &mut (), _: Command) -> Result<(), ControlError> {
-        Err(ControlError::Unsupported)
+    fn send(&mut self, _: &mut (), command: Command) -> Result<channel::Request, ControlError> {
+        let bridge = self.bridge.ok_or(ControlError::Unsupported)?;
+        bridge
+            .channel
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .send(command, bridge.wire.route.get())
     }
 
     fn quit(&mut self, _: &mut (), _: u64) -> Result<(), Failure> {
@@ -290,6 +332,22 @@ impl<F: FnOnce(SetupBinding, &Authentication)> Backend for Lab<'_, F> {
     fn poll_quit(&mut self, _: &mut ()) -> Poll<Result<(), Failure>> {
         Poll::Ready(Ok(()))
     }
+}
+
+fn start<F: FnOnce(SetupBinding, &Authentication)>(
+    lab: Lab<'_, F>,
+) -> (Driver<Lab<'_, F>, Fixed>, Keys) {
+    let setup = lab.setup;
+    let mut driver = Driver::new(lab, Fixed);
+    driver.start(context(), None).unwrap();
+    assert!(matches!(driver.poll(), Some((_, Event::Resolved(_)))));
+    driver.approve(context(), binding().peer).unwrap();
+    assert!(matches!(driver.poll(), Some((_, Event::Verified))));
+    let mut peer = driver.take_verified_peer(context()).unwrap();
+    setup.set(peer.take_client_init_binding());
+    let keys = Keys(peer);
+    driver.authenticate(context(), &keys).unwrap();
+    (driver, keys)
 }
 
 fn authenticated(
@@ -302,19 +360,12 @@ fn authenticated(
     let lab = Lab {
         setup: &setup,
         frames: &queue,
+        bridge: None,
         run: Some(|setup, auth: &Authentication| {
             members.set(run(setup, auth, &mut queue.borrow_mut()));
         }),
     };
-    let mut driver = Driver::new(lab, Fixed);
-    driver.start(context(), None).unwrap();
-    assert!(matches!(driver.poll(), Some((_, Event::Resolved(_)))));
-    driver.approve(context(), binding().peer).unwrap();
-    assert!(matches!(driver.poll(), Some((_, Event::Verified))));
-    let mut peer = driver.take_verified_peer(context()).unwrap();
-    setup.set(peer.take_client_init_binding());
-    let keys = Keys(peer);
-    driver.authenticate(context(), &keys).unwrap();
+    let (mut driver, keys) = start(lab);
     if queue.borrow().is_empty() {
         assert!(driver.poll().is_none());
         return;
@@ -671,6 +722,285 @@ fn through_tree(
 }
 
 #[test]
+fn public_handoff_preserves_welcome_receipts_and_encrypted_channel_positions() {
+    handoff("send", None, None);
+}
+
+const NEW_ENTRY: &[u8] =
+    b"notifycliententerview clid=9 ctid=4 client_nickname=New client_type=0 client_unique_identifier=new";
+
+#[test]
+fn remote_change_after_member_completion_preserves_login_receipt_and_chat() {
+    for change in [
+        NEW_ENTRY,
+        br"notifycliententerview clid=9 ctid=4 client_nickname=New\sUser client_type=0 client_unique_identifier=new\/= client_meta_data|clid=10 ctid=0 client_nickname=Query client_type=1",
+        b"notifyclientleftview clid=8 reasonid=8",
+        b"notifyclientmoved clid=8 ctid=9",
+    ] {
+        handoff("send", None, Some(change));
+    }
+}
+
+#[test]
+fn remote_entry_cannot_override_withdrawal_or_reuse_its_sequence() {
+    handoff(
+        "withdraw",
+        Some(established::Error::Cancelled),
+        Some(NEW_ENTRY),
+    );
+    handoff("sequence", None, Some(NEW_ENTRY));
+}
+
+#[test]
+fn handoff_rejects_stale_evidence_and_unsettled_login_without_io() {
+    use established::Error::{Cancelled, ClockReversed, Expired, Stale, Unsettled};
+    for (case, error) in [
+        ("setup", Stale),
+        ("route setup", Stale),
+        ("session", Stale),
+        ("peer", Stale),
+        ("candidate", Stale),
+        ("route", Cancelled),
+        ("withdraw", Cancelled),
+        ("clock", ClockReversed),
+        ("deadline", Expired),
+        ("outstanding", Unsettled),
+    ] {
+        handoff(case, Some(error), None);
+    }
+}
+
+#[test]
+fn post_tree_member_boundary_remains_the_channel_sequence_floor() {
+    handoff("sequence", None, None);
+}
+
+struct PendingChannel<'a> {
+    registration: Registration,
+    continuation: Continuation<&'a Wire>,
+    members: members::Completed,
+    route_token: SetupToken,
+}
+
+fn prepare_channel<'a>(
+    case: &str,
+    change: Option<&[u8]>,
+    wire: &'a Wire,
+    setup: SetupBinding,
+    auth: &Authentication,
+    queue: &mut VecDeque<Frame>,
+) -> PendingChannel<'a> {
+    let mut registered = binding();
+    if case == "session" {
+        registered.session += 1;
+    }
+    let mut registration = Registration::new(auth, registered).unwrap();
+    let mut route_token = auth.token();
+    if matches!(case, "setup" | "route setup") {
+        // Same candidate and binding. In the first case even the route and
+        // registration agree with each other, but belong to another login.
+        check(|_, other| {
+            route_token = other.token();
+            if case == "setup" {
+                registration = Registration::new(other, registered).unwrap();
+            }
+        });
+    }
+    assert_eq!(registration.reserve_code().unwrap().get(), 1);
+    let mut login = wire.login(setup, auth);
+    through_tree(wire, &mut login, queue);
+    assert!(!login.settled().unwrap());
+    let members = login.complete_member_view(auth.token(), id(6)).unwrap();
+    let mut last = 6;
+    if case != "outstanding" {
+        // A guessed ACK for the next send consumes its position even on a miss.
+        wire.reads.borrow_mut().push_back(packet(31, 6, &[0, 32]));
+        assert!(matches!(login.step(id(7)), Ok(Step::Progress)));
+        assert!(!login.settled().unwrap());
+
+        if let Some(command) = change {
+            wire.command(5, command);
+        }
+        wire.reads.borrow_mut().push_back(packet(32, 6, &[0, 31]));
+        if change.is_some() {
+            assert!(matches!(login.step(id(7)).unwrap(), Step::Collecting));
+            assert!(!login.settled().unwrap());
+            last = 7;
+        }
+        assert!(matches!(login.step(id(last + 1)), Ok(Step::Progress)));
+        assert!(login.settled().unwrap());
+    }
+    let continuation = login.finish().unwrap();
+    assert_eq!(continuation.last_sequence(), last);
+    PendingChannel {
+        registration,
+        continuation,
+        members,
+        route_token,
+    }
+}
+
+fn handoff(case: &str, rejection: Option<established::Error>, change: Option<&[u8]>) {
+    let wire = Wire::default();
+    let bridge = Bridge {
+        wire: &wire,
+        issued: Cell::new(None),
+        channel: RefCell::new(None),
+    };
+    let setup = Cell::new(None);
+    let queue = RefCell::new(VecDeque::new());
+    let pending = Cell::new(None);
+    let (mut driver, keys) = start(Lab {
+        setup: &setup,
+        frames: &queue,
+        bridge: Some(&bridge),
+        run: Some(|setup, auth: &Authentication| {
+            pending.set(Some(prepare_channel(
+                case,
+                change,
+                &wire,
+                setup,
+                auth,
+                &mut queue.borrow_mut(),
+            )));
+        }),
+    });
+    assert!(matches!(driver.poll(), Some((_, Event::Admitted))));
+    assert!(matches!(driver.poll(), Some((_, Event::Ready(room))) if room == id(4)));
+    let driver = RefCell::new(driver);
+    let PendingChannel {
+        registration,
+        continuation,
+        members,
+        route_token,
+    } = pending.take().unwrap();
+    let ready =
+        Driver::ready_with_members(&driver, context(), &keys, Fixed, Fixed, Some(members)).unwrap();
+    let mut control = ready.control;
+    let changed = change.is_some();
+    assert_eq!(ready.members.is_none(), changed);
+    assert_eq!(control.snapshot().view.channel, Some(id(4)));
+    let payloads = Payloads::default();
+    let mut chat = Chat::new(&control, payloads.clone());
+    let scope = chat.sync(&control).unwrap();
+    chat.replace_membership(
+        &control,
+        scope,
+        id(1),
+        Membership {
+            local: id(7),
+            peers: &[],
+            send_server: Capability::Unknown,
+            send_channel: Capability::Available(Evidence::Synthetic),
+        },
+    )
+    .unwrap();
+    let mut issued = bridge.issued.get().unwrap();
+    wire.route
+        .set(Route::capture(route_token, &mut chat, &control));
+    let mut live = wire.live.get().unwrap();
+    match case {
+        "peer" => live.binding.peer.set_port(9988),
+        "clock" => live.now = Duration::ZERO,
+        "deadline" => live.now = END,
+        "candidate" => issued = context(),
+        "route" => wire.route.set(None),
+        "withdraw" => wire.withdraw_route.set(true),
+        _ => {}
+    }
+    wire.live.set(Some(live));
+    // A transfer must not drain queued ingress or retry a setup write.
+    // Each intervening remote command consumes one sequence and one ACK.
+    let (sequence, setup_writes, offset) = if changed { (8, 7, 6) } else { (7, 6, 5) };
+    wire.sequence.set(Some(id(sequence)));
+    wire.command(0, INIT);
+    let result = registration.continue_login(issued, payloads, continuation);
+    assert_eq!(wire.reads.borrow().len(), 1);
+    assert_eq!(wire.writes.borrow().len(), setup_writes);
+    if let Some(error) = rejection {
+        assert_eq!(result.err(), Some(error), "{case}");
+        return;
+    }
+    let mut channel = result.unwrap();
+    if let Some(members) = ready.members {
+        let stamp = members
+            .publish(
+                &driver,
+                &control,
+                &mut Roster::new(&control),
+                MemberId(id(7)),
+                |uid| match uid {
+                    "self" => Some(MemberId(id(7))),
+                    "peer" => Some(MemberId(id(8))),
+                    _ => None,
+                },
+            )
+            .unwrap();
+        assert_eq!(stamp.sequence, id(6));
+    }
+    // Exact welcome retries get their original ACK without another command.
+    assert!(matches!(channel.step(), Ok(channel::Step::Progress)));
+    assert_eq!(wire.writes.borrow()[setup_writes], wire.writes.borrow()[1]);
+    assert!(matches!(channel.step(), Ok(channel::Step::IdleUntil(END))));
+    if case == "sequence" {
+        wire.sequence.set(Some(id(sequence - 1)));
+        wire.command(offset, b"error id=0 msg=ok return_code=2");
+        assert_eq!(channel.step().err(), Some(established::Error::Stale));
+        assert_eq!(channel.step().err(), Some(established::Error::Closed));
+        return;
+    }
+
+    bridge.channel.replace(Some(channel));
+    let draft = chat
+        .draft(&control, scope, Target::Channel(id(4)), "next")
+        .unwrap();
+    chat.send(&mut control, draft, id(11)).unwrap();
+    let mut channel = bridge.channel.take().unwrap();
+    assert!(matches!(channel.step(), Ok(channel::Step::Progress)));
+    assert_eq!(
+        client_command(&wire.writes.borrow()[setup_writes + 1], 32),
+        b"sendtextmessage targetmode=2 msg=next return_code=2"
+    );
+    for (position, wake) in [(31, Duration::from_millis(251)), (33, END)] {
+        wire.reads
+            .borrow_mut()
+            .push_back(packet(position, 6, &[0, 32]));
+        assert!(matches!(channel.step(), Ok(channel::Step::Progress)));
+        assert!(matches!(channel.step(), Ok(channel::Step::IdleUntil(t)) if t == wake));
+    }
+    wire.command(offset, b"error id=0 msg=ok return_code=2");
+    let channel::Step::Outcome(frame) = channel.step().unwrap() else {
+        panic!("missing authenticated channel outcome")
+    };
+    assert_eq!(
+        &wire.writes.borrow()[setup_writes + 2][8..13],
+        &[0, 31 + offset as u8, 0, 1, 6]
+    );
+    assert_eq!((frame.context, frame.sequence), (issued, sequence));
+    queue.borrow_mut().push_back(frame);
+    assert!(matches!(driver.borrow_mut().poll(),
+        Some((ctx, Event::Update(seq, Update::Ack(request, true)))) if ctx == issued && seq == sequence && request == id(11)));
+}
+
+#[test]
+fn unfinished_prefix_after_tree_blocks_even_an_acknowledged_login() {
+    check(|setup, auth| {
+        let wire = Wire::default();
+        let mut login = wire.login(setup, auth);
+        through_tree(&wire, &mut login, &mut VecDeque::new());
+        wire.reads.borrow_mut().push_back(packet(31, 6, &[0, 31]));
+        assert!(matches!(login.step(id(6)), Ok(Step::Progress)));
+        assert!(login.settled().unwrap());
+        wire.reads
+            .borrow_mut()
+            .push_back(packet(36, 0x32, b"notifyclient"));
+        assert!(matches!(login.step(id(6)), Ok(Step::Progress)));
+        assert!(!login.settled().unwrap());
+        assert_eq!(login.finish().err(), Some(Error::InputPending));
+    });
+}
+
+#[test]
 fn blocked_departure_cannot_be_overtaken_by_a_member_boundary_or_transfer() {
     for action in ["finish", "drain", "retag"] {
         check(|setup, auth| {
@@ -773,6 +1103,42 @@ fn explicit_revocation_while_login_owns_the_decoder_is_setup_scoped() {
 }
 
 #[test]
+fn unsafe_entries_after_member_completion_retire_login_before_the_receipt() {
+    let user = "clid=9 ctid=4 client_nickname=New client_type=0 client_unique_identifier=new";
+    let query = "clid=10 ctid=0 client_nickname=Query client_type=1";
+    for rows in [
+        user.replace("clid=9", "clid=7"),
+        format!("{user}|{}", query.replace("clid=10", "clid=07")),
+        format!("{user}|{}", query.replace("clid=10", "clid=09")),
+        format!("{user}|{}", user.replace("clid=9", "clid=10")),
+        format!("{user}|"),
+        format!("{user}|clid=10 ctid=4"),
+        format!("{user} clid=7"),
+        format!("{user} reasonid=x"),
+        format!(r"{user} ignored=\x"),
+        format!("{user}\n"),
+        user.replace("clid=9", "clid=0"),
+        user.replace("clid=9", "clid=65536"),
+        user.replace("clid=9 ", ""),
+        user.replace("ctid=4", "ctid=0"),
+        user.replace("ctid=4", "ctid=x"),
+        user.replace("client_type=0", "client_type=2"),
+        user.replace("New", r"\s"),
+        user.replace("New", r"bad\nname"),
+        user.replace("New", &"a".repeat(257)),
+        user.replace(" client_unique_identifier=new", ""),
+        user.replace("=new", "="),
+        user.replace("=new", r"=bad\suid"),
+        user.replace("=new", r"=bad\tuid"),
+        query.replace("ctid=0 ", ""),
+        query.replace("client_nickname=Query ", ""),
+    ] {
+        let command = format!("notifycliententerview {rows}");
+        assert_change_retires_login(command.as_bytes(), true);
+    }
+}
+
+#[test]
 fn post_tree_local_ambiguous_or_malformed_events_retire_login() {
     for change in [
         &b"notifyclientleftview clid=7"[..],
@@ -792,19 +1158,29 @@ fn post_tree_local_ambiguous_or_malformed_events_retire_login() {
         b"notifyclientmoved clid=8 ctid=x",
         b"notifyclientleftviewextra clid=8",
         b"error id=1",
+        QUIT,
     ] {
-        check(|setup, auth| {
-            let wire = Wire::default();
-            let mut login = wire.login(setup, auth);
-            through_tree(&wire, &mut login, &mut VecDeque::new());
-            wire.command(5, change);
-            assert!(matches!(
-                login.step(id(6)),
-                Err(Error::Welcome(_) | Error::ServerError)
-            ));
-            assert_eq!(login.finish().err(), Some(Error::Closed));
-        });
+        for completed in [false, true] {
+            assert_change_retires_login(change, completed);
+        }
     }
+}
+
+fn assert_change_retires_login(change: &[u8], completed: bool) {
+    check(|setup, auth| {
+        let wire = Wire::default();
+        let mut login = wire.login(setup, auth);
+        through_tree(&wire, &mut login, &mut VecDeque::new());
+        let _members = completed.then(|| login.complete_member_view(auth.token(), id(6)).unwrap());
+        wire.command(5, change);
+        wire.reads.borrow_mut().push_back(packet(31, 6, &[0, 31]));
+        assert!(matches!(
+            login.step(id(if completed { 7 } else { 6 })),
+            Err(Error::Welcome(_) | Error::ServerError)
+        ));
+        assert_eq!(login.finish().err(), Some(Error::Closed));
+        assert_eq!(wire.reads.borrow().len(), 1);
+    });
 }
 
 const QUIT: &[u8] = b"initserver aclid=7 virtualserver_hostmessage_mode=3";
