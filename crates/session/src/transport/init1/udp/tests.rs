@@ -7,17 +7,17 @@ use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 
-const ATTEMPT: Attempt = Attempt {
+pub(super) const ATTEMPT: Attempt = Attempt {
     server: NonZeroU64::MIN,
     epoch: NonZeroU64::MIN,
 };
-const ENDPOINT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9987);
-const WRONG_PORT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9988);
-const DEADLINE: u64 = 5000;
+pub(super) const ENDPOINT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9987);
+pub(super) const WRONG_PORT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9988);
+pub(super) const DEADLINE: u64 = 5000;
 const NONCE: [u8; 4] = [1, 2, 3, 4];
 
 #[derive(Clone, Default)]
-struct Time(Rc<Cell<u64>>, Rc<Cell<u64>>);
+pub(super) struct Time(pub(super) Rc<Cell<u64>>, pub(super) Rc<Cell<u64>>);
 
 impl Clock for Time {
     fn now_ms(&self) -> u64 {
@@ -46,17 +46,17 @@ impl PlatformDns for NoDns {
 }
 
 #[derive(Default)]
-struct Io {
-    sends: Vec<(Vec<u8>, SocketAddr)>,
-    send_outcomes: VecDeque<io::Result<usize>>,
-    incoming: VecDeque<io::Result<(Vec<u8>, SocketAddr)>>,
-    receives: usize,
-    advance_time_on_receive: Option<(Time, u64)>,
-    advance_time_on_send: Option<(Time, u64)>,
-    dropped: bool,
+pub(super) struct Io {
+    pub(super) sends: Vec<(Vec<u8>, SocketAddr)>,
+    pub(super) send_outcomes: VecDeque<io::Result<usize>>,
+    pub(super) incoming: VecDeque<io::Result<(Vec<u8>, SocketAddr)>>,
+    pub(super) receives: usize,
+    pub(super) advance_time_on_receive: Option<(Time, u64)>,
+    pub(super) advance_time_on_send: Option<(Time, u64)>,
+    pub(super) dropped: bool,
 }
 
-struct FakeSocket(Rc<RefCell<Io>>);
+pub(super) struct FakeSocket(Rc<RefCell<Io>>);
 
 impl Datagram for FakeSocket {
     fn send_to(&mut self, payload: &[u8], endpoint: SocketAddr) -> io::Result<usize> {
@@ -108,14 +108,14 @@ fn resolve(resolver: &mut Resolver<NoDns, Time>) {
     );
 }
 
-struct Fixture {
-    time: Time,
-    io: Rc<RefCell<Io>>,
+pub(super) struct Fixture {
+    pub(super) time: Time,
+    pub(super) io: Rc<RefCell<Io>>,
     active: Option<Exchange<Time, FakeSocket>>,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let time = Time::default();
         let io = Rc::new(RefCell::new(Io::default()));
         let mut resolver = resolver(&time);
@@ -136,7 +136,7 @@ impl Fixture {
         Exchange::poll(&mut self.active, ATTEMPT, ENDPOINT)
     }
 
-    fn queue(&self, packet: Vec<u8>, from: SocketAddr) {
+    pub(super) fn queue(&self, packet: Vec<u8>, from: SocketAddr) {
         self.io.borrow_mut().incoming.push_back(Ok((packet, from)));
     }
 
@@ -153,7 +153,7 @@ impl Fixture {
     }
 }
 
-fn cookie() -> Vec<u8> {
+pub(super) fn cookie() -> Vec<u8> {
     let mut packet = SERVER_HEADER.to_vec();
     packet.push(1);
     packet.extend([7; 16]);
@@ -161,7 +161,7 @@ fn cookie() -> Vec<u8> {
     packet
 }
 
-fn challenge() -> Vec<u8> {
+pub(super) fn challenge() -> Vec<u8> {
     let mut packet = SERVER_HEADER.to_vec();
     packet.push(3);
     packet.extend([4; 64]);
@@ -570,7 +570,7 @@ impl DisposableProvider for PublicInputs {
     }
 }
 
-fn issue(fixture: &mut Fixture) -> Option<Issued<Time, FakeSocket>> {
+pub(super) fn issue(fixture: &mut Fixture) -> Option<Issued<Time, FakeSocket>> {
     let mut active = Some(Step4::new(fixture.handoff(challenge())));
     let Poll::Ready(Ok(issued)) = Step4::poll(
         &mut active,
