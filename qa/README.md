@@ -1,0 +1,62 @@
+# Offline TeamSpeak interoperability checks
+
+The harness compares sanitized, ordered checkpoints with the versioned [scenario oracle](fixtures/scenarios.json). TS3 and TS6 use separate profiles with shared core cases. The checked-in [sample observations](fixtures/sample-observations.json) are authored synthetic examples independent of the expected snapshots. A sample pass exercises the comparator and report format. A candidate pass means its supplied checkpoints match that profile. Live interoperability remains **unverified** in every report.
+
+## Run on Windows or in CI
+
+Use Python 3.11 or later from the repository root. The runner uses the standard library and can run offline without installing a server, client or package. Its commands read checked-in fixtures and, for comparison, a supplied UTF-8 JSON document.
+
+```powershell
+python -B -m unittest discover -s qa/tests -v
+python -B qa/interop.py sample ts3 | python -B qa/interop.py compare
+python -B qa/interop.py sample ts6 | python -B qa/interop.py compare
+```
+
+Use a local file to preserve an already sanitized trace for review. PowerShell can write the ASCII subset of UTF-8 emitted by `sample` without requiring a particular PowerShell version.
+
+```powershell
+python -B qa/interop.py sample ts6 | Set-Content -Encoding Ascii interop-sample.json
+python -B qa/interop.py compare interop-sample.json
+```
+
+The last command exits `0` on a complete match, `1` on a snapshot or timing mismatch, and `2` when it rejects input or invocation. Both match outcomes write a JSON report. Mismatches identify the case, checkpoint and field using fixed fixture labels. Rejection writes a fixed message to standard error. Paths, rejected values and exceptions are excluded from the runner's output. A log pipeline should capture the runner's output directly and treat any nonzero exit as failure.
+
+## Controlled lab definitions
+
+For both profiles, reset the mock lab per case. Use one disposable candidate identity, one stock-role peer and one out-of-scope observer. Start the identity in a lobby with access to a separate open voice room. Include a visible locked room and a hidden room. Grant the identity a stable disposable group and permission to use the classic transfer path. Begin with mic and capture closed. Use synthetic markers with no human content. Reset all counters and mock time at the start of each case.
+
+| Profile | Controlled behavior | Independent evidence scope |
+| --- | --- | --- |
+| `ts3` | Model the legacy direct client path with an Opus voice room and classic file transfer. Configure the mock legacy profile without a negotiated share capability | Core cases and the unsupported media control |
+| `ts6` | Repeat the core cases using direct control, voice and classic file paths. Configure a mock announcement and a consent-gated frame source and sink | Repeat each core check. Watch and publish are distinct mock cases. Community storage, other media paths and account services remain unverified |
+
+The scenario file lists each stimulus and its inclusive checkpoint window. Time is relative to the case and advances by the declared mock clock schedule. Inject link loss at the session's `link_lost` step, a late old-epoch move at `stale_move_ignored` and link restore at `recovered`. Hold connection setup until cancellation in `cancel`. In `chat`, withhold the second acknowledgement, let the scripted deadline elapse and duplicate a normalized event after reconnect while watching for a replayed write. In `voice`, label the 12 attempted markers `0` through `11`. Drop indices 3 and 10 before the peer, delay 4 by 30 ms and 7 by 10 ms, and deliver 5 before 4. Count the delivered markers after the scheduled delay. Interrupt PTT before offering the four stale markers. In `files` use bytes `0` through `255` in order, abort after 64 bytes and restart at byte zero. The TS6 mock schedules picker cancel and later revocation separately from viewer teardown. All delays, counts and fault choices here are fixture inputs or expectations.
+
+| Server generation | Deployment | Synthetic profile | Server build / stock peer / device | Live status |
+| --- | --- | --- | --- | --- |
+| TS3 | Hosted | `ts3` | Pending / pending / pending | Unverified |
+| TS3 | Self-hosted | `ts3` | Pending / pending / pending | Unverified |
+| TS6 | Hosted | `ts6` | Pending / pending / pending | Unverified |
+| TS6 | Self-hosted | `ts6` | Pending / pending / pending | Unverified |
+
+The rows describe targets for future authorized testing. Before opening a live cell, confirm owner and provider authorization for the client, server, service, software and planned operations. Review the applicable terms and rights, including redistribution rights for any proposed fixture. Use a dedicated private lab and disposable identities. Obtain informed consent from all participants for the specific voice, file, viewing, publishing and network conditions. Use synthetic material and leave recording off. Confirm isolation before simulating disruption, permission changes or participant removal. Stop on unexpected traffic or disclosure. Keep endpoint, credentials, raw logs, captures and actual identity material out of the trace, CI and published artifacts. Follow the project's [trust and release gates](../docs/verification.md) and [private lab requirements](../docs/compatibility.md).
+
+For a future authorized live cell, record approved server and stock builds, configuration, storage mode, codec, role, device/OS/ABI, network profile, candidate SHA and the associated test and issue link in separate reviewed evidence. Establish a stock-to-stock control and verify each claimed result from the peer. Apply the [release gates](../docs/verification.md) independently. Lab renewal, upstream changes and permission or codec changes require retesting the affected cell.
+
+## Candidate observation contract
+
+Export an envelope with `schema` set to integer `1`, `profile` set to `ts3` or `ts6`, and `cases` containing the profile's full case list in catalogue order. Each case holds `case` and an `observations` array in scheduled order. An observation contains `step`, `observed_ms` and `snapshot`. Use the snapshot keys listed for that checkpoint in `expect`. For example, the first observation in the `cancel` case has this shape.
+
+```json
+{
+  "step": "connecting",
+  "observed_ms": 26,
+  "snapshot": {"connection": "connecting", "occupied_slots": 1, "mic": "closed"}
+}
+```
+
+The producer should translate engine snapshots, mock transport counters and independent peer observations into this small schema at the boundary. Record the observation time in integer milliseconds on the same case-relative clock as the stimulus. Derive `epoch` as a relative connection ordinal. Project `room` and `visible_rooms` from the currently authoritative session, excluding stale UI data. Count application chat submissions on the transport port and distinct markers seen by the synthetic peers. Count voice and share frames at their outbound boundary, including stale frames if any escaped. `partial_bytes` counts retained incomplete bytes. Compare payload digests locally to produce `file_matches`. Map all enums to the vocabulary in [the runner](interop.py) before writing the trace. Never reconstruct observations from the expected values, and never substitute an expected value for unavailable evidence.
+
+The comparator does not drive a session, infer permissions, implement faults or read raw operational data. Producers should run the scripted stimuli on an isolated mock or an expressly authorized test adapter and export only the reduced observations. The current timing windows are for deterministic control of the mock clock. Future live runs need independently reviewed live timing windows and evidence, even when they reuse this observation shape.
+
+The reader rejects duplicate JSON keys, unknown or missing fields, case or step substitutions, out-of-order timestamps, unsupported enum values and files larger than 256 KiB. Integers are bounded nonnegative counters or times through 3,600,000. Reports include restored-link-to-ready time when the recovered snapshot matches, additional write attempts after an uncertain send, voice frames after interruption, occupied slots after cancel, out-of-scope receipts, classic file digest equality and, on TS6, share frames after revoke. Counters use the scripted checkpoints, and any counter reset that changes an expected snapshot produces a mismatch. These values describe the supplied trace and provide no device or network measurements by themselves.
