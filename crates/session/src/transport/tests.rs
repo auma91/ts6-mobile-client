@@ -12,6 +12,7 @@ use std::rc::Rc;
 mod files;
 mod handoff;
 mod terminal;
+mod welcome_flow;
 
 fn id(n: u64) -> NonZeroU64 {
     NonZeroU64::new(n).unwrap()
