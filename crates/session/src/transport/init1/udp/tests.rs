@@ -7,6 +7,8 @@ use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 
+mod connected;
+
 pub(super) const ATTEMPT: Attempt = Attempt {
     server: NonZeroU64::MIN,
     epoch: NonZeroU64::MIN,
@@ -47,6 +49,10 @@ impl PlatformDns for NoDns {
 
 #[derive(Default)]
 pub(super) struct Io {
+    local: Option<SocketAddr>,
+    pub(super) peer: Option<SocketAddr>,
+    peer_after_receive: Option<SocketAddr>,
+    nonblocking: bool,
     pub(super) sends: Vec<(Vec<u8>, SocketAddr)>,
     pub(super) send_outcomes: VecDeque<io::Result<usize>>,
     pub(super) incoming: VecDeque<io::Result<(Vec<u8>, SocketAddr)>>,
@@ -58,8 +64,8 @@ pub(super) struct Io {
 
 pub(super) struct FakeSocket(Rc<RefCell<Io>>);
 
-impl Datagram for FakeSocket {
-    fn send_to(&mut self, payload: &[u8], endpoint: SocketAddr) -> io::Result<usize> {
+impl FakeSocket {
+    fn record_send(&self, payload: &[u8], endpoint: SocketAddr) -> io::Result<usize> {
         let mut io = self.0.borrow_mut();
         io.sends.push((payload.to_vec(), endpoint));
         if let Some((time, now)) = io.advance_time_on_send.take() {
@@ -67,10 +73,44 @@ impl Datagram for FakeSocket {
         }
         io.send_outcomes.pop_front().unwrap_or(Ok(payload.len()))
     }
+}
+
+impl Datagram for FakeSocket {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.0
+            .borrow()
+            .local
+            .ok_or(ErrorKind::AddrNotAvailable.into())
+    }
+
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+        self.0.borrow().peer.ok_or(ErrorKind::NotConnected.into())
+    }
+
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.0.borrow_mut().nonblocking = nonblocking;
+        Ok(())
+    }
+
+    fn send(&mut self, payload: &[u8]) -> io::Result<usize> {
+        assert!(self.0.borrow().nonblocking);
+        self.record_send(payload, self.peer_addr()?)
+    }
+
+    fn send_to(&mut self, payload: &[u8], endpoint: SocketAddr) -> io::Result<usize> {
+        assert!(
+            self.0.borrow().peer.is_none(),
+            "send_to on connected socket"
+        );
+        self.record_send(payload, endpoint)
+    }
 
     fn recv_from(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         let mut io = self.0.borrow_mut();
         io.receives += 1;
+        if let Some(peer) = io.peer_after_receive.take() {
+            io.peer = Some(peer);
+        }
         if let Some((time, now)) = io.advance_time_on_receive.take() {
             time.0.set(now);
         }
@@ -126,7 +166,7 @@ impl Fixture {
         let approved = LoopbackAuthorization::for_build(&build)
             .begin(&mut resolver, ATTEMPT, ENDPOINT, 120, NONCE)
             .unwrap();
-        let exchange = Exchange::new(approved.opening, FakeSocket(io.clone()));
+        let exchange = Exchange::new(approved.opening, FakeSocket(io.clone()), Mode::Loopback);
         Self {
             time,
             io,

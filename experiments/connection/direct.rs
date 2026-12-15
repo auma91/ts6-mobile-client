@@ -3,6 +3,7 @@
 use std::{
     convert::Infallible,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    num::NonZeroU16,
     task::Poll,
 };
 use ts6_peer_proof::ActiveSetup;
@@ -10,7 +11,7 @@ use ts6_session::{
     ports::Clock,
     transport::{
         init1::{ClientBuild, Opening},
-        resolver::{Answer, DnsError, PlatformDns, Query, Resolver},
+        resolver::{Answer, DnsError, PlatformDns, Query, Resolver, MAX_ANSWERS},
         Attempt, Failure, SETUP_TIMEOUT_MS,
     },
 };
@@ -75,6 +76,42 @@ pub fn valid_answer(ip: IpAddr) -> bool {
         && !ip.is_multicast()
         && ip != Ipv4Addr::BROADCAST
         && !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
+}
+
+// One port line, at most 16 typed IP lines and a final dot line. Never
+// preview a valid prefix if a later record is unsafe or the pipe was cut.
+pub const MAX_REPLY: usize = 6 + MAX_ANSWERS * (3 + 45 + 1) + 2;
+
+pub fn parse_port(port: &str) -> Option<NonZeroU16> {
+    if port.len() > 5 || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    port.parse().ok()
+}
+
+pub fn select_answer(bytes: &[u8]) -> Option<SocketAddr> {
+    let reply = std::str::from_utf8(bytes).ok()?;
+    if reply.len() > MAX_REPLY {
+        return None;
+    }
+    let (port, records) = reply.strip_suffix("\n.\n")?.split_once('\n')?;
+    let port = parse_port(port)?.get();
+    let mut first = None;
+    for (index, line) in records.split('\n').enumerate() {
+        if index >= MAX_ANSWERS {
+            return None;
+        }
+        let ip = match line.split_once(' ')? {
+            ("1", ip) => IpAddr::V4(ip.parse().ok()?),
+            ("28", ip) => IpAddr::V6(ip.parse().ok()?),
+            _ => return None,
+        };
+        if !valid_answer(ip) {
+            return None;
+        }
+        first.get_or_insert(ip);
+    }
+    Some(SocketAddr::new(first?, port))
 }
 
 /// Drop to cancel. Never reuse an attempt, including after a failed opening.
