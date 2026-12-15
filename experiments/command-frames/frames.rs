@@ -4,6 +4,7 @@
 pub mod acks;
 pub mod established;
 pub mod opening;
+pub mod voice;
 
 use aes::Aes128;
 use eax::{
@@ -33,9 +34,33 @@ enum Direction {
 #[derive(Clone, Copy)]
 #[repr(u8)]
 enum PacketKind {
+    Voice = 0,
     Command = MODERN_COMMAND,
     Boundary = BOUNDARY,
     Ack = 6,
+}
+
+fn derive_packet(
+    iv: &[u8; 64],
+    direction: Direction,
+    pos: Position,
+    kind: PacketKind,
+) -> (CommandCipher, Zeroizing<[u8; 16]>) {
+    // Only the low type nibble participates in derivation. Flags are AAD.
+    let mut digest = Sha256::new()
+        .chain_update([direction as u8, kind as u8 & 0x0f])
+        .chain_update(pos.generation.to_be_bytes())
+        .chain_update(iv.as_slice())
+        .finalize();
+    let [hi, lo] = pos.packet_id.to_be_bytes();
+    digest[0] ^= hi;
+    digest[1] ^= lo;
+    let mut key = Zeroizing::new([0; 16]);
+    let mut nonce = Zeroizing::new([0; 16]);
+    key.copy_from_slice(&digest[..16]);
+    nonce.copy_from_slice(&digest[16..]);
+    digest.as_mut_slice().zeroize();
+    (CommandCipher::new((&*key).into()), nonce)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -136,21 +161,7 @@ impl CommandFrames {
         pos: Position,
         kind: PacketKind,
     ) -> (CommandCipher, Zeroizing<[u8; 16]>) {
-        // Only the low type nibble participates in derivation. Flags are AAD.
-        let mut digest = Sha256::new()
-            .chain_update([direction as u8, kind as u8 & 0x0f])
-            .chain_update(pos.generation.to_be_bytes())
-            .chain_update(self.iv.as_slice())
-            .finalize();
-        let [hi, lo] = pos.packet_id.to_be_bytes();
-        digest[0] ^= hi;
-        digest[1] ^= lo;
-        let mut key = Zeroizing::new([0; 16]);
-        let mut nonce = Zeroizing::new([0; 16]);
-        key.copy_from_slice(&digest[..16]);
-        nonce.copy_from_slice(&digest[16..]);
-        digest.as_mut_slice().zeroize();
-        (CommandCipher::new((&*key).into()), nonce)
+        derive_packet(&self.iv, direction, pos, kind)
     }
 
     /// Seal a complete command that fits in one client packet.

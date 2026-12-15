@@ -42,6 +42,23 @@ pub struct CaptureSender {
     expired_frames: u64,
 }
 
+/// Dropping this guard closes only the original registration's ring and
+/// invalidates its buffered PCM, including while the callback is publishing.
+#[must_use]
+pub struct CaptureGuard(Arc<Ring>);
+
+impl CaptureGuard {
+    pub fn is_closed(&self) -> bool {
+        !self.0.is_open()
+    }
+}
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CaptureStats {
     pub overrun_frames: u64,
@@ -210,6 +227,15 @@ impl Drop for CaptureCallback {
 }
 
 impl CaptureSender {
+    /// Bind a revocation guard while this sender owns the authorized capture.
+    pub fn guard(
+        &self,
+        control: &Control<impl Transport, CaptureSource, impl Clock>,
+    ) -> Option<CaptureGuard> {
+        self.can_transmit(control)
+            .then(|| CaptureGuard(Arc::clone(&self.ring)))
+    }
+
     pub(crate) fn can_transmit(
         &self,
         session: &Control<impl Transport, CaptureSource, impl Clock>,
