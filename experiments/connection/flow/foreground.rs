@@ -1,4 +1,4 @@
-//! One approved Windows exchange, ending at unconfirmed local proof.
+//! One approved Windows exchange, with a separate disposable proof opt-in.
 //! Only the foreground caller can authorize an attempt. Never reconnect here.
 use super::{Config, Flow, FlowError, Stage, State};
 
@@ -27,6 +27,7 @@ pub enum Stop {
     Socket,
     Setup(FlowError),
     PossessionUnconfirmed,
+    SessionKeyConfirmed,
 }
 
 #[derive(Clone, Copy)]
@@ -48,15 +49,35 @@ pub fn run(
     approved: &dyn Fn(Attempt, SocketAddr) -> bool,
     progress: &mut dyn FnMut(Stage),
 ) -> Stop {
-    let now = || {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .map(|t| t.as_secs())
-    };
-    open(profile, answers, attempt, approved, progress, &now)
-        .err()
-        .unwrap_or(Stop::PossessionUnconfirmed)
+    open(
+        profile, answers, attempt, approved, progress, &unix_now, false,
+    )
+    .err()
+    .unwrap_or(Stop::PossessionUnconfirmed)
+}
+
+/// Separate opt-in for a disposable proof and one session-key ACK.
+/// Require independent operator approval of this additional traffic.
+/// The key receipt never grants credential or application access.
+pub fn run_exchange(
+    profile: &Profile,
+    answers: &[u8],
+    attempt: Attempt,
+    approved: &dyn Fn(Attempt, SocketAddr) -> bool,
+    progress: &mut dyn FnMut(Stage),
+) -> Stop {
+    open(
+        profile, answers, attempt, approved, progress, &unix_now, true,
+    )
+    .err()
+    .unwrap_or(Stop::SessionKeyConfirmed)
+}
+
+fn unix_now() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|t| t.as_secs())
 }
 
 fn open(
@@ -66,6 +87,7 @@ fn open(
     approved: &dyn Fn(Attempt, SocketAddr) -> bool,
     progress: &mut dyn FnMut(Stage),
     unix: &dyn Fn() -> Option<u64>,
+    exchange: bool,
 ) -> Result<(), Stop> {
     let endpoint = profile.endpoint();
     if direct::select_answer(answers) != Some(endpoint) {
@@ -143,15 +165,39 @@ fn open(
         state: State::Opening(opening),
     };
     let mut last = None;
-    loop {
+    let mut proof = loop {
         if last != Some(flow.stage()) {
             last = Some(flow.stage());
             progress(flow.stage());
         }
-        match flow.poll() {
+        match flow.poll_staged() {
             Poll::Pending => std::thread::sleep(flow.poll_after()),
             Poll::Ready(Err(error)) => return Err(Stop::Setup(error)),
-            Poll::Ready(Ok(())) => return Ok(()),
+            Poll::Ready(Ok(staged)) => break staged,
+        }
+    };
+    if !exchange {
+        return Ok(());
+    }
+    progress(Stage::ConfirmKey);
+    loop {
+        match proof.poll(approved) {
+            Poll::Pending => std::thread::sleep(flow.poll_after()),
+            Poll::Ready(Err(cause)) => {
+                return Err(Stop::Setup(FlowError {
+                    stage: Stage::ConfirmKey,
+                    cause,
+                }))
+            }
+            Poll::Ready(Ok(receipt)) => {
+                receipt.into_parts(attempt, endpoint).map_err(|failure| {
+                    Stop::Setup(FlowError {
+                        stage: Stage::ConfirmKey,
+                        cause: failure.into(),
+                    })
+                })?;
+                return Ok(());
+            }
         }
     }
 }
