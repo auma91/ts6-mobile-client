@@ -951,7 +951,9 @@ fn ready_disconnects_owned_transport_when_key_unlock_fails() {
         MockAudio::default(),
         FakeClock::default(),
     );
-    assert_eq!(result.err(), Some(Error::KeyUnavailable));
+    let rejected = result.err().unwrap();
+    assert_eq!(rejected.error, Error::KeyUnavailable);
+    assert!(Rc::ptr_eq(&rejected.transport.0, &disconnects.0));
     assert_eq!(disconnects.0.borrow().as_slice(), &[context(7)]);
 }
 

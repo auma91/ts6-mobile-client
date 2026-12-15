@@ -7,8 +7,29 @@
 //! All paths bind new backend callbacks before enabling sends and updates.
 //! Finish each poll borrow before dispatching its result. The owner serializes
 //! updates with local events, calls Control::tick on its clock and continues
-//! polling after disconnect until [`Phase::Closed`]. Close Control on terminal
-//! failures. Only the owner decides whether link loss warrants another epoch.
+//! polling after disconnect until [`Phase::Closed`]. After a closed send or
+//! rejected handoff, poll even a closed driver once for the exact failure.
+//! Rejected handoffs report the candidate context, never a new Control scope.
+//! [`Control::ready`] returns the transport in [`crate::control::ReadyError`]
+//! on failure. Keep it to poll the event or drive [`Phase::Closing`]. Prefer
+//! [`Driver::ready`] to retain polling access across successful admission too.
+//! Close Control on terminal events **and** terminal errors returned directly
+//! by start, approve or authenticate. Those calls cannot mutate a separate
+//! Control and do not echo their errors through poll. Admission and closed
+//! sends close the participating Control synchronously on terminal failure.
+//! After denial, start a fresh driver only on explicit user action. Link
+//! loss permits a new epoch.
+//!
+//! Before committing admission or discarding an authenticated queue, look
+//! through transient failures and updates for the first owned terminal cause.
+//! Inspection stops at Pending or 64 polls. Without either a terminal cause
+//! or Pending by then, retire with Protocol. A later callback or a cause
+//! hidden beyond that bound cannot be recovered. Deadlines prohibit new
+//! setup work and late success, but never erase an observed denial.
+//! Only the frame queue supports inspection during teardown. Resolution,
+//! peer verification and quit polls cannot be started after their budget.
+//! During normal streaming, deliver events in order, one per owner poll.
+//! Drain prefetched updates before issuing commands.
 //!
 //! Live use still requires cleared identification, trust, egress, cancellation
 //! and stock-peer evidence per docs/protocol-provenance.md.
@@ -17,6 +38,7 @@ use crate::files::ApprovedTransfer;
 use crate::ports::{Admission, AudioSource, Clock, KeyPort, Transport};
 use crate::{ChannelId, RequestId};
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::num::{NonZeroU16, NonZeroU64};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,6 +51,8 @@ mod tests;
 
 pub const SETUP_TIMEOUT_MS: u64 = 30_000;
 pub const QUIT_TIMEOUT_MS: u64 = 1_000;
+// Bound synchronous queue inspection even if a backend never returns Pending.
+const MAX_QUEUE_POLLS: usize = 64;
 
 /// The pre-authentication path gets no local identity handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +85,20 @@ pub enum Failure {
     Stale,
 }
 
+impl Failure {
+    /// Terminal events stop automatic reconnect and require explicit action.
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Banned
+                | Self::Kicked
+                | Self::TrustChanged
+                | Self::Authentication
+                | Self::Protocol
+        )
+    }
+}
+
 /// Identifies one authenticated connection even when drivers share a candidate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetupToken(u64);
@@ -89,6 +127,18 @@ pub enum Incoming {
     Admitted,
     Synchronized(ChannelId),
     Update(Update),
+}
+
+impl Incoming {
+    fn placement(self) -> Option<ChannelId> {
+        match self {
+            Self::Synchronized(channel)
+            | Self::Update(Update::Placement(channel) | Update::MoveConfirmed(_, channel)) => {
+                Some(channel)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,6 +223,8 @@ pub trait Backend {
     ) -> Result<(), Failure>;
     /// Install the issued scope for new callback registrations on this handle.
     /// Already queued work (including errors) must retain its original scope.
+    /// Make outstanding setup placements and failures pollable before any
+    /// bound frames. The first bound frame seals the setup queue.
     fn bind_context(&mut self, connection: &mut Self::Connection, issued: Context);
     /// Supply strictly increasing positive sequence numbers within the epoch.
     /// Report admission immediately, then confirm synchronized placement.
@@ -182,11 +234,16 @@ pub trait Backend {
     /// Err means the connection is already unusable. A sequenced Update::Lost
     /// is an observation for its exact bound context, never a setup failure.
     /// Do not re-label queued events when bind_context changes the registration.
+    /// From authenticate through release (including failed authentication,
+    /// expiry, transient errors and closed sends), allow nonblocking inspection
+    /// of already queued results until Pending. Never initiate work during
+    /// teardown. Once quit starts, only poll_quit may run.
     fn poll_frame(
         &mut self,
         connection: &mut Self::Connection,
     ) -> Poll<Result<Frame, (FailureOrigin, Failure)>>;
-    /// Admit once or reject without side effects. Closed means link loss.
+    /// Admit once or reject without side effects. On Closed, any more specific
+    /// failure must remain pollable on this handle until release.
     fn send(
         &mut self,
         connection: &mut Self::Connection,
@@ -210,6 +267,24 @@ enum State<B: Backend> {
     Closed,
 }
 
+#[derive(Default)]
+struct QueueInspection {
+    // An owned failure means there is no live connection left to quit.
+    dead: Option<Failure>,
+    admitted: bool,
+    exhausted: bool,
+}
+
+impl QueueInspection {
+    fn failure(&self) -> Option<Failure> {
+        if self.exhausted {
+            Some(Failure::Protocol)
+        } else {
+            self.dead
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Message,
@@ -227,6 +302,8 @@ struct Pending<R> {
 // Mirror only the in-flight wire operations. Control owns placement, outcomes
 // and acknowledgement timeouts. Files owns data I/O after negotiation.
 struct Writes<R> {
+    // At most MAX_QUEUE_POLLS frames from the admission barrier.
+    prefetched: VecDeque<Frame>,
     last_id: u64,
     pending: Vec<Pending<R>>,
     // Only a change from the last wire placement can settle a move.
@@ -237,6 +314,7 @@ struct Writes<R> {
 impl<R> Writes<R> {
     fn new(channel: ChannelId) -> Self {
         Self {
+            prefetched: VecDeque::new(),
             last_id: 0,
             pending: Vec::new(),
             channel,
@@ -313,6 +391,10 @@ pub struct Driver<B: Backend, C: Clock> {
     // Keep the last admitted owner across failed attempts.
     owner: Option<Context>,
     setup_token: Option<SetupToken>,
+    // A synchronous operation may observe a failure before the owner's poll.
+    pending_failure: Option<Failure>,
+    // Consuming a terminal event must not re-enable automatic retries.
+    terminal: Option<Failure>,
     deadline: u64,
     sequence: u64,
 }
@@ -335,19 +417,26 @@ impl<B: Backend, C: Clock> Driver<B, C> {
             last: None,
             owner: None,
             setup_token: None,
+            pending_failure: None,
+            terminal: None,
             deadline: 0,
             sequence: 0,
         }
     }
 
     /// Only the session may start another attempt, even after link loss.
+    /// Consume pending failures first. A terminal event retires this driver
+    /// and subsequent starts return that reason without resolving.
     pub fn start(
         &mut self,
         context: Context,
         explicit_port: Option<NonZeroU16>,
     ) -> Result<(), Failure> {
-        if !matches!(self.state, State::Closed) {
+        if !matches!(self.state, State::Closed) || self.pending_failure.is_some() {
             return Err(Failure::InvalidState);
+        }
+        if let Some(reason) = self.terminal {
+            return Err(reason);
         }
         if context != Context::new(context.server, context.identity, context.epoch) {
             return Err(Failure::Stale);
@@ -368,11 +457,27 @@ impl<B: Backend, C: Clock> Driver<B, C> {
             return Err(Failure::Timeout);
         }
         let resolution = self.backend.resolve(context.into(), self.deadline);
-        if self.clock.now_ms() >= self.deadline {
-            return Err(Failure::Timeout);
-        }
-        self.state = State::Resolving(resolution?, explicit_port);
+        self.state = State::Resolving(self.setup_result(resolution)?, explicit_port);
         Ok(())
+    }
+
+    fn record(&mut self, reason: Failure) -> Failure {
+        if reason.is_terminal() {
+            return *self.terminal.get_or_insert(reason);
+        }
+        reason
+    }
+
+    fn retain(&mut self, reason: Failure) {
+        self.pending_failure = Some(self.record(reason));
+    }
+
+    fn setup_result<T>(&mut self, result: Result<T, Failure>) -> Result<T, Failure> {
+        match result {
+            Err(reason) if reason.is_terminal() => Err(self.record(reason)),
+            _ if self.clock.now_ms() >= self.deadline => Err(Failure::Timeout),
+            other => other,
+        }
     }
 
     pub fn phase(&self) -> Phase {
@@ -411,7 +516,8 @@ impl<B: Backend, C: Clock> Driver<B, C> {
             return Err(Failure::Endpoint);
         }
         self.state = State::Closed;
-        self.state = State::Verifying(self.backend.acquire(context.epoch, endpoint)?, endpoint);
+        let connection = self.backend.acquire(context.epoch, endpoint);
+        self.state = State::Verifying(self.setup_result(connection)?, endpoint);
         Ok(())
     }
 
@@ -422,14 +528,24 @@ impl<B: Backend, C: Clock> Driver<B, C> {
             unreachable!()
         };
         let token = SetupToken::allocate()?;
-        self.backend.authenticate(&mut connection, context, token)?;
         self.setup_token = Some(token);
+        let result = self.backend.authenticate(&mut connection, context, token);
+        if let Err(reason) = result {
+            let reason = self.dead_cause(&mut connection, None, reason);
+            return self.setup_result(Err(reason));
+        }
+        if self.clock.now_ms() >= self.deadline {
+            let reason = self.expire_setup(State::Authenticating(connection));
+            return Err(self.record(reason));
+        }
         self.state = State::Authenticating(connection);
         Ok(())
     }
 
     /// Admit the synchronized candidate and register only its newly issued scope.
     /// Finish the poll borrow before calling. The confirmed channel stays internal.
+    /// On `Error::Closed`, poll the retained driver for a candidate failure.
+    /// On `Phase::Closing`, keep polling or explicitly call [`Self::cancel_quit`].
     pub fn ready<'a, A: AudioSource, K: Clock>(
         driver: &'a RefCell<Self>,
         candidate: Context,
@@ -439,6 +555,7 @@ impl<B: Backend, C: Clock> Driver<B, C> {
     ) -> Result<Control<&'a RefCell<Self>, A, K>, Error> {
         let channel = driver.borrow_mut().placement(candidate)?;
         Control::ready(candidate, channel, keys, driver, audio, clock)
+            .map_err(|rejected| rejected.error)
     }
 
     /// Keep the original owner across reconnects, including failed attempts.
@@ -451,8 +568,12 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         if driver.borrow().owner != Some(control.snapshot().context) {
             return Err(Error::Stale);
         }
-        let channel = driver.borrow_mut().placement(candidate)?;
-        control.reconnect(candidate, channel, keys)
+        let placement = driver.borrow_mut().placement(candidate);
+        if placement.is_err() && driver.borrow().terminal_failure(candidate) {
+            control.close();
+            return Err(Error::Closed);
+        }
+        control.reconnect(candidate, placement?, keys)
     }
 
     fn placement(&mut self, candidate: Context) -> Result<ChannelId, Error> {
@@ -463,8 +584,11 @@ impl<B: Backend, C: Clock> Driver<B, C> {
             return Err(Error::NotReady);
         };
         if self.clock.now_ms() >= self.deadline {
-            let mut state = self.take_state();
-            self.expire_setup(&mut state);
+            let state = self.take_state();
+            let reason = self.expire_setup(state);
+            if reason.is_terminal() {
+                self.retain(reason);
+            }
             return Err(Error::Closed);
         }
         Ok(channel)
@@ -479,75 +603,194 @@ impl<B: Backend, C: Clock> Driver<B, C> {
             unreachable!()
         };
         self.backend.bind_context(&mut connection, issued);
-        if self.clock.now_ms() >= self.deadline {
-            let _ = self.backend.quit(&mut connection, self.deadline);
-            return Err(Error::Closed);
+        let mut writes = Writes::new(channel);
+        // A stale placement is irreversible for this candidate. Keep looking
+        // for a denial even after that decision or the first bound update.
+        let mut stale = false;
+        let queue = self.inspect_queue(&mut connection, Some(issued), |frame| {
+            if frame.context == candidate || frame.context == issued {
+                stale |= frame
+                    .incoming
+                    .placement()
+                    .is_some_and(|room| room != channel);
+                if frame.context == issued {
+                    writes.prefetched.push_back(frame);
+                }
+            }
+        });
+        let expired = self.clock.now_ms() >= self.deadline;
+        if queue.failure().is_some() || stale || expired {
+            if let Some(reason) = self.finish_connection(connection, queue, true, self.deadline) {
+                self.retain(reason);
+                return Err(Error::Closed);
+            }
+            return Err(if expired {
+                Error::Closed
+            } else {
+                Error::WrongTarget
+            });
         }
         self.last = Some(issued);
         self.owner = Some(issued);
-        self.state = State::Ready(Writes::new(channel), connection);
+        self.state = State::Ready(writes, connection);
         Ok(())
+    }
+
+    // Only an error with this registration's token or issued scope is
+    // authoritative. An old setup Update::Lost cannot kill a bound session.
+    fn inspect_queue(
+        &mut self,
+        connection: &mut B::Connection,
+        bound: Option<Context>,
+        mut observe: impl FnMut(Frame),
+    ) -> QueueInspection {
+        let mut queue = QueueInspection::default();
+        for _ in 0..MAX_QUEUE_POLLS {
+            match self.backend.poll_frame(connection) {
+                Poll::Pending => return queue,
+                Poll::Ready(Err((origin, reason))) if self.owns_failure(bound, origin) => {
+                    if reason.is_terminal() {
+                        queue.dead = Some(reason);
+                        return queue;
+                    }
+                    queue.dead.get_or_insert(reason);
+                }
+                Poll::Ready(Ok(frame)) if frame.sequence > self.sequence => {
+                    if Some(frame.context) == bound.or(self.last) {
+                        match frame.incoming {
+                            Incoming::Admitted => queue.admitted = true,
+                            Incoming::Update(Update::Lost) => {
+                                queue.dead.get_or_insert(Failure::Lost);
+                            }
+                            _ => {}
+                        }
+                    }
+                    observe(frame);
+                }
+                _ => {}
+            }
+        }
+        queue.exhausted = true;
+        queue
+    }
+
+    fn dead_cause(
+        &mut self,
+        connection: &mut B::Connection,
+        bound: Option<Context>,
+        reason: Failure,
+    ) -> Failure {
+        if reason.is_terminal() {
+            return reason;
+        }
+        self.inspect_queue(connection, bound, |_| {})
+            .failure()
+            .filter(|cause| cause.is_terminal())
+            .unwrap_or(reason)
     }
 
     fn take_state(&mut self) -> State<B> {
         std::mem::replace(&mut self.state, State::Closed)
     }
 
-    /// At most one backend poll and one normalized event per call.
+    /// One normalized event per call. Loss and teardown can additionally
+    /// inspect up to MAX_QUEUE_POLLS already queued results.
     pub fn poll(&mut self) -> Option<(Context, Event)> {
         let context = self.last?;
-        let state = self.take_state();
-        let resolving = matches!(state, State::Resolving(..));
-        let result = self.advance(context, state);
-        // A backend poll or release can consume the last millisecond. Drop
-        // even a pending operation before returning to the session.
-        if resolving && self.clock.now_ms() >= self.deadline {
-            return Some((context, Event::Failed(Failure::Timeout)));
+        let event = match self.poll_event(context)? {
+            Event::Failed(reason) => Event::Failed(self.record(reason)),
+            event => event,
+        };
+        Some((context, event))
+    }
+
+    fn poll_event(&mut self, context: Context) -> Option<Event> {
+        if let Some(reason) = self.pending_failure.take() {
+            // An exhausted inspection can leave a live quit behind the
+            // failure. Collecting it late must still release the handle.
+            if matches!(self.state, State::Closing(_)) && self.clock.now_ms() >= self.deadline {
+                self.state = State::Closed;
+            }
+            return Some(Event::Failed(reason));
         }
-        match result {
+        let state = self.take_state();
+        let setup = !matches!(state, State::Closed | State::Ready(..) | State::Closing(_));
+        if setup && self.clock.now_ms() >= self.deadline {
+            return Some(Event::Failed(self.expire_setup(state)));
+        }
+        // A backend poll or release can consume the last millisecond.
+        match self.advance(context, state) {
+            Ok((next, _)) if setup && self.clock.now_ms() >= self.deadline => {
+                Some(Event::Failed(self.expire_setup(next)))
+            }
             Ok((next, event)) => {
                 self.state = next;
-                event.map(|event| (context, event))
+                event
             }
-            Err(reason) => Some((context, Event::Failed(reason))),
+            Err(reason)
+                if setup && !reason.is_terminal() && self.clock.now_ms() >= self.deadline =>
+            {
+                Some(Event::Failed(Failure::Timeout))
+            }
+            Err(reason) => Some(Event::Failed(reason)),
         }
     }
 
-    // The setup budget is exhausted. Attempt quit, but never extend it.
-    fn expire_setup(&mut self, state: &mut State<B>) {
-        if let State::Synchronizing(connection) | State::AwaitingControl(_, connection) = state {
-            let _ = self.backend.quit(connection, self.deadline);
-        }
+    fn expire_setup(&mut self, state: State<B>) -> Failure {
+        self.release(state)
+            .filter(|cause| cause.is_terminal())
+            .unwrap_or(Failure::Timeout)
     }
 
-    fn owns_failure(&self, context: Context, origin: FailureOrigin) -> bool {
+    // Inspect before relinquishing the handle, including failed key lookup,
+    // cancellation and Control-initiated teardown. Never restart a quit.
+    fn release(&mut self, state: State<B>) -> Option<Failure> {
+        let (mut connection, bound, admitted, limit) = match state {
+            State::Authenticating(connection) => (connection, None, false, self.deadline),
+            State::Synchronizing(connection) | State::AwaitingControl(_, connection) => {
+                (connection, None, true, self.deadline)
+            }
+            State::Ready(writes, connection) => {
+                drop(writes);
+                let limit = self.clock.now_ms().saturating_add(QUIT_TIMEOUT_MS);
+                (connection, self.owner, true, limit)
+            }
+            _ => return None,
+        };
+        let queue = self.inspect_queue(&mut connection, bound, |_| {});
+        self.finish_connection(connection, queue, admitted, limit)
+    }
+
+    fn owns_failure(&self, bound: Option<Context>, origin: FailureOrigin) -> bool {
         match origin {
             FailureOrigin::Setup(token) => self.setup_token == Some(token),
-            FailureOrigin::Bound(scope) => scope == context && self.owner == Some(scope),
+            FailureOrigin::Bound(scope) => bound == Some(scope),
         }
     }
 
-    // An error drops the moved operation and leaves the driver closed.
+    // A dead handle drops immediately. A live protocol violation can
+    // return an error with a quit still in progress.
     fn advance(
         &mut self,
         context: Context,
         mut state: State<B>,
     ) -> Result<(State<B>, Option<Event>), Failure> {
         if let State::Closing(connection) = &mut state {
-            if self.clock.now_ms() >= self.deadline
-                || self.backend.poll_quit(connection).is_ready()
-                || self.clock.now_ms() >= self.deadline
-            {
+            if self.clock.now_ms() >= self.deadline {
                 return Ok((State::Closed, None));
             }
-            return Ok((state, None));
+            return match self.backend.poll_quit(connection) {
+                Poll::Ready(Err(reason)) if reason.is_terminal() && self.terminal.is_none() => {
+                    Err(reason)
+                }
+                Poll::Pending if self.clock.now_ms() < self.deadline => Ok((state, None)),
+                _ => Ok((State::Closed, None)),
+            };
         }
-        if !matches!(state, State::Closed | State::Ready(..))
-            && self.clock.now_ms() >= self.deadline
-        {
-            self.expire_setup(&mut state);
-            return Err(Failure::Timeout);
-        }
+        let prefetched = match &mut state {
+            State::Ready(writes, _) => writes.prefetched.pop_front(),
+            _ => None,
+        };
         match state {
             State::Resolving(ref mut op, port) => {
                 if let Poll::Ready(result) = self.backend.poll_resolution(op) {
@@ -587,25 +830,85 @@ impl<B: Backend, C: Clock> Driver<B, C> {
             State::Authenticating(ref mut connection)
             | State::Synchronizing(ref mut connection)
             | State::Ready(_, ref mut connection) => {
-                if let Poll::Ready(result) = self.backend.poll_frame(connection) {
+                let result = prefetched.map_or_else(
+                    || self.backend.poll_frame(connection),
+                    |frame| Poll::Ready(Ok(frame)),
+                );
+                if let Poll::Ready(result) = result {
+                    let bound = self.owner.filter(|scope| *scope == context);
                     let frame = match result {
                         Ok(frame) => frame,
-                        Err((origin, reason)) if self.owns_failure(context, origin) => {
-                            return Err(reason)
+                        Err((origin, reason)) if self.owns_failure(bound, origin) => {
+                            return Err(self.dead_cause(connection, bound, reason))
                         }
                         Err(_) => return Ok((state, None)),
                     };
-                    if frame.context != context || frame.sequence <= self.sequence {
+                    if frame.sequence <= self.sequence {
+                        return Ok((state, None));
+                    }
+                    if frame.context != context {
+                        // A backend that broke the handoff barrier cannot
+                        // safely keep sending under the old room claim.
+                        if bound.is_some()
+                            && frame.context
+                                == Context::new(context.server, context.identity, context.epoch)
+                            && frame.incoming.placement().is_some()
+                        {
+                            return Err(self
+                                .release(state)
+                                .filter(|reason| reason.is_terminal())
+                                .unwrap_or(Failure::Protocol));
+                        }
                         return Ok((state, None));
                     }
                     // Consume even rejected results before admitting later requests.
                     self.sequence = frame.sequence;
+                    if frame.incoming == Incoming::Update(Update::Lost) {
+                        let reason = self.dead_cause(connection, bound, Failure::Lost);
+                        if reason.is_terminal() {
+                            return Err(reason);
+                        }
+                    }
                     return Self::on_frame(state, frame);
                 }
             }
             _ => {}
         }
         Ok((state, None))
+    }
+
+    fn finish_connection(
+        &mut self,
+        mut connection: B::Connection,
+        queue: QueueInspection,
+        admitted: bool,
+        limit: u64,
+    ) -> Option<Failure> {
+        if queue.dead.is_some() || !(admitted || queue.admitted) {
+            return queue.failure();
+        }
+        self.deadline = self
+            .clock
+            .now_ms()
+            .saturating_add(QUIT_TIMEOUT_MS)
+            .min(limit);
+        match self.backend.quit(&mut connection, self.deadline) {
+            Err(reason) if reason.is_terminal() => return Some(reason),
+            Ok(()) if self.clock.now_ms() < self.deadline => {
+                self.state = State::Closing(connection);
+            }
+            _ => {}
+        }
+        queue.failure()
+    }
+
+    /// Abandon an in-progress quit immediately. Use the candidate for a
+    /// rejected handoff or the issued context for an established connection.
+    /// This releases local resources without waiting for peer confirmation.
+    pub fn cancel_quit(&mut self, context: Context) {
+        if self.last == Some(context) && matches!(self.state, State::Closing(_)) {
+            self.state = State::Closed;
+        }
     }
 
     fn on_frame(state: State<B>, frame: Frame) -> Result<(State<B>, Option<Event>), Failure> {
@@ -645,6 +948,9 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         let State::Ready(writes, connection) = &mut self.state else {
             return Err(Error::NotReady);
         };
+        if !writes.prefetched.is_empty() {
+            return Err(Error::NotReady);
+        }
         if command.id.get() <= writes.last_id {
             return Err(Error::Duplicate);
         }
@@ -669,7 +975,7 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         }
         let operation = match self.backend.send(connection, command) {
             Err(Error::Closed) => {
-                self.state = State::Closed;
+                self.retain_failure(command.context);
                 return Err(Error::Closed);
             }
             result => result?,
@@ -685,6 +991,18 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         }
         writes.last_id = command.id.get();
         Ok(())
+    }
+
+    // The failed send admitted nothing. Release all handles synchronously,
+    // retaining only the cause for the owner's next poll.
+    fn retain_failure(&mut self, context: Context) {
+        let State::Ready(_, mut connection) = self.take_state() else {
+            unreachable!()
+        };
+        let queue = self.inspect_queue(&mut connection, Some(context), |_| {});
+        if let Some(reason) = queue.failure() {
+            self.retain(reason);
+        }
     }
 }
 
@@ -739,23 +1057,22 @@ impl<B: Backend, C: Clock> Transport for Driver<B, C> {
         if self.last != Some(context) || matches!(self.state, State::Closing(_)) {
             return;
         }
-        let (mut connection, limit) = match self.take_state() {
-            State::Synchronizing(connection) | State::AwaitingControl(_, connection) => {
-                (connection, self.deadline)
-            }
-            State::Ready(_, connection) => (connection, u64::MAX),
-            _ => return,
-        };
-        self.deadline = self
-            .clock
-            .now_ms()
-            .saturating_add(QUIT_TIMEOUT_MS)
-            .min(limit);
-        if self.backend.quit(&mut connection, self.deadline).is_ok()
-            && self.clock.now_ms() < self.deadline
-        {
-            self.state = State::Closing(connection);
+        let state = self.take_state();
+        if let Some(reason) = self.release(state).filter(|cause| cause.is_terminal()) {
+            self.retain(reason);
         }
+    }
+
+    fn cancel_reconnect(&mut self, owner: Context) {
+        if self.owner == Some(owner) {
+            if let Some(candidate) = self.last.filter(|last| *last != owner) {
+                self.disconnect(candidate);
+            }
+        }
+    }
+
+    fn terminal_failure(&self, context: Context) -> bool {
+        self.last == Some(context) && self.terminal.is_some()
     }
 }
 
@@ -797,5 +1114,11 @@ impl<B: Backend, C: Clock> Transport for &RefCell<Driver<B, C>> {
     }
     fn disconnect(&mut self, context: Context) {
         self.borrow_mut().disconnect(context);
+    }
+    fn cancel_reconnect(&mut self, owner: Context) {
+        self.borrow_mut().cancel_reconnect(owner);
+    }
+    fn terminal_failure(&self, context: Context) -> bool {
+        self.borrow().terminal_failure(context)
     }
 }
