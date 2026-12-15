@@ -83,7 +83,7 @@ impl Backend for Rc<Lab> {
     type Connection = Lease;
     type Request = Lease;
 
-    fn resolve(&mut self, _: Attempt) -> Result<Lease, Failure> {
+    fn resolve(&mut self, _: Attempt, _: u64) -> Result<Lease, Failure> {
         self.resolutions.set(self.resolutions.get() + 1);
         Ok(self.lease())
     }
