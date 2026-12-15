@@ -3,10 +3,11 @@
 //! See docs/client-init.md and third-party/HoneyBBQ/LICENSE.
 
 use super::{
-    init1::{ClientBuild, MobileOs},
+    init1::{ClientBuild, ClientPlatform},
     Authentication, PeerFingerprint, SetupToken, VerifiedPeer,
 };
 use crate::control::Context;
+use std::net::SocketAddr;
 
 #[cfg(test)]
 mod tests;
@@ -32,6 +33,7 @@ pub struct SetupBinding {
     context: Context,
     token: SetupToken,
     fingerprint: PeerFingerprint,
+    endpoint: Option<SocketAddr>,
 }
 
 impl SetupBinding {
@@ -46,6 +48,17 @@ impl SetupBinding {
     /// Fingerprint for the connection's authorization policy.
     pub fn fingerprint(&self) -> PeerFingerprint {
         self.fingerprint
+    }
+
+    /// Supply the authenticated transport's exact peer. The owner must check
+    /// that same route before providing input and submitting the command.
+    /// Without a route, encoding always requires the executable's platform.
+    pub fn bind_endpoint(mut self, endpoint: SocketAddr) -> Result<Self, Error> {
+        if endpoint.port() == 0 || self.endpoint.is_some_and(|bound| bound != endpoint) {
+            return Err(Error::StaleSetup);
+        }
+        self.endpoint = Some(endpoint);
+        Ok(self)
     }
 }
 
@@ -62,6 +75,7 @@ impl VerifiedPeer {
             context: self.context(),
             token: self.token,
             fingerprint: self.fingerprint(),
+            endpoint: None,
         })
     }
 }
@@ -105,7 +119,7 @@ pub struct ClientInput<'a> {
 /// build and app-specific hardware identifier treatment for this peer.
 /// The backend keeps capture closed for the muted join.
 ///
-/// Input is requested only after the setup binding and policy checks pass.
+/// Input is requested only after the setup, platform and policy checks pass.
 /// Each call consumes the binding, including on error.
 /// The consumer receives a private borrow for this call. Keep the command and
 /// its input out of logs, diagnostics and persistent state.
@@ -120,6 +134,9 @@ pub fn encode<'a>(
 ) -> Result<(), Error> {
     if authentication.context() != binding.context() || !binding.matches(authentication.token()) {
         return Err(Error::StaleSetup);
+    }
+    if !build.matches_platform(binding.endpoint) {
+        return Err(Error::Unauthorized);
     }
     validate_text(hardware_id, MAX_FIELD)?;
     if hardware_id.is_empty() {
@@ -138,8 +155,9 @@ pub fn encode<'a>(
     }
 
     let platform = match build.platform() {
-        MobileOs::Android => "Android",
-        MobileOs::Ios => "iOS",
+        ClientPlatform::Android => "Android",
+        ClientPlatform::Ios => "iOS",
+        ClientPlatform::Windows => "Windows",
     };
     let signature = encode_signature(build.signature());
     let offset = input.key_offset.to_string();

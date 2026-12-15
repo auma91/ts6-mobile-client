@@ -1,4 +1,5 @@
 use super::*;
+use crate::transport::init1::MobileOs;
 use std::cell::{Cell, RefCell};
 use std::num::NonZeroU64;
 
@@ -7,6 +8,16 @@ fn id(value: u64) -> NonZeroU64 {
 }
 
 fn setup() -> (Authentication, SetupBinding) {
+    let (authentication, binding) = unbound_setup();
+    (
+        authentication,
+        binding
+            .bind_endpoint(([127, 0, 0, 1], 9987).into())
+            .unwrap(),
+    )
+}
+
+fn unbound_setup() -> (Authentication, SetupBinding) {
     let context = Context::new(id(1), id(2), id(3));
     let token = SetupToken::allocate().unwrap();
     (
@@ -43,6 +54,75 @@ fn input(nickname: &str) -> ClientInput<'_> {
 }
 
 const PASSWORD_FIXTURE: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQ=";
+
+#[test]
+fn missing_or_remote_route_never_discloses_a_foreign_platform() {
+    for (platform, matches_host) in [
+        (ClientPlatform::Windows, cfg!(target_os = "windows")),
+        (ClientPlatform::Android, cfg!(target_os = "android")),
+        (ClientPlatform::Ios, cfg!(target_os = "ios")),
+    ] {
+        if matches_host {
+            continue;
+        }
+        let build = ClientBuild::new(platform, "Test 0.0", &[1; 64], 7).unwrap();
+        for remote in [false, true] {
+            let (authentication, mut binding) = unbound_setup();
+            if remote {
+                binding = binding
+                    .bind_endpoint(([192, 0, 2, 1], 9987).into())
+                    .unwrap();
+            }
+            assert_eq!(
+                encode(
+                    &authentication,
+                    binding,
+                    &build,
+                    "fixture-hwid",
+                    |_, _, _| panic!("mismatch reached policy"),
+                    |_| panic!("mismatch requested input"),
+                    |_| panic!("mismatch exposed a command"),
+                ),
+                Err(Error::Unauthorized)
+            );
+        }
+    }
+}
+
+#[test]
+fn windows_descriptor_uses_the_explicit_build_and_still_requires_a_matching_pin() {
+    let build = ClientBuild::new(ClientPlatform::Windows, "Test 0.0", &[1; 64], 7).unwrap();
+    for pin in [PeerFingerprint::new([6; 32]), PeerFingerprint::new([5; 32])] {
+        let (authentication, binding) = if cfg!(target_os = "windows") {
+            unbound_setup()
+        } else {
+            setup()
+        };
+        let matches_pin = binding.fingerprint() == pin;
+        let result = encode(
+            &authentication,
+            binding,
+            &build,
+            "fixture-hwid",
+            |setup, candidate, _| {
+                assert!(std::ptr::eq(candidate, &build));
+                setup.fingerprint() == pin
+            },
+            |_| {
+                assert!(matches_pin);
+                Ok(input("test"))
+            },
+            |command| {
+                assert!(matches_pin);
+                assert!(command.contains(r" client_version=Test\s0.0 client_platform=Windows "));
+                assert!(
+                    command.contains(&format!(" client_version_sign={}AQ== ", "AQEB".repeat(21)))
+                );
+            },
+        );
+        assert_eq!(result, matches_pin.then_some(()).ok_or(Error::Unauthorized));
+    }
+}
 
 #[test]
 fn emits_the_exact_ordered_command_after_authorization() {

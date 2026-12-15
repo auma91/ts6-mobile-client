@@ -29,16 +29,31 @@ const MAX_LEVEL: u32 = 4_000_000;
 const RETRY_MS: u64 = 1_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MobileOs {
+pub enum ClientPlatform {
     Android,
     Ios,
+    Windows,
+}
+
+// Keep existing mobile callers and synthetic vectors source-compatible.
+pub use ClientPlatform as MobileOs;
+
+impl ClientPlatform {
+    fn for_target(os: &str) -> Option<Self> {
+        match os {
+            "android" => Some(Self::Android),
+            "ios" => Some(Self::Ios),
+            "windows" => Some(Self::Windows),
+            _ => None,
+        }
+    }
 }
 
 /// Structurally checked build metadata, distinct from a user's identity.
 /// The caller must establish authorization and authenticity separately. A
 /// correctly sized signature alone provides neither. No fallback or defaults.
 pub struct ClientBuild<'a> {
-    platform: MobileOs,
+    platform: ClientPlatform,
     version: &'a str,
     signature: &'a [u8; 64],
     revision: NonZeroU32,
@@ -46,7 +61,7 @@ pub struct ClientBuild<'a> {
 
 impl<'a> ClientBuild<'a> {
     pub fn new(
-        platform: MobileOs,
+        platform: ClientPlatform,
         version: &'a str,
         signature: &'a [u8],
         revision: u32,
@@ -66,9 +81,17 @@ impl<'a> ClientBuild<'a> {
             revision: NonZeroU32::new(revision).ok_or(Failure::InvalidState)?,
         })
     }
-    pub fn platform(&self) -> MobileOs {
+    pub fn platform(&self) -> ClientPlatform {
         self.platform
     }
+
+    /// Only an approved loopback route may carry a foreign fixture platform.
+    /// Matching the executable target grants no build or peer authorization.
+    pub(super) fn matches_platform(&self, endpoint: Option<SocketAddr>) -> bool {
+        endpoint.is_some_and(|addr| addr.ip().is_loopback())
+            || ClientPlatform::for_target(std::env::consts::OS) == Some(self.platform)
+    }
+
     pub fn version(&self) -> &str {
         self.version
     }
