@@ -396,29 +396,74 @@ fn setup_quit_uses_only_the_remaining_budget_until_bound() {
     assert_eq!(lab.deadline.get(), SETUP_TIMEOUT_MS + QUIT_TIMEOUT_MS);
 }
 
+fn advance_setup(driver: &mut TestDriver, lab: &Lab, step: usize) {
+    match step {
+        0 => {}
+        1 => resolve(driver, lab),
+        2 => {
+            resolve(driver, lab);
+            driver.approve(context(), address()).unwrap();
+        }
+        3 => verify(driver, lab),
+        4 => {
+            verify(driver, lab);
+            driver.authenticate(context(), &keys()).unwrap();
+        }
+        5 => admit(driver, lab),
+        6 => synchronize(driver, lab),
+        _ => {
+            synchronize(driver, lab);
+            driver.disconnect(context());
+        }
+    }
+}
+
+#[test]
+fn cancelling_setup_is_idempotent_and_cannot_touch_a_bound_connection() {
+    for step in 0..=6 {
+        let (mut driver, lab, _) = start();
+        advance_setup(&mut driver, &lab, step);
+        let before = driver.phase();
+        let foreign = Context::new(context().server, id(99), context().epoch);
+        assert_eq!(driver.cancel_setup(foreign), Err(Failure::Stale));
+        assert_eq!(driver.phase(), before);
+        let expected = if step < 5 {
+            Phase::Closed
+        } else {
+            Phase::Closing
+        };
+        assert_eq!(driver.cancel_setup(context()), Ok(expected));
+        assert_eq!(driver.cancel_setup(context()), Ok(expected));
+        assert_eq!(lab.quits.get(), usize::from(step >= 5));
+        lab.drained.set(Some(Ok(())));
+        assert_eq!(driver.poll(), None);
+        assert_eq!(driver.phase(), Phase::Closed);
+        assert_eq!(lab.live.get(), 0);
+        assert_eq!(driver.start(context(), None), Err(Failure::Stale));
+        let next = Context::new(context().server, context().identity, id(4));
+        driver.start(next, None).unwrap();
+        assert_eq!(driver.cancel_setup(context()), Err(Failure::Stale));
+        assert_eq!(driver.phase(), Phase::Resolving);
+        assert_eq!(driver.cancel_setup(next), Ok(Phase::Closed));
+        assert_eq!(lab.live.get(), 0);
+    }
+    let (driver, lab, time) = connected();
+    let owner = client(&driver, time);
+    let bound = owner.snapshot().context;
+    assert_eq!(
+        driver.borrow_mut().cancel_setup(context()),
+        Err(Failure::Stale)
+    );
+    assert_eq!(driver.borrow_mut().cancel_setup(bound), Err(Failure::Stale));
+    assert_eq!(driver.borrow().phase(), Phase::Ready);
+    assert_eq!(lab.quits.get(), 0);
+}
+
 #[test]
 fn drop_releases_every_phase_and_only_admitted_connections_quit() {
     for step in 0..=7 {
         let (mut driver, lab, _) = start();
-        match step {
-            0 => {}
-            1 => resolve(&mut driver, &lab),
-            2 => {
-                resolve(&mut driver, &lab);
-                driver.approve(context(), address()).unwrap();
-            }
-            3 => verify(&mut driver, &lab),
-            4 => {
-                verify(&mut driver, &lab);
-                driver.authenticate(context(), &keys()).unwrap();
-            }
-            5 => admit(&mut driver, &lab),
-            6 => synchronize(&mut driver, &lab),
-            _ => {
-                synchronize(&mut driver, &lab);
-                driver.disconnect(context());
-            }
-        }
+        advance_setup(&mut driver, &lab, step);
         drop(driver);
         assert_eq!(lab.live.get(), 0);
         assert_eq!(lab.quits.get(), usize::from(step >= 5));
@@ -1227,7 +1272,9 @@ fn duplicate_placement_keeps_move_correlated_until_a_decisive_result() {
         );
         assert_eq!(control.terminal_receipts(after.cursor()).unwrap().len(), 1);
         assert_eq!(lab.live.get(), 1);
-        for (sequence, late) in (6..).zip([ack, MoveConfirmed(id(1), id(7)), deny]) {
+        // A duplicate in the current room carries no new placement.
+        let duplicate = MoveConfirmed(id(1), channel.unwrap_or(id(7)));
+        for (sequence, late) in (6..).zip([ack, duplicate, deny]) {
             frame(&lab, scope, sequence, Incoming::Update(late));
             assert_eq!(driver.borrow_mut().poll(), None);
         }
@@ -1267,6 +1314,117 @@ impl AudioSource for &RefCell<MockAudio> {
 
     fn stop_and_purge(&mut self) {
         self.borrow_mut().stop_and_purge();
+    }
+}
+
+#[test]
+fn late_paired_placement_after_denial_silences_the_old_room_without_reopening_the_move() {
+    let (driver, lab, time) = connected();
+    let audio = RefCell::new(MockAudio::default());
+    let mut control = Driver::ready(&driver, context(), &keys(), &audio, time).unwrap();
+    let scope = control.snapshot().context;
+    control
+        .submit(command(scope, 1, Intent::Move(id(5))))
+        .unwrap();
+    dispatch(&driver, &lab, &mut control, 3, Update::Ack(id(1), false));
+    let denied = control.snapshot().view.movement.unwrap();
+    assert_eq!(denied.outcome, Outcome::Denied);
+    let talk = Capability::Available(Evidence::Synthetic);
+    dispatch(
+        &driver,
+        &lab,
+        &mut control,
+        4,
+        Update::Permissions(
+            id(4),
+            Permissions {
+                talk,
+                ..Permissions::default()
+            },
+        ),
+    );
+    control
+        .update(scope, 5, Update::MicPermission(true))
+        .unwrap();
+    let generation = control.snapshot().view.capture_generation;
+    control
+        .submit(command(scope, 2, Intent::Press(generation)))
+        .unwrap();
+    let token = audio.borrow().registration().unwrap();
+    assert!(audio.borrow_mut().capture(token, 42));
+
+    let late = Update::MoveConfirmed(id(1), id(5));
+    frame(&lab, scope, 4, Incoming::Update(late));
+    assert_eq!(driver.borrow_mut().poll(), None);
+    assert!(control.can_transmit_audio(token));
+    frame(&lab, scope, 6, Incoming::Update(late));
+    let (origin, event) = driver.borrow_mut().poll().expect("fresh placement");
+    assert_eq!(event, Event::Update(6, Update::Placement(id(5))));
+    let Event::Update(seq, update) = event else {
+        unreachable!()
+    };
+    control.update(origin, seq, update).unwrap();
+    let after = control.snapshot();
+    assert_eq!(after.view.channel, Some(id(5)));
+    assert_eq!(after.view.movement, Some(denied));
+    assert_eq!(
+        control.terminal_receipts(after.cursor()).unwrap(),
+        &[denied]
+    );
+    assert_eq!(after.view.permissions, Permissions::default());
+    assert!(!after.view.microphone_open);
+    assert!(!control.can_transmit_audio(token));
+    assert_eq!(audio.borrow_mut().take(token), None);
+    assert!(!audio.borrow_mut().capture(token, 43));
+    assert_eq!(
+        control.submit(command(scope, 3, Intent::Press(generation))),
+        Err(Error::Stale)
+    );
+}
+
+#[test]
+fn late_placement_cannot_acknowledge_a_different_pending_move() {
+    for placed in [id(5), id(6)] {
+        let (driver, lab, time) = connected();
+        let mut control = client(&driver, time);
+        let scope = control.snapshot().context;
+        control
+            .submit(command(scope, 1, Intent::Move(id(5))))
+            .unwrap();
+        assert_eq!(
+            lab.sent.take(),
+            Some(command(scope, 1, Intent::Move(id(5))))
+        );
+        dispatch(&driver, &lab, &mut control, 3, Update::Ack(id(1), false));
+        control
+            .submit(command(scope, 2, Intent::Move(id(6))))
+            .unwrap();
+        assert_eq!(
+            lab.sent.take(),
+            Some(command(scope, 2, Intent::Move(id(6))))
+        );
+        let late = Update::MoveConfirmed(id(1), placed);
+        frame(&lab, scope, 4, Incoming::Update(late));
+        let Some((origin, Event::Update(seq, update))) = driver.borrow_mut().poll() else {
+            panic!("missing authoritative placement");
+        };
+        assert_eq!(update, Update::Placement(placed));
+        control.update(origin, seq, update).unwrap();
+        let view = control.snapshot().view;
+        assert_eq!(view.channel, Some(placed));
+        let movement = view.movement.unwrap();
+        assert_eq!(movement.command.id, id(2));
+        if placed == id(6) {
+            assert_eq!(movement.outcome, Outcome::Pending);
+            dispatch(&driver, &lab, &mut control, 5, Update::Ack(id(2), true));
+            assert_eq!(
+                control.snapshot().view.movement.unwrap().outcome,
+                Outcome::Accepted
+            );
+        } else {
+            assert_eq!(movement.outcome, Outcome::Uncertain);
+        }
+        assert_eq!(lab.live.get(), 1);
     }
 }
 
@@ -1449,7 +1607,7 @@ fn control_retires_real_operations_on_placement_timeout_and_close() {
 }
 
 #[test]
-fn placement_before_ack_does_not_leave_a_move_eligible_for_late_results() {
+fn placement_before_ack_keeps_only_the_new_placement_from_a_late_result() {
     let (driver, lab, time) = connected();
     let control = client(&driver, time);
     let scope = control.snapshot().context;
@@ -1468,7 +1626,10 @@ fn placement_before_ack_does_not_leave_a_move_eligible_for_late_results() {
         5,
         Incoming::Update(Update::MoveConfirmed(id(1), id(6))),
     );
-    assert_eq!(driver.poll(), None);
+    assert_eq!(
+        driver.poll(),
+        Some((scope, Event::Update(5, Update::Placement(id(6)))))
+    );
     assert_eq!(lab.live.get(), 1);
 }
 
@@ -1490,7 +1651,7 @@ fn backpressure_is_recoverable_but_a_closed_send_drops_the_connection_and_siblin
     assert_eq!(driver.phase(), Phase::Closed);
 }
 
-fn admit_next(driver: &mut TestDriver, lab: &Lab, previous: Context, current: Context) {
+fn authenticate_next(driver: &mut TestDriver, lab: &Lab, previous: Context, current: Context) {
     driver.start(current, None).unwrap();
     let tag = Attempt::from(current);
     lab.resolved.set(Some(Ok((tag, address()))));
@@ -1502,6 +1663,10 @@ fn admit_next(driver: &mut TestDriver, lab: &Lab, previous: Context, current: Co
     assert_eq!(driver.authenticate(previous, &keys()), Err(Failure::Stale));
     driver.authenticate(current, &keys()).unwrap();
     assert_eq!(lab.identity.take(), Some(current));
+}
+
+fn admit_next(driver: &mut TestDriver, lab: &Lab, previous: Context, current: Context) {
+    authenticate_next(driver, lab, previous, current);
     frame(lab, current, 1, Incoming::Admitted);
     assert_eq!(driver.poll(), Some((current, Event::Admitted)));
 }

@@ -10,7 +10,7 @@ fn admitted() -> Welcome {
     let mut decoder = Welcome::new(TOKEN);
     assert!(matches!(
         decoder.receive(TOKEN, b"initserver aclid=3"),
-        Ok(Step::Admitted)
+        Ok(Step::Admitted(Admission { token: TOKEN }))
     ));
     decoder
 }

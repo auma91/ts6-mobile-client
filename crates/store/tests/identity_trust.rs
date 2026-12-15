@@ -9,6 +9,7 @@ use ts6_store::{
 };
 
 mod driver;
+mod metadata;
 
 fn id(value: u64) -> NonZeroU64 {
     NonZeroU64::new(value).unwrap()
@@ -165,6 +166,76 @@ fn explicit_replacement_lock_and_failed_unlock_are_profile_local() {
     );
     assert_eq!(platform.calls.borrow().len(), before);
     assert_eq!(store.check_peer(b, Some(peer(2))), Ok(()));
+}
+
+#[test]
+fn invalid_direct_entry_cannot_replace_a_profile_bookmark() {
+    let mut store = Store::default();
+    let scope = Scope::new(id(1), id(2));
+    let profile = (scope.identity, id(31));
+    store.register_profile(profile.0, profile.1).unwrap();
+    let saved = id(20);
+    let endpoint = "[2001:db8::7]:9990";
+    store
+        .put_bookmark(scope, Bookmark::new(saved, endpoint.into()))
+        .unwrap();
+    for invalid in [
+        "",
+        "voice.invalid:0",
+        "voice.invalid:65536",
+        "a@voice.invalid",
+        "voice.invalid?x=y",
+        "voice.invalid/path",
+        "voice.invalid\n",
+    ] {
+        let entry = || Bookmark::new(saved, invalid.into());
+        assert!(matches!(
+            store.put_bookmark(scope, entry()),
+            Err(StoreError::InvalidEndpoint)
+        ));
+        let previous = store.bookmark(scope, saved).unwrap().unwrap();
+        assert_eq!(previous.endpoint(), endpoint);
+        assert_eq!(
+            previous.address().unwrap().explicit_port().unwrap().get(),
+            9990
+        );
+    }
+}
+
+#[test]
+fn unsupported_legacy_address_can_be_repaired_without_blocking_other_profiles() {
+    let first = Scope::new(id(1), id(2));
+    let other = Scope::new(id(1), id(3));
+    let saved = id(20);
+    let mut store = Store::from_v1(LegacyRecords {
+        profiles: vec![(first.identity, id(31)), (other.identity, id(32))],
+        peers: vec![(other, peer(1))],
+        bookmarks: vec![
+            (first, Bookmark::new(saved, "2001:db8::7".into())),
+            (other, Bookmark::new(saved, "voice.example.test".into())),
+        ],
+    });
+    assert_eq!(store.migrate(|| false), Err(MigrationError::CommitAborted));
+    assert_eq!(store.schema_version(), SchemaVersion::V1);
+    store.migrate(|| true).unwrap();
+    assert_eq!(store.check_peer(other, Some(peer(1))), Ok(()));
+    let unrelated = store.bookmark(other, saved).unwrap().unwrap();
+    assert_eq!(unrelated.endpoint(), "voice.example.test");
+    assert!(unrelated.address().is_ok());
+    let original = store.bookmark(first, saved).unwrap().unwrap();
+    assert_eq!(original.endpoint(), "2001:db8::7");
+    assert!(matches!(
+        original.address(),
+        Err(StoreError::InvalidEndpoint)
+    ));
+    let repaired = Bookmark::new(saved, "[2001:db8::7]".into());
+    assert!(store.put_bookmark(first, repaired).unwrap().is_some());
+    assert!(store
+        .bookmark(first, saved)
+        .unwrap()
+        .unwrap()
+        .address()
+        .is_ok());
 }
 
 #[test]

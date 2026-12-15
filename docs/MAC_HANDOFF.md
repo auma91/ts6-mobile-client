@@ -2,16 +2,43 @@
 
 **Android preview only.** Keep [the Windows milestone](https://github.com/auma91/ts6-mobile-client/issues/2) open. This [preview handoff](https://github.com/auma91/ts6-mobile-client/issues/21) leaves the signed candidate and device gates open. The Compose preview uses an in-memory demo adapter. The Rust engine, generated binding experiment and preview have separate entry points. No stock peer or live server result has been recorded. Do not ship the debug APK.
 
-## Reproduce the implementation
+## Reviewed Windows engine
 
-The implementation at [`14166d2`](https://github.com/auma91/ts6-mobile-client/commit/14166d2aae73f43bd639acfc13d8bac3e95a2f80) is on [`codex/windows-integration`](https://github.com/auma91/ts6-mobile-client/tree/codex/windows-integration). [Repository setup](https://github.com/auma91/ts6-mobile-client/actions/runs/49515156792), [offline interoperability](https://github.com/auma91/ts6-mobile-client/actions/runs/49515156880) and [Android preview](https://github.com/auma91/ts6-mobile-client/actions/runs/49515156884) passed on that revision.
+Use [449ecfbdb3eeceb5b32301fcaeab5be62c9109e1](https://github.com/auma91/ts6-mobile-client/commit/449ecfbdb3eeceb5b32301fcaeab5be62c9109e1) on [codex/windows-integration](https://github.com/auma91/ts6-mobile-client/tree/codex/windows-integration) for the Rust replay. [Repository setup](https://github.com/auma91/ts6-mobile-client/actions/runs/49570087997), [offline interoperability](https://github.com/auma91/ts6-mobile-client/actions/runs/49570088497) and [Android preview](https://github.com/auma91/ts6-mobile-client/actions/runs/49570088183) passed on this revision.
 
-Use a fresh trusted clone. Start with [Mac setup](macos-setup.md), [model routing](pstack-routing.md) and the [delivery procedure](delivery.md). Confirm the remote branch contains the exact implementation before testing. Keep this handoff open separately because the implementation commit predates this file.
+The coordinator verified 390 workspace tests in each of debug and release using locked, offline Cargo commands with all features enabled. Strict Clippy and Rustdoc, contracts, the Windows release build, both Android Rust targets and 51 Python QA tests also passed. All nine Rust binding chat tests passed in each of 30 release runs.
+
+Chat is opt-in on the Rust `Session` via `enable_chat`. Read `chat_view` for chat-only updates, which leave the control cursor unchanged and do not wake batch waits. Reconnect requires a fresh scope and membership before sending. Old feeds and drafts are rejected. An exact late echo can match a send marked uncertain after timeout, even after receipt release. The Rust path never resends automatically. Acknowledgements and echoes give no proof of recipient delivery. [Earlier chat review](https://github.com/auma91/ts6-mobile-client/issues/12#issuecomment-7739031193).
+
+The split-frame clock preserves the first sample timestamp across callback fragments. Chat, voice and interoperability replay evidence uses synthetic peers or fixtures. [Earlier split-frame clock review](https://github.com/auma91/ts6-mobile-client/issues/6#issuecomment-7738498889).
+
+### Earlier Windows engine evidence
+
+The earlier implementation at [`73dbce9`](https://github.com/auma91/ts6-mobile-client/commit/73dbce97096833c27d8f3618b53d9ad404589dec) is on [`codex/windows-integration`](https://github.com/auma91/ts6-mobile-client/tree/codex/windows-integration). [Repository setup](https://github.com/auma91/ts6-mobile-client/actions/runs/49555362394), [offline interoperability](https://github.com/auma91/ts6-mobile-client/actions/runs/49555362255) and [Android preview](https://github.com/auma91/ts6-mobile-client/actions/runs/49555362409) passed on that revision.
+
+- **Session.** Reviewed changes revoke old-room capture, retire transports after key failure, bound cancellation and support direct entry and profile recovery. [Session tests](https://github.com/auma91/ts6-mobile-client/issues/10#issuecomment-7736630337) use synthetic peers. [Chat](https://github.com/auma91/ts6-mobile-client/issues/12#issuecomment-7736938878) exchanges private text between two Rust sessions. Releasing a receipt preserves accepted text for a matching echo. Acknowledgement alone cannot establish delivery.
+- **Voice.** [The activation tests](https://github.com/auma91/ts6-mobile-client/issues/6#issuecomment-7737188383) cover 24 cases including fractional callbacks and send deadlines. The [Windows libopus 1.6.1 verifier](../experiments/opus/README.md) passed three tests. Two Rust sessions sent 1,000 frames each at 32 kbit/s over local UDP. Each datagram matched the peer's bytes before decoding. Tones, setup and timing were synthetic. This leaves TeamSpeak framing, speech quality and device latency open.
+- **Rust checks.** All 374 workspace tests passed in each profile, along with formatting, strict Clippy, Rustdoc, contracts and Windows release compilation. Both Android Rust targets built with `ts6-bindings/native-audio`. The two QA suites passed 51 tests. Sample and replay covered 21 TS3 and 27 TS6 checkpoints per run. All four live cells remain unverified.
+- **Binding experiment.** The [JVM run](../bindings/probe/README.md) delivered 10,000 ordered changes in 625 batches, recovered at revision 10101, cancelled 100 operations and closed twice with zero remaining handles or continuations. Generated Kotlin emitted unused-expression warnings. The [Android fixture](../bindings/android/README.md) passed packaging checks for ARM64 and x86_64 and three runs on a disposable API 37 x86_64 emulator. The fixture is separate from the Compose demo.
+
+Use Git blob SHA-256 for the lockfiles. The APK hash identifies only the locally tested debug fixture.
+
+```text
+86875d791350dffdf3f954b3dbea3e59f9f8491df8e38eb2c3f2eb21bcb8296d  Cargo.lock
+74699269b142b60187b940693628cf32dca02ba801d0b2ae4c39942e111ba100  experiments/opus/Cargo.lock
+ac4c5110da505b7cba9b2bae39b6003fec75605e8296b07b68ba620fbbb884a3  probe-debug.apk
+```
+
+## Reproduce the engine and room-change regression
+
+The earlier [additional binding test](https://github.com/auma91/ts6-mobile-client/commit/f3f0c0f02c5f2d705f7fc899e6b28d10ae4da48a) brought the total to 375 tests in each profile. It runs activation alongside playback, changes rooms with queued and partial audio, checks for old-room leakage and verifies fresh playback. Only the test file differs from the earlier implementation at `73dbce9`. The Android demo and the binding fixture have separate build instructions.
+
+Use a fresh trusted clone. Start with [Mac setup](macos-setup.md) and [model routing](pstack-routing.md). Keep this handoff open separately. The replay revision below includes the room-change regression.
 
 ```sh
 set -eu
 git fetch origin codex/windows-integration
-revision=14166d2aae73f43bd639acfc13d8bac3e95a2f80
+revision=449ecfbdb3eeceb5b32301fcaeab5be62c9109e1
 git merge-base --is-ancestor "$revision" origin/codex/windows-integration
 git switch --detach "$revision"
 test -z "$(git status --porcelain)"
@@ -21,7 +48,7 @@ cargo fmt --all -- --check
 cargo test --workspace --all-features --locked --offline
 cargo test --workspace --all-features --release --locked --offline
 cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --offline --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --locked --offline --no-deps
 python3 -B scripts/check_contract.py
 python3 -B -m unittest discover -s qa/tests
 python3 -B qa/coverage/inventory.py
@@ -43,7 +70,11 @@ python3 -B scripts/check_contract.py --kotlinc "$kotlinc_path"
 
 Verify that the Kotlin reader runs and rejects all 21 corrupted traces. Compare the [fixture inputs](../fixtures/session.sha256) and the digests below. Follow the [fixture recipe](../fixtures/README.md) for bytecode validation. Synthetic replay does not establish server compatibility.
 
-## Windows evidence
+## Original Android preview evidence
+
+The implementation at [`14166d2`](https://github.com/auma91/ts6-mobile-client/commit/14166d2aae73f43bd639acfc13d8bac3e95a2f80) is on [`codex/windows-integration`](https://github.com/auma91/ts6-mobile-client/tree/codex/windows-integration). [Repository setup](https://github.com/auma91/ts6-mobile-client/actions/runs/49515156792), [offline interoperability](https://github.com/auma91/ts6-mobile-client/actions/runs/49515156880) and [Android preview](https://github.com/auma91/ts6-mobile-client/actions/runs/49515156884) passed on that revision.
+
+The rest of this section records that earlier revision. To reproduce its results, use `revision=14166d2aae73f43bd639acfc13d8bac3e95a2f80` in the checkout above. Its debug APKs and root lockfile hash belong to that build. The current branch includes [later Android search changes](https://github.com/auma91/ts6-mobile-client/commit/5b805e634d280678e3e9e16abcd60033a3bd311a). Repeat device testing on the intended candidate.
 
 The portable Rust workspace and demo were tested separately. A fresh Windows clone from GitHub at the implementation SHA passed the repository check and matched all six contract digests. Both synthetic profiles reported zero mismatches. The implementation and fresh clone were clean afterward. See [the active project](https://github.com/users/auma91/projects/4/views/1) for issue status.
 
@@ -102,7 +133,7 @@ The [final #56 checks](https://github.com/auma91/ts6-mobile-client/pull/56#issue
 
 - [Connection and server identity](https://github.com/auma91/ts6-mobile-client/issues/10#issuecomment-7728386226) need a documented, permitted route for truthful client identification. Follow the [adapter assessment](adapter-assessment.md). Keep server trust approval before sensitive operations. The offline opening exchange stops before identity use. Do not reuse another client's version material.
 - [Stock comparison](https://github.com/auma91/ts6-mobile-client/issues/9) has a [71-operation plan](../qa/coverage/README.md) and four untested combinations. Cover self-hosted and commercially hosted TS3 and TS6 servers. Record exact official builds, endpoint roles, server configuration, negative controls and observed outcomes. Login, populated channels, chat in both directions, reconnect and duplex voice all require live evidence. Never put server settings, captures or private data in a worker checkout or report.
-- [Voice](https://github.com/auma91/ts6-mobile-client/issues/6) and [workflows](https://github.com/auma91/ts6-mobile-client/issues/12) retain review holds on [voice activation](https://github.com/auma91/ts6-mobile-client/pull/47) and the local `codex/issue-12-messages` branch at `1e9c8365ab631c92158a5893c43279912ea5e898`. The review service rejected follow-up requests. The chat branch is preserved in the Windows repository only and will be absent from a fresh clone. Retain [the earlier voice PR](https://github.com/auma91/ts6-mobile-client/pull/45) and the original evidence. Obtain a genuine independent recheck before integration.
+- [Voice activation](https://github.com/auma91/ts6-mobile-client/commit/bb68f3cce88270572ceb4b89a9e16c8e3265b904) and [chat](https://github.com/auma91/ts6-mobile-client/commit/5d71d981ca60b4d7f8a95115613d1e63cb7d267d) passed independent rechecks on the linked revisions. The original drafts and local branches remain separate. Test both features through the authorized adapter with a stock peer before claiming compatibility.
 - [Storage](https://github.com/auma91/ts6-mobile-client/issues/11) requires native persistence and deletion, lock and recovery tests, backup exclusion, export and platform security validation. Synthetic store and Keystore tests cannot prove hardware backing or safe restoration.
 - [Hardware voice](https://github.com/auma91/ts6-mobile-client/issues/13) requires physical Android hardware, Bluetooth and other routes, interruptions, real speech and measured latency. [Media qualification](https://github.com/auma91/ts6-mobile-client/issues/14) needs the live path, authorized endpoints and cleared rights before sharing or viewing can qualify. Keep capabilities separate for each server and build.
 - [Native integration](https://github.com/auma91/ts6-mobile-client/issues/15) depends on the core workflows, Android UI and hardware voice. Track [Android polish](https://github.com/auma91/ts6-mobile-client/issues/7), [media](https://github.com/auma91/ts6-mobile-client/issues/16), [advanced workflows](https://github.com/auma91/ts6-mobile-client/issues/17), [messaging](https://github.com/auma91/ts6-mobile-client/issues/18) and [release qualification](https://github.com/auma91/ts6-mobile-client/issues/19). Spoken accessibility, physical input and performance, rights and notices, signed APK and AAB, clean upgrade and rollback remain open.

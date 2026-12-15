@@ -73,11 +73,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ts6-bindings"
+version = "0.1.0"
+dependencies = [
+ "ts6-audio",
+ "ts6-session",
+]
+
+[[package]]
 name = "ts6-codec-probe"
 version = "0.0.0"
 dependencies = [
  "audiopus",
  "ts6-audio",
+ "ts6-bindings",
+ "ts6-session",
 ]
 
 [[package]]
