@@ -17,6 +17,9 @@ use ts6_session::control::{Control, Phase, HISTORY};
 use ts6_session::ports::{AudioSource, Clock, KeyPort, Transport};
 use ts6_session::transport::{Backend, Driver};
 
+#[cfg(feature = "native-audio")]
+mod duplex;
+
 pub use ts6_session::control::{
     Batch, Change, Command, Context, Cursor, Error, Receipt, ReceiptId, Room, Snapshot, Update,
     SCHEMA,
@@ -89,6 +92,8 @@ pub struct Session<T: Transport, A: AudioSource, C: Clock> {
 }
 
 struct State<T: Transport, A: AudioSource, C: Clock> {
+    #[cfg(feature = "native-audio")]
+    playback: Option<ts6_audio::PlaybackGuard>,
     owner: Owner<T, A, C>,
     subscribed: bool,
     resync_after_cancel: bool,
@@ -125,6 +130,8 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
         };
         Self {
             state: Mutex::new(State {
+                #[cfg(feature = "native-audio")]
+                playback: None,
                 owner,
                 subscribed: false,
                 resync_after_cancel: false,
@@ -186,7 +193,9 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
 
     /// Pass the context captured at registration, even if the session reconnected.
     pub fn update(&self, context: Context, sequence: u64, update: Update) -> Result<(), Error> {
-        self.change(|control| control.update(context, sequence, update))
+        self.apply(matches!(update, Update::Interrupted), |control| {
+            control.update(context, sequence, update)
+        })
     }
 
     pub fn replace_tree(
@@ -216,9 +225,9 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
         })
     }
 
-    /// Close local capture gates without waiting for the subscriber or its cursor.
+    /// Stop local capture and playback without waiting for the subscriber.
     pub fn interrupt(&self) -> Result<(), Error> {
-        self.change(|control| {
+        self.apply(true, |control| {
             control.interrupt();
             Ok(())
         })
@@ -273,6 +282,8 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
                 }
                 Owner::Open(control) => Box::new(Recovery::read(control)),
             };
+            #[cfg(feature = "native-audio")]
+            drop(state.playback.take());
             let closing = Owner::Closing {
                 previous,
                 result: Arc::new(OnceLock::new()),
@@ -329,14 +340,38 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
         &self,
         apply: impl FnOnce(&mut Control<T, A, C>) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        self.apply(false, apply)
+    }
+
+    fn apply(
+        &self,
+        _interrupt: bool,
+        apply: impl FnOnce(&mut Control<T, A, C>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let (result, waiter, closed_control) = {
             let mut state = self.lock();
-            let Owner::Open(control) = &mut state.owner else {
+            let State {
+                owner,
+                #[cfg(feature = "native-audio")]
+                playback,
+                ..
+            } = &mut *state;
+            let Owner::Open(control) = owner else {
                 return Err(Error::Closed);
             };
-            let before = control.snapshot().cursor();
+            let before = control.snapshot();
             let result = apply(control);
             let after = control.snapshot();
+            // An unmatched move can still carry authoritative placement.
+            #[cfg(feature = "native-audio")]
+            if (_interrupt && result.is_ok())
+                || after.context != before.context
+                || after.view.channel != before.view.channel
+                || after.view.phase != Phase::Ready
+                || after.view.deafened
+            {
+                *playback = None;
+            }
             // A rejected operation may also retire the session during teardown.
             if after.view.phase == Phase::Closed {
                 let closed = Owner::Closed(Box::new(Recovery::read(control)));
@@ -345,7 +380,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
                 };
                 (result, state.waiter.take(), Some(control))
             } else {
-                let waiter = if before != after.cursor() {
+                let waiter = if before.cursor() != after.cursor() {
                     state.waiter.take()
                 } else {
                     None

@@ -12,6 +12,17 @@ struct Route {
 /// PCM producer owned by the non-real-time playout worker.
 pub struct PlaybackWriter(Arc<Route>);
 
+/// A session owner can revoke playback without borrowing the playout worker.
+/// Dropping this guard permanently silences this route, including partial PCM.
+#[must_use]
+pub struct PlaybackGuard(Arc<Route>);
+
+impl Drop for PlaybackGuard {
+    fn drop(&mut self) {
+        self.0.ring.close();
+    }
+}
+
 /// Unique device output endpoint. Use one callback at a time.
 pub struct PlaybackCallback {
     route: Arc<Route>,
@@ -42,6 +53,12 @@ pub fn playback() -> (PlaybackWriter, PlaybackCallback) {
 }
 
 impl PlaybackWriter {
+    /// Keep the guard until the session or route is retired. Dropping any
+    /// guard or endpoint closes the same ring, even during a concurrent push.
+    pub fn guard(&self) -> PlaybackGuard {
+        PlaybackGuard(Arc::clone(&self.0))
+    }
+
     /// Queue one mixed frame. Drops the newest frame if the ring is full.
     pub fn queue(&mut self, pcm: &PcmFrame) -> bool {
         self.0.ring.push(pcm, 0)
