@@ -26,3 +26,10 @@ jobs:
           for profile in ts3 ts6; do
             python3 -B qa/interop.py sample "$profile" | python3 -B qa/interop.py compare
           done
+      - name: Replay and compare synthetic faults
+        shell: bash
+        run: |
+          set -e -o pipefail
+          for profile in ts3 ts6; do
+            python3 -B qa/interop.py replay "$profile" | python3 -B qa/interop.py compare
+          done

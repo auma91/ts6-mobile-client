@@ -1,10 +1,15 @@
-"""Compare sanitized observations with versioned offline lab scenarios."""
+"""Produce or compare observations for versioned offline lab scenarios."""
 
 import json
 import re
 import stat
 import sys
 from pathlib import Path
+
+if __package__:
+    from .replay import run_case
+else:
+    from replay import run_case
 
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -94,7 +99,7 @@ def valid_field(field, value):
     return type(value) is str and value in ENUM_FIELDS.get(field, ())
 
 
-def load_catalogue():
+def load_catalogue(*, check_expectations=True):
     document = read_file(FIXTURES / "scenarios.json")
     if not has_fields(document, {"schema", "cases"}) or document["schema"] != 1:
         raise InvalidInput
@@ -116,7 +121,8 @@ def load_catalogue():
                     or not bounded_integer(at_ms) or not bounded_integer(deadline)
                     or not previous_deadline < at_ms <= deadline):
                 raise InvalidInput
-            if not step["expect"] or not all(valid_field(*item) for item in step["expect"].items()):
+            if check_expectations and (
+                    not step["expect"] or not all(valid_field(*item) for item in step["expect"].items())):
                 raise InvalidInput
             previous_deadline = deadline
             seen_steps.add(step_id)
@@ -246,6 +252,11 @@ def main(args):
             profile = args[1]
             emit(sample(plans_for(load_catalogue(), profile), profile))
             return 0
+        if len(args) == 2 and args[0] == "replay" and args[1] in PROFILES:
+            profile = args[1]
+            plans = plans_for(load_catalogue(check_expectations=False), profile)
+            emit({"schema": 1, "profile": profile, "cases": [run_case(plan, profile) for plan in plans]})
+            return 0
         if args and args[0] == "compare" and len(args) <= 2:
             trace = read_observations(args[1:])
             if type(trace) is not dict or trace.get("profile") not in PROFILES:
@@ -258,7 +269,7 @@ def main(args):
     except (InvalidInput, OSError, ValueError, RecursionError, KeyError, TypeError, AttributeError, StopIteration):
         print("Rejected interoperability input.", file=sys.stderr)
         return 2
-    print("Usage: interop.py sample {ts3|ts6} or interop.py compare [FILE]", file=sys.stderr)
+    print("Usage: interop.py {sample|replay} {ts3|ts6} or interop.py compare [FILE]", file=sys.stderr)
     return 2
 
 
