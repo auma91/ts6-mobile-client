@@ -27,10 +27,6 @@ impl<T: Transport, C: Clock> Session<T, CaptureSource, C> {
         &self,
         cursor: Cursor,
     ) -> Result<(PlaybackWriter, PlaybackCallback), Error> {
-        let mut state = self.lock();
-        let Owner::Open(control) = &mut state.owner else {
-            return Err(Error::Closed);
-        };
-        control.start_playback(cursor)
+        self.change(|control| control.start_playback(cursor))
     }
 }

@@ -5,6 +5,7 @@ type Endpoint = Session<MockTransport, CaptureSource, FakeClock>;
 
 #[derive(Default)]
 struct Probe {
+    now: std::cell::Cell<u64>,
     callback: std::cell::RefCell<Option<ts6_audio::PlaybackCallback>>,
     rendered: std::cell::Cell<Option<(usize, i16)>>,
 }
@@ -23,13 +24,60 @@ impl Transport for &Probe {
     fn enqueue(&mut self, _: Command) -> Result<(), Error> {
         Ok(())
     }
-    fn complete(&mut self, _: Context, _: NonZeroU64) {}
+    fn complete(&mut self, _: Context, _: NonZeroU64) {
+        self.observe();
+    }
     fn cancel(&mut self, _: Context, _: NonZeroU64) {
         self.observe();
     }
     fn disconnect(&mut self, _: Context) {
         self.observe();
     }
+}
+
+#[test]
+fn contradictory_move_denial_silences_playback_before_completion() {
+    let probe = Probe::default();
+    let s = moving(&probe);
+    let c = s.snapshot().context;
+    s.update(c, 1, Update::Placement(id(5))).unwrap();
+    let (mut writer, callback) = s.start_playback(s.snapshot().cursor()).unwrap();
+    assert!(writer.queue(&[24; FRAME_SAMPLES]));
+    probe.callback.replace(Some(callback));
+    s.update(c, 2, Update::Ack(id(1), false)).unwrap();
+    assert_eq!(probe.rendered.get(), Some((0, 0)));
+    assert_eq!(s.snapshot().view.phase, Phase::Reconnecting);
+}
+
+impl ts6_session::ports::Clock for &Probe {
+    fn now_ms(&self) -> u64 {
+        self.now.get()
+    }
+}
+
+fn moving(probe: &Probe) -> Session<&Probe, CaptureSource, &Probe> {
+    let (source, _) = capture_source();
+    let s = Session::open(
+        Control::ready(candidate(), id(4), &keys(candidate()), probe, source, probe).unwrap(),
+    );
+    s.submit(command(s.snapshot().context, 1, Intent::Move(id(5))))
+        .unwrap();
+    s
+}
+
+#[test]
+fn playback_admission_drives_move_timeout_even_without_a_host_tick() {
+    let probe = Probe::default();
+    let s = moving(&probe);
+    let cursor = s.snapshot().cursor();
+    let (mut writer, callback) = s.start_playback(cursor).unwrap();
+    assert!(writer.queue(&[24; FRAME_SAMPLES]));
+    probe.callback.replace(Some(callback));
+    probe.now.set(ts6_session::control::ACK_TIMEOUT_MS);
+    assert!(matches!(s.start_playback(cursor), Err(Error::NotReady)));
+    assert_eq!(s.snapshot().view.phase, Phase::Reconnecting);
+    assert_eq!(probe.rendered.get(), Some((0, 0)));
+    assert!(!writer.queue(&[24; FRAME_SAMPLES]));
 }
 
 #[test]
