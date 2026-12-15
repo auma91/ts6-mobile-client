@@ -12,14 +12,29 @@ use super::{
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-/// Bounds for the local handoff. The platform must bound input before decryption.
-pub const MAX_METADATA_BYTES: usize = 1024 * 1024;
+/// Limit registrations independently of bookmark, pin and recent edits.
+/// Recovery may have to replay native registrations against older details.
+pub const MAX_PROFILES: usize = 4096;
+const DETAIL_BYTES: usize = 1024 * 1024;
+/// The native owner must bound input before decryption. Allow one MiB for
+/// details plus the version, generation, count and fixed registration rows.
+pub const MAX_METADATA_BYTES: usize =
+    FORMAT.len() + ID_BYTES + 4 + MAX_PROFILES * MIN_PROFILE_BYTES + DETAIL_BYTES;
 const FORMAT: &[u8; 5] = b"TS6M\x01";
 // Two IDs, three counts and the recents flag, even in an empty profile.
-pub(super) const MIN_PROFILE_BYTES: usize = 29;
+const MIN_PROFILE_BYTES: usize = 29;
 pub(super) const ID_BYTES: usize = 8;
 pub(super) const PIN_BYTES: usize = ID_BYTES + 32;
 pub(super) const BOOKMARK_BYTES: usize = 2 * ID_BYTES + 4;
+
+pub(super) fn reserve_profile(
+    profiles: &super::Profiles,
+) -> std::result::Result<(), super::StoreError> {
+    if profiles.len() >= MAX_PROFILES {
+        return Err(super::StoreError::MetadataFull);
+    }
+    Ok(())
+}
 
 // Check before mutation or native publication, including backup restore.
 // Aggregate endpoint lengths so saving a bookmark never scans every address.
@@ -27,16 +42,14 @@ pub(super) fn reserve(
     profiles: &super::Profiles,
     growth: usize,
 ) -> std::result::Result<(), super::StoreError> {
-    let header = FORMAT.len() + ID_BYTES + 4;
-    let used = profiles.values().fold(header, |total, p| {
+    let used = profiles.values().fold(0, |total, p| {
         total
-            + MIN_PROFILE_BYTES
             + PIN_BYTES * p.peers.len()
             + BOOKMARK_BYTES * p.bookmarks.len()
             + p.endpoint_bytes
             + ID_BYTES * p.recents.len()
     });
-    if used.saturating_add(growth) > MAX_METADATA_BYTES {
+    if used.saturating_add(growth) > DETAIL_BYTES {
         return Err(super::StoreError::MetadataFull);
     }
     Ok(())
@@ -171,6 +184,9 @@ impl Store {
         if count > input.0.len() / MIN_PROFILE_BYTES {
             return Err(MetadataError::Format);
         }
+        if count > MAX_PROFILES || input.0.len() - count * MIN_PROFILE_BYTES > DETAIL_BYTES {
+            return Err(MetadataError::TooLarge);
+        }
         if count != inventory.len() {
             return Err(MetadataError::Inventory);
         }
@@ -250,6 +266,9 @@ impl Store {
         if bytes.len() > MAX_METADATA_BYTES {
             return Err(MetadataError::TooLarge);
         }
+        if current.len() > MAX_PROFILES || removed.len() > MAX_PROFILES {
+            return Err(MetadataError::TooLarge);
+        }
         if removed.len() > bytes.len() / MIN_PROFILE_BYTES || added.len() > current.len() {
             return Err(MetadataError::Inventory);
         }
@@ -272,8 +291,6 @@ impl Store {
         for (identity, _) in removed {
             profiles.remove(identity);
         }
-        reserve(profiles, added.len().saturating_mul(MIN_PROFILE_BYTES))
-            .map_err(|_| MetadataError::TooLarge)?;
         for &(identity, handle) in added {
             let instance = ProfileInstance::new(Arc::clone(&owner), identity, handle);
             profiles.insert(identity, Profile::locked(instance));

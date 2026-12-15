@@ -138,7 +138,7 @@ fn pending_backup_and_oversized_metadata_never_invoke_the_commit_port() {
 }
 
 #[test]
-fn near_full_store_refuses_growth_before_registration_or_recovery() {
+fn unsaved_bookmark_removal_cannot_break_journal_recovery() {
     let mut store = Store::default();
     let scope = Scope::new(id(3), id(1));
     store.register_profile(scope.identity, id(2)).unwrap();
@@ -148,52 +148,98 @@ fn near_full_store_refuses_growth_before_registration_or_recovery() {
             .put_bookmark(scope, Bookmark::new(id(n), host.clone()))
             .unwrap();
     }
+    // Leave fewer bytes than an empty profile requires in the details budget.
+    store
+        .put_bookmark(scope, Bookmark::new(id(4003), "voice.example.test".into()))
+        .unwrap();
     let bytes = save(&store);
-    assert_eq!(bytes.len(), MAX_METADATA_BYTES - 6);
     assert_eq!(
-        store.check_profile_capacity(id(3)),
-        Err(StoreError::MetadataFull)
+        store
+            .put_bookmark(scope, Bookmark::new(id(5000), "new.invalid".into()))
+            .err(),
+        Some(StoreError::MetadataFull)
     );
-    assert_eq!(
-        store.prepare_identity_restore(id(3)),
-        Err(StoreError::MetadataFull.into())
-    );
-    assert_eq!(
-        store.register_profile(id(3), id(4)),
-        Err(StoreError::MetadataFull)
-    );
-    assert!(store
-        .put_bookmark(scope, Bookmark::new(id(5000), "new.invalid".into()))
-        .is_err());
     let proposed = store.prepare_peer(scope, peer(1)).unwrap();
     assert_eq!(store.confirm_peer(proposed), Err(StoreError::MetadataFull));
-    assert_eq!(save(&store), bytes);
-    let new = (id(3), id(4));
-    assert!(matches!(
-        Store::recover_inventory(&bytes, id(7), &[(id(1), id(2)), new], &[], &[new]),
-        Err(MetadataError::TooLarge)
-    ));
-    let mut store = Store::reopen(&bytes, id(7), &[(id(1), id(2))]).unwrap();
-    assert_eq!(
-        store.check_profile_capacity(id(3)),
-        Err(StoreError::MetadataFull)
-    );
-    store.remove_bookmark(scope, id(1)).unwrap();
     assert_eq!(store.check_profile_capacity(id(3)), Ok(()));
-    store.register_profile(new.0, new.1).unwrap();
-    assert!(save(&store).len() <= MAX_METADATA_BYTES);
+    store.remove_bookmark(scope, id(1)).unwrap();
+    store.register_profile(id(3), id(4)).unwrap();
+    assert_eq!(
+        store.checkpoint(id(8), |_| false),
+        Err(MetadataError::Commit)
+    );
+    let current = [(id(1), id(2)), (id(3), id(4))];
+    let restored = Store::recover_inventory(&bytes, id(7), &current, &[], &current[1..]).unwrap();
+    assert_eq!(
+        restored.bookmark(scope, id(1)).unwrap().unwrap().endpoint(),
+        host
+    );
+    let recovered = save(&restored);
+    assert_eq!(recovered.len(), bytes.len() + 29);
+    assert!(Store::reopen(&recovered, id(7), &current).is_ok());
 }
 
 #[test]
-fn registration_above_256_still_fits_the_metadata_budget() {
+fn oversized_legacy_rows_can_be_returned_intact_for_repair_and_retry() {
+    let scope = Scope::new(id(3), id(1));
+    let host = [63, 63, 63, 50].map(|size| "a".repeat(size)).join(".");
+    let mut store = Store::from_v1(LegacyRecords {
+        profiles: vec![(id(1), id(2))],
+        bookmarks: (1..=4003)
+            .map(|n| (scope, Bookmark::new(id(n), host.clone())))
+            .collect(),
+        ..Default::default()
+    });
+    assert_eq!(
+        store.migrate(|| panic!()),
+        Err(MigrationError::InvalidRecords(StoreError::MetadataFull))
+    );
+    let Ok(mut rows) = store.into_legacy_records() else {
+        panic!("legacy rows lost")
+    };
+    assert_eq!(rows.bookmarks.len(), 4003);
+    assert_eq!(rows.bookmarks.pop().unwrap().1.endpoint(), host);
+    let mut repaired = Store::from_v1(rows);
+    repaired.migrate(|| true).unwrap();
+    let Err(repaired) = repaired.into_legacy_records() else {
+        panic!("current store was consumed")
+    };
+    assert_eq!(
+        repaired.bookmark(scope, id(1)).unwrap().unwrap().endpoint(),
+        host
+    );
+    assert!(save(&repaired).len() <= MAX_METADATA_BYTES);
+}
+
+#[test]
+fn registration_limit_matches_snapshot_recovery_and_native_preflight() {
     let mut store = Store::default();
-    let inventory: Vec<_> = (1..=257).map(|i| (id(i), id(i + 1000))).collect();
+    let last = ts6_store::MAX_PROFILES as u64;
+    let inventory: Vec<_> = (1..=last).map(|i| (id(i), id(i + 1000))).collect();
     for &(identity, handle) in &inventory {
         store.register_profile(identity, handle).unwrap();
     }
     let bytes = save(&store);
+    assert_eq!(
+        store.check_profile_capacity(id(last + 1)),
+        Err(StoreError::MetadataFull)
+    );
+    assert_eq!(
+        store.prepare_identity_restore(id(last + 1)),
+        Err(StoreError::MetadataFull.into())
+    );
+    assert_eq!(
+        store.register_profile(id(last + 1), id(last + 1001)),
+        Err(StoreError::MetadataFull)
+    );
     let fresh = Store::reopen(&bytes, id(7), &inventory).unwrap();
     assert_eq!(save(&fresh), bytes);
+    let mut too_many = inventory;
+    too_many.push((id(last + 1), id(last + 1001)));
+    assert!(matches!(
+        Store::recover_inventory(&bytes, id(7), &too_many, &[], &too_many[last as usize..]),
+        Err(MetadataError::TooLarge)
+    ));
 }
 
 #[test]
