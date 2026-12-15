@@ -99,8 +99,10 @@ fn store_pin_gates_clientinit_in_backend_authenticate() {
     lab.fingerprint.set(2);
     let mut changed = Driver::new(&lab, FixedClock);
     verify(&mut changed, candidate);
-    let evidence = changed.take_verified_peer(candidate).unwrap();
-    probe.binding.set(Some(evidence.client_init_binding()));
+    let mut evidence = changed.take_verified_peer(candidate).unwrap();
+    probe.binding.set(evidence.take_client_init_binding());
+    let duplicate = evidence.take_client_init_binding();
+    assert!(duplicate.is_none(), "second binding must be impossible");
     let keys = store.connection_keys(evidence, &platform);
     assert_eq!(
         changed.authenticate(candidate, &keys),
@@ -114,8 +116,10 @@ fn store_pin_gates_clientinit_in_backend_authenticate() {
     lab.fingerprint.set(1);
     let mut fresh = Driver::new(&lab, FixedClock);
     verify(&mut fresh, candidate);
-    let evidence = fresh.take_verified_peer(candidate).unwrap();
-    probe.binding.set(Some(evidence.client_init_binding()));
+    let mut evidence = fresh.take_verified_peer(candidate).unwrap();
+    probe.binding.set(evidence.take_client_init_binding());
+    let duplicate = evidence.take_client_init_binding();
+    assert!(duplicate.is_none(), "second binding must be impossible");
     let keys = store.connection_keys(evidence, &platform);
     fresh.authenticate(candidate, &keys).unwrap();
     assert!(*platform.calls.borrow() == [scope]);

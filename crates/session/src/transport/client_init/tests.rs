@@ -19,8 +19,10 @@ fn setup() -> (Authentication, SetupBinding) {
             context,
             token,
             fingerprint: PeerFingerprint::new([5; 32]),
+            client_init_taken: false,
         }
-        .client_init_binding(),
+        .take_client_init_binding()
+        .unwrap(),
     )
 }
 
