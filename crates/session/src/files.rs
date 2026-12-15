@@ -106,7 +106,30 @@ pub struct IoError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PublishError {
     Failed,
+    /// The final deadline check prevented publication. Nothing was committed.
+    Expired,
     Uncertain,
+}
+
+/// Exclusive limit for one stage or publish call on the Files monotonic clock.
+/// Progress can renew the idle limit but never extend the approved route.
+pub struct IoDeadline<'a> {
+    clock: &'a dyn Clock,
+    deadline_ms: u64,
+}
+
+impl IoDeadline<'_> {
+    pub fn deadline_ms(&self) -> u64 {
+        self.deadline_ms
+    }
+
+    /// Sample the session clock after preparation, immediately before each effect.
+    pub fn check(&self) -> Result<(), IoError> {
+        if self.clock.now_ms() >= self.deadline_ms {
+            return Err(IoError);
+        }
+        Ok(())
+    }
 }
 
 /// Synchronous, bounded port. Keep staged bytes private and bind resources to
@@ -120,10 +143,22 @@ pub trait FileIo {
     fn open(&mut self, id: ReceiptId, approved: Offer) -> Result<(), IoError>;
     /// Return zero only at EOF. The session supplies at most CHUNK_BYTES.
     fn read(&mut self, id: ReceiptId, buffer: &mut [u8]) -> Result<usize, IoError>;
-    fn stage(&mut self, id: ReceiptId, bytes: &[u8]) -> Result<(), IoError>;
+    /// Call [IoDeadline::check] immediately before writing or sending bytes.
+    fn stage(
+        &mut self,
+        id: ReceiptId,
+        bytes: &[u8],
+        deadline: IoDeadline<'_>,
+    ) -> Result<(), IoError>;
     /// Recheck the approved revision and atomically publish staged data to the
-    /// approved destination. A known failure leaves the destination untouched.
-    fn publish(&mut self, id: ReceiptId, approved: Offer) -> Result<(), PublishError>;
+    /// approved destination. If [IoDeadline::check] fails just before commit,
+    /// return [PublishError::Expired]. A known failure leaves the destination untouched.
+    fn publish(
+        &mut self,
+        id: ReceiptId,
+        approved: Offer,
+        deadline: IoDeadline<'_>,
+    ) -> Result<(), PublishError>;
     /// Release handles and discard unpublished staging, including after a
     /// partial open or failed publish. Preserve any already published data.
     fn cleanup(&mut self, id: ReceiptId);
@@ -189,14 +224,19 @@ impl Active {
         self.idle_deadline = Some(now.saturating_add(idle_ms.get()));
     }
 
+    fn deadline(&self) -> Option<(u64, Error)> {
+        let idle = self.idle_deadline.map(|ms| (ms, Error::IdleTimeout));
+        let absolute = self
+            .gate
+            .as_ref()
+            .and_then(egress::Gate::deadline_ms)
+            .map(|ms| (ms, control::Error::Stale.into()));
+        idle.into_iter().chain(absolute).min_by_key(|(ms, _)| *ms)
+    }
+
     fn expiry(&self, now: u64) -> Option<Error> {
-        if self.idle_deadline.is_some_and(|deadline| now >= deadline) {
-            return Some(Error::IdleTimeout);
-        }
-        if self.gate.as_ref().is_some_and(|gate| gate.expired(now)) {
-            return Some(control::Error::Stale.into());
-        }
-        None
+        let (ms, error) = self.deadline()?;
+        (now >= ms).then_some(error)
     }
 }
 
@@ -381,7 +421,7 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
         if self.control.snapshot().cursor() != offer.cursor {
             return Err(control::Error::Stale.into());
         }
-        self.control.submit_transfer(approved)?;
+        self.control.submit_transfer(approved, offer.cursor)?;
         Ok(())
     }
 
@@ -463,18 +503,26 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
         self.check_data_io(index, false)?;
         let read = self.io.read(id, &mut buffer[..limit]);
         self.check_data_io(index, matches!(read, Ok(0)) && remaining == 0)?;
+        let (deadline_ms, expiry) = self.active[index]
+            .deadline()
+            .ok_or(control::Error::NotReady)?;
+        let deadline = IoDeadline {
+            clock: &self.clock,
+            deadline_ms,
+        };
         match read? {
             0 if remaining == 0 => {
                 // Once publication starts, a timeout cannot imply rollback.
-                match self.io.publish(id, offer) {
+                match self.io.publish(id, offer, deadline) {
                     Ok(()) if self.check_deadline(index).is_ok() => Ok(Some(Status::Complete)),
                     Ok(()) | Err(PublishError::Uncertain) => Ok(Some(Status::Uncertain)),
+                    Err(PublishError::Expired) => Err(expiry),
                     Err(PublishError::Failed) => Err(Error::Io),
                 }
             }
             0 => Err(Error::Size),
             count if remaining > 0 && count <= limit => {
-                let staged = self.io.stage(id, &buffer[..count]);
+                let staged = self.io.stage(id, &buffer[..count], deadline);
                 let now = self.check_data_io(index, false)?;
                 staged?;
                 self.active[index].idle_deadline = Some(now.saturating_add(self.idle_ms.get()));
