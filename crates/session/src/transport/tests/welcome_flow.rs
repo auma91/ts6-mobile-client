@@ -1,4 +1,6 @@
 use super::*;
+use crate::roster::{MemberId, Roster, TalkPower};
+use crate::transport::welcome::members::{self, Completed};
 use crate::transport::welcome::{Error as WelcomeError, Step, Welcome};
 
 fn authenticating() -> (TestDriver, Rc<Lab>, Time) {
@@ -6,6 +8,378 @@ fn authenticating() -> (TestDriver, Rc<Lab>, Time) {
     verify(&mut driver, &lab);
     driver.authenticate(context(), &keys()).unwrap();
     (driver, lab, time)
+}
+
+const MEMBER_ROOM: &[u8] =
+    b"channellist cid=4 cpid=0 channel_order=0 channel_name=Lobby channel_flag_password=0";
+const SELF_ENTRY: &[u8] =
+    b"notifycliententerview clid=7 ctid=4 client_nickname=Self client_type=0 client_unique_identifier=self";
+const PEER_ENTRY: &[u8] = br"notifycliententerview clid=8 ctid=4 client_nickname=Peer\sOne client_type=0 client_unique_identifier=peer client_flag_talking=1 client_description=discarded";
+
+fn start_member_welcome(driver: &mut TestDriver, lab: &Lab, candidate: Context) -> Welcome {
+    let token = lab.setup.get().unwrap();
+    let mut welcome = Welcome::with_members(token);
+    let step = welcome
+        .receive_ordered(token, id(1), b"initserver aclid=7")
+        .unwrap();
+    frame(lab, candidate, 1, step.incoming().unwrap());
+    assert_eq!(driver.poll(), Some((candidate, Event::Admitted)));
+    welcome.receive_ordered(token, id(2), MEMBER_ROOM).unwrap();
+    welcome
+}
+
+fn finish_member_welcome(
+    driver: &mut TestDriver,
+    lab: &Lab,
+    candidate: Context,
+    welcome: &mut Welcome,
+    sequence: u64,
+) {
+    let token = lab.setup.get().unwrap();
+    let step = welcome
+        .receive_ordered(token, id(sequence), b"channellistfinished")
+        .unwrap();
+    frame(lab, candidate, sequence, step.incoming().unwrap());
+    assert_eq!(driver.poll(), Some((candidate, Event::Ready(id(4)))));
+}
+
+fn member_id(uid: &str) -> Option<MemberId> {
+    match uid {
+        "self" => Some(MemberId(id(70))),
+        "peer" => Some(MemberId(id(80))),
+        "replacement" => Some(MemberId(id(81))),
+        _ => None,
+    }
+}
+
+fn completed_members(
+    driver: &mut TestDriver,
+    lab: &Lab,
+    candidate: Context,
+) -> (Welcome, Completed) {
+    let token = lab.setup.get().unwrap();
+    let mut welcome = start_member_welcome(driver, lab, candidate);
+    welcome.receive_ordered(token, id(3), SELF_ENTRY).unwrap();
+    welcome.receive_ordered(token, id(4), PEER_ENTRY).unwrap();
+    let members = welcome.complete_member_view(token, id(5)).unwrap();
+    finish_member_welcome(driver, lab, candidate, &mut welcome, 6);
+    (welcome, members)
+}
+
+#[test]
+fn member_welcome_publishes_from_independent_boundary_after_the_tree() {
+    let (mut driver, lab, time) = authenticating();
+    let token = lab.setup.get().unwrap();
+    let mut welcome = start_member_welcome(&mut driver, &lab, context());
+    welcome.receive_ordered(token, id(3), SELF_ENTRY).unwrap();
+    finish_member_welcome(&mut driver, &lab, context(), &mut welcome, 4);
+    welcome.receive_ordered(token, id(5), PEER_ENTRY).unwrap();
+    let completed = welcome.complete_member_view(token, id(6)).unwrap();
+    let driver = RefCell::new(driver);
+    let admitted = Driver::ready_with_members(
+        &driver,
+        context(),
+        &keys(),
+        MockAudio::default(),
+        time,
+        Some(completed),
+    )
+    .unwrap();
+    let control = admitted.control;
+    let initial = control.snapshot();
+    assert_eq!(lab.registration.get(), Some(initial.context));
+    assert_ne!(initial.context, context());
+    let mut roster = Roster::new(&control);
+    let local = MemberId(id(70));
+    let stamp = admitted
+        .members
+        .unwrap()
+        .publish(&driver, &control, &mut roster, local, member_id)
+        .unwrap();
+    assert_eq!(stamp.cursor, initial.cursor());
+    assert_eq!(stamp.sequence, id(6));
+    let view = roster.snapshot(&control).unwrap();
+    let membership = view.membership.unwrap();
+    assert_eq!(membership.local, local);
+    assert_eq!(membership.members.len(), 2);
+    let peer = &membership.members[&MemberId(id(80))];
+    assert_eq!(peer.name.as_str(), "Peer One");
+    assert_eq!(peer.talk_power, TalkPower::Unknown);
+    assert_eq!(view.talk, Capability::Unknown);
+    assert!(!control.snapshot().view.microphone_open);
+    let peer = roster
+        .resolve_slot(&control, stamp, NonZeroU16::new(8).unwrap())
+        .unwrap();
+    assert!(peer.server_uid() == "peer");
+}
+
+#[test]
+fn member_welcome_absent_or_partial_evidence_preserves_normal_welcome() {
+    for evidence in ["missing boundary", "partial self row", "unmapped peer"] {
+        let (mut driver, lab, time) = authenticating();
+        let token = lab.setup.get().unwrap();
+        let mut welcome = start_member_welcome(&mut driver, &lab, context());
+        let local = if evidence == "partial self row" {
+            &b"notifycliententerview clid=7 ctid=4"[..]
+        } else {
+            SELF_ENTRY
+        };
+        welcome.receive_ordered(token, id(3), local).unwrap();
+        welcome.receive_ordered(token, id(4), PEER_ENTRY).unwrap();
+        let completed = if evidence == "missing boundary" {
+            None
+        } else {
+            let result = welcome.complete_member_view(token, id(5));
+            if evidence == "partial self row" {
+                assert_eq!(result.err(), Some(members::Error::Incomplete));
+                None
+            } else {
+                Some(result.unwrap())
+            }
+        };
+        finish_member_welcome(&mut driver, &lab, context(), &mut welcome, 6);
+        let driver = RefCell::new(driver);
+        let admitted = Driver::ready_with_members(
+            &driver,
+            context(),
+            &keys(),
+            MockAudio::default(),
+            time,
+            completed,
+        )
+        .unwrap();
+        let control = admitted.control;
+        let mut roster = Roster::new(&control);
+        if evidence == "unmapped peer" {
+            assert_eq!(
+                admitted.members.unwrap().publish(
+                    &driver,
+                    &control,
+                    &mut roster,
+                    MemberId(id(70)),
+                    |uid| member_id(uid).filter(|member| *member == MemberId(id(70)))
+                ),
+                Err(members::Error::Roster(
+                    crate::roster::decoder::Error::UnmappedIdentity
+                ))
+            );
+        } else {
+            assert!(admitted.members.is_none());
+        }
+        let snapshot = control.snapshot();
+        assert_eq!(
+            control.room_name(snapshot.cursor(), id(4)),
+            Ok(Some("Lobby"))
+        );
+        assert!(roster.snapshot(&control).unwrap().membership.is_none());
+    }
+}
+
+#[test]
+fn member_welcome_revokes_on_peer_movement_or_departure() {
+    for change in [
+        "notifyclientmoved clid=8 ctid=9",
+        "notifyclientleftview clid=8",
+    ] {
+        let (mut driver, lab, time) = authenticating();
+        let token = lab.setup.get().unwrap();
+        let mut welcome = start_member_welcome(&mut driver, &lab, context());
+        welcome.receive_ordered(token, id(3), SELF_ENTRY).unwrap();
+        welcome.receive_ordered(token, id(4), PEER_ENTRY).unwrap();
+        let completed = welcome.complete_member_view(token, id(5)).unwrap();
+        welcome
+            .receive_ordered(token, id(6), change.as_bytes())
+            .unwrap();
+        finish_member_welcome(&mut driver, &lab, context(), &mut welcome, 7);
+        let driver = RefCell::new(driver);
+        let admitted = Driver::ready_with_members(
+            &driver,
+            context(),
+            &keys(),
+            MockAudio::default(),
+            time,
+            Some(completed),
+        )
+        .unwrap();
+        assert!(admitted.members.is_none());
+        assert_eq!(admitted.control.snapshot().view.channel, Some(id(4)));
+    }
+}
+
+#[test]
+fn member_welcome_refuses_updates_during_binding_or_before_publication() {
+    for change in [
+        "binding",
+        "prefetched",
+        "backend interruption",
+        "control interruption",
+        "driver frame",
+    ] {
+        let (mut driver, lab, time) = authenticating();
+        let (mut welcome, completed) = completed_members(&mut driver, &lab, context());
+        if change == "binding" {
+            lab.queued.borrow_mut().push_back(Ok(Frame {
+                context: context(),
+                sequence: 7,
+                incoming: Incoming::Update(Update::Interrupted),
+            }));
+            // The backend sees a setup interruption before the driver's bind
+            // inspection. It invalidates the original evidence at origin.
+            welcome.invalidate_member_view(lab.setup.get().unwrap());
+        }
+        if change == "prefetched" {
+            // Lab assigns these sequences 3 through 7. Only 7 is fresh
+            // relative to the channel completion at 6.
+            lab.updates_on_bind
+                .borrow_mut()
+                .extend([Update::Interrupted; 5]);
+        }
+        let driver = RefCell::new(driver);
+        let admitted = Driver::ready_with_members(
+            &driver,
+            context(),
+            &keys(),
+            MockAudio::default(),
+            time,
+            Some(completed),
+        )
+        .unwrap();
+        let mut control = admitted.control;
+        let mut roster = Roster::new(&control);
+        let scope = control.snapshot().context;
+        let pending = admitted.members;
+        match change {
+            "binding" | "prefetched" => assert!(pending.is_none()),
+            "backend interruption" => welcome.invalidate_member_view(lab.setup.get().unwrap()),
+            "control interruption" => control.interrupt(),
+            "driver frame" => {
+                frame(&lab, scope, 7, Incoming::Update(Update::Placement(id(4))));
+                driver.borrow_mut().poll();
+            }
+            _ => unreachable!(),
+        }
+        if !matches!(change, "binding" | "prefetched") {
+            assert_eq!(
+                pending.unwrap().publish(
+                    &driver,
+                    &control,
+                    &mut roster,
+                    MemberId(id(70)),
+                    |_| panic!("stale evidence reached identity lookup")
+                ),
+                Err(members::Error::Stale)
+            );
+        }
+        assert!(roster.snapshot(&control).unwrap().membership.is_none());
+    }
+}
+
+#[test]
+fn member_welcome_cannot_mix_decoders_with_the_same_setup_token() {
+    let (mut driver, lab, time) = authenticating();
+    let token = lab.setup.get().unwrap();
+    let (_owner, _) = completed_members(&mut driver, &lab, context());
+    let mut other = Welcome::with_members(token);
+    other
+        .receive_ordered(token, id(1), b"initserver aclid=7")
+        .unwrap();
+    other.receive_ordered(token, id(3), SELF_ENTRY).unwrap();
+    other.receive_ordered(token, id(4), PEER_ENTRY).unwrap();
+    let wrong = other.complete_member_view(token, id(5)).unwrap();
+    let driver = RefCell::new(driver);
+    let admitted = Driver::ready_with_members(
+        &driver,
+        context(),
+        &keys(),
+        MockAudio::default(),
+        time,
+        Some(wrong),
+    )
+    .unwrap();
+    assert!(admitted.members.is_none());
+    assert_eq!(admitted.control.snapshot().view.channel, Some(id(4)));
+}
+
+#[test]
+fn member_welcome_reconnect_keeps_original_cursor_and_rebinds_a_reused_slot() {
+    let (mut driver, lab, time) = authenticating();
+    let obsolete_token = lab.setup.get().unwrap();
+    let (_welcome, completed) = completed_members(&mut driver, &lab, context());
+    let driver = RefCell::new(driver);
+    let admitted = Driver::ready_with_members(
+        &driver,
+        context(),
+        &keys(),
+        MockAudio::default(),
+        time,
+        Some(completed),
+    )
+    .unwrap();
+    let mut control = admitted.control;
+    let first = control.snapshot().context;
+    let mut old_roster = Roster::new(&control);
+    let local = MemberId(id(70));
+    let slot = NonZeroU16::new(8).unwrap();
+    let old_stamp = admitted
+        .members
+        .unwrap()
+        .publish(&driver, &control, &mut old_roster, local, member_id)
+        .unwrap();
+    assert_eq!(
+        old_roster
+            .resolve_slot(&control, old_stamp, slot)
+            .unwrap()
+            .member
+            .id,
+        MemberId(id(80))
+    );
+    dispatch(&driver, &lab, &mut control, 7, Update::Lost);
+    assert!(old_roster.resolve_slot(&control, old_stamp, slot).is_none());
+
+    let candidate = Context::new(first.server, first.identity, id(4));
+    lab.identity.take();
+    authenticate_next(&mut driver.borrow_mut(), &lab, first, candidate);
+    let token = lab.setup.get().unwrap();
+    let mut welcome = start_member_welcome(&mut driver.borrow_mut(), &lab, candidate);
+    assert_eq!(
+        welcome
+            .receive_ordered(obsolete_token, id(99), PEER_ENTRY)
+            .err(),
+        Some(WelcomeError::Stale)
+    );
+    assert_eq!(
+        welcome.complete_member_view(obsolete_token, id(99)).err(),
+        Some(members::Error::Stale)
+    );
+    welcome.invalidate_member_view(obsolete_token);
+    welcome.receive_ordered(token, id(3), SELF_ENTRY).unwrap();
+    welcome.receive_ordered(token, id(4),
+        b"notifycliententerview clid=8 ctid=4 client_nickname=Replacement client_type=0 client_unique_identifier=replacement"
+    ).unwrap();
+    let completed = welcome.complete_member_view(token, id(5)).unwrap();
+    finish_member_welcome(&mut driver.borrow_mut(), &lab, candidate, &mut welcome, 6);
+    let admitted =
+        Driver::reconnect_with_members(&driver, candidate, &keys(), &mut control, Some(completed))
+            .unwrap()
+            .unwrap();
+    let new_cursor = control.snapshot().cursor();
+    let mut roster = Roster::new(&control);
+    let stamp = admitted
+        .publish(&driver, &control, &mut roster, local, member_id)
+        .unwrap();
+    assert_eq!(stamp.cursor, new_cursor);
+    assert_ne!(old_stamp.cursor.context, stamp.cursor.context);
+    assert_eq!(old_stamp.sequence, stamp.sequence);
+    assert!(old_roster.resolve_slot(&control, old_stamp, slot).is_none());
+    assert!(roster.resolve_slot(&control, old_stamp, slot).is_none());
+    assert_eq!(
+        roster
+            .resolve_slot(&control, stamp, slot)
+            .unwrap()
+            .member
+            .id,
+        MemberId(id(81))
+    );
 }
 
 #[test]
