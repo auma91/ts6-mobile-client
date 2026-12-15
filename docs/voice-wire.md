@@ -102,15 +102,20 @@ sequence mapping. This applies in particular if parent packet IDs include
 gaps unrelated to lost 20 ms speech. Stock interoperability still requires
 verification of these assumptions and original packet provenance.
 
-The worker aligns each burst to the mixer's cadence with the existing
-40 ms jitter delay and an eight-position receive window. It drops late,
-duplicate and out-of-window packets before decode. On each tick it decodes
-at most one packet per speaker in sequence. Gaps bounded by later audio
+The first admissible position on a route anchors the burst to the mixer's
+cadence with the existing 40 ms jitter delay. This can be a position
+mid-burst. Before the first tick, up to two preceding positions can move
+the start back in sequence within the eight-position window while keeping
+the first deadline. Positions from a retired route are excluded from that
+reorder range. After the first tick the timeline advances once per tick.
+The worker drops late, duplicate and out-of-window packets before decode.
+On each tick it decodes at most one packet per speaker in sequence.
+Gaps bounded by later audio
 or an in-window end marker use the mixer's existing one-frame half-amplitude
 concealment, then silence. Even a late marker closes the sequence range.
 The marker itself produces no PCM or concealment tick. An unknown tail
-stops at the last evidenced position. A stalled worker skips elapsed ticks and discards old
-encoded frames. Verified evidence of a newer generation retires the old
+stops at the last evidenced position. A stalled worker skips elapsed ticks
+and discards old encoded frames. Verified evidence of a newer generation retires the old
 decoder and any still-buffered frames from that burst. Conflicting evidence
 for a generation retires that generation.
 
@@ -121,11 +126,16 @@ including on deafen, pending movement or disconnect. Assign increasing IDs
 to new playback routes. Publish slot-to-member changes with
 a fresh roster observation before receiving or mixing again. The bridge
 checks the authenticated slot map on each packet and suspends playback
-on a conflicting slot/member association within a binding. A fresh
-binding is required to resume. Mixer slots use stable member IDs. Each
-binding holds at most 16 associations, including retired bursts, to
-prevent a delayed packet from reopening a freed slot. Use the same
-monotonic millisecond clock for sync, receive admission and mix ticks.
+on a conflicting slot/member association until the scope changes. Mixer
+slots use stable member IDs. Route replacement discards decoder state,
+queued frames and the old timing anchor. Up to 16 speaker associations
+retain the latest verified generation, any end marker or invalidation,
+and a position floor for the same authenticated scope, including across
+`sync(None)` and reactivation. Older generations and positions at or
+before the highest observed audio or elapsed tick on the retired route
+cannot reenter playout. A different authenticated scope starts with a
+fresh set of associations. Use the same monotonic millisecond clock for
+sync, receive admission and mix ticks.
 
 The host queues mixed PCM through the current `PlaybackWriter` on the
 same serialized owner. Stop the old writer when its route or scope is
