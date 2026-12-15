@@ -168,7 +168,7 @@ struct IoState {
     ingress: Cell<Option<Ingress>>,
     remaining: Cell<usize>,
     pending: RefCell<Weak<ChannelTextRequest>>,
-    quit_deadline: Cell<Option<Duration>>,
+    quitting: Cell<bool>,
 }
 
 impl IoState {
@@ -194,16 +194,13 @@ struct Checked<P> {
 
 impl<P: ChannelPort> Port for Checked<P> {
     fn sample(&mut self) -> Option<(Binding, Duration)> {
-        let (binding, now) = self.port.sample()?;
+        let sample = self.port.sample()?;
         let live = self.port.route()?;
-        if self.state.quit_deadline.get().is_some_and(|t| now >= t) {
-            return None;
-        }
-        live.same_placement(self.route).then_some((binding, now))
+        live.same_placement(self.route).then_some(sample)
     }
 
     fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let closing = self.state.quit_deadline.get().is_some();
+        let closing = self.state.quitting.get();
         let written = self.state.remaining.get() == 0;
         let result = match self.port.recv_from(buf) {
             // WouldBlock runs Established's command scheduler. Yield instead
@@ -236,7 +233,7 @@ impl<P: ChannelPort> Port for Checked<P> {
             Some(0x06) => false,
             _ => return Err(io::ErrorKind::InvalidData.into()),
         };
-        if command && self.state.quit_deadline.get().is_some() {
+        if command && self.state.quitting.get() {
             // Only the single, still-unwritten disconnect can pass this gate.
             let remaining = self.state.remaining.get();
             if remaining == 0 || bytes[HEADER - 1] != 0x22 || bytes.len() != HEADER + remaining {

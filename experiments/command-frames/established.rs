@@ -183,7 +183,7 @@ impl<P: Port> Established<P> {
     /// first authenticated response fragment before a full initial write.
     /// This is local ordering evidence only, never proof of peer acceptance.
     pub fn step_request(&mut self, binding: Binding) -> Result<Step, Error> {
-        self.run(binding, |active| active.step(true))
+        self.run(binding, |active| active.step(true, |_| {}))
     }
 
     /// Consume this owner after a host-requested quit. A fully written
@@ -212,7 +212,22 @@ impl<P: Port> Established<P> {
 
     /// At most one receive and one whole-datagram send. No internal waits.
     pub fn step(&mut self, binding: Binding) -> Result<Step, Error> {
-        self.run(binding, |active| active.step(false))
+        self.run(binding, |active| active.step(false, |_| {}))
+    }
+
+    /// Closing only. Permanently shorten the deadline and inspect a newly
+    /// authenticated command once before its ACK can block or consume the
+    /// remaining budget. Observation is provisional. Discard it on cancellation,
+    /// scope loss or clock reversal. Only Step::Command can release success.
+    pub fn step_terminal(
+        &mut self,
+        binding: Binding,
+        deadline: Duration,
+        observe: impl FnOnce(&Plaintext),
+    ) -> Result<Step, Error> {
+        let active = self.0.as_mut().ok_or(Error::Closed)?;
+        active.deadline = active.deadline.min(deadline);
+        self.run(binding, |active| active.step(true, observe))
     }
 
     fn run<T>(
@@ -256,7 +271,11 @@ impl<P: Port> Active<P> {
         Ok(cutoff)
     }
 
-    fn step(&mut self, require_write: bool) -> Result<Step, Error> {
+    fn step(
+        &mut self,
+        require_write: bool,
+        observe: impl FnOnce(&Plaintext),
+    ) -> Result<Step, Error> {
         if self.reply.is_some() {
             return self.send_reply();
         }
@@ -297,7 +316,10 @@ impl<P: Port> Active<P> {
             return Err(Error::PrematureResponse);
         }
         let command = match event {
-            CommandEvent::Complete(body) => Some(body),
+            CommandEvent::Complete(body) => {
+                observe(&body);
+                Some(body)
+            }
             CommandEvent::Pending => None,
             CommandEvent::Retransmission => {
                 self.duplicates_left = self

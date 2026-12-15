@@ -75,6 +75,9 @@ enum Fault {
     Lost,
     Cancel,
     Expire,
+    MoveAtExpiry,
+    CancelAtExpiry,
+    RebindAtExpiry,
 }
 
 #[derive(Default)]
@@ -126,6 +129,20 @@ impl Port for &Lab {
             Some(Fault::Lost) => return Err(io::ErrorKind::ConnectionReset.into()),
             Some(Fault::Cancel) => self.binding.set(None),
             Some(Fault::Expire) => self.now.set(QUIT_TIMEOUT_MS),
+            Some(Fault::MoveAtExpiry) => {
+                self.now.set(QUIT_TIMEOUT_MS);
+                let mut route = self.route.get().unwrap();
+                route.room = id(22);
+                self.route.set(Some(route));
+            }
+            Some(Fault::CancelAtExpiry) => {
+                self.now.set(QUIT_TIMEOUT_MS);
+                self.binding.set(None);
+            }
+            Some(Fault::RebindAtExpiry) => {
+                self.now.set(QUIT_TIMEOUT_MS);
+                self.binding.set(Some(binding(2)));
+            }
             None => {}
         }
         self.writes.borrow_mut().push(bytes.to_vec());
@@ -989,6 +1006,57 @@ fn expired_or_withdrawn_authority_blocks_quit_and_reply_ack() {
             assert_ne!(lab.quit_result.get(), Some(Ok(())));
             assert_eq!(lab.attempts.get(), usize::from(written));
         }
+    }
+}
+
+#[test]
+fn final_quit_denial_survives_expired_or_blocked_ack_and_prevents_restart() {
+    for fault in [Fault::Expire, Fault::Block] {
+        let lab = Lab::default();
+        let driver = RefCell::new(Driver::new(&lab, &lab));
+        let mut client = Client::new(&lab, &driver);
+        let context = client.control.snapshot().context;
+        client.control.close();
+        lab.now.set(QUIT_TIMEOUT_MS - 1);
+        client.input(packet(1, 1, 0x22, DENIED), 4);
+        lab.fault.set(Some(fault));
+        assert!(matches!(
+            driver.borrow_mut().poll(),
+            Some((owner, Event::Failed(Failure::Protocol))) if owner == context
+        ));
+        assert_eq!(lab.attempts.get(), 2);
+        assert_eq!(lab.quit_result.get(), Some(Err(Failure::Protocol)));
+        assert_eq!(driver.borrow().phase(), DriverPhase::Closed);
+        let next = Context::new(context.server, context.identity, id(2));
+        assert_eq!(
+            driver.borrow_mut().start(next, None),
+            Err(Failure::Protocol)
+        );
+    }
+}
+
+#[test]
+fn final_ack_never_releases_late_success_or_an_unowned_denial() {
+    let other = b"error id=1 msg=other return_code=1";
+    for (response, sequence, fault, expected) in [
+        (OK, 4, Fault::Expire, Failure::Timeout),
+        (DENIED, 4, Fault::MoveAtExpiry, Failure::Lost),
+        (DENIED, 4, Fault::CancelAtExpiry, Failure::Lost),
+        (DENIED, 4, Fault::RebindAtExpiry, Failure::Stale),
+        (DENIED, 3, Fault::Expire, Failure::Timeout),
+        (other, 4, Fault::Expire, Failure::Timeout),
+    ] {
+        let lab = Lab::default();
+        let driver = RefCell::new(Driver::new(&lab, &lab));
+        let mut client = Client::new(&lab, &driver);
+        client.control.close();
+        lab.now.set(QUIT_TIMEOUT_MS - 1);
+        client.input(packet(1, 1, 0x22, response), sequence);
+        lab.fault.set(Some(fault));
+        assert!(driver.borrow_mut().poll().is_none());
+        assert_eq!(lab.attempts.get(), 2);
+        assert_eq!(driver.borrow().phase(), DriverPhase::Closed);
+        assert_eq!(lab.quit_result.get(), Some(Err(expected)));
     }
 }
 

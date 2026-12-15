@@ -63,7 +63,10 @@ poll. Continue polling under the Driver deadline, including on quiet reads.
 The drain can ACK ingress but cannot retransmit quit. It discards text,
 rejects unknown commands and feeds only ordered authenticated results to
 `QuitDrain`. A packet ACK alone leaves the drain pending. Only a fresh matching
-success confirms command acceptance. A matching rejection is terminal.
+success whose ACK completes before the deadline confirms command acceptance.
+A matching rejection seen on the final poll stops reconnect even if its ACK
+blocks or uses the last millisecond. Cancellation, a changed binding or a
+withdrawn placement invalidates either result.
 Dropping the drain cancels it. Timeout, cancellation and loss leave the remote
 outcome unknown. Verify slot removal separately with an authorized observer.
 

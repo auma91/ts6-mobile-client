@@ -15,7 +15,9 @@ pub struct Closing<P, C> {
     state: Rc<IoState>,
     last_sequence: NonZeroU64,
     clock: C,
+    deadline_ms: u64,
     drain: QuitDrain,
+    accepted_pending_ack: Option<NonZeroU64>,
 }
 
 impl<P: ChannelPort> Channel<P> {
@@ -32,9 +34,7 @@ impl<P: ChannelPort> Channel<P> {
             return Err(Failure::InvalidState);
         }
         let deadline_ms = deadline_ms.min(clock.now_ms().saturating_add(QUIT_TIMEOUT_MS));
-        self.state
-            .quit_deadline
-            .set(Some(Duration::from_millis(deadline_ms)));
+        self.state.quitting.set(true);
         let drain = self.outcomes.begin_quit(
             self.route.setup,
             self.route.context,
@@ -48,7 +48,8 @@ impl<P: ChannelPort> Channel<P> {
                 self.state.remaining.set(bytes.len());
                 // One turn only. Progress alone also covers interrupted or
                 // blocked writes, so require the full datagram at the port.
-                wire.step(self.binding).map_err(failure)?;
+                wire.step_terminal(self.binding, Duration::from_millis(deadline_ms), |_| {})
+                    .map_err(failure)?;
                 if self.state.remaining.get() != 0 {
                     return Err(Failure::Lost);
                 }
@@ -61,7 +62,9 @@ impl<P: ChannelPort> Channel<P> {
             state: self.state,
             last_sequence: self.last_sequence,
             clock,
+            deadline_ms,
             drain,
+            accepted_pending_ack: None,
         })
     }
 }
@@ -73,34 +76,61 @@ impl<P: ChannelPort, C: Clock> Closing<P, C> {
         let Some(mut wire) = self.wire.take() else {
             return Poll::Ready(Err(Failure::InvalidState));
         };
-        if let Poll::Ready(result) = self.drain.poll(&self.clock, None) {
-            return Poll::Ready(result);
+        if self.clock.now_ms() >= self.deadline_ms {
+            return Poll::Ready(Err(Failure::Timeout));
         }
-        let step = wire.step(self.binding).map_err(failure)?;
-        let response = if let established::Step::Command(ref body) = step {
+        // Correlate once, including when Established holds the command for
+        // a blocked ACK. No other input can intervene while that ACK is held.
+        let mut denied = false;
+        let deadline = Duration::from_millis(self.deadline_ms);
+        let step = wire.step_terminal(self.binding, deadline, |body| {
+            let Some(origin) = self.state.ingress.get() else {
+                return;
+            };
+            if origin.sequence <= self.last_sequence || !body.as_bytes().starts_with(b"error ") {
+                return;
+            }
+            let response = AuthenticatedOutcome {
+                setup: origin.route.setup,
+                context: origin.route.context,
+                sequence: origin.sequence,
+                bytes: body.as_bytes(),
+            };
+            match self.drain.poll(&self.clock, Some(response)) {
+                Poll::Ready(Err(Failure::Protocol)) => denied = true,
+                Poll::Ready(Ok(())) => self.accepted_pending_ack = Some(origin.sequence),
+                _ => {}
+            }
+        });
+        // Established validates the binding, placement and clock before
+        // reporting expiry or an ACK write error. Cancellation always wins.
+        if denied
+            && matches!(
+                step,
+                Ok(_) | Err(established::Error::Expired | established::Error::Io)
+            )
+        {
+            return Poll::Ready(Err(Failure::Protocol));
+        }
+        let step = step.map_err(failure)?;
+        if self.clock.now_ms() >= self.deadline_ms {
+            return Poll::Ready(Err(Failure::Timeout));
+        }
+        if let established::Step::Command(body) = step {
             let origin = self
                 .state
                 .completed(&mut self.last_sequence)
                 .map_err(failure)?;
-            let bytes = body.as_bytes();
-            match bytes.split(|&b| b == b' ').next() {
-                Some(b"error") => Some(AuthenticatedOutcome {
-                    setup: origin.route.setup,
-                    context: origin.route.context,
-                    sequence: origin.sequence,
-                    bytes,
-                }),
-                Some(b"notifytextmessage") => None,
+            match body.as_bytes().split(|&b| b == b' ').next() {
+                Some(b"error") if self.accepted_pending_ack == Some(origin.sequence) => {
+                    return Poll::Ready(Ok(()));
+                }
+                Some(b"error" | b"notifytextmessage") => {}
                 _ => return Poll::Ready(Err(Failure::Protocol)),
             }
-        } else {
-            None
-        };
-        let result = self.drain.poll(&self.clock, response);
-        if result.is_pending() {
-            self.wire = Some(wire);
         }
-        result
+        self.wire = Some(wire);
+        Poll::Pending
     }
 }
 
