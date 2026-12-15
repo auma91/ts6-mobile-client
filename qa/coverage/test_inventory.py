@@ -16,7 +16,7 @@ class CoverageTests(unittest.TestCase):
 
     def pair(self):
         # Version-shaped placeholders exercise the schema. These are never lab observations.
-        stock = {"build": "6.99.99-beta99.1", "os": "windows", "os_build": "99.99.99.99",
+        stock = {"build": "6.99.99-beta99.1", "os": "windows", "os_build": "99.99.99999.99",
                  "abi": "x86_64", "device": 1}
         mobile = {"build": "99.99.99+9", "revision": "a" * 40, "os": "android",
                   "os_build": "99.99.99+ZZ9Z.999999.999", "abi": "arm64", "device": 2}
@@ -148,7 +148,7 @@ class CoverageTests(unittest.TestCase):
         self.assert_invalid(doc)
 
     def test_open_statuses_use_distinct_blocker_codes(self):
-        record = self.result(case="negative")
+        record = self.result(case="negative", direction="stock-to-mobile")
         doc = self.document(record)
         for status, reason in (("untested", None), ("unimplemented", "client_gap"),
                                ("blocked", "lab_access")):
@@ -158,6 +158,13 @@ class CoverageTests(unittest.TestCase):
         self.assert_invalid(doc)
         record.update(status="blocked", reason="client_gap")
         self.assert_invalid(doc)
+
+    def test_stock_rows_cannot_report_client_gaps(self):
+        for operation, direction in (("screen_watch", "stock-to-stock"), ("rail_switcher", "stock-local")):
+            with self.subTest(direction=direction):
+                record = self.result(operation, direction=direction)
+                record.update(status="unimplemented", reason="client_gap", evidence=None)
+                self.assert_invalid(self.document(record))
 
     def test_external_limit_requires_an_observation_alternative_and_retest_trigger(self):
         record = self.result(case="negative")
@@ -173,6 +180,33 @@ class CoverageTests(unittest.TestCase):
         record["reason"]["dependency"] = "codec"
         record["reason"].pop("retest")
         self.assert_invalid(doc)
+
+    def test_external_limit_citing_stock_control_requires_a_passing_stock_row(self):
+        for operation, stock, mobile in (
+            ("screen_watch", "stock-to-stock", "stock-to-mobile"),
+            ("rail_switcher", "stock-local", "mobile-local"),
+        ):
+            with self.subTest(direction=mobile):
+                claim = self.result(operation, direction=mobile)
+                claim.update(status="unsupported_external", reason={
+                    "dependency": "platform", "alternative": "stock_control", "retest": "os_change",
+                })
+                claim["evidence"]["actor"] = "limited"
+                control = self.result(operation, direction=stock)
+                self.validate(self.document(claim, control))
+                control.update(status="blocked", reason="lab_access", evidence=None)
+                self.validate(self.document(control))
+                self.assert_invalid(self.document(claim, control))
+                self.assert_invalid(self.document(claim))
+                self.assert_invalid(self.document(claim, self.result(operation, "negative", stock)))
+                control["status"] = "unsupported_external"
+                control["reason"] = dict(claim["reason"])
+                self.assert_invalid(self.document(control))
+                control["evidence"] = dict(claim["evidence"])
+                self.assert_invalid(self.document(control))
+                control["reason"]["alternative"] = "alternate_build"
+                self.validate(self.document(control))
+                self.assert_invalid(self.document(claim, control))
 
     def test_defect_needs_a_mismatch_and_cannot_pass_as_a_control(self):
         control = self.result()
@@ -200,6 +234,94 @@ class CoverageTests(unittest.TestCase):
         initial = multi["pairs"][0]["servers"][0]
         multi["pairs"][0]["servers"].append(dict(initial, configuration=2))
         self.validate(multi)
+
+    def test_multi_server_claim_requires_distinct_configuration_refs(self):
+        for case in inventory.CASES:
+            with self.subTest(case=case):
+                multi = self.document(
+                    self.result("simultaneous_servers", case),
+                    self.result("simultaneous_servers", case, "mobile-to-mobile"),
+                )
+                servers = multi["pairs"][0]["servers"]
+                servers.append(dict(servers[0], codec="opus-music"))
+                self.assert_invalid(multi)
+                servers[1].update(configuration=2, codec=servers[0]["codec"])
+                self.validate(multi)
+
+    def test_ringing_and_call_access_have_separate_peer_role_profiles(self):
+        for operation, negative_roles in (
+            ("direct_call", ["signed_in", "signed_in"]),
+            ("direct_call_unavailable", ["signed_in", "unavailable_recipient"]),
+            ("direct_call_signed_out", ["signed_out", "signed_in"]),
+        ):
+            with self.subTest(operation=operation):
+                self.assertIn(operation, self.operations.keys())
+                positive = self.result(operation)
+                negative = self.result(operation, "negative")
+                self.assertEqual(positive["evidence"]["roles"], ["signed_in", "signed_in"])
+                self.assertEqual(negative["evidence"]["roles"], negative_roles)
+                doc = self.document(positive, negative)
+                doc["pairs"][0]["service"] = "myteamspeak"
+                self.validate(doc)
+                negative["evidence"]["roles"] = ["signed_out", "unavailable_recipient"]
+                self.assert_invalid(doc)
+
+    def test_address_like_metadata_is_rejected_without_echo_for_every_endpoint(self):
+        for kind in ("stock", "mobile"):
+            for role in ("source", "recipient"):
+                for field in ("build", "os", "os_build"):
+                    with self.subTest(kind=kind, role=role, field=field):
+                        doc = self.document(self.result())
+                        pair = self.pair()
+                        pair.update(id=2, network=2)
+                        doc["pairs"].append(pair)
+                        pair[kind][role][field] = "192.0.2.17"
+                        result = self.cli("check-evidence", payload=json.dumps(doc).encode())
+                        self.assertEqual(result.returncode, 2)
+                        self.assertEqual(result.stdout, b"")
+                        self.assertEqual(result.stderr.strip(), b"Invalid coverage inventory or evidence.")
+
+    def test_version_metadata_rejects_addresses_and_preserves_structured_builds(self):
+        for field, values in (
+            ("build", ("192.0.2.17-beta1", "1.192.0.2.17", "192.000.002.017", "192.0.2.17:9987")),
+            ("os", ("host.invalid", "192.0.2.17", "2001:db8::17")),
+            ("os_build", ("192.0.2.17+23A17", "host.invalid", "2001:db8::17")),
+        ):
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    doc = self.document(self.result())
+                    doc["pairs"][0]["stock"]["source"][field] = value
+                    self.assert_invalid(doc)
+        doc = self.document(self.result())
+        servers = doc["pairs"][0]["servers"]
+        servers.append(dict(servers[0], configuration=2))
+        for server in servers:
+            for field, value in (("build", "6.0.2.17"), ("os_build", "192.0.2.17")):
+                with self.subTest(field=field):
+                    original = server[field]
+                    server[field] = value
+                    self.assert_invalid(doc)
+                    server[field] = original
+        pair = doc["pairs"][0]
+        pair["stock"]["source"].update(build="6.0.0-beta5.3", os_build="10.0.22631.3155")
+        pair["mobile"]["recipient"].update(os="ios", os_build="18.1+22B83")
+        self.validate(doc)
+
+    def test_redacted_refs_require_controlled_formats(self):
+        for path in (
+            ("pairs", 0, "id"), ("pairs", 0, "network"),
+            ("pairs", 0, "servers", 0, "configuration"),
+            ("pairs", 0, "stock", "source", "device"), ("pairs", 0, "mobile", "recipient", "device"),
+            ("results", 0, "pair"), ("results", 0, "evidence", "run"), ("results", 0, "evidence", "artifact"),
+        ):
+            for value in ("192.0.2.17", "1", True, 0, 1_000_000_000):
+                with self.subTest(path=path, value=value):
+                    doc = self.document(self.result())
+                    record = doc
+                    for field in path[:-1]:
+                        record = record[field]
+                    record[path[-1]] = value
+                    self.assert_invalid(doc)
 
     def test_cli_rejects_untrusted_values_and_arguments_without_echo(self):
         marker = "PRIVATE-CANARY-231"

@@ -16,6 +16,9 @@
     "talk_grant": {"positive": ["moderator", "requester"], "negative": ["member", "requester"]},
     "report": {"positive": ["member", "moderator"], "negative": ["restricted_member", "moderator"]},
     "account": {"positive": ["signed_in", "signed_in"], "negative": ["signed_out", "unavailable_recipient"]},
+    "signed_in_peers": {"positive": ["signed_in", "signed_in"], "negative": ["signed_in", "signed_in"]},
+    "call_recipient_availability": {"positive": ["signed_in", "signed_in"], "negative": ["signed_in", "unavailable_recipient"]},
+    "call_source_authentication": {"positive": ["signed_in", "signed_in"], "negative": ["signed_out", "signed_in"]},
     "offline_delivery": {"positive": ["signed_in", "offline_contact"], "negative": ["signed_out", "offline_contact"]},
     "local": {"positive": ["member"], "negative": ["member"]}
   },
@@ -65,7 +68,9 @@
       {"id": "community_download", "generation": "ts6", "path": "peer", "roles": "permission", "requires": "community", "positive": "Download and safely save synthetic bytes from Community storage. Confirm progress and matching digest.", "negative": "Check denied access and mid-transfer cancel. Verify partial cleanup and honest retry."}
     ],
     "calls_sharing": [
-      {"id": "direct_call", "generation": "ts6", "path": "peer", "roles": "account", "requires": "account", "positive": "Discover an account contact, send an invitation, accept a direct call and exchange synthetic voice over the existing service.", "negative": "Decline, use an unavailable contact or end while ringing. Verify no lingering invite or unintended capture."},
+      {"id": "direct_call", "generation": "ts6", "path": "peer", "roles": "signed_in_peers", "requires": "account", "positive": "Discover an account contact, send an invitation, accept a direct call and exchange synthetic voice over the existing service.", "negative": "With both peers signed in, have the recipient decline an invitation and, in a separate attempt, have the caller end while ringing. Verify neither peer has a lingering invite or unintended capture."},
+      {"id": "direct_call_unavailable", "generation": "ts6", "path": "peer", "roles": "call_recipient_availability", "requires": "account", "positive": "Invite a reachable signed-in contact and confirm the invitation reaches that peer.", "negative": "Attempt a call from a signed-in account to an unavailable contact. Verify clear feedback, no lingering invite and no unintended capture."},
+      {"id": "direct_call_signed_out", "generation": "ts6", "path": "peer", "roles": "call_source_authentication", "requires": "account", "positive": "Sign in and confirm a call invitation reaches the available signed-in contact.", "negative": "Attempt a call while signed out with the contact available. Verify an explicit sign-in requirement, no invitation at the peer and no unintended capture."},
       {"id": "screen_watch", "generation": "ts6", "path": "watch", "roles": "members", "positive": "Observe discovery and deliberate viewer join. Decode stock-compatible moving markers and measure actual resolution, frame rate and audio. Check rotation and viewer departure with voice retained.", "negative": "Check restricted visibility, a source leaving setup, a stalled frame and viewer timeout. Verify no automatic viewing and no stale frame or slot."},
       {"id": "screen_publish", "generation": "ts6", "path": "publish", "roles": "permission", "positive": "With native consent, publish controlled moving markers and confirm actual audience, decode, quality and adaptation while voice continues.", "negative": "Deny audio, cancel picker, revoke or stop while live, then lose authority or connection. Verify zero queued frames after stop and no restart without consent."},
       {"id": "silent_screen", "generation": "ts6", "path": "peer", "roles": "members", "positive": "With mic denied and device audio off, compare video-only and inactive-audio offers. Observe motion and clean departure for each variant and count zero audio capture and send.", "negative": "Timeout the viewer or decline setup. Release the slot and keep audio closed on retry."},
