@@ -9,7 +9,7 @@ use std::task::{Context as TaskContext, Poll, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 use ts6_bindings::{
-    Batch, Change, Command, Context, Cursor, Error, Session, Update, MAX_BATCH_BYTES,
+    Batch, Change, Command, Context, Cursor, Error, ReceiptId, Session, Update, MAX_BATCH_BYTES,
     MAX_BATCH_CHANGES, MAX_HISTORY_PAYLOAD_BYTES, SCHEMA,
 };
 use ts6_session::control::{
@@ -74,6 +74,25 @@ fn ready<F: Future>(future: F) -> F::Output {
         panic!("the operation must complete with the available state");
     };
     result
+}
+
+fn await_wake<F: Future>(future: F) -> F::Output {
+    struct Signal(mpsc::Sender<()>);
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.0.send(()).unwrap();
+        }
+    }
+
+    let (signal, notified) = mpsc::channel();
+    let waker = Waker::from(Arc::new(Signal(signal)));
+    let mut future = pin!(future);
+    loop {
+        match future.as_mut().poll(&mut TaskContext::from_waker(&waker)) {
+            Poll::Ready(value) => return value,
+            Poll::Pending => notified.recv_timeout(TIMEOUT).unwrap(),
+        }
+    }
 }
 
 fn command(context: Context, request: u64, intent: Intent) -> Command {
@@ -422,7 +441,7 @@ fn competing_closes_wake_once_and_release_ports_while_session_is_retained() {
     let gate = Barrier::new(3);
     let close = || {
         gate.wait();
-        ready(session.close())
+        await_wake(session.close())
     };
     let (first, second) = thread::scope(|scope| {
         let first = scope.spawn(close);
@@ -495,5 +514,256 @@ fn close_retires_a_wait_while_the_producers_wake_is_in_flight() {
         assert_eq!(poll(&mut wait, &waker), Poll::Ready(Err(Error::Closed)));
         release.send(()).unwrap();
         producer.join().unwrap();
+    });
+}
+
+#[test]
+fn existing_subscriber_acknowledges_shutdown_receipts_by_exact_identity() {
+    let session = fixture();
+    let mut subscriber = session.subscribe().unwrap();
+    let old = context();
+    let current = Context {
+        epoch: id(4),
+        ..old
+    };
+    session.submit(send(old, 1)).unwrap();
+    session.update(old, 1, Update::Lost).unwrap();
+    session.reconnect(current, id(5), &keys(current)).unwrap();
+    let pending = send(current, 1);
+    session.submit(pending).unwrap();
+
+    let closed = ready(session.close());
+    let recovery = session.recover();
+    let [prior, last] = recovery.terminal_receipts[..] else {
+        panic!("both epochs must be recoverable");
+    };
+    assert_eq!(prior.command, send(old, 1));
+    assert_eq!(last.command, pending);
+    assert_eq!(last.outcome, Outcome::Uncertain);
+    let identity = last.identity();
+    assert_eq!(
+        subscriber.acknowledge_receipt(ReceiptId {
+            request: id(9),
+            ..identity
+        }),
+        Err(Error::WrongTarget)
+    );
+    for wrong in [
+        Context {
+            server: id(9),
+            ..current
+        },
+        Context {
+            identity: id(9),
+            ..current
+        },
+        Context {
+            epoch: id(9),
+            ..current
+        },
+    ] {
+        assert_eq!(
+            subscriber.acknowledge_receipt(ReceiptId {
+                context: wrong,
+                ..identity
+            }),
+            Err(Error::WrongTarget)
+        );
+        assert_eq!(session.recover(), recovery);
+    }
+    subscriber.acknowledge_receipt(identity).unwrap();
+    let after = session.recover();
+    assert_eq!(after.terminal_receipts, [prior]);
+    assert_eq!(after.snapshot.revision, closed.revision + 1);
+    assert_eq!(after.snapshot.view, closed.view);
+    assert_eq!(session.tree(closed.cursor()), Err(Error::Stale));
+    assert_eq!(
+        subscriber.acknowledge_receipt(identity),
+        Err(Error::WrongTarget)
+    );
+    assert_eq!(session.recover(), after);
+    subscriber.acknowledge_receipt(prior.identity()).unwrap();
+    assert!(session.recover().terminal_receipts.is_empty());
+    assert_eq!(
+        ready(subscriber.next_batch(closed.cursor(), 1)),
+        Err(Error::Closed)
+    );
+}
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+// Keep even a regression that deadlocks a port callback bounded for the test runner.
+fn bounded(test: impl FnOnce() + Send + 'static) {
+    let (done, finished) = mpsc::channel();
+    let runner = thread::spawn(move || {
+        test();
+        done.send(()).unwrap();
+    });
+    if finished.recv_timeout(TIMEOUT) == Err(mpsc::RecvTimeoutError::Timeout) {
+        panic!("shutdown blocked a host operation");
+    }
+    runner.join().unwrap();
+}
+
+struct HostTransport {
+    inner: MockTransport,
+    on_disconnect: Option<Box<dyn FnOnce() + Send>>,
+    on_drop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Transport for HostTransport {
+    fn enqueue(&mut self, command: Command) -> Result<(), Error> {
+        self.inner.enqueue(command)
+    }
+
+    fn complete(&mut self, context: Context, id: NonZeroU64) {
+        self.inner.complete(context, id);
+    }
+
+    fn cancel(&mut self, context: Context, id: NonZeroU64) {
+        self.inner.cancel(context, id);
+    }
+
+    fn disconnect(&mut self, context: Context) {
+        self.inner.disconnect(context);
+        if let Some(callback) = self.on_disconnect.take() {
+            callback();
+        }
+    }
+}
+
+impl Drop for HostTransport {
+    fn drop(&mut self) {
+        if let Some(callback) = self.on_drop.take() {
+            callback();
+        }
+    }
+}
+
+type HostSession = Session<HostTransport, MockAudio, FakeClock>;
+
+fn host_session(transport: HostTransport) -> HostSession {
+    Session::open(
+        Control::ready(
+            context(),
+            id(4),
+            &keys(context()),
+            transport,
+            MockAudio::default(),
+            FakeClock::default(),
+        )
+        .unwrap(),
+    )
+}
+
+#[test]
+fn transport_drop_joins_a_worker_reporting_a_late_update() {
+    bounded(|| {
+        let (stop, stopping) = mpsc::channel::<Arc<HostSession>>();
+        let worker = thread::spawn(move || {
+            let session = stopping.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(
+                session.update(context(), 1, Update::Ack(id(1), true)),
+                Err(Error::Closed)
+            );
+            session.recover()
+        });
+        let (done, joined) = mpsc::channel();
+        let session = Arc::<HostSession>::new_cyclic(|weak| {
+            let weak = weak.clone();
+            host_session(HostTransport {
+                on_drop: Some(Box::new(move || {
+                    stop.send(weak.upgrade().unwrap()).unwrap();
+                    done.send(worker.join().unwrap()).unwrap();
+                })),
+                inner: MockTransport::default(),
+                on_disconnect: None,
+            })
+        });
+        session.submit(send(context(), 1)).unwrap();
+        let closed = ready(session.close());
+        let at_drop = joined.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(at_drop.snapshot, closed);
+        assert_eq!(at_drop.terminal_receipts[0].outcome, Outcome::Uncertain);
+        assert_eq!(at_drop, session.recover());
+    });
+}
+
+#[test]
+fn disconnect_can_reenter_while_a_competing_close_waits_for_the_final_snapshot() {
+    bounded(|| {
+        let (entered, paused) = mpsc::channel();
+        let (resume, release) = mpsc::channel();
+        let competing = Arc::new(WakeCount::default());
+        let session = Arc::<HostSession>::new_cyclic(|weak| {
+            let weak = weak.clone();
+            let notified = competing.clone();
+            host_session(HostTransport {
+                on_disconnect: Some(Box::new(move || {
+                    let session = weak.upgrade().unwrap();
+                    assert_eq!(
+                        session.update(context(), 1, Update::Lost),
+                        Err(Error::Closed)
+                    );
+                    entered.send(()).unwrap();
+                    release.recv_timeout(TIMEOUT).unwrap();
+                })),
+                inner: MockTransport::default(),
+                on_drop: Some(Box::new(move || {
+                    // A destructor may join the worker driving the other close.
+                    assert_eq!(notified.0.load(Ordering::Relaxed), 1);
+                })),
+            })
+        });
+        session.submit(send(context(), 1)).unwrap();
+        let before = session.recover();
+        let mut subscriber = session.subscribe().unwrap();
+        let mut wait = subscriber.next_batch(before.snapshot.cursor(), 1);
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(wakes.clone());
+        assert!(poll(&mut wait, &waker).is_pending());
+
+        let owner = session.clone();
+        let first = thread::spawn(move || ready(owner.close()));
+        paused.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(session.recover(), before);
+        assert_eq!(session.snapshot(), before.snapshot);
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+        assert_eq!(session.submit(send(context(), 2)), Err(Error::Closed));
+        assert!(matches!(session.subscribe(), Err(Error::Closed)));
+        assert_eq!(poll(&mut wait, &waker), Poll::Ready(Err(Error::Closed)));
+        drop(wait);
+        let canceled = Arc::new(WakeCount::default());
+        let cancel_waker = Waker::from(canceled.clone());
+        {
+            let mut cancel = pin!(session.close());
+            assert!(cancel
+                .as_mut()
+                .poll(&mut TaskContext::from_waker(&cancel_waker))
+                .is_pending());
+        }
+        assert_eq!(Arc::strong_count(&canceled), 2);
+        let mut second = pin!(session.close());
+        assert!(second
+            .as_mut()
+            .poll(&mut TaskContext::from_waker(&cancel_waker))
+            .is_pending());
+        let competing_waker = Waker::from(competing.clone());
+        let mut cx = TaskContext::from_waker(&competing_waker);
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(Arc::strong_count(&canceled), 2);
+        resume.send(()).unwrap();
+        let closed = first.join().unwrap();
+        assert_eq!(canceled.0.load(Ordering::Relaxed), 0);
+        assert_eq!(competing.0.load(Ordering::Relaxed), 1);
+        assert_eq!(session.recover().snapshot, closed);
+        assert_eq!(closed.view.phase, Phase::Closed);
+        assert_eq!(closed.view.message.unwrap().outcome, Outcome::Uncertain);
+        subscriber
+            .acknowledge_receipt(closed.view.message.unwrap().identity())
+            .unwrap();
+        assert_eq!(session.snapshot().revision, closed.revision + 1);
+        assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(closed));
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
     });
 }

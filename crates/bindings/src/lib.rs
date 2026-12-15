@@ -6,10 +6,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::future::Future;
-use std::mem::size_of;
+use std::future::{poll_fn, Future};
+use std::mem::{self, size_of};
 use std::pin::Pin;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::task::{Context as TaskContext, Poll, Waker};
 use ts6_session::control::{Control, Phase, HISTORY};
 use ts6_session::ports::{AudioSource, Clock, KeyPort, Transport};
@@ -49,10 +49,23 @@ impl Recovery {
             terminal_receipts,
         }
     }
+
+    // Match Control::acknowledge_receipt after the ports and history are gone.
+    fn acknowledge(&mut self, identity: ReceiptId) -> Result<(), Error> {
+        let index = self
+            .terminal_receipts
+            .iter()
+            .position(|receipt| receipt.identity() == identity)
+            .ok_or(Error::WrongTarget)?;
+        self.terminal_receipts.remove(index);
+        self.snapshot.revision += 1;
+        Ok(())
+    }
 }
 
 /// Owns synchronized session control and serializes native and host operations.
-/// Ports run inside the control operation and must not reenter the owner.
+/// Ordinary control operations serialize synchronous ports and must not be
+/// reentered. Shutdown owns the ports exclusively outside the session lock.
 pub struct Session<T: Transport, A: AudioSource, C: Clock> {
     state: Mutex<State<T, A, C>>,
 }
@@ -66,6 +79,11 @@ struct State<T: Transport, A: AudioSource, C: Clock> {
 
 enum Owner<T: Transport, A: AudioSource, C: Clock> {
     Open(Box<Control<T, A, C>>),
+    Closing {
+        previous: Box<Recovery>,
+        result: Arc<OnceLock<Snapshot>>,
+        waiters: Vec<Weak<Waker>>,
+    },
     Closed(Box<Recovery>),
 }
 
@@ -73,6 +91,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Owner<T, A, C> {
     fn snapshot(&self) -> Snapshot {
         match self {
             Self::Open(control) => control.snapshot(),
+            Self::Closing { previous, .. } => previous.snapshot,
             Self::Closed(recovery) => recovery.snapshot,
         }
     }
@@ -96,13 +115,17 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
         }
     }
 
+    /// Reads during synchronous teardown see the last committed revision until
+    /// the owner publishes the closed snapshot and receipts together.
     pub fn snapshot(&self) -> Snapshot {
         self.lock().owner.snapshot()
     }
 
+    /// As with [Self::snapshot], await [Self::close] for shutdown outcomes.
     pub fn recover(&self) -> Recovery {
         match &self.lock().owner {
             Owner::Open(control) => Recovery::read(control),
+            Owner::Closing { previous, .. } => previous.as_ref().clone(),
             Owner::Closed(recovery) => recovery.as_ref().clone(),
         }
     }
@@ -111,6 +134,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
     pub fn tree(&self, cursor: Cursor) -> Result<Vec<Room>, Error> {
         match &self.lock().owner {
             Owner::Open(control) => control.tree(cursor).map(<[Room]>::to_vec),
+            Owner::Closing { .. } => Err(Error::Closed),
             Owner::Closed(recovery) if cursor == recovery.snapshot.cursor() => Ok(Vec::new()),
             Owner::Closed(_) => Err(Error::Stale),
         }
@@ -161,7 +185,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
 
     pub fn subscribe(&self) -> Result<Subscriber<'_, T, A, C>, Error> {
         let mut state = self.lock();
-        if matches!(state.owner, Owner::Closed(_)) {
+        if !matches!(state.owner, Owner::Open(_)) {
             return Err(Error::Closed);
         }
         if state.subscribed {
@@ -171,20 +195,81 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
         Ok(Subscriber { session: self })
     }
 
-    /// Finish synchronous port teardown once and retain the final recovery values.
-    /// An outstanding wait resolves to [Error::Closed] and yields no more deltas.
+    /// The first poll stops admission and runs synchronous teardown. A pending
+    /// batch wait is woken immediately and can only return [Error::Closed].
+    /// Racing closes await the same final snapshot. It is published before
+    /// port destruction, so a worker joined by a destructor can finish first.
     pub async fn close(&self) -> Snapshot {
-        let (snapshot, waiter) = {
+        let mut result: Option<Arc<OnceLock<Snapshot>>> = None;
+        let mut registration = None;
+        poll_fn(|cx| {
+            // Each future owns its executor reference. Re-poll and cancellation
+            // retire it without taking the session lock or waiting for a port.
+            drop(registration.take());
+            let waker = cx.waker().clone();
             let mut state = self.lock();
-            if let Owner::Open(control) = &mut state.owner {
-                control.close();
-                state.owner = Owner::Closed(Box::new(Recovery::read(control)));
-            }
-            (state.owner.snapshot(), state.waiter.take())
-        };
+            let previous = match &mut state.owner {
+                Owner::Closed(recovery) => {
+                    // An acknowledgement may already have advanced recovery.
+                    return Poll::Ready(
+                        result
+                            .as_ref()
+                            .and_then(|r| r.get().copied())
+                            .unwrap_or(recovery.snapshot),
+                    );
+                }
+                Owner::Closing {
+                    waiters,
+                    result: shared,
+                    ..
+                } => {
+                    let signal = Arc::new(waker);
+                    waiters.retain(|w| w.strong_count() != 0);
+                    waiters.push(Arc::downgrade(&signal));
+                    registration = Some(signal);
+                    result = Some(shared.clone());
+                    return Poll::Pending;
+                }
+                Owner::Open(control) => Box::new(Recovery::read(control)),
+            };
+            let closing = Owner::Closing {
+                previous,
+                result: Arc::new(OnceLock::new()),
+                waiters: Vec::new(),
+            };
+            let Owner::Open(control) = mem::replace(&mut state.owner, closing) else {
+                unreachable!()
+            };
+            let waiter = state.waiter.take();
+            drop(state);
+            Poll::Ready(self.finish_close(control, waiter))
+        })
+        .await
+    }
+
+    fn finish_close(&self, mut control: Box<Control<T, A, C>>, waiter: Option<Waker>) -> Snapshot {
         if let Some(waiter) = waiter {
             waiter.wake();
         }
+        control.close();
+        let recovery = Box::new(Recovery::read(&control));
+        let snapshot = recovery.snapshot;
+        let waiters = {
+            let mut state = self.lock();
+            let Owner::Closing {
+                waiters, result, ..
+            } = mem::replace(&mut state.owner, Owner::Closed(recovery))
+            else {
+                unreachable!()
+            };
+            result.set(snapshot).unwrap();
+            waiters
+        };
+        for waiter in waiters.into_iter().filter_map(|w| w.upgrade()) {
+            waiter.wake_by_ref();
+        }
+        // A port destructor can join a host worker waiting for the final result.
+        drop(control);
         snapshot
     }
 
@@ -236,10 +321,15 @@ impl<T: Transport, A: AudioSource, C: Clock> Subscriber<'_, T, A, C> {
         }
     }
 
-    /// Acknowledge a terminal outcome only after handling it.
+    /// Acknowledge a handled outcome, including one recovered after shutdown.
+    /// During teardown, retry [Error::Busy] once [Session::close] completes.
     pub fn acknowledge_receipt(&mut self, identity: ReceiptId) -> Result<(), Error> {
-        self.session
-            .change(|control| control.acknowledge_receipt(identity))
+        let mut state = self.session.lock();
+        match &mut state.owner {
+            Owner::Open(control) => control.acknowledge_receipt(identity),
+            Owner::Closing { .. } => Err(Error::Busy),
+            Owner::Closed(recovery) => recovery.acknowledge(identity),
+        }
     }
 }
 
@@ -284,7 +374,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Future for NextBatch<'_, T, A, C> {
             let mut state = self.session.lock();
             let resync = std::mem::take(&mut state.resync_after_cancel);
             let result = match &state.owner {
-                Owner::Closed(_) => Poll::Ready(Err(Error::Closed)),
+                Owner::Closing { .. } | Owner::Closed(_) => Poll::Ready(Err(Error::Closed)),
                 Owner::Open(_) if resync => Poll::Ready(Ok(Batch::Resync)),
                 Owner::Open(control)
                     if self.limit > 0 && self.after == control.snapshot().cursor() =>
