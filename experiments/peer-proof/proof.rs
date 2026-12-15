@@ -6,12 +6,17 @@
 use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::{EncodedPoint, FieldBytes, SecretKey};
-use ts6_session::transport::init1::{DisposableProvider, DisposablePublic};
+use ts6_session::transport::{
+    init1::{DisposableProvider, DisposablePublic},
+    Failure,
+};
 use zeroize::Zeroizing;
 
 mod exchange;
+mod handshake;
 mod license;
 pub use exchange::{derive_exchange, ExchangeInputs, SessionMaterial};
+pub use handshake::{derive_candidate, ActiveSetup, CandidateSession};
 
 /// Stateless. No identity input, cached secret or fallback entropy source.
 pub struct OsDisposable;
@@ -59,6 +64,7 @@ pub enum ServerReply<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
+    Init1(Failure),
     Legacy,
     InvalidKey,
     MissingPin,
