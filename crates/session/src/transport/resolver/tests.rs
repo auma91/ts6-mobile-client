@@ -1,7 +1,9 @@
 use super::*;
 use crate::control::{Command, Context, Error};
 use crate::ports::Transport;
-use crate::transport::{AuthenticatedPeer, Backend, Driver, Event, Frame, Phase};
+use crate::transport::{
+    AuthenticatedPeer, Backend, Driver, Event, FailureOrigin, Frame, Phase, SetupToken,
+};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -14,11 +16,7 @@ fn id(n: u64) -> NonZeroU64 {
 }
 
 fn context(epoch: u64) -> Context {
-    Context {
-        server: id(1),
-        identity: id(2),
-        epoch: id(epoch),
-    }
+    Context::new(id(1), id(2), id(epoch))
 }
 
 fn addr(port: u16) -> SocketAddr {
@@ -154,10 +152,13 @@ impl Backend for Adapter {
     fn poll_peer(&mut self, _: &mut ()) -> Poll<Result<AuthenticatedPeer, Failure>> {
         unreachable!()
     }
-    fn authenticate(&mut self, _: &mut (), _: Context) -> Result<(), Failure> {
+    fn authenticate(&mut self, _: &mut (), _: Context, _: SetupToken) -> Result<(), Failure> {
         unreachable!()
     }
-    fn poll_frame(&mut self, _: &mut ()) -> Poll<Result<Frame, Failure>> {
+    fn bind_context(&mut self, _: &mut (), _: Context) {
+        unreachable!()
+    }
+    fn poll_frame(&mut self, _: &mut ()) -> Poll<Result<Frame, (FailureOrigin, Failure)>> {
         unreachable!()
     }
     fn send(&mut self, _: &mut (), _: Command) -> Result<(), Error> {

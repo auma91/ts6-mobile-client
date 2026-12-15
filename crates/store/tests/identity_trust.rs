@@ -13,11 +13,7 @@ fn id(value: u64) -> NonZeroU64 {
 }
 
 fn context(epoch: u64) -> Context {
-    Context {
-        server: id(1),
-        identity: id(2),
-        epoch: id(epoch),
-    }
+    Context::new(id(1), id(2), id(epoch))
 }
 
 fn peer(value: u8) -> PeerFingerprint {
@@ -69,6 +65,21 @@ impl Transport for Connection<'_> {
         attempts.remove(index);
         self.disconnected.borrow_mut().push(context);
     }
+}
+
+// Mirror the transport handoff only after a successful Control admission.
+fn bind(attempts: &RefCell<Vec<Context>>, candidate: Context, issued: Context) -> Context {
+    assert_eq!(
+        Context::new(issued.server, issued.identity, issued.epoch),
+        candidate
+    );
+    assert_ne!(candidate, issued);
+    let mut attempts = attempts.borrow_mut();
+    *attempts
+        .iter_mut()
+        .find(|entry| **entry == candidate)
+        .unwrap() = issued;
+    issued
 }
 
 struct Audio<'a>(&'a Cell<usize>);
@@ -130,17 +141,11 @@ fn admission_checks_peer_scope_and_lock_before_platform_unlock() {
         Err(Error::Unverified)
     );
     assert_eq!(
-        approved.unlock_for_attempt(Context {
-            server: id(9),
-            ..initial
-        }),
+        approved.unlock_for_attempt(Context::new(id(9), initial.identity, initial.epoch)),
         Err(Error::WrongTarget)
     );
     assert_eq!(
-        approved.unlock_for_attempt(Context {
-            identity: id(9),
-            ..initial
-        }),
+        approved.unlock_for_attempt(Context::new(initial.server, id(9), initial.epoch)),
         Err(Error::WrongTarget)
     );
     assert!(platform.calls.borrow().is_empty());
@@ -213,6 +218,14 @@ fn reconnect_requires_fresh_peer_evidence_for_its_epoch() {
         FixedClock,
     )
     .unwrap();
+    let first = bind(&attempts, first, control.snapshot().context);
+    let candidate = context(1);
+    let candidate_keys = store.connection_keys(candidate, Some(peer(1)), &platform);
+    assert_eq!(candidate_keys.unlock_for_attempt(first), Err(Error::Stale));
+    let issued_keys = store.connection_keys(first, Some(peer(1)), &platform);
+    assert_eq!(issued_keys.unlock_for_attempt(candidate), Err(Error::Stale));
+    assert_eq!(issued_keys.unlock_for_attempt(first), Err(Error::Stale));
+    assert_eq!(platform.calls.borrow().len(), 1);
     control.update(first, 1, Update::Lost).unwrap();
 
     attempts.borrow_mut().push(reused);
@@ -245,7 +258,7 @@ fn reconnect_requires_fresh_peer_evidence_for_its_epoch() {
         )
         .unwrap();
     assert_eq!(platform.calls.borrow().len(), 2);
-    assert_eq!(control.snapshot().context, fresh);
+    let fresh = bind(&attempts, fresh, control.snapshot().context);
     assert_eq!(control.snapshot().view.phase, Phase::Ready);
     assert!(!control.snapshot().view.microphone_open);
     control.close();
@@ -301,6 +314,7 @@ fn failed_platform_unlock_retires_only_attempted_epoch_and_requires_fresh_epoch(
     .unwrap();
     assert_eq!(control.snapshot().view.phase, Phase::Ready);
     assert!(!control.snapshot().view.microphone_open);
+    let first = bind(&attempts, first, control.snapshot().context);
     control.update(first, 1, Update::Lost).unwrap();
 
     let changed = context(3);
@@ -355,7 +369,7 @@ fn failed_platform_unlock_retires_only_attempted_epoch_and_requires_fresh_epoch(
             &store.connection_keys(fresh, Some(peer(1)), &platform),
         )
         .unwrap();
-    assert_eq!(control.snapshot().context, fresh);
+    let fresh = bind(&attempts, fresh, control.snapshot().context);
     assert_eq!(control.snapshot().view.phase, Phase::Ready);
     control.close();
     assert!(attempts.borrow().is_empty());
@@ -371,10 +385,7 @@ fn explicit_replacement_lock_failed_unlock_and_delete_are_profile_local() {
     let attempt_a = context(1);
     let a = Scope::new(attempt_a.server, attempt_a.identity);
     let b = Scope::new(id(1), id(3));
-    let attempt_b = Context {
-        identity: b.identity,
-        ..attempt_a
-    };
+    let attempt_b = Context::new(attempt_a.server, b.identity, attempt_a.epoch);
     let other_server = Scope::new(id(4), a.identity);
     let a_handle = id(31);
     let b_handle = id(32);
