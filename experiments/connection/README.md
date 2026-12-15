@@ -1,7 +1,7 @@
 # Loopback connection probe for issue #10
 
 This nonshipping workspace takes an already issued Init1 step 4 through one
-unconfirmed key agreement. It adds no route, sender or trust decision. Anyone
+unconfirmed key agreement on the same loopback socket. Anyone
 can forge the opening EAX frames. A replayed license signature can pass the
 pin check without binding beta or proving current possession of a key.
 **Never release an identity or password, log in or send application traffic
@@ -11,9 +11,13 @@ on the strength of this result.**
 
 1. Obtain consent for the exact build, destination and exchange before
    starting Init1. The session driver can replay the cached step 4 for an
-   exact duplicate challenge. The caller remains responsible for ACK policy,
-   sequencing and any separately authorized ACK implementation. This probe
-   sends no ACKs. Stop if the next step requires one.
+   exact duplicate challenge. Use `Probe::new` for passive command receive.
+   Use `Probe::with_acks` only with permission to acknowledge opening
+   fragments. Supply the first outbound ACK ID and client ID separately.
+   The receiver acknowledges an accepted fragment before checking the pin.
+   ACKs establish neither peer identity nor admission. A repeated fragment
+   before handoff receives the same ACK bytes. The receiver retires at
+   handoff, so it cannot recover loss of the final ACK after that point.
 2. Pass the original loopback `UdpIssuedResponse` to [`Probe::new`](connection.rs)
    with the known initial packet ID, both explicit public placeholders,
    an independent canonical P-256 pin and an independently authorized Edwards
@@ -79,5 +83,10 @@ It uses an IPv4 literal with DNS disabled, ephemeral loopback ports, the
 real resolver and UDP opening, a synthetic cookie and challenge, and
 `OsDisposable` for step 4. It sends the signed fixture in two initial EAX
 frames and checks one-shot handoff, wrong pin, cancellation, changed epoch,
-socket and license expiry, including changes during inspection. Neither test path
+socket and license expiry, including changes during inspection.
+The ACK case decrypts both
+acknowledgements at the synthetic peer. It verifies the original source
+port, both packet counters at rollover and an exact retry after simulated
+loss of the first ACK. The passive cases check for unexpected sends.
+Neither test path
 establishes server interoperability, key confirmation or peer trust.
