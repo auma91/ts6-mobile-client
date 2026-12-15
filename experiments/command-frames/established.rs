@@ -84,6 +84,12 @@ struct Flight {
     writes: Writes,
 }
 
+enum Turn {
+    Normal,
+    Request,
+    Closing,
+}
+
 struct Reply {
     ack: Datagram,
     command: Option<Plaintext>,
@@ -183,7 +189,7 @@ impl<P: Port> Established<P> {
     /// first authenticated response fragment before a full initial write.
     /// This is local ordering evidence only, never proof of peer acceptance.
     pub fn step_request(&mut self, binding: Binding) -> Result<Step, Error> {
-        self.run(binding, |active| active.step(true))
+        self.run(binding, |active| active.step(Turn::Request, |_| {}))
     }
 
     /// Consume this owner after a host-requested quit. A fully written
@@ -212,7 +218,22 @@ impl<P: Port> Established<P> {
 
     /// At most one receive and one whole-datagram send. No internal waits.
     pub fn step(&mut self, binding: Binding) -> Result<Step, Error> {
-        self.run(binding, |active| active.step(false))
+        self.run(binding, |active| active.step(Turn::Normal, |_| {}))
+    }
+
+    /// Closing only. Permanently shorten the deadline and inspect a newly
+    /// authenticated command once before its ACK can block or consume the
+    /// remaining budget. Observation is provisional. Discard it on cancellation,
+    /// scope loss or clock reversal. Only Step::Command can release success.
+    pub fn step_terminal(
+        &mut self,
+        binding: Binding,
+        deadline: Duration,
+        observe: impl FnOnce(&Plaintext),
+    ) -> Result<Step, Error> {
+        let active = self.0.as_mut().ok_or(Error::Closed)?;
+        active.deadline = active.deadline.min(deadline);
+        self.run(binding, |active| active.step(Turn::Closing, observe))
     }
 
     fn run<T>(
@@ -245,6 +266,7 @@ impl<P: Port> Active<P> {
         if now < self.now {
             return Err(Error::ClockReversed);
         }
+        self.now = now;
         if now >= self.deadline {
             return Err(Error::Expired);
         }
@@ -252,11 +274,29 @@ impl<P: Port> Active<P> {
         if now >= cutoff {
             return Err(Error::RetryLimit);
         }
-        self.now = now;
         Ok(cutoff)
     }
 
-    fn step(&mut self, require_write: bool) -> Result<Step, Error> {
+    fn final_response(
+        &mut self,
+        received: io::Result<(usize, SocketAddr)>,
+        buf: &[u8; DATAGRAM_LIMIT + 1],
+    ) -> Option<Plaintext> {
+        let (len, source) = received.ok()?;
+        if source != self.binding.peer
+            || !(TAG_LEN + SERVER_HEADER_LEN..=DATAGRAM_LIMIT).contains(&len)
+            || !self.wrote_command
+            || self.flight.iter().any(|f| f.last_sent.is_none())
+        {
+            return None;
+        }
+        match self.frames.receive(&buf[..len]) {
+            Ok((CommandEvent::Complete(body), _)) => Some(body),
+            _ => None,
+        }
+    }
+
+    fn step(&mut self, turn: Turn, observe: impl FnOnce(&Plaintext)) -> Result<Step, Error> {
         if self.reply.is_some() {
             return self.send_reply();
         }
@@ -264,7 +304,18 @@ impl<P: Port> Active<P> {
         // One extra byte distinguishes a truncated oversized datagram.
         let mut buf = [0; DATAGRAM_LIMIT + 1];
         let received = self.port.recv_from(&mut buf);
-        self.check()?;
+        if let Err(error) = self.check() {
+            // Only closing can retain a denial from a receive that began
+            // in budget. Authenticate that one packet without another I/O,
+            // revalidate ownership, and always retire this transport.
+            if matches!(turn, Turn::Closing) && error == Error::Expired {
+                if let Some(body) = self.final_response(received, &buf) {
+                    observe(&body);
+                    self.check()?;
+                }
+            }
+            return Err(error);
+        }
         let (len, source) = match received {
             Ok(pair) => pair,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return self.send_command(),
@@ -290,14 +341,17 @@ impl<P: Port> Active<P> {
         };
         // A matched ACK retires only an already-written fragment. A
         // retransmission of a prior command cannot advance the new phase.
-        if require_write
+        if !matches!(turn, Turn::Normal)
             && !matches!(event, CommandEvent::Retransmission)
             && self.flight.iter().any(|f| f.last_sent.is_none())
         {
             return Err(Error::PrematureResponse);
         }
         let command = match event {
-            CommandEvent::Complete(body) => Some(body),
+            CommandEvent::Complete(body) => {
+                observe(&body);
+                Some(body)
+            }
             CommandEvent::Pending => None,
             CommandEvent::Retransmission => {
                 self.duplicates_left = self
