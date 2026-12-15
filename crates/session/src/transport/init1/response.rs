@@ -42,7 +42,7 @@ pub struct Response<C> {
     endpoint: SocketAddr,
     deadline_ms: u64,
     state: State,
-    alpha: [u8; 10],
+    public: DisposablePublic,
     packet: Vec<u8>,
 }
 
@@ -104,7 +104,7 @@ impl<C: Clock> SolvedChallenge<C> {
             endpoint: c.endpoint,
             deadline_ms: c.deadline_ms,
             state: State::Ready,
-            alpha: public.alpha,
+            public,
             packet,
         })
     }
