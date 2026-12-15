@@ -1,0 +1,536 @@
+use super::*;
+use crate::transport::init1::{MobileOs, RETRY_MS};
+use crate::transport::resolver::{Answer, DnsError, Query};
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::num::NonZeroU64;
+use std::rc::Rc;
+
+const ATTEMPT: Attempt = Attempt {
+    server: NonZeroU64::MIN,
+    epoch: NonZeroU64::MIN,
+};
+const ENDPOINT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9987);
+const WRONG_PORT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9988);
+const DEADLINE: u64 = 5000;
+const NONCE: [u8; 4] = [1, 2, 3, 4];
+
+#[derive(Clone, Default)]
+struct Time(Rc<Cell<u64>>);
+
+impl Clock for Time {
+    fn now_ms(&self) -> u64 {
+        self.0.get()
+    }
+}
+
+struct NoDns;
+
+impl PlatformDns for NoDns {
+    type Handle = ();
+
+    fn start(&mut self, _: &Query) -> Result<(), DnsError> {
+        panic!("literal route must never use DNS")
+    }
+
+    fn poll(&mut self, _: &mut ()) -> Poll<(Query, Answer)> {
+        unreachable!()
+    }
+
+    fn draw(&mut self, _: u32) -> u32 {
+        unreachable!()
+    }
+}
+
+#[derive(Default)]
+struct Io {
+    sends: Vec<(Vec<u8>, SocketAddr)>,
+    send_outcomes: VecDeque<io::Result<usize>>,
+    incoming: VecDeque<io::Result<(Vec<u8>, SocketAddr)>>,
+    receives: usize,
+    advance_time_on_receive: Option<(Time, u64)>,
+    dropped: bool,
+}
+
+struct FakeSocket(Rc<RefCell<Io>>);
+
+impl Datagram for FakeSocket {
+    fn send_to(&mut self, payload: &[u8], endpoint: SocketAddr) -> io::Result<usize> {
+        let mut io = self.0.borrow_mut();
+        io.sends.push((payload.to_vec(), endpoint));
+        io.send_outcomes.pop_front().unwrap_or(Ok(payload.len()))
+    }
+
+    fn recv_from(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        let mut io = self.0.borrow_mut();
+        io.receives += 1;
+        if let Some((time, now)) = io.advance_time_on_receive.take() {
+            time.0.set(now);
+        }
+        let (packet, source) = io
+            .incoming
+            .pop_front()
+            .unwrap_or(Err(ErrorKind::WouldBlock.into()))?;
+        buffer[..packet.len()].copy_from_slice(&packet);
+        Ok((packet.len(), source))
+    }
+}
+
+impl Drop for FakeSocket {
+    fn drop(&mut self) {
+        self.0.borrow_mut().dropped = true;
+    }
+}
+
+fn resolver(time: &Time) -> Resolver<NoDns, Time> {
+    Resolver::new(
+        ATTEMPT.server,
+        &ENDPOINT.to_string(),
+        NoDns,
+        time.clone(),
+        DEADLINE,
+    )
+    .unwrap()
+}
+
+fn resolve(resolver: &mut Resolver<NoDns, Time>) {
+    let mut resolution = resolver.resolve(ATTEMPT, DEADLINE).unwrap();
+    assert_eq!(
+        resolver.poll_resolution(&mut resolution),
+        Poll::Ready(Ok((ATTEMPT, ENDPOINT)))
+    );
+}
+
+struct Fixture {
+    time: Time,
+    io: Rc<RefCell<Io>>,
+    active: Option<Exchange<Time, FakeSocket>>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let time = Time::default();
+        let io = Rc::new(RefCell::new(Io::default()));
+        let mut resolver = resolver(&time);
+        resolve(&mut resolver);
+        let build = ClientBuild::new(MobileOs::Android, "Fixture", &[3; 64], 0x06050403).unwrap();
+        let approved = LoopbackAuthorization::for_build(&build)
+            .begin(&mut resolver, ATTEMPT, ENDPOINT, 120, NONCE)
+            .unwrap();
+        let exchange = Exchange::new(approved.opening, FakeSocket(io.clone()));
+        Self {
+            time,
+            io,
+            active: Some(exchange),
+        }
+    }
+
+    fn poll(&mut self) -> Poll<Result<(FakeSocket, Puzzle<Time>), Failure>> {
+        Exchange::poll(&mut self.active, ATTEMPT, ENDPOINT)
+    }
+
+    fn queue(&self, packet: Vec<u8>, from: SocketAddr) {
+        self.io.borrow_mut().incoming.push_back(Ok((packet, from)));
+    }
+}
+
+fn cookie() -> Vec<u8> {
+    let mut packet = SERVER_HEADER.to_vec();
+    packet.push(1);
+    packet.extend([7; 16]);
+    packet.extend(NONCE.into_iter().rev());
+    packet
+}
+
+fn challenge() -> Vec<u8> {
+    let mut packet = SERVER_HEADER.to_vec();
+    packet.push(3);
+    packet.extend([4; 64]);
+    packet.extend([8; 64]);
+    packet.extend(1u32.to_be_bytes());
+    packet.extend([5; 100]);
+    packet
+}
+
+#[test]
+fn authorization_uses_exact_build_and_one_use_approved_route() {
+    let mut resolver = resolver(&Time::default());
+    let build = ClientBuild::new(MobileOs::Ios, "Fixture", &[9; 64], 0x01020304).unwrap();
+    assert!(matches!(
+        LoopbackAuthorization::for_build(&build).begin(
+            &mut resolver,
+            ATTEMPT,
+            ENDPOINT,
+            120,
+            NONCE
+        ),
+        Err(Failure::Stale)
+    ));
+    resolve(&mut resolver);
+    for invalid in [
+        WRONG_PORT,
+        ([127, 0, 0, 1], 0).into(),
+        ([0, 0, 0, 0], 9987).into(),
+    ] {
+        assert!(matches!(
+            LoopbackAuthorization::for_build(&build).begin(
+                &mut resolver,
+                ATTEMPT,
+                invalid,
+                120,
+                NONCE
+            ),
+            Err(Failure::Endpoint)
+        ));
+    }
+    let approved = LoopbackAuthorization::for_build(&build)
+        .begin(&mut resolver, ATTEMPT, ENDPOINT, 120, NONCE)
+        .unwrap();
+    assert_eq!(&approved.opening.bytes[13..17], &[1, 2, 3, 4]);
+    assert!(matches!(
+        LoopbackAuthorization::for_build(&build).begin(
+            &mut resolver,
+            ATTEMPT,
+            ENDPOINT,
+            120,
+            NONCE
+        ),
+        Err(Failure::Endpoint)
+    ));
+    assert_eq!(loopback_bind(ENDPOINT), Ok(([127, 0, 0, 1], 0).into()));
+    let v6 = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 9987);
+    assert_eq!(
+        loopback_bind(v6),
+        Ok(SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 0))
+    );
+}
+
+#[test]
+fn wrong_server_same_epoch_leaves_the_preview_available() {
+    let mut resolver = resolver(&Time::default());
+    resolve(&mut resolver);
+    let build = ClientBuild::new(MobileOs::Ios, "Fixture", &[9; 64], 1).unwrap();
+    let wrong_server = Attempt {
+        server: NonZeroU64::new(2).unwrap(),
+        ..ATTEMPT
+    };
+    assert!(matches!(
+        LoopbackAuthorization::for_build(&build).begin(
+            &mut resolver,
+            wrong_server,
+            ENDPOINT,
+            120,
+            NONCE,
+        ),
+        Err(Failure::Stale)
+    ));
+    assert!(LoopbackAuthorization::for_build(&build)
+        .begin(&mut resolver, ATTEMPT, ENDPOINT, 120, NONCE)
+        .is_ok());
+}
+
+#[test]
+fn drops_cookie_queued_before_the_first_hello() {
+    let mut fixture = Fixture::new();
+    fixture.queue(cookie(), ENDPOINT);
+    assert!(fixture.poll().is_pending());
+    assert!(fixture.poll().is_pending());
+    assert_eq!(fixture.io.borrow().sends.len(), 1);
+    fixture.queue(cookie(), ENDPOINT);
+    assert!(fixture.poll().is_pending());
+    assert!(fixture.poll().is_pending());
+    assert_eq!(fixture.io.borrow().sends[1].0[17], 2);
+}
+
+#[test]
+fn drains_challenge_queued_with_the_cookie_before_the_first_echo() {
+    let mut fixture = Fixture::new();
+    assert!(fixture.poll().is_pending());
+    fixture.queue(cookie(), ENDPOINT);
+    fixture.queue(challenge(), ENDPOINT);
+    assert!(fixture.poll().is_pending());
+    assert!(fixture.poll().is_pending());
+    assert_eq!(fixture.io.borrow().sends[1].0[17], 2);
+    fixture.queue(challenge(), ENDPOINT);
+    assert!(matches!(fixture.poll(), Poll::Ready(Ok(_))));
+}
+
+#[test]
+fn drains_again_after_an_unsent_first_echo() {
+    for error in [ErrorKind::WouldBlock, ErrorKind::Interrupted] {
+        let mut fixture = Fixture::new();
+        assert!(fixture.poll().is_pending());
+        fixture.queue(cookie(), ENDPOINT);
+        assert!(fixture.poll().is_pending());
+        fixture
+            .io
+            .borrow_mut()
+            .send_outcomes
+            .push_back(Err(error.into()));
+        assert!(fixture.poll().is_pending());
+        fixture.queue(challenge(), ENDPOINT);
+        assert!(fixture.poll().is_pending(), "unsent echo: {error:?}");
+        fixture.queue(challenge(), ENDPOINT);
+        assert!(matches!(fixture.poll(), Poll::Ready(Ok(_))));
+    }
+}
+
+#[test]
+fn filters_packets_and_hands_off_the_same_socket_with_puzzle() {
+    let mut fixture = Fixture::new();
+    assert!(fixture.poll().is_pending());
+    fixture.queue(cookie(), WRONG_PORT);
+    let mut wrong_nonce = cookie();
+    *wrong_nonce.last_mut().unwrap() ^= 1;
+    fixture.queue(wrong_nonce, ENDPOINT);
+    fixture.queue(challenge(), ENDPOINT);
+    fixture.queue(cookie(), ENDPOINT);
+    assert!(fixture.poll().is_pending());
+    assert_eq!(fixture.io.borrow().sends.len(), 1);
+    assert!(fixture.poll().is_pending());
+
+    fixture.queue(challenge(), WRONG_PORT);
+    fixture.queue(cookie(), ENDPOINT);
+    let mut oversized = challenge();
+    oversized.resize(65_507, 0);
+    fixture.queue(oversized, ENDPOINT);
+    assert!(fixture.poll().is_pending());
+    fixture.queue(challenge(), ENDPOINT);
+    let Poll::Ready(Ok((socket, mut puzzle))) = fixture.poll() else {
+        panic!("expected a complete challenge")
+    };
+    assert!(Rc::ptr_eq(&socket.0, &fixture.io));
+    assert!(!fixture.io.borrow().dropped);
+    assert!(puzzle.poll(0).is_pending());
+    assert!(matches!(puzzle.poll(1), Poll::Ready(Ok(_))));
+    assert!(matches!(
+        fixture.poll(),
+        Poll::Ready(Err(Failure::InvalidState))
+    ));
+    let io = fixture.io.borrow();
+    assert_eq!(
+        io.sends
+            .iter()
+            .map(|(bytes, addr)| (bytes[17], *addr))
+            .collect::<Vec<_>>(),
+        [(0, ENDPOINT), (2, ENDPOINT)]
+    );
+    assert_eq!(io.sends[1].0[18..], cookie()[12..]);
+    drop(io);
+    drop(socket);
+    assert!(fixture.io.borrow().dropped);
+}
+
+#[test]
+fn bounds_each_poll_and_retries_only_the_current_step_until_the_original_deadline() {
+    let mut fixture = Fixture::new();
+    assert!(fixture.poll().is_pending());
+    fixture.time.0.set(RETRY_MS - 1);
+    assert!(fixture.poll().is_pending());
+    assert_eq!(fixture.io.borrow().sends.len(), 1);
+    fixture.time.0.set(RETRY_MS);
+    assert!(fixture.poll().is_pending());
+    assert_eq!(fixture.io.borrow().sends.len(), 2);
+
+    let previous_receives = fixture.io.borrow().receives;
+    for _ in 0..=MAX_RECEIVES_PER_POLL {
+        fixture.queue(vec![], ENDPOINT);
+    }
+    fixture.queue(cookie(), ENDPOINT);
+    assert!(fixture.poll().is_pending());
+    assert_eq!(
+        fixture.io.borrow().receives - previous_receives,
+        MAX_RECEIVES_PER_POLL
+    );
+    assert_eq!(fixture.io.borrow().incoming.len(), 2);
+    assert!(fixture.poll().is_pending());
+    assert!(fixture.poll().is_pending());
+    fixture.time.0.set(2 * RETRY_MS - 1);
+    assert!(fixture.poll().is_pending());
+    assert_eq!(fixture.io.borrow().sends.len(), 3);
+    fixture.time.0.set(2 * RETRY_MS);
+    assert!(fixture.poll().is_pending());
+    {
+        let io = fixture.io.borrow();
+        assert_eq!(io.sends.len(), 4);
+        assert_eq!(io.sends[0], io.sends[1]);
+        assert_eq!(io.sends[2], io.sends[3]);
+        assert_eq!((io.sends[0].0[17], io.sends[2].0[17]), (0, 2));
+    }
+    fixture.time.0.set(DEADLINE);
+    assert!(matches!(fixture.poll(), Poll::Ready(Err(Failure::Timeout))));
+    assert_eq!(fixture.io.borrow().sends.len(), 4);
+    assert!(fixture.io.borrow().dropped);
+}
+
+#[test]
+fn drains_again_after_an_unsent_first_hello() {
+    for error in [ErrorKind::WouldBlock, ErrorKind::Interrupted] {
+        let mut fixture = Fixture::new();
+        fixture
+            .io
+            .borrow_mut()
+            .send_outcomes
+            .push_back(Err(error.into()));
+        assert!(fixture.poll().is_pending());
+        fixture.queue(cookie(), ENDPOINT);
+        assert!(fixture.poll().is_pending());
+        assert!(fixture.poll().is_pending());
+        {
+            let io = fixture.io.borrow();
+            assert_eq!(io.sends.len(), 2);
+            assert_eq!(io.sends[0], io.sends[1]);
+        }
+        fixture.queue(cookie(), ENDPOINT);
+        assert!(fixture.poll().is_pending());
+        assert!(fixture.poll().is_pending());
+        assert_eq!(fixture.io.borrow().sends[2].0[17], 2);
+    }
+}
+
+#[test]
+fn first_sends_wait_for_an_empty_queue_within_the_receive_budget() {
+    for step in [0, 2] {
+        let mut fixture = Fixture::new();
+        if step == 2 {
+            assert!(fixture.poll().is_pending());
+            fixture.queue(cookie(), ENDPOINT);
+            assert!(fixture.poll().is_pending());
+        }
+        let previous_sends = fixture.io.borrow().sends.len();
+        let previous_receives = fixture.io.borrow().receives;
+        for _ in 0..=MAX_RECEIVES_PER_POLL {
+            fixture.queue(vec![], ENDPOINT);
+        }
+        assert!(fixture.poll().is_pending());
+        {
+            let io = fixture.io.borrow();
+            assert_eq!(io.sends.len(), previous_sends);
+            assert_eq!(io.receives - previous_receives, MAX_RECEIVES_PER_POLL);
+            assert_eq!(io.incoming.len(), 1);
+        }
+        assert!(fixture.poll().is_pending());
+        assert_eq!(fixture.io.borrow().sends[previous_sends].0[17], step);
+    }
+}
+
+#[test]
+fn expiry_during_the_receive_call_prevents_first_send_or_handoff() {
+    for send_echo in [false, true] {
+        let mut fixture = Fixture::new();
+        if send_echo {
+            assert!(fixture.poll().is_pending());
+            fixture.queue(cookie(), ENDPOINT);
+            assert!(fixture.poll().is_pending());
+            assert!(fixture.poll().is_pending());
+            fixture.queue(challenge(), ENDPOINT);
+        }
+        let previous_sends = fixture.io.borrow().sends.len();
+        fixture.io.borrow_mut().advance_time_on_receive = Some((fixture.time.clone(), DEADLINE));
+        assert!(matches!(fixture.poll(), Poll::Ready(Err(Failure::Timeout))));
+        let io = fixture.io.borrow();
+        assert_eq!(io.sends.len(), previous_sends);
+        assert!(io.dropped);
+    }
+}
+
+#[test]
+fn handles_legitimate_replies_queued_when_the_retry_comes_due() {
+    let mut fixture = Fixture::new();
+    assert!(fixture.poll().is_pending());
+    fixture.time.0.set(RETRY_MS);
+    fixture.queue(cookie(), ENDPOINT);
+    assert!(fixture.poll().is_pending());
+    assert_eq!(fixture.io.borrow().sends.len(), 1);
+    assert!(fixture.poll().is_pending());
+    fixture.time.0.set(2 * RETRY_MS);
+    fixture.queue(challenge(), ENDPOINT);
+    assert!(matches!(fixture.poll(), Poll::Ready(Ok(_))));
+    let io = fixture.io.borrow();
+    assert_eq!(io.sends.len(), 2);
+    assert_eq!((io.sends[0].0[17], io.sends[1].0[17]), (0, 2));
+}
+
+#[test]
+fn cancellation_and_scope_errors_release_the_port_before_more_io() {
+    let mut fixture = Fixture::new();
+    assert!(fixture.poll().is_pending());
+    drop(fixture.active.take());
+    assert!(fixture.io.borrow().dropped);
+    assert!(matches!(
+        fixture.poll(),
+        Poll::Ready(Err(Failure::InvalidState))
+    ));
+
+    let next_epoch = Attempt {
+        epoch: NonZeroU64::new(2).unwrap(),
+        ..ATTEMPT
+    };
+    let other_server = Attempt {
+        server: NonZeroU64::new(2).unwrap(),
+        ..ATTEMPT
+    };
+    for (attempt, endpoint, failure) in [
+        (next_epoch, ENDPOINT, Failure::Stale),
+        (other_server, ENDPOINT, Failure::Stale),
+        (ATTEMPT, WRONG_PORT, Failure::Endpoint),
+    ] {
+        let mut fixture = Fixture::new();
+        assert!(
+            matches!(Exchange::poll(&mut fixture.active, attempt, endpoint), Poll::Ready(Err(e)) if e == failure)
+        );
+        let io = fixture.io.borrow();
+        assert!(io.dropped);
+        assert!(io.sends.is_empty());
+        assert_eq!(io.receives, 0);
+    }
+}
+
+#[test]
+fn failed_io_or_invalid_challenge_closes_the_port() {
+    let mut fixture = Fixture::new();
+    fixture.io.borrow_mut().send_outcomes.push_back(Ok(1));
+    assert!(matches!(fixture.poll(), Poll::Ready(Err(Failure::Lost))));
+    assert!(fixture.io.borrow().dropped);
+
+    let mut fixture = Fixture::new();
+    fixture
+        .io
+        .borrow_mut()
+        .incoming
+        .push_back(Err(ErrorKind::ConnectionReset.into()));
+    assert!(matches!(fixture.poll(), Poll::Ready(Err(Failure::Lost))));
+    assert!(fixture.io.borrow().dropped);
+
+    let mut fixture = Fixture::new();
+    assert!(fixture.poll().is_pending());
+    fixture.queue(cookie(), ENDPOINT);
+    assert!(fixture.poll().is_pending());
+    assert!(fixture.poll().is_pending());
+    let mut malformed = challenge();
+    malformed[SERVER_HEADER.len() + 1 + 64..SERVER_HEADER.len() + 1 + 128].fill(0);
+    fixture.queue(malformed, ENDPOINT);
+    assert!(matches!(
+        fixture.poll(),
+        Poll::Ready(Err(Failure::Protocol))
+    ));
+    assert!(fixture.io.borrow().dropped);
+}
+
+#[test]
+fn puzzle_preserves_the_same_deadline_after_handoff() {
+    let mut fixture = Fixture::new();
+    assert!(fixture.poll().is_pending());
+    fixture.queue(cookie(), ENDPOINT);
+    assert!(fixture.poll().is_pending());
+    fixture.time.0.set(DEADLINE - 1);
+    assert!(fixture.poll().is_pending());
+    fixture.queue(challenge(), ENDPOINT);
+    let Poll::Ready(Ok((socket, mut puzzle))) = fixture.poll() else {
+        panic!("expected timely handoff")
+    };
+    fixture.time.0.set(DEADLINE);
+    assert!(matches!(puzzle.poll(1), Poll::Ready(Err(Failure::Timeout))));
+    drop(socket);
+    assert!(fixture.io.borrow().dropped);
+}
