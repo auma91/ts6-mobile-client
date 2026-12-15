@@ -167,6 +167,7 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
         if binding.epoch != auth.context().epoch.get()
             || setup.context() != auth.context()
             || !setup.matches(auth.token())
+            || !setup.matches_endpoint(binding.peer)
         {
             return Err(Error::Stale);
         }
@@ -187,27 +188,32 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
         let owner = RefCell::new(transport);
         let mut denied = None;
         let mut submission = None;
+        let sample = || {
+            let result = match owner.borrow_mut().at_boundary(binding) {
+                Ok(true) => guard.check(),
+                Ok(false) => Err(Error::Submission(Submission::Busy)),
+                Err(error) => Err(Error::Transport(error)),
+            };
+            match result {
+                Ok(()) => Some(client_init::LiveSetup {
+                    context: guard.expected.context,
+                    token: guard.expected.token,
+                    fingerprint: guard.expected.fingerprint,
+                    endpoint: guard.expected.binding.peer,
+                }),
+                Err(error) => {
+                    denied = Some(error);
+                    None
+                }
+            }
+        };
         let result = client_init::encode(
             auth,
-            setup,
+            (setup, sample),
             build,
             hardware_id,
             authorize,
-            |auth| {
-                let mut reject = |error| {
-                    denied = Some(error);
-                    client_init::Error::Unauthorized
-                };
-                match owner.borrow_mut().at_boundary(binding) {
-                    Ok(true) => {}
-                    Ok(false) => return Err(reject(Error::Submission(Submission::Busy))),
-                    Err(error) => return Err(reject(Error::Transport(error))),
-                }
-                guard.check().map_err(&mut reject)?;
-                let input = provide(auth);
-                guard.check().map_err(reject)?;
-                input
-            },
+            provide,
             |command| {
                 submission = Some(owner.borrow_mut().submit(binding, command.as_bytes()));
             },
@@ -257,6 +263,11 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
                 other => Error::Transport(other),
             })?;
         self.pending_sequence = active.transport.input_pending().then_some(sequence);
+        // An unexpected command ID cannot authenticate a change, but a
+        // missing command could revoke even a completed membership view.
+        if active.transport.command_order_uncertain() {
+            active.welcome.invalidate_member_view(active.token);
+        }
         let deadline = self.guard.deadline;
         let output = match step {
             established::Step::IdleUntil(at) => Step::IdleUntil(at.min(deadline)),
@@ -356,6 +367,7 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
     }
 
     /// Check for a complete tree with all clientinit receipts and no held input.
+    /// This checks framing state only. The port may still have queued datagrams.
     /// While false, keep driving `step` on the original sequence, routing any
     /// intervening commands normally. A transport receipt consumes no sequence.
     pub fn settled(&mut self) -> Result<bool, Error> {
@@ -368,6 +380,30 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
         self.guard.check()?;
         self.active = Some(active);
         Ok(self.tree_complete && settled)
+    }
+
+    /// Display the joined room's observed entries without asserting a complete
+    /// roster. Supply the authenticated local member and a bounded UID lookup
+    /// scoped to this server. Discard the sample on a new input or setup loss.
+    /// Unavailable evidence is distinct from an empty room.
+    /// A possible command gap suppresses observations for the rest of this login.
+    pub fn observed_occupants(
+        &mut self,
+        local: ts6_session::roster::MemberId,
+        lookup: impl FnMut(&str) -> Option<ts6_session::roster::MemberId>,
+    ) -> Result<Option<members::ObservedOccupants>, Error> {
+        if !self.settled()? {
+            return Ok(None);
+        }
+        let active = self.active.as_ref().ok_or(Error::Closed)?;
+        let sequence = NonZeroU64::new(active.last_sequence).ok_or(Error::Sequence)?;
+        let observed = active
+            .welcome
+            .observed_occupants(active.token, sequence, local, lookup);
+        if !self.settled()? {
+            return Ok(None);
+        }
+        Ok(observed)
     }
 
     /// Transfer after the tree even if no membership evidence is available.
