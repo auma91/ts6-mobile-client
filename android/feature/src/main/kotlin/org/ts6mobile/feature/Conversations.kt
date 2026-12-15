@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.BoxWithConstraintsScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -56,8 +57,10 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -67,8 +70,10 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -222,6 +227,52 @@ internal fun Finder(
     )
 }
 
+// Keep both focus targets mounted while the keyboard changes the available height.
+@Composable
+private fun SearchLayout(
+    modifier: Modifier,
+    searching: Boolean = true,
+    minControlWidth: Dp = 152.dp,
+    controls: @Composable () -> Unit,
+    results: @Composable BoxWithConstraintsScope.() -> Unit,
+) {
+    Layout(
+        modifier = modifier,
+        content = {
+            Column { controls() }
+            BoxWithConstraints(content = results)
+        },
+    ) { children, limits ->
+        val width = limits.maxWidth
+        val height = limits.maxHeight
+        // A call can leave less than one field of height in each split pane.
+        val landscape = height < 144.dp.roundToPx() && width >= 480.dp.roundToPx()
+        val singleRow = height < 104.dp.roundToPx() && width >= (minControlWidth + 96.dp).roundToPx()
+        val beside = searching && (landscape || singleRow)
+        val fieldWidth = if (beside) maxOf(width / 2, minControlWidth.roundToPx()) else width
+        val field = children[0].measure(Constraints(minWidth = fieldWidth, maxWidth = fieldWidth, maxHeight = height))
+        val x = if (beside) fieldWidth else 0
+        val y = if (beside) 0 else field.height
+        val list = children[1].measure(Constraints.fixed(width - x, height - y))
+        layout(width, height) {
+            field.placeRelative(0, 0)
+            list.placeRelative(x, y)
+        }
+    }
+}
+
+@Composable
+internal fun SearchPane(
+    minControlWidth: Dp = 152.dp,
+    controls: @Composable (short: Boolean) -> Unit,
+    results: @Composable BoxWithConstraintsScope.(Modifier, short: Boolean) -> Unit,
+) = BoxWithConstraints(Modifier.fillMaxSize()) {
+    val short = maxHeight < 240.dp
+    SearchLayout(Modifier.fillMaxSize(), minControlWidth = minControlWidth, controls = { controls(short) }) {
+        results(Modifier.fillMaxSize(), short)
+    }
+}
+
 @Composable
 internal fun Inbox(
     adapter: SessionAdapter,
@@ -234,11 +285,20 @@ internal fun Inbox(
 ) {
     val p = LocalPalette.current
     val candidates = adapter.findInboxThreads(state, query)
-    Column(Modifier.fillMaxSize()) {
+    val title: @Composable () -> Unit = {
         PageTitle("Messages", if (state.online) "Local demo" else "Local demo · Offline")
-        val searchLabel = if (LocalDensity.current.fontScale >= 1.6f) "Search messages" else "Search on this device"
-        Finder(query, search, searchLabel, Modifier.padding(horizontal = 16.dp).testTag(InboxSearchTag))
-        Column(Modifier.weight(1f).verticalScroll(scroll).padding(top = 12.dp, bottom = 12.dp)) {
+    }
+    SearchPane(controls = { short ->
+        if (!short) title()
+        val label = if (short || LocalDensity.current.fontScale >= 1.6f) "Search messages" else "Search on this device"
+        Finder(
+            query, search, label, Modifier.padding(horizontal = 16.dp).testTag(InboxSearchTag),
+            short = short, showSearchIcon = !short,
+        )
+    }) { modifier, short ->
+        val narrow = maxWidth < 200.dp
+        Column(modifier.verticalScroll(scroll).padding(vertical = 12.dp)) {
+            if (short && query.isBlank()) title()
             val connected = adapter.rooms.firstOrNull { it.id == state.call?.room }
             if (connected != null && query.isBlank()) {
                 Row(
@@ -263,17 +323,19 @@ internal fun Inbox(
             } else {
                 candidates.forEach { thread ->
                     val last = adapter.messages(state, thread.id).lastOrNull()
-                    val unread = if (thread.id in state.read) 0 else thread.unread
+                    val unread = thread.unreadCount(state)
                     Row(
                         Modifier.fillMaxWidth().defaultMinSize(minHeight = 64.dp)
                             .clickable(role = Role.Button) { openChat(thread.id) }
                             .semantics { if (unread > 0) stateDescription = "$unread unread" }
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                            .padding(horizontal = if (narrow) 4.dp else 16.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(if (narrow) 4.dp else 12.dp),
                     ) {
-                        if (thread.portrait != null) Avatar(thread.portrait, Modifier.size(40.dp))
-                        else Symbol(Glyph.Hash, Modifier.size(40.dp).padding(9.dp))
+                        if (!narrow) {
+                            if (thread.portrait != null) Avatar(thread.portrait, Modifier.size(40.dp))
+                            else Symbol(Glyph.Hash, Modifier.size(40.dp).padding(9.dp))
+                        }
                         Column(Modifier.weight(1f)) {
                             Text(thread.title, color = p.ink, style = MaterialTheme.typography.titleMedium)
                             val prefix = if (last?.fromSelf == true) "You: " else ""
@@ -292,7 +354,7 @@ internal fun Inbox(
                             }
                         }
                     }
-                    Rule(Modifier.padding(start = 68.dp, end = 16.dp))
+                    Rule(Modifier.padding(start = if (narrow) 4.dp else 68.dp, end = 16.dp))
                 }
             }
         }
@@ -324,17 +386,22 @@ internal fun ChannelTree(
         mapOf(adapter.serverChatGroup to emptyList<Room>()) + groups
     } else groups
     val fontScale = LocalDensity.current.fontScale
-    Column(Modifier.fillMaxSize()) {
+    val title: @Composable () -> Unit = {
         PageTitle(
             adapter.serverName, if (state.online) "Demo server" else "Demo server · Offline",
             trailing = { GlyphButton(Glyph.More, "Demo connection", connection) },
         )
-        val searchLabel = if (fontScale >= 1.6f) "Search server" else "Find a channel or person"
-        Finder(query, search, searchLabel, Modifier.padding(horizontal = 16.dp))
-        if (!state.online) {
-            TextButton(onClick = connection, modifier = Modifier.padding(horizontal = 8.dp)) { Text("Restore demo connection") }
-        }
-        Column(Modifier.weight(1f).verticalScroll(scroll).padding(top = 12.dp, bottom = 12.dp)) {
+    }
+    SearchPane(controls = { short ->
+        if (!short) title()
+        val label = if (short || fontScale >= 1.6f) "Search server" else "Find a channel or person"
+        Finder(query, search, label, Modifier.padding(horizontal = 16.dp), short = short, showSearchIcon = !short)
+    }) { modifier, short ->
+        Column(modifier.verticalScroll(scroll).padding(vertical = 12.dp)) {
+            if (short) title()
+            if (!state.online) {
+                TextButton(onClick = connection, modifier = Modifier.padding(horizontal = 8.dp)) { Text("Restore demo connection") }
+            }
             if (sections.isEmpty()) EmptyState("No channels or people found", "Try another search.")
             sections.forEach { (group, rooms) ->
                 val expanded = group !in collapsed || term.isNotEmpty()
@@ -431,6 +498,7 @@ internal fun Chat(
     thread: Thread,
     viewState: ChatViewState,
     messages: List<Message>,
+    firstUnreadMessageId: String?,
     online: Boolean,
     draft: String,
     viewportHeight: Dp,
@@ -442,8 +510,8 @@ internal fun Chat(
     val p = LocalPalette.current
     val short = viewportHeight < 360.dp
     // Keep navigation and the active field on one row when the IME leaves little height.
-    val inlineEditor = viewportHeight < 128.dp
     val searchOpen = viewState.searchOpen
+    val inlineEditor = viewportHeight < 128.dp
     val query = viewState.query
     var followSend by remember(viewState) { mutableStateOf(false) }
     var focusSearch by remember(viewState) { mutableStateOf(false) }
@@ -464,6 +532,7 @@ internal fun Chat(
         it.body.contains(query.trim(), ignoreCase = true) || it.sender.name.contains(query.trim(), ignoreCase = true)
     }
     val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
     val largeType = LocalDensity.current.fontScale >= 1.6f
     val canSend = online && roomAccess && draft.isNotBlank()
     val accessNotice = when {
@@ -471,7 +540,9 @@ internal fun Chat(
         !roomAccess -> Outcome.RoomRequired.message
         else -> null
     }
-    val canJumpToLatest = list.canScrollBackward && query.isBlank()
+    val inlineAccessNotice = if (short) accessNotice else null
+    val latestMessageId = matching.lastOrNull()?.id
+    val canJumpToLatest = latestMessageId != null && query.isBlank() && list.canScrollBackward
     val jumpToLatest: () -> Unit = { scope.launch { list.scrollToItem(0) } }
     val toggleSearch: () -> Unit = {
         if (searchOpen) viewState.query = ""
@@ -537,45 +608,76 @@ internal fun Chat(
             leading = { GlyphButton(Glyph.Back, "Back", back) },
             trailing = { GlyphButton(searchGlyph, searchLabel, toggleSearch) },
         )
-        if (searchOpen) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = if (inlineEditor) 0.dp else 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (inlineEditor) GlyphButton(Glyph.Back, "Back", back)
-                Finder(
-                    query, { viewState.query = it }, "Search messages",
-                    Modifier.weight(1f).focusRequester(searchFocus).testTag(ChatSearchTag),
-                    short = short, showSearchIcon = !inlineEditor,
-                )
-                if (inlineEditor) GlyphButton(searchGlyph, searchLabel, toggleSearch)
-            }
-        }
-        if (!short && accessNotice != null) ChatAccessNotice(accessNotice, online)
-        if (!inlineEditor) Rule()
-        // Anchor at the newest message when the IME changes the viewport.
-        // Stable IDs keep the reader on the same message after scrolling up.
-        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-            // Reclaim the list when the viewport can show a readable portion of a message.
-            if (maxHeight >= 48.dp) {
-                LazyColumn(
-                    Modifier.fillMaxSize(), state = list, reverseLayout = true,
-                    verticalArrangement = Arrangement.Top,
+        val searchWidth = if (inlineEditor) 224.dp else 168.dp
+        SearchLayout(Modifier.weight(1f).fillMaxWidth(), searching = searchOpen, minControlWidth = searchWidth, controls = {
+            if (searchOpen) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = if (inlineEditor) 0.dp else 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (short && accessNotice != null) item { ChatAccessNotice(accessNotice, online) }
-                    if (matching.isEmpty()) {
-                        item {
-                            EmptyState(
-                                if (query.isBlank()) "No messages yet" else "No messages found",
-                                if (query.isBlank()) "Try the composer with a sample message." else "Try a different search.",
+                    if (inlineEditor) {
+                        Column(
+                            Modifier.widthIn(max = 88.dp).defaultMinSize(48.dp, 48.dp).clip(corners)
+                                .clickable(role = Role.Button, onClick = back).semantics { contentDescription = "Back" },
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            Symbol(Glyph.Back, Modifier.size(18.dp), p.ink)
+                            Text(
+                                thread.title, modifier = Modifier.semantics { heading() },
+                                color = p.ink, style = MaterialTheme.typography.labelSmall.copy(lineHeight = TextUnit.Unspecified),
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
                             )
                         }
+                    }
+                    Finder(
+                        query, { viewState.query = it }, "Search messages",
+                        Modifier.weight(1f).focusRequester(searchFocus).testTag(ChatSearchTag),
+                        short = short, showSearchIcon = !inlineEditor,
+                    )
+                    if (inlineEditor) GlyphButton(searchGlyph, searchLabel, toggleSearch)
+                }
+            }
+            if (!short && accessNotice != null) ChatAccessNotice(accessNotice, online)
+            if (!inlineEditor) Rule()
+        }) {
+            // Keep filtered history scrollable even when only part of a row fits.
+            if (maxHeight >= 48.dp || (searchOpen && maxHeight > 0.dp)) {
+                // Keep message widths steady as the inline jump button appears and disappears.
+                val inlineJumpSpace = if (inlineEditor && query.isBlank()) 48.dp else 0.dp
+                val compactMatch = searchOpen && maxWidth < 240.dp
+                LazyColumn(
+                    Modifier.fillMaxSize().padding(end = inlineJumpSpace), state = list, reverseLayout = true,
+                    verticalArrangement = Arrangement.Top,
+                ) {
+                    if (latestMessageId == null) {
+                        item {
+                            Column {
+                                EmptyState(
+                                    if (query.isBlank()) "No messages yet" else "No messages found",
+                                    if (query.isBlank()) "Try the composer with a sample message." else "Try a different search.",
+                                )
+                                if (inlineAccessNotice != null) ChatAccessNotice(inlineAccessNotice, online)
+                            }
+                        }
                     } else {
-                        items(matching.asReversed(), key = { it.id }) { message -> MessageRow(message) }
+                        items(matching.asReversed(), key = { it.id }) { message ->
+                            Column {
+                                // Keep the newest message at the bottom of index 0 as access changes.
+                                if (inlineAccessNotice != null && message.id == latestMessageId) {
+                                    ChatAccessNotice(inlineAccessNotice, online)
+                                }
+                                if (query.isBlank() && message.id == firstUnreadMessageId) UnreadDivider()
+                                MessageRow(message, compactMatch)
+                            }
+                        }
                         item {
                             SectionLabel("TODAY", Modifier.padding(horizontal = 16.dp, vertical = 14.dp).semantics { heading() })
                         }
                     }
+                }
+                if (inlineEditor && canJumpToLatest) {
+                    GlyphButton(Glyph.Down, "Jump to latest", jumpToLatest, Modifier.align(Alignment.BottomEnd))
                 }
             }
         }
@@ -631,47 +733,46 @@ internal fun Chat(
                     followSend = query.isBlank() && !list.canScrollBackward
                     send()
                     // Free enough height to read the receipt and message together.
-                    if (largeType) focus.clearFocus()
+                    if (largeType || short) keyboard?.hide()
                 }
-                if (inlineEditor) {
-                    InlineSendButton(thread.title, canSend && viewportHeight >= 48.dp, sendMessage)
-                    GlyphButton(searchGlyph, searchLabel, toggleSearch)
-                } else {
-                    GlyphButton(
-                        Glyph.Send, "Send demo message", sendMessage,
-                        modifier = Modifier.padding(bottom = 2.dp),
-                        tint = p.onAccent, fill = if (canSend) p.accent else p.field,
-                        enabled = canSend,
-                    )
-                }
+                ChatSendButton(thread.title, inlineEditor, canSend && viewportHeight >= 48.dp, sendMessage)
+                if (inlineEditor) GlyphButton(searchGlyph, searchLabel, toggleSearch)
             }
         }
     }
 }
 
 @Composable
-private fun InlineSendButton(destination: String, canSend: Boolean, send: () -> Unit) {
+private fun ChatSendButton(destination: String, inline: Boolean, canSend: Boolean, send: () -> Unit) {
     val p = LocalPalette.current
-    var destinationFits by remember(destination) { mutableStateOf(false) }
-    val enabled = canSend && destinationFits && destination.isNotBlank()
-    val tint = if (enabled) p.onAccent else p.secondary
-    Column(
-        Modifier.widthIn(max = 136.dp).defaultMinSize(48.dp, 48.dp)
-            .clip(corners).background(if (enabled) p.accent else p.field)
-            .clickable(enabled = enabled, role = Role.Button, onClickLabel = "Send to $destination", onClick = send)
-            .semantics { contentDescription = "Send demo message" }
-            .padding(horizontal = 4.dp, vertical = 2.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
-    ) {
-        Symbol(Glyph.Send, Modifier.size(20.dp), tint)
-        Text(
-            destination, color = tint,
-            style = MaterialTheme.typography.labelMedium.copy(lineHeight = TextUnit.Unspecified),
-            textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            // An incomplete destination can be ambiguous in the layout without a chat header.
-            onTextLayout = { destinationFits = !it.hasVisualOverflow },
-        )
+    val style = MaterialTheme.typography.labelMedium.copy(lineHeight = TextUnit.Unspecified)
+    val measurer = rememberTextMeasurer()
+    // Keep one focus target across IME resizes. Check the label before enabling an
+    // inline send because this layout has no other visible recipient.
+    BoxWithConstraints(Modifier.widthIn(max = 136.dp).padding(bottom = if (inline) 0.dp else 2.dp)) {
+        val labelSpace = with(LocalDensity.current) {
+            Constraints(
+                maxWidth = (constraints.maxWidth - 2 * 4.dp.roundToPx()).coerceAtLeast(0),
+                maxHeight = (constraints.maxHeight - 20.dp.roundToPx() - 3 * 2.dp.roundToPx()).coerceAtLeast(0),
+            )
+        }
+        val enabled = canSend && destination.isNotBlank() && (!inline ||
+            !measurer.measure(destination, style, maxLines = 1, constraints = labelSpace).hasVisualOverflow)
+        val tint = if (enabled) p.onAccent else p.secondary
+        Column(
+            Modifier.defaultMinSize(48.dp, 48.dp).clip(corners).background(if (enabled) p.accent else p.field)
+                .clickable(enabled = enabled, role = Role.Button, onClickLabel = "Send to $destination", onClick = send)
+                .semantics { contentDescription = "Send demo message" }
+                .padding(horizontal = 4.dp, vertical = 2.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+        ) {
+            Symbol(Glyph.Send, Modifier.size(if (inline) 20.dp else 24.dp), tint)
+            if (inline) Text(
+                destination, color = tint, style = style,
+                textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
@@ -687,13 +788,31 @@ private fun ChatAccessNotice(message: String, online: Boolean) {
 }
 
 @Composable
-private fun MessageRow(message: Message) {
+private fun UnreadDivider() {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Rule(Modifier.weight(1f))
+        Text(
+            "Unread messages",
+            color = LocalPalette.current.accent,
+            style = MaterialTheme.typography.labelLarge,
+            modifier = Modifier.semantics { heading() },
+        )
+        Rule(Modifier.weight(1f))
+    }
+}
+
+@Composable
+private fun MessageRow(message: Message, compact: Boolean) {
     val p = LocalPalette.current
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+        Modifier.fillMaxWidth().padding(horizontal = if (compact) 6.dp else 16.dp, vertical = if (compact) 2.dp else 10.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Avatar(message.sender.portrait, Modifier.size(34.dp))
+        if (!compact) Avatar(message.sender.portrait, Modifier.size(34.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(message.sender.name, color = p.ink, style = MaterialTheme.typography.titleMedium)
             Text(

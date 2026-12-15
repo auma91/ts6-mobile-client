@@ -156,6 +156,93 @@ fn hierarchy_uses_control_order_and_hides_incoherent_membership() {
 }
 
 #[test]
+fn large_hierarchy_preserves_roster_through_move_resync_and_reconnect() {
+    let mut f = Fixture::new();
+    let mut rooms: Vec<_> = (0..500)
+        .map(|index| Room {
+            visible: Some(2),
+            ..room(10 + index, (index > 0).then(|| 10 + (index - 1) / 4))
+        })
+        .collect();
+    // Preserve server order even when sibling IDs are out of order.
+    rooms.swap(1, 2);
+    let destination = rooms.last_mut().unwrap();
+    destination.visible = Some(3);
+    let destination = destination.id;
+    let mut members: Vec<_> = (1..=1_000)
+        .map(|value| member(value, 10 + (value - 1) / 2))
+        .collect();
+
+    let assert_roster = |f: &mut Fixture, rooms: &[Room], members: &[Member]| {
+        let view = f.snapshot();
+        assert_eq!(view.rooms, Some(rooms));
+        let membership = view.membership.unwrap();
+        assert_eq!(membership.members.len(), 1_000);
+        for member in members {
+            assert_eq!(membership.members.get(&member.id), Some(member));
+        }
+    };
+
+    f.tree(1, &rooms).unwrap();
+    f.replace(1, &members).unwrap();
+    assert_roster(&mut f, &rooms, &members);
+
+    f.apply(
+        2,
+        Update::Moved {
+            member: member_id(2),
+            from: id(10),
+            to: destination,
+        },
+    )
+    .unwrap();
+    members[1].channel = destination;
+    assert_roster(&mut f, &rooms, &members);
+
+    let delayed = f.stamp(3);
+    let departure = Update::Left {
+        member: member_id(2),
+        channel: destination,
+    };
+    rooms[0].visible = Some(1);
+    f.tree(2, &rooms).unwrap();
+    let view = f.snapshot();
+    assert_eq!(view.rooms, Some(rooms.as_slice()));
+    assert!(view.membership.is_none());
+    assert_eq!(
+        f.roster.apply(&f.client, delayed, departure.clone()),
+        Err(Error::Stale)
+    );
+    assert_eq!(f.apply(4, departure.clone()), Err(Error::Resync));
+    f.replace(5, &members).unwrap();
+    assert_roster(&mut f, &rooms, &members);
+
+    let previous = f.client.snapshot().context;
+    let old_epoch = f.stamp(6);
+    f.control(3, ControlUpdate::Lost);
+    assert!(matches!(f.roster.snapshot(&f.client), Err(Error::NotReady)));
+    f.client
+        .reconnect(
+            Context::new(previous.server, previous.identity, id(4)),
+            id(10),
+            &f.key,
+        )
+        .unwrap();
+    assert!(matches!(f.roster.snapshot(&f.client), Err(Error::Stale)));
+
+    f.roster = Roster::new(&f.client);
+    let view = f.snapshot();
+    assert!(view.rooms.is_none() && view.membership.is_none());
+    f.tree(1, &rooms).unwrap();
+    f.replace(1, &members).unwrap();
+    assert_eq!(
+        f.roster.apply(&f.client, old_epoch, departure),
+        Err(Error::Stale)
+    );
+    assert_roster(&mut f, &rooms, &members);
+}
+
+#[test]
 fn server_membership_and_talk_status_keep_stable_ids_and_room_scope() {
     let mut f = Fixture::ready();
     let joined = member(2, 20);

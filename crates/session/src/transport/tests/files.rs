@@ -1,7 +1,7 @@
 use super::*;
 use crate::control::{DenialReason, ReceiptId, RECEIPT_CAPACITY};
 use crate::files::{
-    Access, Direction, FileIo, Files, IoError, Offer, PublishError, Selection, Status,
+    Access, Direction, FileIo, Files, IoDeadline, IoError, Offer, PublishError, Selection, Status,
     Target as FileTarget,
 };
 
@@ -41,8 +41,14 @@ impl FileIo for &Memory {
         Ok(usize::from(byte.is_none()))
     }
 
-    fn stage(&mut self, id: ReceiptId, bytes: &[u8]) -> Result<(), IoError> {
+    fn stage(
+        &mut self,
+        id: ReceiptId,
+        bytes: &[u8],
+        deadline: IoDeadline<'_>,
+    ) -> Result<(), IoError> {
         assert_eq!(bytes, &[42]);
+        deadline.check()?;
         assert_eq!(
             self.staged.replace(Some((id, Some(bytes[0])))),
             Some((id, None))
@@ -50,8 +56,14 @@ impl FileIo for &Memory {
         Ok(())
     }
 
-    fn publish(&mut self, id: ReceiptId, _: Offer) -> Result<(), PublishError> {
+    fn publish(
+        &mut self,
+        id: ReceiptId,
+        _: Offer,
+        deadline: IoDeadline<'_>,
+    ) -> Result<(), PublishError> {
         assert_eq!(self.staged.get(), Some((id, Some(42))));
+        deadline.check().map_err(|_| PublishError::Expired)?;
         self.published.set(Some(id));
         Ok(())
     }
@@ -258,6 +270,10 @@ struct AttemptKey {
 }
 
 impl KeyPort for AttemptKey {
+    fn unlock_for_connection(&self, request: &KeyRequest) -> Result<NonZeroU64, Error> {
+        self.unlock_for_attempt(request.context())
+    }
+
     fn unlock(&self, _: NonZeroU64, _: NonZeroU64) -> Result<NonZeroU64, Error> {
         panic!("an unscoped lookup cannot authorize a handoff")
     }

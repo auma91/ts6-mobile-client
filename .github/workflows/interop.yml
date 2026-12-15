@@ -20,6 +20,10 @@ jobs:
         with:
           python-version: '3.12.16'
       - run: python3 -B -m unittest discover -s qa/tests -v
+      - name: Validate the stock comparison plan and synthetic evidence rules
+        run: |
+          python3 -B qa/coverage/inventory.py
+          python3 -B -m unittest discover -s qa/coverage -v
       - name: Compare synthetic observations
         shell: bash
         run: |
