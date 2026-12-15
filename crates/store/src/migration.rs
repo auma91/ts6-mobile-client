@@ -70,13 +70,13 @@ impl LegacyRecords {
         for (scope, bookmark) in &self.bookmarks {
             // Preserve V1 text for repair. Migration neither opens a connection
             // nor authorizes an endpoint. Bookmark::address checks it on use.
+            super::metadata::reserve(
+                candidate.profiles()?,
+                super::metadata::BOOKMARK_BYTES + bookmark.endpoint.len(),
+            )?;
             let profile = candidate.profile_mut(scope.identity)?;
             let row = Bookmark::new(bookmark.id, bookmark.endpoint.clone());
-            if profile
-                .bookmarks
-                .insert((scope.server, row.id), row)
-                .is_some()
-            {
+            if profile.insert_bookmark(scope.server, row).is_some() {
                 return Err(StoreError::DuplicateBookmark);
             }
         }

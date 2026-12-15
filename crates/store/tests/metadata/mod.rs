@@ -130,11 +130,58 @@ fn pending_backup_and_oversized_metadata_never_invoke_the_commit_port() {
         )],
         ..Default::default()
     });
-    legacy.migrate(|| true).unwrap();
     assert_eq!(
-        legacy.checkpoint(id(1), |_| panic!()),
-        Err(MetadataError::TooLarge)
+        legacy.migrate(|| panic!()),
+        Err(MigrationError::InvalidRecords(StoreError::MetadataFull))
     );
+    assert_eq!(legacy.schema_version(), SchemaVersion::V1);
+}
+
+#[test]
+fn near_full_store_refuses_growth_before_registration_or_recovery() {
+    let mut store = Store::default();
+    let scope = Scope::new(id(3), id(1));
+    store.register_profile(scope.identity, id(2)).unwrap();
+    let host = [63, 63, 63, 50].map(|size| "a".repeat(size)).join(".");
+    for n in 1..=4002 {
+        store
+            .put_bookmark(scope, Bookmark::new(id(n), host.clone()))
+            .unwrap();
+    }
+    let bytes = save(&store);
+    assert_eq!(bytes.len(), MAX_METADATA_BYTES - 6);
+    assert_eq!(
+        store.check_profile_capacity(id(3)),
+        Err(StoreError::MetadataFull)
+    );
+    assert_eq!(
+        store.prepare_identity_restore(id(3)),
+        Err(StoreError::MetadataFull.into())
+    );
+    assert_eq!(
+        store.register_profile(id(3), id(4)),
+        Err(StoreError::MetadataFull)
+    );
+    assert!(store
+        .put_bookmark(scope, Bookmark::new(id(5000), "new.invalid".into()))
+        .is_err());
+    let proposed = store.prepare_peer(scope, peer(1)).unwrap();
+    assert_eq!(store.confirm_peer(proposed), Err(StoreError::MetadataFull));
+    assert_eq!(save(&store), bytes);
+    let new = (id(3), id(4));
+    assert!(matches!(
+        Store::recover_inventory(&bytes, id(7), &[(id(1), id(2)), new], &[], &[new]),
+        Err(MetadataError::TooLarge)
+    ));
+    let mut store = Store::reopen(&bytes, id(7), &[(id(1), id(2))]).unwrap();
+    assert_eq!(
+        store.check_profile_capacity(id(3)),
+        Err(StoreError::MetadataFull)
+    );
+    store.remove_bookmark(scope, id(1)).unwrap();
+    assert_eq!(store.check_profile_capacity(id(3)), Ok(()));
+    store.register_profile(new.0, new.1).unwrap();
+    assert!(save(&store).len() <= MAX_METADATA_BYTES);
 }
 
 #[test]
