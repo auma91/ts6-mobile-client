@@ -132,7 +132,8 @@ class CoverageTests(unittest.TestCase):
         server = pair["servers"][0]
         server["cell"] = cell
         if cell.startswith("ts3-"):
-            server.update(build="3.99.99", storage="classic")
+            # Keep both storage options so only the generation rule blocks Community cases.
+            server["build"] = "3.99.99"
         if operation["id"] == "voice_codec_additional":
             server["codec"] = "celt-mono"
         dependency = operation.get("requires")
