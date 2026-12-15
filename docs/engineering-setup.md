@@ -7,8 +7,14 @@ This repository uses [PStack v0.9.188](https://github.com/michael-denyer/pstack-
 Use Git for Windows with Git Bash, PowerShell, Node 24, Python 3.11 or later, and the official GitHub CLI. Use Codex CLI 0.177.4 for the verified dispatch behavior. The older 0.163.0 client here showed a stale model catalog. Run the following from the repository root in the primary checkout or a linked worktree. The launcher uses one ignored installation under the primary checkout.
 
 ```powershell
-$common = git rev-parse --path-format=absolute --git-common-dir
-if ($LASTEXITCODE) { throw 'Run inside the Git checkout' }
+$savedConsoleEncoding = [Console]::OutputEncoding
+try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $common = git rev-parse --path-format=absolute --git-common-dir
+    if ($LASTEXITCODE) { throw 'Run inside the Git checkout' }
+} finally {
+    [Console]::OutputEncoding = $savedConsoleEncoding
+}
 $primary = Split-Path -Parent $common
 $runtime = Join-Path $primary '.tools/pstack'
 npm install --prefix "$runtime" --no-save --package-lock=false @openai/codex@0.177.4 bun@1.4.5
@@ -20,11 +26,18 @@ gh --version
 python scripts/check_repository.py
 ```
 
-A portable GitHub CLI can go under `.tools/bin` in the primary checkout. Add that directory to this shell’s `PATH`. Use Git Bash for the PStack `show-me-your-work` shell helper and Node for the Codex mapping helpers. The Windows setup uses GitHub CLI 2.107.0. Restore GitHub and Codex sign-in for your own account through their official flows.
+Git emits the common-directory path as UTF-8. The snippet uses UTF-8 to capture that path and restores the shell’s console encoding even if Git fails. A portable GitHub CLI can go under `.tools/bin` in the primary checkout. Add that directory to this shell’s `PATH`. Use Git Bash for the PStack `show-me-your-work` shell helper and Node for the Codex mapping helpers. The Windows setup uses GitHub CLI 2.107.0. Restore GitHub and Codex sign-in for your own account through their official flows.
 
-Open the pinned Codex CLI at the primary checkout root. Trust the project after reviewing its config, then review and trust **Checking Sol routing** in `/hooks`. Exit the initial chat and run `python scripts/run_pstack.py --check`. The engineering launcher refuses to start when this checkout’s hook is missing, disabled, or untrusted.
+Open the pinned Codex CLI at the primary checkout root. Trust the project after reviewing its config, then review and trust **Checking Sol routing** in `/hooks`. Exit the initial chat and run `python scripts/run_pstack.py --check`. The launcher distinguishes missing, disabled, and untrusted hooks from a mismatched source or an unverified app-server response. Diagnose a source mismatch or an unverified result before changing trust.
 
-For linked worktrees, Codex can report the primary checkout as the project hook source. Run launcher preflight at that trusted root. Before creating a scoped session in a linked worktree, verify its guard, role and configuration match the reviewed versions, and confirm the session uses the trusted guard. Stop on a mismatch. Keep the writer rooted in its own checkout with network access off and approvals disabled.
+From the trusted primary checkout, check an assigned linked worktree and start its Sol session with its absolute path.
+
+```powershell
+python scripts/run_pstack.py --check --worktree "C:\path\to\writer"
+python scripts/run_pstack.py --worktree "C:\path\to\writer"
+```
+
+The launcher verifies the worktree’s Git registration and compares its Codex config, hook definition, guard script, Sol role, and plugin marketplace with the primary checkout. Only Git's LF and CRLF line endings may differ. It checks live hook trust from both roots. In the linked checkout, Codex can report the primary hook or the matching linked hook. Either source must be trusted. Any other source blocks the launch. The writer starts with the assigned worktree as its working directory, a workspace-write sandbox, network access off, and approvals disabled. Add `--high` for a complex engineering task.
 
 Start routine work with `python scripts/run_pstack.py`, complex engineering with `python scripts/run_pstack.py --high`, and a separate Astra session with `python scripts/run_pstack.py --principal`. The launcher selects OpenAI and applies the skill catalogue as a session override because Codex 0.177.4 ignores repo-layer skill selectors. The runtime caches the pinned PStack download outside the repo. Check that `/skills` includes `architect`, `swarm`, `arena`, `interrogate`, `show-me-your-work`, `tdd`, `blast-radius`, `benchmark-checklist`, and both verification helpers. Plain repo sessions keep the PStack bundle and native delegation disabled. Keep project scope and the repeatable completion check in the prompt.
 

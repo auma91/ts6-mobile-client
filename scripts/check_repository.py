@@ -1,13 +1,14 @@
 """Verify the checked-in repository setup without a GitHub login or a model call."""
 
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import tomllib
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import run_pstack
 
@@ -34,7 +35,10 @@ def check_routing():
     check(config["model"] == role["model"] == model and role["name"] == "ts6-sol", "the runtime and worker pin must agree")
     check("model_reasoning_effort" not in role, "the worker role must preserve explicit dispatch effort")
     check(config["model_reasoning_effort"] == agents["default_subagent_reasoning_effort"] == "medium", "routine effort")
-    check(config["sandbox_mode"] == "workspace-write" and config["sandbox_workspace_write"]["network_access"] is False, "restricted worker sandbox")
+    check(
+        config["sandbox_mode"] == "workspace-write" and config["approval_policy"] == "never"
+        and config["sandbox_workspace_write"]["network_access"] is False, "restricted worker sandbox",
+    )
     check(agents["enabled"] is False, "plain repo sessions must not enable unguarded delegation")
     check(1 <= agents["max_threads"] <= 4 and 1 <= agents["max_depth"] <= 2, "bounded worker fan-out")
 
@@ -94,6 +98,7 @@ def check_launcher_path():
 
         def git_output(_command, **options):
             # Git emits UTF-8 even when Python's default text encoding is CP1252.
+            options.pop("stderr", None)
             if options.get("text") and options.get("encoding") is None:
                 options["encoding"] = "cp1252"
             return subprocess.run(
@@ -104,6 +109,198 @@ def check_launcher_path():
         with patch.object(run_pstack.subprocess, "check_output", side_effect=git_output):
             command, _ = run_pstack.launch_environment()
         check(command == ["node", str(cli)], "launcher resolves the UTF-8 Git common directory")
+
+
+def check_windows_bootstrap():
+    if sys.platform != "win32":
+        return
+    bootstrap = (ROOT / "docs/engineering-setup.md").read_text(encoding="utf-8").split("```powershell\n", 1)[1]
+    setup = bootstrap.split("\nnpm install", 1)[0]
+    script = r"""
+$ErrorActionPreference = 'Stop'
+function git {
+    & $env:TS6_TEST_PYTHON $env:TS6_TEST_GIT
+}
+$bootstrap = {
+""" + setup + r"""
+    $runtime
+}
+$original = [Console]::OutputEncoding
+try {
+    foreach ($codePage in 437, 1252) {
+        $legacy = [System.Text.Encoding]::GetEncoding($codePage)
+        [Console]::OutputEncoding = $legacy
+        $env:TS6_TEST_EXIT = '0'
+        if ((& $bootstrap) -cne (Join-Path (Split-Path -Parent $env:TS6_TEST_COMMON) '.tools/pstack')) {
+            throw "Bootstrap misdecoded the Git path under console code page $codePage"
+        }
+        if ([Console]::OutputEncoding.CodePage -ne $codePage) { throw 'Bootstrap changed the console encoding' }
+        $env:TS6_TEST_EXIT = '1'
+        try {
+            & $bootstrap
+            throw 'Bootstrap accepted a failing Git command'
+        } catch {
+            if ($_.Exception.Message -ne 'Run inside the Git checkout') { throw }
+        }
+        if ([Console]::OutputEncoding.CodePage -ne $codePage) { throw 'Bootstrap changed the console encoding after Git failed' }
+    }
+} finally {
+    [Console]::OutputEncoding = $original
+}
+"""
+    with TemporaryDirectory(dir=ROOT) as directory:
+        script_path = Path(directory) / "check-bootstrap.ps1"
+        script_path.write_text(script, encoding="utf-8-sig")
+        git_path = Path(directory) / "mock-git.py"
+        git_path.write_text(
+            "import os, sys\n"
+            "sys.stdout.buffer.write(os.environ['TS6_TEST_COMMON'].encode('utf-8') + b'\\n')\n"
+            "sys.exit(int(os.environ['TS6_TEST_EXIT']))\n", encoding="utf-8",
+        )
+        env = {
+            **os.environ, "TS6_TEST_PYTHON": sys.executable, "TS6_TEST_GIT": str(git_path),
+            "TS6_TEST_COMMON": str(Path(directory) / "primary checkout \u96ea" / ".git"),
+        }
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-File", str(script_path)],
+            env=env, capture_output=True, text=True, errors="replace",
+        )
+        check(result.returncode == 0, result.stderr.strip() or "Windows bootstrap failed")
+
+
+def check_launcher_preflight():
+    expected = ROOT / ".codex/hooks.json"
+    hook = {
+        "statusMessage": "Checking Sol routing", "sourcePath": str(expected),
+        "enabled": True, "trustStatus": "trusted",
+    }
+    cases = (
+        ("trusted", {"result": {"data": [{"hooks": [hook]}]}}),
+        ("missing", {"result": {"data": [{"hooks": []}]}}),
+        ("source mismatch", {"result": {"data": [{"hooks": [{**hook, "sourcePath": str(ROOT / "other/hooks.json")}]}]}}),
+        ("unverified", {"error": {"code": -32603, "message": "synthetic hooks/list failure"}}),
+        ("unverified", {"result": {"data": [{"hooks": "malformed"}]}}),
+        ("unverified", {"result": {"data": [{"hooks": [], "errors": ["checkout unavailable"]}]}}),
+        ("disabled", {"result": {"data": [{"hooks": [{**hook, "enabled": False}]}]}}),
+        ("untrusted", {"result": {"data": [{"hooks": [{**hook, "trustStatus": "untrusted"}]}]}}),
+    )
+    for status, response in cases:
+        process = MagicMock()
+        process.stdout = [
+            json.dumps({"id": 1, "result": {}}),
+            json.dumps({"id": 2, **response}),
+            json.dumps({"id": 3, "result": {"data": [{"model": "gpt-6.2-sol"}]}}),
+        ]
+        with patch.object(run_pstack.subprocess, "Popen") as popen, patch.object(run_pstack.threading, "Timer"):
+            popen.return_value.__enter__.return_value = process
+            try:
+                actual, available = run_pstack.preflight(["synthetic-runtime"], {})
+            except SystemExit as error:
+                check(status == "unverified" and "preflight is unverified" in str(error),
+                      f"hook preflight expected {status}, got {error}")
+            else:
+                check(available == {"gpt-6.2-sol"}, "preflight reads the model catalog")
+                check(status == actual, f"hook preflight expected {status}, got {actual}")
+    linked = ROOT / "synthetic writer"
+    sources = {expected, linked / ".codex/hooks.json"}
+    check(run_pstack.hook_status([{"hooks": [hook]}], linked, sources) == "trusted",
+          "linked checkout can use the verified primary hook")
+    other_hook = {**hook, "sourcePath": str(linked / "other/hooks.json")}
+    check(run_pstack.hook_status([{"hooks": [hook, other_hook]}], linked, sources) == "source mismatch",
+          "the verified primary hook does not excuse an unexpected dispatch source")
+
+
+def check_linked_launcher():
+    with TemporaryDirectory(dir=ROOT) as directory:
+        primary = Path(directory) / "primary"
+        writer = Path(directory) / "writer \u96ea"
+        common = primary / ".git"
+        common.mkdir(parents=True)
+        writer.mkdir()
+        unrelated = Path(directory) / "unrelated"
+        unrelated.mkdir()
+        writer_common = common
+        files = (
+            ".codex/config.toml", ".codex/hooks.json", ".codex/hooks/require_sol.py",
+            ".codex/agents/ts6-sol.toml", ".agents/plugins/marketplace.json",
+        )
+        for path in files:
+            for checkout in (primary, writer):
+                target = checkout / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                data = (ROOT / path).read_bytes().replace(b"\r\n", b"\n")
+                target.write_bytes(data if checkout == primary else data.replace(b"\n", b"\r\n"))
+
+        def git_output(command, *, cwd, **_options):
+            if command[1] == "worktree":
+                return f"worktree {primary}\0HEAD e012\0\0worktree {writer}\0HEAD a123\0\0"
+            if command[-1] == "--git-common-dir":
+                return f"{writer_common if cwd == writer else common}\n"
+            if command[-1] == "--show-toplevel":
+                return f"{cwd}\n"
+            raise AssertionError(command)
+
+        with (
+            patch.object(run_pstack, "ROOT", primary),
+            patch.object(run_pstack.subprocess, "check_output", side_effect=git_output),
+            patch.object(run_pstack, "launch_environment", return_value=(["synthetic-runtime"], {})),
+            patch.object(run_pstack, "preflight", return_value=("trusted", {"gpt-6.2-sol"})) as preflight,
+            patch.object(run_pstack.subprocess, "call", return_value=0) as launch,
+            patch.object(sys, "argv", ["run_pstack.py", "--worktree", str(writer), "--high"]),
+        ):
+            try:
+                run_pstack.main()
+            except SystemExit as error:
+                check(error.code == 0, f"registered writer should launch in the mocked runtime, got {error}")
+            check(preflight.call_count == 2, "linked launch verifies the hook in both checkouts")
+            check(preflight.call_args_list[0].kwargs["cwd"] == primary, "primary trust is checked first")
+            linked_check = preflight.call_args_list[1].kwargs
+            check(linked_check["cwd"] == writer and linked_check["trusted_sources"] == {
+                primary / ".codex/hooks.json", writer / ".codex/hooks.json",
+            }, "linked preflight recognizes only the verified project hook paths")
+            check(launch.call_args.kwargs["cwd"] == writer, "linked launch uses the writer's working directory")
+            command = launch.call_args.args[0]
+            check("gpt-6.2-sol" in command and 'model_reasoning_effort="high"' in command, "linked writer model and effort")
+            check(set((
+                'sandbox_mode="workspace-write"', 'approval_policy="never"', "sandbox_workspace_write.writable_roots=[]",
+                "sandbox_workspace_write.network_access=false", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+                "sandbox_workspace_write.exclude_slash_tmp=true",
+            )) <= set(command), "linked launcher confines writes and disables network access and approvals")
+            launch.reset_mock()
+            preflight.reset_mock()
+            with (
+                patch.object(sys, "argv", ["run_pstack.py", "--check", "--worktree", str(writer)]),
+                patch("builtins.print") as message,
+            ):
+                run_pstack.main()
+            check(preflight.call_count == 2 and "both checkouts" in message.call_args.args[0],
+                  "linked check reports trust for both roots without a session")
+            launch.assert_not_called()
+
+            def check_blocked(path, message):
+                with patch.object(sys, "argv", ["run_pstack.py", "--worktree", str(path)]):
+                    try:
+                        run_pstack.main()
+                    except SystemExit as error:
+                        check(message in str(error), f"linked writer should be blocked by {message}, got {error}")
+                    else:
+                        check(False, f"linked writer should be blocked by {message}")
+                launch.assert_not_called()
+
+            check_blocked(unrelated, "registered linked worktree")
+            writer_common = unrelated / ".git"
+            check_blocked(writer, "does not resolve to the same Git checkout")
+            writer_common = common
+            for path in files:
+                (writer / path).write_bytes(b"synthetic mismatch")
+                check_blocked(writer, f"parity for {path}")
+                (writer / path).write_bytes((primary / path).read_bytes())
+            preflight.side_effect = [("untrusted", {"gpt-6.2-sol"})]
+            check_blocked(writer, "hook is untrusted")
+            preflight.side_effect = [("trusted", {"gpt-6.2-sol"}), ("source mismatch", {"gpt-6.2-sol"})]
+            check_blocked(writer, "hook source mismatch")
+            preflight.side_effect = [("trusted", {"gpt-6.2-sol"}), ("trusted", set())]
+            check_blocked(writer, "absent from the OpenAI model catalog")
 
 
 def check_repository_files():
@@ -123,5 +320,8 @@ def check_repository_files():
 if __name__ == "__main__":
     check_hook(check_routing())
     check_launcher_path()
+    check_windows_bootstrap()
+    check_launcher_preflight()
+    check_linked_launcher()
     check_repository_files()
-    print("Repository configuration, Sol guard cases, launcher path, board link, and local-file exclusions verified.")
+    print("Repository configuration, Sol guard, launcher and bootstrap probes, board link, and local-file exclusions verified.")
