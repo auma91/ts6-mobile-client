@@ -533,6 +533,25 @@ class Delivery(unittest.TestCase):
                     flow.deliver(12, HEAD, BASE, self.record, True)
                 self.assertEqual(self.calls, [])
 
+    def test_same_base_recovery_requires_new_review_and_exact_single_commit(self):
+        # The original sequence BASE -> first -> HEAD cannot land on BASE.
+        first, replacement = "4" * 40, "6" * 40
+        self.commits = [{"sha": first, "parents": [{"sha": BASE}]},
+                        {"sha": HEAD, "parents": [{"sha": first}]}]
+        with patch.object(flow, "api", self.fake), self.assertRaises(flow.Hold):
+            flow.deliver(12, HEAD, BASE, self.record, True)
+        self.assertEqual(self.calls, [])
+
+        # The same tree published as a separate one-commit PR can land without
+        # changing master. It must never inherit the original review record.
+        self.commits = [{"sha": replacement, "parents": [{"sha": BASE}]}]
+        with patch.object(flow, "api", return_value={"status": "ahead", "merge_base_commit": {"sha": BASE},
+                                                   "commits": self.commits, "ahead_by": 1, "total_commits": 1}):
+            flow.check_ancestry(BASE, replacement)
+        with self.assertRaises(flow.Hold):
+            flow.check_record(self.record, 13, replacement, BASE)
+        self.assertEqual(self.calls, [])
+
     def test_incomplete_comparison_blocks_before_promotion(self):
         def truncated(path, *args, **kwargs):
             data = self.fake(path, *args, **kwargs)
