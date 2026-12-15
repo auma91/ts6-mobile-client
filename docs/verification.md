@@ -51,7 +51,7 @@ Run the following journeys against an official desktop peer. For any direct comp
 
 Keep the Android limit in place until the shared Rust client is substantially complete and ready for the Mac phase. Record both outcomes on [the Windows milestone](https://github.com/auma91/ts6-mobile-client/issues/2).
 
-1. On the owner's authorized server, demonstrate truthful client identification, authenticated login, populated channels and members, a muted join, two-way text and intelligible voice with a consenting stock peer, reconnect and clean disconnect. Redact secrets and identifying details. Record TS3 compatibility and TS6 features separately.
+1. On the owner's authorized server, demonstrate truthful client identification, authenticated login, populated channels and members, a muted join, text and intelligible voice in both directions with a consenting stock peer, reconnect and clean disconnect. Redact secrets and identifying details. Record TS3 compatibility and TS6 features separately.
 2. Verify the reviewed Rust changes are integrated into protected master and reproducible from a clean checkout. Reconcile remaining Windows work against the product and release gates, then update the handoff with current evidence. Keep all unmet Android release gates open.
 
 When external access blocks a step, report the precise gap and continue independent Windows work. If no independent work remains, report the block and retain the cap. The earlier preview, a mock peer or a successful CI run alone cannot complete this handoff.
