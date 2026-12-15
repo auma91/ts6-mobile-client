@@ -93,6 +93,29 @@ fn check(pin: Option<&[u8]>, omega: &[u8], license: &[u8], proof: &[u8]) -> Resu
 }
 
 #[test]
+fn local_trust_inputs_require_canonical_points_before_opening() {
+    let pin = omega(&signer(11));
+    let root = curve25519_dalek::constants::ED25519_BASEPOINT_POINT
+        .compress()
+        .to_bytes();
+    assert_eq!(validate_trust_inputs(&pin, &root), Ok(()));
+    for invalid in [&[][..], &[1][..], &pin[..pin.len() - 1]] {
+        assert_eq!(
+            validate_trust_inputs(invalid, &root),
+            Err(Error::InvalidKey)
+        );
+    }
+    let mut identity = [0; 32];
+    identity[0] = 1;
+    for invalid in [[0; 32], identity, [0xff; 32]] {
+        assert_eq!(
+            validate_trust_inputs(&pin, &invalid),
+            Err(Error::InvalidPoint)
+        );
+    }
+}
+
+#[test]
 fn valid_signature_is_replayable_and_requires_an_independent_pin() {
     let key = signer(11);
     let wire = omega(&key);
