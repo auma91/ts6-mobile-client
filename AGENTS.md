@@ -12,6 +12,6 @@ Use `$ts6-project-workflow` for planning and tracking project work. [BACKLOG.md]
 
 Use PStack selectively. Follow [model routing](docs/pstack-routing.md) for every delegation. Use a separate GPT-6.3 Astra principal for planning and major decisions. Use pinned Sol for subagents, research, reviews and routine coding. Session 3 may assign up to two direct Astra High writers for exceptional coding tasks within the eight-worker total. Only verified Sol can substitute. Stop dispatch if verification fails.
 
-Prioritize the Rust engine and real server interoperability. Use Android to validate it. Full visual polish remains a release requirement.
+Prioritize the Rust engine and real server interoperability. Limit Android-specific work to one active worker across implementation, builds, device checks and review. Full visual polish remains a release requirement.
 
-Give each writer an isolated branch and worktree. The coordinator integrates reviewed commits on `codex/windows-integration` using Git. Keep development moving during review. One coordinator merges eligible PRs into protected `master` after independent review and checks. Link evidence in the issue. See [engineering setup](docs/engineering-setup.md).
+Give each writer an isolated branch and worktree. Run one independent Sol High review per change alongside CI. The coordinator integrates reviewed commits on `codex/windows-integration` using Git and merges eligible PRs into protected `master` once checks pass. Link evidence in the issue. See [engineering setup](docs/engineering-setup.md).
