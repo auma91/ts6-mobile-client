@@ -12,3 +12,10 @@ dependencies = [
 [[package]]
 name = "ts6-session"
 version = "0.1.0"
+
+[[package]]
+name = "ts6-store"
+version = "0.1.0"
+dependencies = [
+ "ts6-session",
+]
