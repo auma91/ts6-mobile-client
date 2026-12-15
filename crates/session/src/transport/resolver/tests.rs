@@ -179,11 +179,44 @@ fn setup(input: &str) -> (TestResolver, Rc<Lab>) {
 }
 
 fn start(input: &str) -> (Driver<Adapter, Rc<Lab>>, Rc<Lab>) {
-    let (resolver, lab) = setup(input);
-    let port = resolver.explicit_port();
-    let mut driver = Driver::new(Adapter(resolver, lab.clone()), lab.clone());
-    driver.start(context(1), port).unwrap();
+    let lab = Rc::new(Lab::default());
+    let address = input.parse::<ServerAddress>().unwrap();
+    let driver = address
+        .start_driver(context(1), lab.clone(), lab.clone(), LIMIT, |resolver| {
+            Adapter(resolver, lab.clone())
+        })
+        .unwrap();
     (driver, lab)
+}
+
+#[test]
+fn direct_entry_uses_the_selected_identity_only_at_the_owner_boundary() {
+    let lab = Rc::new(Lab::default());
+    let candidate = Context::new(id(21), id(22), id(23));
+    let address = "voice.example.test:12000".parse::<ServerAddress>().unwrap();
+    assert!(lab.queries.borrow().is_empty());
+    let mut driver = address
+        .start_driver(candidate, lab.clone(), lab.clone(), LIMIT, |resolver| {
+            Adapter(resolver, lab.clone())
+        })
+        .unwrap();
+    assert_eq!(
+        lab.latest().attempt,
+        Attempt {
+            server: id(21),
+            epoch: id(23)
+        }
+    );
+    lab.reply(Answer::Absent);
+    assert_eq!(driver.poll(), None);
+    lab.reply(Answer::Addresses(vec![addr(0).ip()]));
+    let endpoint = addr(12000);
+    assert_eq!(driver.poll(), Some((candidate, Event::Resolved(endpoint))));
+    let foreign = Context::new(candidate.server, id(99), candidate.epoch);
+    assert_eq!(driver.approve(foreign, endpoint), Err(Failure::Stale));
+    assert_eq!(lab.acquired.get(), None);
+    driver.approve(candidate, endpoint).unwrap();
+    assert_eq!(lab.acquired.get(), Some(endpoint));
 }
 
 #[test]

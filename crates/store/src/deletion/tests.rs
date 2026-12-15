@@ -90,6 +90,10 @@ fn setup(store: &mut Store, identity: Id, keys: &Keys) -> (Scope, PeerFingerprin
 fn assert_pending(store: &mut Store, scope: Scope, peer: PeerFingerprint, keys: &Keys) {
     let previous_calls = keys.calls.get();
     assert_eq!(
+        store.checkpoint(id(7), |_| panic!()),
+        Err(crate::MetadataError::Busy)
+    );
+    assert_eq!(
         store.unlock_profile(scope, Some(peer), keys),
         Err(StoreError::DeletionPending)
     );
@@ -169,6 +173,13 @@ fn partial_retirement_and_destruction_keep_the_profile_pending_until_retry_succe
     let calls = Calls::default();
     let a_instance = store.profile_instance(a.identity).unwrap();
     let b_instance = store.profile_instance(b.identity).unwrap();
+    let mut committed = Vec::new();
+    store
+        .checkpoint(id(7), |bytes| {
+            committed.extend_from_slice(bytes);
+            true
+        })
+        .unwrap();
     let mut sessions = Sessions {
         calls: &calls,
         active: vec![
@@ -263,6 +274,33 @@ fn partial_retirement_and_destruction_keep_the_profile_pending_until_retry_succe
             .confirm_profile_deletion(consent, &mut sessions, &mut material)
             .unwrap();
     }
+    assert_eq!(
+        store.checkpoint(id(8), |_| false),
+        Err(crate::MetadataError::Commit)
+    );
+    let current = [(b.identity, b_keys.handle)];
+    let removed = [(a.identity, a_keys.handle)];
+    assert!(Store::reopen(&committed, id(7), &current).is_err());
+    let survivors = Store::recover_inventory(&committed, id(7), &current, &removed, &[]).unwrap();
+    assert_eq!(
+        survivors.profile_instance(a.identity),
+        Err(StoreError::MissingProfile)
+    );
+    assert_eq!(survivors.check_peer(b, Some(b_peer)), Ok(()));
+    assert_eq!(
+        survivors.bookmark(b, id(40)).unwrap().unwrap().endpoint(),
+        "synthetic.invalid"
+    );
+    assert_eq!(survivors.recents(b.identity).unwrap(), [b.server]);
+    // Reusing both numbers after a completed deletion starts with no trust.
+    let reused = [current[0], removed[0]];
+    let fresh = Store::recover_inventory(&committed, id(7), &reused, &removed, &removed).unwrap();
+    assert_eq!(
+        fresh.check_peer(a, Some(peer)),
+        Err(StoreError::UntrustedPeer)
+    );
+    assert!(fresh.bookmark(a, id(40)).unwrap().is_none());
+    assert!(fresh.recents(a.identity).unwrap().is_empty());
     assert_eq!(
         *calls.borrow(),
         [

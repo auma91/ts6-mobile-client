@@ -83,6 +83,11 @@ impl PeerFingerprint {
     pub fn new(verified_fingerprint: [u8; 32]) -> Self {
         Self(verified_fingerprint)
     }
+
+    /// Stable pin bytes for protected local storage. Keep out of diagnostics.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
 }
 
 /// Issued once per verified handshake. Numeric candidates can repeat across drivers.

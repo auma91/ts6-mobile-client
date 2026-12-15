@@ -188,9 +188,7 @@ impl Store {
         &mut self,
         identity: Id,
     ) -> Result<BackupReference, BackupError> {
-        if self.profiles()?.contains_key(&identity) {
-            return Err(StoreError::DuplicateProfile.into());
-        }
+        self.check_profile_capacity(identity)?;
         self.prepare_backup(BackupTarget::Restore(identity))
     }
 
