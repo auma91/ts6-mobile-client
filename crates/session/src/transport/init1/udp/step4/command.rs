@@ -1,6 +1,4 @@
-use super::{
-    check_scope, check_time, complete_send, BoundSocket, Datagram, Issued, LiveResponse, Received,
-};
+use super::{check_scope, check_time, BoundSocket, Datagram, Issued, LiveResponse, Received};
 use crate::transport::init1::udp::MAX_RECEIVES_PER_POLL;
 use crate::transport::init1::{Clock, Response, SERVER_HEADER};
 use crate::transport::{Attempt, Failure};
@@ -34,7 +32,7 @@ pub trait InitialCommandDeframer {
     }
 }
 
-/// Owns the original loopback socket, issued response and deframer. Drop to
+/// Owns the original socket, issued response and deframer. Drop to
 /// cancel. Each `Ready` result consumes this state's exchange.
 pub struct UdpCommandReceive<C, D> {
     active: Option<CommandReceive<C, UdpSocket, D>>,
@@ -135,8 +133,10 @@ impl<C: Clock, S: Datagram, D: InitialCommandDeframer> CommandReceive<C, S, D> {
             deadline_ms,
         };
         drop(receiving.deframer);
+        held.bound.check_peer()?;
         check_time(&held.clock, held.deadline_ms)?;
         let output = consume(response, original_attempt, source, &command);
+        held.bound.check_peer()?;
         check_time(&held.clock, held.deadline_ms)?;
         Poll::Ready(Ok((held, output?)))
     }
@@ -192,12 +192,7 @@ impl<C: Clock, S: Datagram, D: InitialCommandDeframer> CommandReceive<C, S, D> {
 
     fn send_ack(&mut self, pending: PendingAck) -> Result<Option<(SocketAddr, Vec<u8>)>, Failure> {
         let Issued { bound, live } = &mut self.issued;
-        // The source was matched before deframing; the bound endpoint cannot
-        // change, and every retry poll rechecks the attempt and endpoint.
-        live.check_time()?;
-        let sent = bound.socket.send_to(&pending.packet, bound.endpoint);
-        live.check_time()?;
-        if !complete_send(sent, pending.packet.len())? {
+        if !bound.send_response(&pending.packet, &live.clock, live.deadline_ms)? {
             self.pending_ack = Some(pending);
             return Ok(None);
         }
@@ -211,7 +206,7 @@ struct CommandSocket<C, S> {
     deadline_ms: u64,
 }
 
-impl<C: Clock, S> CommandSocket<C, S> {
+impl<C: Clock, S: Datagram> CommandSocket<C, S> {
     fn check_live(
         held: &mut Option<Self>,
         attempt: Attempt,
@@ -219,6 +214,7 @@ impl<C: Clock, S> CommandSocket<C, S> {
     ) -> Result<(), Failure> {
         let live = held.take().ok_or(Failure::InvalidState)?;
         check_scope(live.bound.attempt, live.bound.endpoint, attempt, endpoint)?;
+        live.bound.check_peer()?;
         check_time(&live.clock, live.deadline_ms)?;
         *held = Some(live);
         Ok(())
