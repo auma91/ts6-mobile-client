@@ -173,6 +173,7 @@ fn legacy_capability(c: Capability) -> char {
 enum PermissionProjection {
     Legacy,
     WithEvidence,
+    WithOutcomes,
 }
 
 impl PermissionProjection {
@@ -184,7 +185,7 @@ impl PermissionProjection {
                 legacy_capability(talk),
                 legacy_capability(broadcast)
             ),
-            Self::WithEvidence => format!(
+            Self::WithEvidence | Self::WithOutcomes => format!(
                 "{},{}",
                 encode_capability(talk),
                 encode_capability(broadcast)
@@ -217,11 +218,16 @@ fn receipt(value: Option<Receipt>) -> String {
         Intent::Transfer { channel, file } if file == command.id => channel,
         _ => panic!("unexpected receipt"),
     };
+    let status = match outcome {
+        Outcome::MoveDenied(reason) => {
+            format!("denied:{}:{}", reason as u16, reason.retry() as u16)
+        }
+        _ => format!("{outcome:?}").to_ascii_lowercase(),
+    };
     format!(
-        "{}:{}:{}:{outcome:?}",
-        command.context.epoch, command.id, channel
+        "{}:{}:{channel}:{status}",
+        command.context.epoch, command.id
     )
-    .to_ascii_lowercase()
 }
 
 fn encode(client: &Client, error: u16, projection: PermissionProjection) -> String {
@@ -243,22 +249,39 @@ fn encode(client: &Client, error: u16, projection: PermissionProjection) -> Stri
         .join(",");
     let fields = project(state.view, state.tree_revision, projection);
     let tree = if tree.is_empty() { "-" } else { &tree };
-    format!(
+    let mut encoded = format!(
         "{error}\t{}\t{}\t{}\t{tree}\t{}",
         state.context.epoch,
         state.revision,
         fields[..3].join("\t"),
         fields[3..].join("\t")
-    )
+    );
+    if matches!(projection, PermissionProjection::WithOutcomes) {
+        let terminal = client.terminal_receipts(state.cursor()).unwrap();
+        encoded.push('\t');
+        if terminal.is_empty() {
+            encoded.push('-');
+        } else {
+            encoded.push_str(
+                &terminal
+                    .iter()
+                    .copied()
+                    .map(|result| receipt(Some(result)))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+    }
+    encoded
 }
 
-fn project(v: View, tree_revision: u64, projection: PermissionProjection) -> [String; 9] {
+fn project(v: View, tree_revision: u64, projection: PermissionProjection) -> Vec<String> {
     let share = match v.share {
         Share::Off => "off".into(),
         Share::Choosing(n) => n.to_string(),
         Share::Live => "live".into(),
     };
-    [
+    let mut fields = vec![
         format!("{:?}", v.phase).to_ascii_lowercase(),
         v.channel.map_or(0, Id::get).to_string(),
         tree_revision.to_string(),
@@ -273,7 +296,19 @@ fn project(v: View, tree_revision: u64, projection: PermissionProjection) -> [St
         receipt(v.movement),
         receipt(v.message),
         receipt(v.transfer),
-    ]
+    ];
+    if matches!(projection, PermissionProjection::WithOutcomes) {
+        fields.push(v.broadcast_result.map_or_else(
+            || "-".into(),
+            |result| {
+                format!(
+                    "{}:{}:{}",
+                    result.identity.context.epoch, result.identity.request, result.outcome as u16,
+                )
+            },
+        ));
+    }
+    fields
 }
 
 fn replay() -> Vec<Snapshot> {
@@ -293,7 +328,7 @@ fn replay() -> Vec<Snapshot> {
                 .map_or(0, |e| e as u16)
         };
         let state = client.snapshot();
-        assert_eq!(state.schema, 3);
+        assert_eq!(state.schema, SCHEMA);
         assert_eq!(state.context, context(n(5)));
         let actual = encode(&client, error, PermissionProjection::Legacy);
         assert_eq!(actual, f[4..].join("\t"), "line {} {}", i + 2, f[1]);
@@ -517,26 +552,61 @@ fn overflow_resync_recovers_pending_outcome_and_fresh_deltas() {
 }
 
 #[test]
-fn control_schema_two_is_rejected_without_publishing() {
+fn overflow_resync_distinguishes_a_failed_broadcast_request_from_stop() {
+    let mut failed = open();
+    let mut stopped = open();
+    for client in [&mut failed, &mut stopped] {
+        input(client, context(7), "permissions", 10, 2).unwrap();
+        client.submit(command(1, choose_source(client))).unwrap();
+    }
+    let cursor = failed.snapshot().cursor();
+    failed
+        .update(context(7), 2, Update::BroadcastResult(id(1), false))
+        .unwrap();
+    stopped.submit(command(2, Intent::StopShare)).unwrap();
+    for client in [&mut failed, &mut stopped] {
+        for _ in 0..HISTORY {
+            client.interrupt();
+        }
+        assert_eq!(client.next_batch(cursor, HISTORY), Batch::Resync);
+        assert_eq!(client.snapshot().view.share, Share::Off);
+    }
+    assert_eq!(
+        failed.snapshot().view.broadcast_result,
+        Some(BroadcastReceipt {
+            identity: ReceiptId {
+                context: context(7),
+                request: id(1),
+            },
+            outcome: BroadcastOutcome::Unconfirmed,
+        })
+    );
+    assert_eq!(stopped.snapshot().view.broadcast_result, None);
+}
+
+#[test]
+fn previous_control_schemas_are_rejected_without_publishing() {
     let mut client = open();
     let before = client.snapshot();
-    assert_eq!(
-        client.submit(Command {
-            schema: 2,
-            ..command(1, Intent::Deafen(true))
-        }),
-        Err(Error::Schema)
-    );
-    assert_eq!(
-        client.next_batch(
-            Cursor {
-                schema: 2,
-                ..before.cursor()
-            },
-            1
-        ),
-        Batch::Resync
-    );
+    for schema in 1..SCHEMA {
+        assert_eq!(
+            client.submit(Command {
+                schema,
+                ..command(1, Intent::Deafen(true))
+            }),
+            Err(Error::Schema)
+        );
+        assert_eq!(
+            client.next_batch(
+                Cursor {
+                    schema,
+                    ..before.cursor()
+                },
+                1
+            ),
+            Batch::Resync
+        );
+    }
     assert_eq!(client.snapshot(), before);
 }
 
