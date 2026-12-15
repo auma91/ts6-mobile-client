@@ -5,6 +5,8 @@ use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::task::Poll;
 
+mod handoff;
+
 // Deliberately not Clone. Each stage must move the opening's clock.
 struct Time(Rc<Cell<u64>>);
 
@@ -37,16 +39,12 @@ fn challenge() -> Vec<u8> {
 }
 
 fn solve(now: &Rc<Cell<u64>>) -> SolvedChallenge<Time> {
+    solve_with_clock(Time(now.clone()))
+}
+
+fn solve_with_clock<C: Clock>(clock: C) -> SolvedChallenge<C> {
     let build = ClientBuild::new(MobileOs::Android, "Fixture", &[7; 64], 0x89ab_cdef).unwrap();
-    let mut opening = Opening::new(
-        Time(now.clone()),
-        attempt(),
-        endpoint(),
-        1500,
-        &build,
-        1,
-        [1, 2, 3, 4],
-    );
+    let mut opening = Opening::new(clock, attempt(), endpoint(), 1500, &build, 1, [1, 2, 3, 4]);
     opening.outbound().unwrap().unwrap();
     let mut cookie = b"TS3INIT1\x00\x65\x08\x01".to_vec();
     cookie.extend(0..16);
