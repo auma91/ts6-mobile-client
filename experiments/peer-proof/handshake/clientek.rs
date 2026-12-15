@@ -20,6 +20,9 @@ use ts6_session::{
 };
 use zeroize::Zeroizing;
 
+mod level;
+pub use level::IdentityLevelWork;
+
 /// Local counterpart to one step-4 response. Drop both on any setup failure
 /// or cancellation. No persisted identity, key export or arbitrary signing.
 pub struct DisposableClientEk {
@@ -28,6 +31,7 @@ pub struct DisposableClientEk {
     endpoint: SocketAddr,
     key: SigningKey,
     alpha: [u8; 10],
+    identity_offset: Option<u64>,
 }
 
 struct GenerateOnce<F> {
@@ -149,6 +153,7 @@ impl DisposableClientEk {
                 endpoint,
                 key,
                 alpha,
+                identity_offset: None,
             },
         ))
     }
@@ -191,6 +196,7 @@ impl DisposableClientEk {
             endpoint,
             key,
             alpha,
+            identity_offset: _,
         } = self;
         if !origin.matches(&candidate.origin) {
             return Err(Error::Init1(Failure::InvalidState));
@@ -248,6 +254,10 @@ fn draw(mut fill: impl FnMut(&mut [u8]) -> Option<()>) -> Result<(SigningKey, [u
 }
 
 fn escaped_base64(out: &mut Vec<u8>, bytes: &[u8]) {
+    base64(out, bytes, true);
+}
+
+fn base64(out: &mut Vec<u8>, bytes: &[u8], escape_slashes: bool) {
     const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     for chunk in bytes.chunks(3) {
         let mut block = [0; 3];
@@ -261,7 +271,7 @@ fn escaped_base64(out: &mut Vec<u8>, bytes: &[u8]) {
         ];
         for index in &digits[..=chunk.len()] {
             let byte = DIGITS[usize::from(*index)];
-            if byte == b'/' {
+            if escape_slashes && byte == b'/' {
                 out.push(b'\\');
             }
             out.push(byte);
