@@ -44,6 +44,16 @@ struct Staging {
     bytes: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Callback {
+    Inspect(Id),
+    FinalInspect,
+    Open,
+    Read,
+    Stage,
+    Publish,
+}
+
 struct MemoryIo {
     transport: MockTransport,
     access: Access,
@@ -56,6 +66,8 @@ struct MemoryIo {
     fail_open: bool,
     fail_stage: bool,
     publish_error: Option<PublishError>,
+    expire: Option<(Callback, TestClock)>,
+    calls: Vec<Callback>,
 }
 
 impl MemoryIo {
@@ -78,6 +90,17 @@ impl MemoryIo {
             fail_open: false,
             fail_stage: false,
             publish_error: None,
+            expire: None,
+            calls: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, callback: Callback) {
+        self.calls.push(callback);
+        if let Some((trigger, clock)) = &self.expire {
+            if *trigger == callback {
+                clock.0.set(IDLE_MS);
+            }
         }
     }
 }
@@ -109,7 +132,13 @@ impl FileIo for Port {
         assert_eq!(target.context.identity, id(20));
         assert!([id(80), id(81)].contains(&target.selection.file));
         assert!([id(90), id(91)].contains(&target.selection.local));
-        let io = self.0.borrow();
+        let mut io = self.0.borrow_mut();
+        let callback = if io.calls.last() == Some(&Callback::Read) {
+            Callback::FinalInspect
+        } else {
+            Callback::Inspect(target.selection.file)
+        };
+        io.record(callback);
         if io.revoked == Some(target.selection.local) {
             return Err(IoError);
         }
@@ -118,6 +147,7 @@ impl FileIo for Port {
 
     fn open(&mut self, id: ReceiptId, approved: Offer) -> Result<(), IoError> {
         let mut io = self.0.borrow_mut();
+        io.record(Callback::Open);
         assert_eq!(id.context, approved.target().context);
         assert_eq!(io.access.revision, approved.access().revision);
         assert!(io.staged.iter().all(|s| s.id != id));
@@ -135,6 +165,7 @@ impl FileIo for Port {
 
     fn read(&mut self, id: ReceiptId, buffer: &mut [u8]) -> Result<usize, IoError> {
         let mut io = self.0.borrow_mut();
+        io.record(Callback::Read);
         let io = &mut *io;
         let staged = io.staged.iter_mut().find(|s| s.id == id).ok_or(IoError)?;
         assert!((1..=CHUNK_BYTES).contains(&buffer.len()));
@@ -148,6 +179,7 @@ impl FileIo for Port {
 
     fn stage(&mut self, id: ReceiptId, bytes: &[u8]) -> Result<(), IoError> {
         let mut io = self.0.borrow_mut();
+        io.record(Callback::Stage);
         let staged = io.staged.iter_mut().find(|s| s.id == id).ok_or(IoError)?;
         staged.bytes.extend_from_slice(bytes);
         if io.fail_stage {
@@ -158,6 +190,7 @@ impl FileIo for Port {
 
     fn publish(&mut self, id: ReceiptId, approved: Offer) -> Result<(), PublishError> {
         let mut io = self.0.borrow_mut();
+        io.record(Callback::Publish);
         let staged = io
             .staged
             .iter()
@@ -791,6 +824,79 @@ fn early_eof_extra_bytes_partial_io_and_failed_publish_discard_staging() {
         assert_eq!(io.cleanups, [receipt]);
         assert!(io.staged.is_empty());
         assert!(io.published.is_none());
+    }
+}
+
+#[test]
+fn data_callbacks_cannot_renew_an_expired_idle_budget_or_publish_late_eof() {
+    use Callback::*;
+    for (callback, bytes) in [
+        (Read, vec![]),
+        (FinalInspect, vec![]),
+        (Read, vec![1]),
+        (Open, vec![1]),
+        (Stage, vec![1]),
+    ] {
+        let (mut client, io, clock) = client(bytes);
+        let (_, receipt) = approve(&mut client, Direction::Download, 1);
+        ack(&mut client, receipt, 1, true);
+        clock.0.set(IDLE_MS - 1);
+        io.0.borrow_mut().expire = Some((callback, clock));
+        client.pump(receipt, 0).unwrap();
+        assert_eq!(
+            status(&client),
+            Status::Failed(Error::IdleTimeout),
+            "{callback:?}"
+        );
+        assert_eq!(client.progress().unwrap().bytes, 0);
+        let io = io.0.borrow();
+        assert_eq!(io.calls.last(), Some(&callback));
+        assert_eq!(io.cleanups, [receipt]);
+        assert!(io.published.is_none());
+    }
+}
+
+#[test]
+fn inspecting_a_sibling_can_expire_the_first_transfer_before_open() {
+    let (mut client, io, clock) = client(vec![1]);
+    let (_, first) = approve(&mut client, Direction::Download, 1);
+    ack(&mut client, first, 1, true);
+    clock.0.set(10);
+    let offer = client.offer(other_selection()).unwrap();
+    let second = client.approve(offer, id(2)).unwrap();
+    ack(&mut client, second, 2, true);
+    io.0.borrow_mut().expire = Some((Callback::Inspect(other_selection().file), clock));
+    client.pump(first, 0).unwrap();
+    assert_eq!(
+        results(&client)[0].status,
+        Status::Failed(Error::IdleTimeout)
+    );
+    assert!(!io.0.borrow().calls.contains(&Callback::Open));
+    client.pump(second, 0).unwrap();
+    assert_eq!(client.progress().unwrap().bytes, 1);
+}
+
+#[test]
+fn publication_crossing_deadline_never_claims_rollback_or_timely_success() {
+    for error in [
+        None,
+        Some(PublishError::Uncertain),
+        Some(PublishError::Failed),
+    ] {
+        let (mut client, io, clock) = client(vec![]);
+        let (_, receipt) = approve(&mut client, Direction::Upload, 1);
+        ack(&mut client, receipt, 1, true);
+        io.0.borrow_mut().expire = Some((Callback::Publish, clock));
+        io.0.borrow_mut().publish_error = error;
+        client.pump(receipt, 0).unwrap();
+        let expected = if error == Some(PublishError::Failed) {
+            Status::Failed(Error::Io)
+        } else {
+            Status::Uncertain
+        };
+        assert_eq!(status(&client), expected);
+        assert_eq!(io.0.borrow().cleanups, [receipt]);
+        assert_eq!(client.pump(receipt, 0), Err(STALE));
     }
 }
 

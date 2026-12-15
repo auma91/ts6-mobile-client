@@ -51,6 +51,14 @@ pub trait Transport {
     fn cancel(&mut self, context: Context, id: RequestId);
     /// Tear down only the connection associated with this context.
     fn disconnect(&mut self, context: Context);
+    /// Stop a replacement attempt when its previous Control is closed.
+    /// A delayed disconnect alone never authorizes this.
+    fn cancel_reconnect(&mut self, _owner: Context) {}
+    /// A closed send normally means link loss. A known terminal denial
+    /// instead requires explicit user action and a new Control.
+    fn terminal_failure(&self, _context: Context) -> bool {
+        false
+    }
 }
 
 pub trait KeyPort {

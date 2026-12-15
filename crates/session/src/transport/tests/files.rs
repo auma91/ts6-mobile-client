@@ -145,6 +145,33 @@ fn approved_directions_reach_backend_and_publish_only_after_matching_ack() {
 }
 
 #[test]
+fn reconnect_rejects_a_superseded_room_before_file_negotiation() {
+    let (driver, lab, time) = connected();
+    let io = Memory::default();
+    let mut files = file_client(&driver, &io, time);
+    let old = files.control().snapshot().context;
+    let offer = files.offer(selection(Direction::Upload, 1)).unwrap();
+    deliver(&driver, &lab, &mut files, 3, Update::Lost);
+    let before = files.control().snapshot();
+    lab.identity.take();
+    let next = Context::new(old.server, old.identity, id(4));
+    start_next(&mut driver.borrow_mut(), &lab, old, next);
+    frame(&lab, next, 3, Incoming::Update(Update::Placement(id(5))));
+    assert_eq!(
+        files.reconnect(next, id(4), &keys()),
+        Err(Error::WrongTarget)
+    );
+    assert_eq!(files.control().snapshot(), before);
+    assert_eq!(files.approve(offer, id(1)), Err(Error::Stale.into()));
+    assert_eq!(
+        files.offer(offer.target().selection),
+        Err(Error::NotReady.into())
+    );
+    assert_eq!(lab.sent.get(), None);
+    assert_eq!(lab.live.get(), 0);
+}
+
+#[test]
 fn files_reconnect_binds_fresh_scope_before_chat_and_retry() {
     let (driver, lab, time) = connected();
     let io = Memory::default();
