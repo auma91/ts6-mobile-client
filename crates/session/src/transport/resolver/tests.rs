@@ -37,11 +37,15 @@ fn record(name: &str, priority: u16, weight: u16) -> Srv {
 #[derive(Default)]
 struct Lab {
     time: Cell<u64>,
+    resolve_at: Cell<Option<u64>>,
+    return_at: Cell<Option<u64>>,
+    release_at: Cell<Option<u64>>,
     live: Cell<bool>,
     polls: Cell<usize>,
     queries: RefCell<Vec<Query>>,
     response: Cell<Option<(Query, Answer)>>,
     draw: Cell<u32>,
+    draw_bound: Cell<u32>,
     fail_start: Cell<bool>,
     finish_at: Cell<Option<u64>>,
     exact: Cell<Option<SocketAddr>>,
@@ -68,6 +72,9 @@ struct Handle(Rc<Lab>);
 impl Drop for Handle {
     fn drop(&mut self) {
         assert!(self.0.live.replace(false));
+        if let Some(now) = self.0.release_at.take() {
+            self.0.time.set(now);
+        }
     }
 }
 
@@ -95,7 +102,8 @@ impl PlatformDns for Rc<Lab> {
         self.response.take().map_or(Poll::Pending, Poll::Ready)
     }
 
-    fn draw(&mut self, _: u32) -> u32 {
+    fn draw(&mut self, upper_exclusive: u32) -> u32 {
+        self.draw_bound.set(upper_exclusive);
         self.draw.get()
     }
 }
@@ -108,15 +116,30 @@ impl Backend for Adapter {
     type Connection = ();
     type Request = ();
 
-    fn resolve(&mut self, attempt: Attempt) -> Result<Self::Resolution, Failure> {
-        self.0.resolve(attempt)
+    fn resolve(
+        &mut self,
+        attempt: Attempt,
+        setup_deadline_ms: u64,
+    ) -> Result<Self::Resolution, Failure> {
+        if let Some(now) = self.1.resolve_at.take() {
+            self.1.time.set(now);
+        }
+        let result = self.0.resolve(attempt, setup_deadline_ms);
+        if let Some(now) = self.1.return_at.take() {
+            self.1.time.set(now);
+        }
+        result
     }
 
     fn poll_resolution(
         &mut self,
         op: &mut Self::Resolution,
     ) -> Poll<Result<(Attempt, SocketAddr), Failure>> {
-        self.0.poll_resolution(op)
+        let result = self.0.poll_resolution(op);
+        if let Some(now) = self.1.return_at.take() {
+            self.1.time.set(now);
+        }
+        result
     }
 
     fn acquire(&mut self, epoch: NonZeroU64, endpoint: SocketAddr) -> Result<(), Failure> {
@@ -265,6 +288,134 @@ fn stale_success_and_error_cannot_drive_a_fresh_epoch() {
     );
 }
 
+fn delayed_driver() -> (Driver<Adapter, Rc<Lab>>, Rc<Lab>) {
+    let lab = Rc::new(Lab::default());
+    // The driver starts at zero, then the backend reaches the resolver 1 ms later.
+    lab.resolve_at.set(Some(1));
+    let resolver = Resolver::new(id(1), HOST, lab.clone(), lab.clone(), SETUP_TIMEOUT_MS).unwrap();
+    let driver = Driver::new(Adapter(resolver, lab.clone()), lab.clone());
+    (driver, lab)
+}
+
+#[test]
+fn absent_srv_at_driver_deadline_never_starts_host_lookup() {
+    let (mut driver, lab) = delayed_driver();
+    driver.start(context(1), None).unwrap();
+    lab.time.set(29_999);
+    lab.reply(Answer::Absent);
+    lab.finish_at.set(Some(30_000));
+    let event = driver.poll();
+    assert_eq!(lab.polls.get(), 1);
+    assert_eq!(lab.queries.borrow().len(), 1);
+    assert_eq!(event, Some((context(1), Event::Failed(Failure::Timeout))));
+    assert!(!lab.live.get());
+    assert_eq!(driver.phase(), Phase::Closed);
+    assert_eq!(driver.poll(), None);
+}
+
+#[test]
+fn address_at_driver_deadline_never_publishes_a_preview() {
+    for during_release in [false, true] {
+        let (mut driver, lab) = delayed_driver();
+        driver.start(context(1), None).unwrap();
+        lab.reply(Answer::Absent);
+        assert_eq!(driver.poll(), None);
+        lab.time.set(29_999);
+        lab.reply(Answer::Addresses(vec![addr(0).ip()]));
+        if during_release {
+            lab.release_at.set(Some(30_000));
+        } else {
+            lab.finish_at.set(Some(30_000));
+        }
+        assert_eq!(
+            driver.poll(),
+            Some((context(1), Event::Failed(Failure::Timeout)))
+        );
+        assert_eq!(lab.polls.get(), 2);
+        assert_eq!(lab.queries.borrow().len(), 2);
+        assert!(!lab.live.get());
+        assert_eq!(
+            driver.backend.0.take_preview(id(1), addr(9987)),
+            Err(Failure::Endpoint)
+        );
+        assert_eq!(driver.phase(), Phase::Closed);
+        assert_eq!(driver.poll(), None);
+        assert_eq!(lab.acquired.get(), None);
+    }
+}
+
+#[test]
+fn driver_rechecks_resolution_start_and_poll_on_backend_return() {
+    let (mut driver, lab) = delayed_driver();
+    lab.resolve_at.set(Some(30_000));
+    assert_eq!(driver.start(context(1), None), Err(Failure::Timeout));
+    assert!(lab.queries.borrow().is_empty());
+
+    let (mut driver, lab) = delayed_driver();
+    lab.return_at.set(Some(30_000));
+    assert_eq!(driver.start(context(1), None), Err(Failure::Timeout));
+    assert_eq!(driver.phase(), Phase::Closed);
+    assert!(!lab.live.get());
+
+    for ready in [false, true] {
+        let (mut driver, lab) = delayed_driver();
+        driver.start(context(1), None).unwrap();
+        lab.reply(Answer::Absent);
+        assert_eq!(driver.poll(), None);
+        lab.time.set(29_999);
+        if ready {
+            lab.reply(Answer::Addresses(vec![addr(0).ip()]));
+        }
+        lab.return_at.set(Some(30_000));
+        assert_eq!(
+            driver.poll(),
+            Some((context(1), Event::Failed(Failure::Timeout)))
+        );
+        assert_eq!(driver.phase(), Phase::Closed);
+        assert!(!lab.live.get());
+        let failure = if ready {
+            Failure::Timeout
+        } else {
+            Failure::Endpoint
+        };
+        assert_eq!(
+            driver.backend.0.take_preview(id(1), addr(9987)),
+            Err(failure)
+        );
+    }
+}
+
+#[test]
+fn timely_preview_can_be_approved_until_the_absolute_setup_deadline() {
+    let (mut driver, lab) = delayed_driver();
+    lab.time.set(100);
+    lab.resolve_at.set(Some(101));
+    driver.start(context(1), None).unwrap();
+    lab.time.set(30_099);
+    lab.reply(Answer::Absent);
+    assert_eq!(driver.poll(), None);
+    lab.reply(Answer::Addresses(vec![addr(0).ip()]));
+    assert_eq!(
+        driver.poll(),
+        Some((context(1), Event::Resolved(addr(9987))))
+    );
+    driver.approve(context(1), addr(9987)).unwrap();
+    assert_eq!(lab.acquired.get(), Some(addr(9987)));
+
+    // A shorter DNS timeout only bounds resolution, not approval.
+    let (mut driver, lab) = start(HOST);
+    lab.reply(Answer::Absent);
+    assert_eq!(driver.poll(), None);
+    lab.reply(Answer::Addresses(vec![addr(0).ip()]));
+    assert_eq!(
+        driver.poll(),
+        Some((context(1), Event::Resolved(addr(9987))))
+    );
+    lab.time.set(LIMIT);
+    driver.approve(context(1), addr(9987)).unwrap();
+    assert_eq!(lab.acquired.get(), Some(addr(9987)));
+}
+
 #[test]
 fn fixed_deadline_wins_over_queued_answers_in_either_stage() {
     for host in [false, true] {
@@ -350,12 +501,7 @@ fn malformed_or_unauthorized_input_never_starts_dns() {
 
 #[test]
 fn srv_selects_within_lowest_priority_then_tries_remaining_targets_on_absence() {
-    for (draw, selected) in [
-        (0, "one.test"),
-        (1, "one.test"),
-        (2, "two.test"),
-        (6, "two.test"),
-    ] {
+    for draw in 0..=7 {
         let (mut driver, lab) = start(HOST);
         lab.draw.set(draw);
         lab.reply(Answer::Srv(vec![
@@ -365,14 +511,18 @@ fn srv_selects_within_lowest_priority_then_tries_remaining_targets_on_absence() 
             record("zero.test", 1, 0),
         ]));
         assert_eq!(driver.poll(), None);
-        assert!(lab.latest().lookup == Lookup::Host(selected.into()));
-        lab.draw.set(0);
-        let other = if selected == "one.test" {
-            "two.test"
-        } else {
-            "one.test"
+        assert_eq!(lab.draw_bound.get(), 8);
+        let [selected, second, third] = match draw {
+            0 => ["zero.test", "one.test", "two.test"],
+            1..=2 => ["one.test", "zero.test", "two.test"],
+            _ => ["two.test", "zero.test", "one.test"],
         };
-        for target in [other, "zero.test", "backup.test"] {
+        assert!(
+            lab.latest().lookup == Lookup::Host(selected.into()),
+            "draw {draw}"
+        );
+        lab.draw.set(0);
+        for target in [second, third, "backup.test"] {
             lab.reply(Answer::Absent);
             assert_eq!(driver.poll(), None);
             assert!(lab.latest().lookup == Lookup::Host(target.into()));
@@ -389,7 +539,7 @@ fn srv_selects_within_lowest_priority_then_tries_remaining_targets_on_absence() 
 
 #[test]
 fn zero_weights_use_uniform_draw_and_weight_sum_does_not_wrap() {
-    for (weight, draw) in [(0, 1), (u16::MAX, 65536)] {
+    for (weight, draw, bound) in [(0, 1, 2), (u16::MAX, 131_070, 131_071)] {
         let (mut driver, lab) = start("voice.example.test.");
         lab.draw.set(draw);
         lab.reply(Answer::Srv(vec![
@@ -397,6 +547,7 @@ fn zero_weights_use_uniform_draw_and_weight_sum_does_not_wrap() {
             record(TARGET, 1, weight),
         ]));
         assert_eq!(driver.poll(), None);
+        assert_eq!(lab.draw_bound.get(), bound);
         assert!(lab.latest().lookup == Lookup::Host(TARGET.into()));
     }
 }
@@ -505,32 +656,40 @@ fn resolver_binds_server_epoch_and_handle_and_consumes_exact_preview_once() {
     let (mut other, _) = setup(HOST);
     let attempt = Attempt::from(context(2));
     assert!(matches!(
-        resolver.resolve(Attempt {
-            server: id(4),
-            ..attempt
-        }),
+        resolver.resolve(
+            Attempt {
+                server: id(4),
+                ..attempt
+            },
+            SETUP_TIMEOUT_MS,
+        ),
         Err(Failure::Stale)
     ));
-    let mut op = resolver.resolve(attempt).unwrap();
-    let _other = other.resolve(attempt).unwrap();
+    let mut op = resolver.resolve(attempt, SETUP_TIMEOUT_MS).unwrap();
+    let _other = other.resolve(attempt, SETUP_TIMEOUT_MS).unwrap();
     assert_eq!(
         other.poll_resolution(&mut op),
         Poll::Ready(Err(Failure::Stale))
     );
     assert!(matches!(
-        resolver.resolve(context(3).into()),
+        resolver.resolve(context(3).into(), SETUP_TIMEOUT_MS),
         Err(Failure::InvalidState)
     ));
     drop(op);
     assert!(!lab.live.get());
-    assert!(matches!(resolver.resolve(attempt), Err(Failure::Stale)));
     assert!(matches!(
-        resolver.resolve(context(1).into()),
+        resolver.resolve(attempt, SETUP_TIMEOUT_MS),
+        Err(Failure::Stale)
+    ));
+    assert!(matches!(
+        resolver.resolve(context(1).into(), SETUP_TIMEOUT_MS),
         Err(Failure::Stale)
     ));
     assert_eq!(lab.queries.borrow().len(), 1);
     assert_eq!(lab.polls.get(), 0);
-    let mut next = resolver.resolve(context(3).into()).unwrap();
+    let mut next = resolver
+        .resolve(context(3).into(), SETUP_TIMEOUT_MS)
+        .unwrap();
     lab.reply(Answer::Absent);
     assert_eq!(resolver.poll_resolution(&mut next), Poll::Pending);
     lab.reply(Answer::Addresses(vec![addr(0).ip()]));
@@ -577,14 +736,14 @@ fn zero_or_exhausted_time_never_opens_a_query_or_wraps() {
         lab.time.set(now);
         let mut resolver = Resolver::new(id(1), HOST, lab.clone(), lab.clone(), limit).unwrap();
         assert!(matches!(
-            resolver.resolve(context(1).into()),
+            resolver.resolve(context(1).into(), u64::MAX),
             Err(Failure::Timeout)
         ));
         assert!(lab.queries.borrow().is_empty());
     }
     let (mut resolver, lab) = setup(HOST);
     lab.time.set(u64::MAX - 1);
-    let mut op = resolver.resolve(context(1).into()).unwrap();
+    let mut op = resolver.resolve(context(1).into(), u64::MAX).unwrap();
     lab.time.set(u64::MAX);
     assert_eq!(
         resolver.poll_resolution(&mut op),
@@ -620,7 +779,7 @@ fn deadline_crossed_inside_platform_call_releases_immediately() {
     let (mut resolver, lab) = setup(HOST);
     lab.finish_at.set(Some(LIMIT));
     assert!(matches!(
-        resolver.resolve(context(1).into()),
+        resolver.resolve(context(1).into(), SETUP_TIMEOUT_MS),
         Err(Failure::Timeout)
     ));
     assert!(!lab.live.get());
@@ -640,14 +799,14 @@ fn failed_start_and_invalid_draw_are_terminal() {
     let (mut resolver, lab) = setup(HOST);
     lab.fail_start.set(true);
     assert!(matches!(
-        resolver.resolve(context(1).into()),
+        resolver.resolve(context(1).into(), SETUP_TIMEOUT_MS),
         Err(Failure::Resolution)
     ));
     assert!(!lab.live.get());
     for fail_start in [false, true] {
         let (mut driver, lab) = start(HOST);
         lab.fail_start.set(fail_start);
-        lab.draw.set(if fail_start { 0 } else { 2 });
+        lab.draw.set(if fail_start { 0 } else { 3 });
         lab.reply(Answer::Srv(vec![
             record(TARGET, 1, 1),
             record("backup.test", 1, 1),
