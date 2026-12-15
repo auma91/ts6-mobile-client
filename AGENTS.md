@@ -12,4 +12,6 @@ Use `$ts6-project-workflow` for planning and tracking project work. [BACKLOG.md]
 
 Use PStack selectively. Follow [model routing](docs/pstack-routing.md) for every delegation. Use a separate GPT-6.3 Astra principal for planning and major decisions. Only pinned Sol workers may research, compete, implement or review. Stop dispatch if verification fails.
 
-Give each writing agent its own worktree and branch. Review its diff, verify the issue’s acceptance criteria, and link the evidence in the PR. [Engineering setup](docs/engineering-setup.md) covers bootstrap, integration, and recovery.
+Prioritize the Rust engine and real server interoperability. Use Android to validate it. Full visual polish remains a release requirement.
+
+Give each writer an isolated branch and worktree. The coordinator integrates reviewed commits on `codex/windows-integration` using Git. Do not open or wait for PRs. Link commit and check evidence in the issue. Keep `master` protected. See [engineering setup](docs/engineering-setup.md).

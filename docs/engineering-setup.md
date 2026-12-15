@@ -49,7 +49,7 @@ Before handing Windows editing work to a worker, verify a read-only shell comman
 
 The owner approved the full client baseline in the Astra planning session. The Windows host CLI verified **28/28 planned issues, 3 milestones, 25 sub-issues and 44 blocker links** on the [project](https://github.com/users/auma91/projects/4/views/1). The original setup issue is separate. The import is finished. Use the live board for all changes. Keep private originals and lab credentials local.
 
-The Windows host passed the Sol hook and model check. This does not prove a worker can execute a shell or write to an isolated worktree. Use the [Session 3 entry checks](sessions.md) before fan-out. Start from the approved planning branch and the work for [#3](https://github.com/auma91/ts6-mobile-client/issues/3). Check their actual merge status before selecting a base. Independent engineering reviews remain open.
+The Windows host passed the Sol hook and model check. This does not prove a worker can execute a shell or write to an isolated worktree. Use the [Session 3 entry checks](sessions.md) before fan-out. Use the Windows integration branch for development. Check outstanding findings in the relevant issues before relying on a change.
 
 ### Ongoing tracking
 
@@ -66,13 +66,15 @@ Work from an issue or the user’s explicit setup scope. Write the acceptance cr
 
 ## Worktrees and reviewed integration
 
-- One writer owns one branch, worktree, and file scope. The coordinator chooses a verified base SHA from `origin/master`, records ownership, and gives each worker its absolute path. Use `codex/issue-<number>-<lane>` for new agent branches. Confirm `git worktree list`, `git status --short --branch`, and `git rev-parse HEAD` before handing over the checkout.
+- One writer owns one branch, worktree, and file scope. The coordinator chooses a verified base SHA from `origin/codex/windows-integration`, records ownership, and gives each worker its absolute path. Use `codex/issue-<number>-<lane>` for new agent branches. Confirm `git worktree list`, `git status --short --branch`, and `git rev-parse HEAD` before handing over the checkout.
 - Use Codex’s Worktree mode or create worktrees below `~/.codex/worktrees/<name>/ts6-mobile-client`. For a checkout created with `git worktree add`, link it to its Codex thread. Avoid parallel writes in the primary checkout and overlapping file assignments. Keep cross-worker interfaces and integration with the coordinator.
 - Workers use a workspace-write sandbox with network access off and approvals disabled. Start a separate scoped session rooted in a writer’s worktree when a parent session’s sandbox cannot write there. The coordinator handles authorized GitHub updates and integration outside worker sessions.
-- Review every worker diff. Integrate through a PR against `master`, with `Closes #N` only when the PR completes the issue. Start PRs as drafts. Record independent review and resolve its findings, then verify the merged result. Leave merge to the maintainer. Local agents keep their approved scope when a long run stops or needs new input.
+- Commit one coherent change at a time with an issue reference. Push the named branch. Review the exact diff independently, resolve findings and verify the revised commit. Keep working on other unblocked features during review. Do not open or wait for PRs.
+- Only the coordinator integrates. Fetch origin, verify a clean, current `codex/windows-integration` checkout and merge the reviewed SHA with `git merge --no-ff <sha>`. Check the combined diff and rerun applicable tests before `git push origin codex/windows-integration`. If the remote moves, reconcile and retest. Never force push or change protected `master`.
+- Record commit links, CI and acceptance evidence on the issue. The initial integration snapshot combines previously separate work for testing. Open findings still apply. A branch push alone never closes an issue or authorizes a release.
 - Before reusing or removing a worktree, confirm its writer has stopped and its changes are committed or otherwise preserved. Remove it with Git from the primary checkout after checking `git status`. Never force-update another worker’s branch or remove their uncommitted work.
 
-The `repository-setup` Actions check validates routing, the setup files, and the hook’s allow/deny behavior. The setup check runs on pull requests and pushes to `master` without GitHub Projects credentials. Add language-specific build, test, or lint gates when there is a real application target. The [verification skill](../.agents/skills/verify-ts6-setup/SKILL.md) explains what evidence to collect now.
+Pushes to `codex/windows-integration` and `master` run repository setup, Rust checks, synthetic interoperability and Android preview checks without project credentials. See the [verification skill](../.agents/skills/verify-ts6-setup/SKILL.md) for evidence.
 
 ## Credentials and recovery
 
