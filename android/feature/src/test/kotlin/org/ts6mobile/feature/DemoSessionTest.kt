@@ -73,6 +73,17 @@ class DemoSessionTest {
     }
 
     @Test
+    fun inboxSearchFindsOlderChannelMessageAfterReadingWithoutSending() {
+        val read = adapter.submit(adapter.initial(), Intent.Read(ThreadId.Campfire))
+
+        assertTrue(read.sent.isEmpty())
+        assertEquals(
+            listOf(ThreadId.Campfire),
+            adapter.findInboxThreads(read, "Which trail are we taking?").map { it.id },
+        )
+    }
+
+    @Test
     fun movingRoomsClearsSharingAndRestrictsChannelSends() {
         val joined = adapter.submit(adapter.initial(), Intent.Join(campfire))
         val requested = adapter.submit(joined, Intent.RequestShare(ShareOptions(audio = true)))

@@ -132,6 +132,7 @@ internal fun Stage(
     room: Room,
     call: Call,
     elapsed: String,
+    identity: Member,
     watching: Boolean,
     volume: Float,
     updateVolume: (Float) -> Unit,
@@ -146,6 +147,7 @@ internal fun Stage(
     stop: () -> Unit,
     watch: (Boolean) -> Unit,
     member: (Member) -> Unit,
+    self: () -> Unit,
 ) {
     val p = LocalPalette.current
     val speaker = room.members.firstOrNull { it.portrait == room.demoSpeaker }?.takeUnless { call.deafened }
@@ -226,9 +228,7 @@ internal fun Stage(
                     room.members.forEach { person ->
                         StagePerson(person, avatarSize, person == speaker) { member(person) }
                     }
-                    StagePerson(Member("You", Portrait.Kai), avatarSize, false) {
-                        member(Member("You", Portrait.Kai))
-                    }
+                    StagePerson(identity.copy(name = "You"), avatarSize, false, self)
                 }
                 if (room.members.isEmpty()) {
                     EmptyState("You’re alone in this demo room", "Open channel chat or browse other rooms while listening.")

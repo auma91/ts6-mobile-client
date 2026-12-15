@@ -26,6 +26,7 @@ internal data class Room(
     val supportsShare: Boolean = false,
     val demoSpeaker: Portrait? = null,
     val demoStreamName: String? = null,
+    val previewMembers: Boolean = false,
 )
 
 internal data class Thread(
@@ -43,6 +44,7 @@ internal data class Message(
     val time: String,
     val body: String,
     val local: Boolean = false,
+    val fromSelf: Boolean = false,
 )
 
 internal data class ShareOptions(
@@ -93,6 +95,8 @@ internal sealed interface Intent {
 /** Presentation port for the isolated Android preview. Its demo implementation is synchronous. */
 internal interface SessionAdapter {
     val serverName: String
+    val serverChatGroup: String
+    val identity: Member
     val rooms: List<Room>
     val threads: List<Thread>
     fun initial(): SessionState
@@ -100,21 +104,35 @@ internal interface SessionAdapter {
     fun messages(state: SessionState, thread: ThreadId): List<Message>
 }
 
+internal fun SessionAdapter.findInboxThreads(state: SessionState, query: String): List<Thread> {
+    val term = query.trim()
+    return threads.filter { thread ->
+        if (term.isEmpty()) {
+            thread.portrait != null || state.sent[thread.id]?.isNotEmpty() == true
+        } else {
+            thread.title.contains(term, ignoreCase = true) ||
+                messages(state, thread.id).any { it.body.contains(term, ignoreCase = true) }
+        }
+    }
+}
+
 internal object DemoSessionAdapter : SessionAdapter {
     override val serverName = "Northstar"
+    override val serverChatGroup = "Server"
+    override val identity = Member("Kai", Portrait.Kai, "Channel operator")
     private val mira = Member("Mira", Portrait.Mira, "Channel operator")
     private val jonah = Member("Jonah", Portrait.Jonah)
     private val sage = Member("Sage", Portrait.Sage)
     private val finley = Member("Finley", Portrait.Finley)
     private val river = Member("River", Portrait.River)
     private val luca = Member("Luca", Portrait.Luca)
-    val self = Member("You", Portrait.Kai)
+    private val self = identity.copy(name = "You", detail = "Member")
 
     override val rooms = listOf(
-        Room(RoomId.Lobby, "Lobby", "Server", ThreadId.Lobby, listOf(sage, finley, river, luca), demoSpeaker = Portrait.Sage),
+        Room(RoomId.Lobby, "Lobby", serverChatGroup, ThreadId.Lobby, listOf(sage, finley, river, luca), demoSpeaker = Portrait.Sage),
         Room(
             RoomId.Campfire, "Campfire", "Game nights", ThreadId.Campfire, listOf(mira, jonah),
-            supportsShare = true, demoSpeaker = Portrait.Mira, demoStreamName = "Mira’s sample screen",
+            supportsShare = true, demoSpeaker = Portrait.Mira, demoStreamName = "Mira’s sample screen", previewMembers = true,
         ),
         Room(RoomId.AfterHours, "After hours", "Game nights", ThreadId.AfterHours, emptyList()),
         Room(RoomId.Observatory, "Observatory", "Game nights", null, emptyList(), restricted = true),
@@ -138,21 +156,21 @@ internal object DemoSessionAdapter : SessionAdapter {
     private val history = mapOf(
         ThreadId.Mira to listOf(
             Message("mira-1", mira, "9:36", "Same group for the next hike?"),
-            Message("mira-2", self, "9:37", "We’re meeting in Campfire."),
+            Message("mira-2", self, "9:37", "We’re meeting in Campfire.", fromSelf = true),
             Message("mira-3", mira, "9:41", "Count me in!"),
         ),
         ThreadId.Jonah to listOf(Message("jonah-1", jonah, "9:39", "West ridge?")),
         ThreadId.Sage to listOf(Message("sage-1", sage, "9:26", "I found the map.")),
-        ThreadId.Finley to listOf(Message("finley-1", self, "8:41", "Nice shot!")),
+        ThreadId.Finley to listOf(Message("finley-1", self, "8:41", "Nice shot!", fromSelf = true)),
         ThreadId.River to listOf(Message("river-1", river, "5:41", "New time works.")),
         ThreadId.Luca to listOf(Message("luca-1", luca, "3:41", "See you there.")),
-        ThreadId.Server to listOf(Message("server-1", mira, "9:35", "Welcome to Northstar. Meet in Campfire tonight.")),
+        ThreadId.Server to listOf(Message("server-1", mira, "9:35", "Welcome to $serverName. Meet in Campfire tonight.")),
         ThreadId.Lobby to listOf(Message("lobby-1", sage, "9:36", "I left a spare map in the lodge.")),
         ThreadId.Campfire to listOf(
             Message("campfire-1", mira, "9:38", "Which trail are we taking?"),
-            Message("campfire-2", self, "9:39", "I’ll show you the view from the top."),
+            Message("campfire-2", self, "9:39", "I’ll show you the view from the top.", fromSelf = true),
             Message("campfire-3", jonah, "9:40", "Wait, is that the west ridge?"),
-            Message("campfire-4", self, "9:40", "Yep. Sunset is at 7."),
+            Message("campfire-4", self, "9:40", "Yep. Sunset is at 7.", fromSelf = true),
             Message("campfire-5", mira, "9:41", "Count me in!"),
         ),
     )
@@ -203,7 +221,7 @@ internal object DemoSessionAdapter : SessionAdapter {
                     next
                 }
             }
-            Intent.CancelConsent -> next.copy(consent = null)
+            Intent.CancelConsent -> next.copy(consent = null, outcome = state.outcome)
             Intent.StopShare -> next.copy(call = call?.copy(share = null), consent = null)
             Intent.GoOffline -> next.copy(online = false, call = null, consent = null, outcome = Outcome.Offline)
             Intent.Reconnect -> next.copy(online = true)
@@ -216,7 +234,7 @@ internal object DemoSessionAdapter : SessionAdapter {
                     room != null && call?.room != room.id -> next.copy(outcome = Outcome.RoomRequired)
                     body.isEmpty() -> next
                     else -> {
-                        val message = Message("local-${next.revision}", self, "Now", body, local = true)
+                        val message = Message("local-${next.revision}", self, "Now", body, local = true, fromSelf = true)
                         next.copy(sent = next.sent + (intent.thread to (next.sent[intent.thread].orEmpty() + message)))
                     }
                 }

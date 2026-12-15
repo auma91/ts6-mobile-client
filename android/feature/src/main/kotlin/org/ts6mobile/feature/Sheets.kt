@@ -179,8 +179,15 @@ internal fun RoomDetailsSheet(room: Room, server: String, call: Call, close: () 
 }
 
 @Composable
-internal fun MemberSheet(member: Member, name: String, volume: Float, updateVolume: (Float) -> Unit, close: () -> Unit) {
-    val self = member.portrait == Portrait.Kai
+internal fun MemberSheet(
+    member: Member,
+    name: String,
+    server: String,
+    self: Boolean,
+    volume: Float,
+    updateVolume: (Float) -> Unit,
+    close: () -> Unit,
+) {
     SheetBody(if (self) name else member.name, close) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -189,7 +196,7 @@ internal fun MemberSheet(member: Member, name: String, volume: Float, updateVolu
             Avatar(member.portrait, Modifier.size(54.dp))
             Column {
                 Text(if (self) "Your demo identity" else member.detail, style = MaterialTheme.typography.titleMedium)
-                SectionLabel("NORTHSTAR · SAMPLE PROFILE")
+                SectionLabel("${server.uppercase()} · SAMPLE PROFILE")
             }
         }
         if (!self) {
@@ -218,10 +225,10 @@ internal fun MicrophoneSheet(allowed: Boolean, denied: Boolean, close: () -> Uni
 }
 
 @Composable
-internal fun ConnectionSheet(online: Boolean, close: () -> Unit, change: () -> Unit) {
+internal fun ConnectionSheet(server: String, online: Boolean, close: () -> Unit, change: () -> Unit) {
     SheetBody("Demo connection", close) {
         Text(
-            if (online) "Northstar demo is online" else "Northstar demo is offline",
+            "$server demo is ${if (online) "online" else "offline"}",
             style = MaterialTheme.typography.titleMedium,
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
         )
@@ -244,10 +251,10 @@ internal fun RenameSheet(initial: String, close: () -> Unit, save: (String) -> U
 }
 
 @Composable
-internal fun DemoAboutSheet(close: () -> Unit, openServer: () -> Unit) {
+internal fun DemoAboutSheet(server: String, close: () -> Unit, openServer: () -> Unit) {
     SheetBody("Demo server", close) {
-        Note("Northstar is a local sample server. This preview uses fictional channels, messages and members.")
-        MainButton("Browse Northstar", openServer, Modifier.fillMaxWidth())
+        Note("$server is a local sample server. This preview uses fictional channels, messages and members.")
+        MainButton("Browse $server", openServer, Modifier.fillMaxWidth())
     }
 }
 

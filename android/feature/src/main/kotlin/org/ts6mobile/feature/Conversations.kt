@@ -21,8 +21,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -32,12 +32,12 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,7 +60,9 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun ServerRail(
     page: Page,
+    server: String,
     name: String,
+    portrait: Portrait,
     online: Boolean,
     inVoice: Boolean,
     unread: Int,
@@ -91,7 +93,7 @@ internal fun ServerRail(
             }
             Rule(Modifier.width(26.dp))
             RailButton(
-                label = "Northstar server, ${if (online) "demo online" else "offline"}",
+                label = "$server server, ${if (online) "demo online" else "demo offline"}",
                 current = page == Page.Tree || page == Page.Stage,
                 action = openServer,
             ) {
@@ -108,7 +110,7 @@ internal fun ServerRail(
         Spacer(Modifier.weight(1f))
         Rule(Modifier.width(26.dp).padding(vertical = 8.dp))
         RailButton("Profile, $name", page == Page.Profile || page == Page.Settings, openProfile) {
-            Avatar(Portrait.Kai, Modifier.size(40.dp))
+            Avatar(portrait, Modifier.size(40.dp))
         }
     }
 }
@@ -145,7 +147,7 @@ private val RoundedRailIndicator = androidx.compose.foundation.shape.RoundedCorn
 @Composable
 internal fun PageTitle(
     title: String,
-    detail: String? = null,
+    detail: String,
     leading: @Composable (() -> Unit)? = null,
     trailing: @Composable (() -> Unit)? = null,
 ) {
@@ -159,7 +161,7 @@ internal fun PageTitle(
             leading?.invoke()
             Column(Modifier.weight(1f).padding(horizontal = 8.dp, vertical = 6.dp)) {
                 Text(title, style = MaterialTheme.typography.headlineSmall, color = p.ink, modifier = Modifier.semantics { heading() })
-                Text(detail ?: "Offline demo", color = p.secondary, style = MaterialTheme.typography.bodyMedium)
+                Text(detail, color = p.secondary, style = MaterialTheme.typography.bodyMedium)
             }
             if (!largeText) trailing?.invoke()
         }
@@ -200,13 +202,9 @@ internal fun Inbox(
     openStage: () -> Unit,
 ) {
     val p = LocalPalette.current
-    val candidates = adapter.threads.filter { thread ->
-        (thread.portrait != null || state.sent[thread.id]?.isNotEmpty() == true) &&
-            (thread.title.contains(query.trim(), ignoreCase = true) ||
-                adapter.messages(state, thread.id).any { it.body.contains(query.trim(), ignoreCase = true) })
-    }
+    val candidates = adapter.findInboxThreads(state, query)
     Column(Modifier.fillMaxSize()) {
-        PageTitle("Messages")
+        PageTitle("Messages", if (state.online) "Local demo" else "Local demo · Offline")
         val searchLabel = if (LocalDensity.current.fontScale >= 1.6f) "Search messages" else "Search on this device"
         Finder(query, search, searchLabel, Modifier.padding(horizontal = 16.dp))
         Column(Modifier.weight(1f).verticalScroll(scroll).padding(top = 12.dp, bottom = 12.dp)) {
@@ -247,7 +245,7 @@ internal fun Inbox(
                         else Symbol(Glyph.Hash, Modifier.size(40.dp).padding(9.dp))
                         Column(Modifier.weight(1f)) {
                             Text(thread.title, color = p.ink, style = MaterialTheme.typography.titleMedium)
-                            val prefix = if (last?.sender?.portrait == Portrait.Kai) "You: " else ""
+                            val prefix = if (last?.fromSelf == true) "You: " else ""
                             Text(
                                 prefix + (last?.body ?: "No messages"), color = p.secondary,
                                 style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis,
@@ -281,7 +279,7 @@ internal fun ChannelTree(
     toggleGroup: (String) -> Unit,
     selectedRoom: RoomId?,
     openRoom: (Room) -> Unit,
-    chat: () -> Unit,
+    chat: (ThreadId) -> Unit,
     connection: () -> Unit,
     member: (Member) -> Unit,
 ) {
@@ -316,15 +314,17 @@ internal fun ChannelTree(
                     Symbol(if (expanded) Glyph.Down else Glyph.Chevron, Modifier.size(13.dp))
                     SectionLabel(group.uppercase(), Modifier.semantics { heading() })
                 }
-                if (expanded && group == "Server" && term.isEmpty()) {
-                    LabeledRow("Server chat", glyph = Glyph.Hash, onClick = chat)
+                if (expanded && group == adapter.serverChatGroup && term.isEmpty()) {
+                    adapter.threads.firstOrNull { it.id == ThreadId.Server }?.let { thread ->
+                        LabeledRow(thread.title, glyph = Glyph.Hash, onClick = { chat(thread.id) })
+                    }
                 }
                 if (expanded) rooms.forEach { room ->
                     val connected = state.call?.room == room.id
                     RoomRow(room, selectedRoom == room.id, connected, openRoom)
                     val visibleMembers = when {
                         !state.online -> emptyList()
-                        connected || selectedRoom == room.id || room.id == RoomId.Campfire -> room.members
+                        connected || selectedRoom == room.id || room.previewMembers -> room.members
                         term.isNotBlank() -> room.members.filter { it.name.contains(term, ignoreCase = true) }
                         else -> emptyList()
                     }
@@ -384,9 +384,17 @@ private fun RoomRow(room: Room, selectedRoom: Boolean, connected: Boolean, openR
     }
 }
 
+internal class ChatViewState {
+    var searchOpen by mutableStateOf(false)
+    var query by mutableStateOf("")
+    var firstVisibleItemIndex = 0
+    var firstVisibleItemScrollOffset = 0
+}
+
 @Composable
 internal fun Chat(
     thread: Thread,
+    viewState: ChatViewState,
     messages: List<Message>,
     online: Boolean,
     draft: String,
@@ -396,10 +404,18 @@ internal fun Chat(
     back: () -> Unit,
 ) {
     val p = LocalPalette.current
-    var searchOpen by rememberSaveable { mutableStateOf(false) }
-    var query by rememberSaveable { mutableStateOf("") }
-    var followSend by remember { mutableStateOf(false) }
-    val list = rememberLazyListState()
+    val searchOpen = viewState.searchOpen
+    val query = viewState.query
+    var followSend by remember(viewState) { mutableStateOf(false) }
+    val list = remember(viewState) {
+        LazyListState(viewState.firstVisibleItemIndex, viewState.firstVisibleItemScrollOffset)
+    }
+    DisposableEffect(viewState, list) {
+        onDispose {
+            viewState.firstVisibleItemIndex = list.firstVisibleItemIndex
+            viewState.firstVisibleItemScrollOffset = list.firstVisibleItemScrollOffset
+        }
+    }
     val scope = rememberCoroutineScope()
     val matching = messages.filter {
         it.body.contains(query.trim(), ignoreCase = true) || it.sender.name.contains(query.trim(), ignoreCase = true)
@@ -407,7 +423,7 @@ internal fun Chat(
     val focus = LocalFocusManager.current
     val largeType = LocalDensity.current.fontScale >= 1.6f
     val canSend = online && roomAccess && draft.isNotBlank()
-    LaunchedEffect(messages.size) {
+    LaunchedEffect(viewState, messages.size) {
         if (followSend && matching.isNotEmpty()) {
             followSend = false
             list.scrollToItem(0)
@@ -423,7 +439,7 @@ internal fun Chat(
                     color = p.ink, style = MaterialTheme.typography.titleMedium,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
-                GlyphButton(Glyph.Search, "Search this conversation", { searchOpen = true })
+                GlyphButton(Glyph.Search, "Search this conversation", { viewState.searchOpen = true })
             }
         } else PageTitle(
             thread.title, "${thread.scope} · Demo",
@@ -433,13 +449,13 @@ internal fun Chat(
                     if (searchOpen) Glyph.Close else Glyph.Search,
                     if (searchOpen) "Close chat search" else "Search this conversation",
                     {
-                        searchOpen = !searchOpen
-                        if (!searchOpen) query = ""
+                        viewState.searchOpen = !searchOpen
+                        if (searchOpen) viewState.query = ""
                     },
                 )
             },
         )
-        if (searchOpen) Finder(query, { query = it }, "Search messages", Modifier.padding(horizontal = 16.dp))
+        if (searchOpen) Finder(query, { viewState.query = it }, "Search messages", Modifier.padding(horizontal = 16.dp))
         if (!online || !roomAccess) {
             Text(
                 if (online) Outcome.RoomRequired.message else "Offline · Your draft stays here",

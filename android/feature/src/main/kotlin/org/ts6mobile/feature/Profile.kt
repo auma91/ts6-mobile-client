@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.dp
 @Composable
 internal fun Profile(
     name: String,
+    identity: Member,
     server: String,
     inCall: Boolean,
     selectedTab: ProfileTab,
@@ -47,6 +48,7 @@ internal fun Profile(
     Column(Modifier.fillMaxSize()) {
         PageTitle(
             "Your profile",
+            "Local demo",
             leading = { GlyphButton(Glyph.Back, "Back", back) },
             trailing = { GlyphButton(Glyph.Settings, "Settings", settings) },
         )
@@ -54,7 +56,7 @@ internal fun Profile(
             Box(Modifier.fillMaxWidth().height(204.dp)) {
                 RidgeArt(Modifier.fillMaxWidth().height(166.dp))
                 Avatar(
-                    Portrait.Kai,
+                    identity.portrait,
                     Modifier.align(Alignment.BottomStart).padding(start = 16.dp).size(86.dp)
                         .border(4.dp, p.canvas, CircleShape).padding(4.dp),
                 )
@@ -88,7 +90,7 @@ internal fun Profile(
             if (selectedTab == ProfileTab.Profile) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     SectionLabel("SAMPLE SERVER PROFILE", Modifier.semantics { heading() })
-                    Text("$name · Channel operator", style = MaterialTheme.typography.bodyLarge)
+                    Text("$name · ${identity.detail}", style = MaterialTheme.typography.bodyLarge)
                     Rule()
                     SectionLabel("LOCAL TO THIS PREVIEW", Modifier.semantics { heading() })
                     Text("Sunset banner", style = MaterialTheme.typography.bodyLarge)
@@ -99,7 +101,7 @@ internal fun Profile(
                     SectionLabel("DEMO IDENTITY", Modifier.semantics { heading() })
                     Text(name, style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "$server · Sample channel operator",
+                        "$server · Sample ${identity.detail.replaceFirstChar { it.lowercase() }}",
                         color = p.secondary, style = MaterialTheme.typography.bodyLarge,
                     )
                 }
@@ -134,7 +136,7 @@ internal fun Settings(
         settings.filter { it.matches(query.trim()) }
     }.filterValues { it.isNotEmpty() }
     Column(Modifier.fillMaxSize()) {
-        PageTitle("Settings", leading = { GlyphButton(Glyph.Back, "Back", back) })
+        PageTitle("Settings", "Local demo", leading = { GlyphButton(Glyph.Back, "Back", back) })
         Finder(query, search, "Find a setting", Modifier.padding(horizontal = 16.dp))
         Column(
             Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(top = 12.dp),
