@@ -151,6 +151,21 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         self.assertEqual(json.loads(result.stdout)["metrics"]["recovery_ms"], 53)
 
+    def test_recovery_duration_measures_connect_to_ready_only(self):
+        for offset, later in ((20, False), (0, True), (20, True)):
+            def change(doc):
+                events = step(doc, "session", "recovered")["stimulus"]
+                events[0][0] = offset
+                if later:
+                    events.append([80, "focus", True])
+
+            self.mutate(change)
+            for profile in ("ts3", "ts6"):
+                with self.subTest(profile=profile, offset=offset, later=later):
+                    result = self.cli("compare", payload=self.replay(profile))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout)["metrics"]["recovery_ms"], 37)
+
     def test_peer_arrival_order_and_times_use_the_voice_fault_schedule(self):
         schedule = cases(json.loads(self.original))["voice"]["network_faults"]
 

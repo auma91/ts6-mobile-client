@@ -78,6 +78,7 @@ class MockSession:
         self.clock = Clock()
         self.connection = "closed"
         self.epoch = 0
+        self.restored_ms = self.ready_ms = None
         self.occupied_slots = 0
         self.room = "none"
         self.group = self.initial_group = None
@@ -107,6 +108,8 @@ class MockSession:
     def connect(self, setup_delay, group, room):
         if self.connection not in ("closed", "reconnecting"):
             raise ValueError
+        self.restored_ms = self.clock.now if self.connection == "reconnecting" else None
+        self.ready_ms = None
         self.epoch += 1
         self.connection = "connecting"
         self.occupied_slots += 1
@@ -115,6 +118,8 @@ class MockSession:
     def setup_reply(self, epoch, group, room):
         if self.connection == "connecting" and epoch == self.epoch:
             self.connection = "ready"
+            if self.restored_ms is not None:
+                self.ready_ms = self.clock.now
             self.room = room
             self.group = group
             if self.initial_group is None:
@@ -371,6 +376,8 @@ def run_case(plan, profile):
             "step": step["step"], "observed_ms": session.clock.now,
             "snapshot": session.snapshot(step["observe"]),
         })
+        if case_id == "session" and step["step"] == "recovered":
+            observations[-1].update(restored_ms=session.restored_ms, ready_ms=session.ready_ms)
         previous_cutoff = cutoff
     if session.clock.pending or session.faults is not None:
         raise ValueError
