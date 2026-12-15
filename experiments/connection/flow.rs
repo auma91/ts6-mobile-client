@@ -1,6 +1,8 @@
 //! Serialized opening through local proof inspection.
 pub mod foreground;
+pub mod proof;
 use crate::{AckConfig, Handoff, Inputs, Probe, Scope};
+use proof::ProofWait;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     task::Poll,
@@ -42,6 +44,7 @@ pub enum Stage {
     IdentityLevel,
     Agreement,
     InspectProof,
+    ConfirmKey,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -99,6 +102,11 @@ impl PlatformDns for NoDns {
 }
 
 type Sample<'a> = &'a dyn Fn() -> Option<ActiveSetup>;
+
+enum Advance<'a, C> {
+    Pending(State<'a, C>),
+    Staged(ProofWait<'a, C>),
+}
 
 enum State<'a, C> {
     Resolve,
@@ -192,6 +200,13 @@ impl<'a, C: Clock + Clone + 'a> Flow<'a, C> {
     /// Advance at most one stage. Ready is terminal. Ok means only that a
     /// disposable proof passed local inspection. Trust remains unconfirmed.
     pub fn poll(&mut self) -> Poll<Result<(), FlowError>> {
+        self.poll_staged().map_ok(drop)
+    }
+
+    /// Carry the original socket into an unsent, unconfirmed exchange.
+    /// Preparing the packet grants no permission to send it. A caller that
+    /// only approved the opening must drop the result, as [Self::poll] does.
+    pub fn poll_staged(&mut self) -> Poll<Result<ProofWait<'a, C>, FlowError>> {
         let stage = self.stage();
         match self.state {
             State::Cancelled(_) => {
@@ -221,11 +236,11 @@ impl<'a, C: Clock + Clone + 'a> Flow<'a, C> {
             }
         });
         match result {
-            Ok(Some(next)) => {
+            Ok(Advance::Pending(next)) => {
                 self.state = next;
                 Poll::Pending
             }
-            Ok(None) => Poll::Ready(Ok(())),
+            Ok(Advance::Staged(ready)) => Poll::Ready(Ok(ready)),
             Err(cause) => {
                 let error = FlowError { stage, cause };
                 self.state = State::Finished(stage, error.recoverable());
@@ -256,7 +271,7 @@ impl<'a, C: Clock + Clone + 'a> Flow<'a, C> {
         Ok(unix)
     }
 
-    fn advance(&self, state: State<'a, C>) -> Result<Option<State<'a, C>>, Cause> {
+    fn advance(&self, state: State<'a, C>) -> Result<Advance<'a, C>, Cause> {
         let attempt = self.attempt;
         let endpoint = self.config.endpoint;
         let next = match state {
@@ -331,11 +346,10 @@ impl<'a, C: Clock + Clone + 'a> Flow<'a, C> {
                 Poll::Ready(handoff) => State::InspectProof(Box::new((handoff?, pair.1))),
             },
             State::InspectProof(pair) => {
-                pair.0.inspect_proof(pair.1)?;
-                return Ok(None);
+                return ProofWait::stage(pair.0, pair.1, &self.config).map(Advance::Staged);
             }
             State::Cancelled(_) | State::Finished(..) => return Err(Failure::InvalidState.into()),
         };
-        Ok(Some(next))
+        Ok(Advance::Pending(next))
     }
 }

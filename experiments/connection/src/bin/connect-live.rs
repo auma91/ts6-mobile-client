@@ -1,21 +1,38 @@
-//! Foreground Windows opening only. No credentials, login or background work.
+//! Foreground Windows opening and opt-in disposable exchange. No credentials,
+//! login or background work.
 #![forbid(unsafe_code)]
 
+use sha2::{Digest, Sha256};
 use std::{
+    ffi::OsString,
     io::{self, IsTerminal, Read},
     num::NonZeroU64,
     process::ExitCode,
 };
 use ts6_connection_probe::{
     direct::MAX_REPLY,
-    flow::foreground::{run, Stop},
+    flow::foreground::{run, run_exchange, Stop},
     profile::{Profile, MAX_MANIFEST_BYTES},
 };
 use ts6_session::transport::Attempt;
 use zeroize::Zeroizing;
 
-const SWITCH: &str = "--approved-opening";
 const MAX_INPUT: usize = MAX_REPLY + MAX_MANIFEST_BYTES;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Opening,
+    Exchange,
+}
+
+fn invocation(mut args: impl Iterator<Item = OsString>) -> Option<Mode> {
+    let mode = match args.next()?.to_str()? {
+        "--approved-opening" => Mode::Opening,
+        "--approved-exchange" => Mode::Exchange,
+        _ => return None,
+    };
+    args.next().is_none().then_some(mode)
+}
 
 fn receipt(hex: &str) -> Option<[u8; 32]> {
     if hex.len() != 64
@@ -32,11 +49,30 @@ fn receipt(hex: &str) -> Option<[u8; 32]> {
     Some(digest)
 }
 
-fn execute(mut input: impl Read, approval: Option<&str>) -> u8 {
-    let Some(digest) = approval.and_then(receipt) else {
+fn exchange_digest(profile_digest: &[u8; 32]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(b"ts6-disposable-exchange-v1\n")
+        .chain_update(profile_digest)
+        .finalize()
+        .into()
+}
+
+fn execute(
+    mut input: impl Read,
+    mode: Mode,
+    profile_approval: Option<&str>,
+    exchange_approval: Option<&str>,
+) -> u8 {
+    let Some(digest) = profile_approval.and_then(receipt) else {
         eprintln!("Independent Windows profile approval required. No opening sent.");
         return 8;
     };
+    if mode == Mode::Exchange
+        && exchange_approval.and_then(receipt) != Some(exchange_digest(&digest))
+    {
+        eprintln!("Independent Windows exchange approval required. No opening sent.");
+        return 8;
+    }
     let mut bytes = Zeroizing::new([0; MAX_INPUT + 1]);
     let mut used = 0;
     loop {
@@ -63,46 +99,152 @@ fn execute(mut input: impl Read, approval: Option<&str>) -> u8 {
         server: NonZeroU64::MIN,
         epoch: NonZeroU64::MIN,
     };
-    let stop = run(
-        &profile,
-        answers,
-        attempt,
-        &|id, route| id == attempt && route == profile.endpoint(),
-        &mut |stage| eprintln!("Opening stage {stage:?}"),
-    );
+    let endpoint = profile.endpoint();
+    let approved = |id, route| id == attempt && route == endpoint;
+    let operation = match mode {
+        Mode::Opening => "Opening",
+        Mode::Exchange => "Exchange",
+    };
+    let mut progress = |stage| eprintln!("{operation} stage {stage:?}");
+    let stop = match mode {
+        Mode::Opening => run(&profile, answers, attempt, &approved, &mut progress),
+        Mode::Exchange => run_exchange(&profile, answers, attempt, &approved, &mut progress),
+    };
     // Fixed enums only. No OS errors, route, profile, or remote-controlled text.
-    eprintln!("Opening stopped ({stop:?}). No authenticated login.");
+    eprintln!("{operation} stopped ({stop:?}). No authenticated login.");
     match stop {
         Stop::Route => 10,
         Stop::Configuration(_) => 11,
         Stop::Socket => 12,
         Stop::Setup(_) => 13,
         Stop::PossessionUnconfirmed => 14,
+        Stop::SessionKeyConfirmed => 15,
     }
 }
 
 fn main() -> ExitCode {
-    if !cfg!(windows) || !std::env::args_os().skip(1).eq([SWITCH]) || io::stdin().is_terminal() {
+    if !cfg!(windows) {
         return ExitCode::from(1);
     }
-    let approval = std::env::var("TS6_APPROVED_PROFILE_SHA256").ok();
-    ExitCode::from(execute(io::stdin().lock(), approval.as_deref()))
+    let Some(mode) = invocation(std::env::args_os().skip(1)) else {
+        return ExitCode::from(1);
+    };
+    if io::stdin().is_terminal() {
+        return ExitCode::from(1);
+    }
+    let profile_approval = std::env::var("TS6_APPROVED_PROFILE_SHA256").ok();
+    let exchange_approval = match mode {
+        Mode::Opening => None,
+        Mode::Exchange => std::env::var("TS6_APPROVED_EXCHANGE_SHA256").ok(),
+    };
+    ExitCode::from(execute(
+        io::stdin().lock(),
+        mode,
+        profile_approval.as_deref(),
+        exchange_approval.as_deref(),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PROFILE_RECEIPT: &str =
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    const EXCHANGE_RECEIPT: &str =
+        "94a6affd8babf3acafd60c02f55bc8065a6767a867738b3720b850dddf265492";
+    const HEX_TEXT_RECEIPT: &str =
+        "fd5f46c07e21bf4fe984295fcd3ff92a54d24d142a53d52ed2468599a122257e";
+
+    #[test]
+    fn accepts_only_one_exact_switch() {
+        for (args, mode) in [
+            (&["--approved-opening"][..], Some(Mode::Opening)),
+            (&["--approved-exchange"][..], Some(Mode::Exchange)),
+            (&[][..], None),
+            (&["--approved-exchange="][..], None),
+            (&["--APPROVED-EXCHANGE"][..], None),
+            (&["--approved-opening", "--approved-exchange"][..], None),
+            (&["--approved-exchange", "--approved-opening"][..], None),
+            (&["--approved-exchange", "--approved-exchange"][..], None),
+        ] {
+            assert_eq!(invocation(args.iter().copied().map(OsString::from)), mode);
+        }
+    }
+
     #[test]
     fn requires_independent_canonical_receipt_and_eof_within_bounds() {
         for bad in ["", &"f".repeat(63), &"A".repeat(64), &"0".repeat(65)] {
-            assert_eq!(execute(io::empty(), Some(bad)), 8);
+            assert_eq!(execute(io::empty(), Mode::Opening, Some(bad), None), 8);
         }
         let digest = "0".repeat(64);
-        assert_eq!(execute(&b"1\n1 127.0.0.1\n.\n"[..], None), 8);
-        assert_eq!(execute(io::repeat(b'x'), Some(&digest)), 2);
-        assert_eq!(execute(&b"9987\n1 127.0.0.1\n"[..], Some(&digest)), 2);
         assert_eq!(
-            execute(&b"9987\n1 127.0.0.1\n.\nunapproved"[..], Some(&digest)),
+            execute(&b"1\n1 127.0.0.1\n.\n"[..], Mode::Opening, None, None),
+            8
+        );
+        assert_eq!(
+            execute(io::repeat(b'x'), Mode::Opening, Some(&digest), None),
+            2
+        );
+        assert_eq!(
+            execute(
+                &b"9987\n1 127.0.0.1\n"[..],
+                Mode::Opening,
+                Some(&digest),
+                None
+            ),
+            2
+        );
+        assert_eq!(
+            execute(
+                &b"9987\n1 127.0.0.1\n.\nunapproved"[..],
+                Mode::Opening,
+                Some(&digest),
+                None,
+            ),
+            9
+        );
+    }
+
+    #[test]
+    fn rejects_missing_malformed_and_mismatched_exchange_receipts_before_reading() {
+        struct Unreadable;
+        impl Read for Unreadable {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("approval denial must precede input reads");
+            }
+        }
+
+        let uppercase_exchange = EXCHANGE_RECEIPT.to_ascii_uppercase();
+        let other_profile = "0".repeat(64);
+        for (profile, exchange) in [
+            (None, Some(EXCHANGE_RECEIPT)),
+            (Some("malformed"), Some(EXCHANGE_RECEIPT)),
+            (Some(PROFILE_RECEIPT), None),
+            (Some(PROFILE_RECEIPT), Some(PROFILE_RECEIPT)),
+            (Some(PROFILE_RECEIPT), Some(HEX_TEXT_RECEIPT)),
+            (Some(PROFILE_RECEIPT), Some(&EXCHANGE_RECEIPT[..63])),
+            (Some(PROFILE_RECEIPT), Some(uppercase_exchange.as_str())),
+            (Some(other_profile.as_str()), Some(EXCHANGE_RECEIPT)),
+        ] {
+            assert_eq!(execute(Unreadable, Mode::Exchange, profile, exchange), 8);
+        }
+    }
+
+    #[test]
+    fn exchange_receipt_uses_binary_digest_and_still_requires_the_exact_manifest() {
+        let profile_digest = receipt(PROFILE_RECEIPT).unwrap();
+        assert_eq!(
+            Some(exchange_digest(&profile_digest)),
+            receipt(EXCHANGE_RECEIPT)
+        );
+        assert_eq!(
+            execute(
+                &b"9987\n1 127.0.0.1\n.\nunapproved"[..],
+                Mode::Exchange,
+                Some(PROFILE_RECEIPT),
+                Some(EXCHANGE_RECEIPT),
+            ),
             9
         );
     }
