@@ -35,7 +35,7 @@ pub(crate) struct Gate {
     settings: VoiceActivation,
     frame_start_ms: u64,
     expected_start_ms: u64,
-    observed_start_ms: Option<u64>,
+    crossing_start_ms: Option<u64>,
     last_slice: Option<(u64, usize)>,
     active: bool,
     remaining: u8,
@@ -47,7 +47,7 @@ impl Gate {
             settings,
             frame_start_ms: 0,
             expected_start_ms: 0,
-            observed_start_ms: None,
+            crossing_start_ms: None,
             last_slice: None,
             active: false,
             remaining: 0,
@@ -74,17 +74,17 @@ impl Gate {
             let Some(offset) = Self::offset(self.expected_start_ms, pending, timestamp) else {
                 return false;
             };
-            // The first observation anchors this frame. A later fragment
-            // cannot shift the next boundary by spending rounding twice.
-            self.observed_start_ms
-                .get_or_insert(timestamp.saturating_sub(offset));
             if pending == 0 {
                 self.expected_start_ms = timestamp;
                 self.frame_start_ms = Self::align(self.frame_start_ms, timestamp);
+            } else if length > FRAME_SAMPLES - pending {
+                // This slice supplies the first sample of the next frame.
+                // Carry its clock forward only when copying across the
+                // boundary. A slice ending *at* the boundary cannot move it.
+                self.crossing_start_ms = Some(timestamp.saturating_sub(offset));
             }
         } else {
             self.expected_start_ms = timestamp;
-            self.observed_start_ms = Some(timestamp);
             self.frame_start_ms = timestamp;
         }
         self.last_slice = Some((timestamp, length));
@@ -103,7 +103,7 @@ impl Gate {
 
     pub(crate) fn decide(&mut self, pcm: &PcmFrame) -> Decision {
         let anchor = self
-            .observed_start_ms
+            .crossing_start_ms
             .take()
             .unwrap_or(self.expected_start_ms);
         let Some(next) = anchor.checked_add(FRAME_MS) else {
