@@ -3,10 +3,11 @@
 //! See docs/client-init.md and third-party/HoneyBBQ/LICENSE.
 
 use super::{
-    init1::{ClientBuild, MobileOs},
+    init1::{ClientBuild, ClientPlatform},
     Authentication, PeerFingerprint, SetupToken, VerifiedPeer,
 };
 use crate::control::Context;
+use std::net::SocketAddr;
 
 #[cfg(test)]
 mod tests;
@@ -32,6 +33,7 @@ pub struct SetupBinding {
     context: Context,
     token: SetupToken,
     fingerprint: PeerFingerprint,
+    endpoint: SocketAddr,
 }
 
 impl SetupBinding {
@@ -46,6 +48,11 @@ impl SetupBinding {
     /// Fingerprint for the connection's authorization policy.
     pub fn fingerprint(&self) -> PeerFingerprint {
         self.fingerprint
+    }
+
+    /// Compare the transport peer with the exact route verified by the driver.
+    pub fn matches_endpoint(&self, endpoint: SocketAddr) -> bool {
+        self.endpoint == endpoint
     }
 }
 
@@ -62,6 +69,7 @@ impl VerifiedPeer {
             context: self.context(),
             token: self.token,
             fingerprint: self.fingerprint(),
+            endpoint: self.endpoint,
         })
     }
 }
@@ -105,13 +113,17 @@ pub struct ClientInput<'a> {
 /// build and app-specific hardware identifier treatment for this peer.
 /// The backend keeps capture closed for the muted join.
 ///
-/// Input is requested only after the setup binding and policy checks pass.
+/// Pair the binding with a fresh read of the authenticated transport's
+/// destination. Return None on cancellation or uncertainty. Never replay the
+/// original destination. Keep the same serialized owner through consumption.
+///
+/// Input is requested only after the setup, platform and policy checks pass.
 /// Each call consumes the binding, including on error.
 /// The consumer receives a private borrow for this call. Keep the command and
 /// its input out of logs, diagnostics and persistent state.
 pub fn encode<'a>(
     authentication: &Authentication,
-    binding: SetupBinding,
+    (binding, mut current_endpoint): (SetupBinding, impl FnMut() -> Option<SocketAddr>),
     build: &ClientBuild<'_>,
     hardware_id: &str,
     authorize: impl FnOnce(&SetupBinding, &ClientBuild<'_>, &str) -> bool,
@@ -121,14 +133,28 @@ pub fn encode<'a>(
     if authentication.context() != binding.context() || !binding.matches(authentication.token()) {
         return Err(Error::StaleSetup);
     }
+    if !build.matches_platform(binding.endpoint) {
+        return Err(Error::Unauthorized);
+    }
     validate_text(hardware_id, MAX_FIELD)?;
     if hardware_id.is_empty() {
         return Err(Error::InvalidInput);
     }
+    let mut check_route = || {
+        if current_endpoint() == Some(binding.endpoint) {
+            Ok(())
+        } else {
+            Err(Error::StaleSetup)
+        }
+    };
+    check_route()?;
     if !authorize(&binding, build, hardware_id) {
         return Err(Error::Unauthorized);
     }
-    let input = provide(authentication)?;
+    check_route()?;
+    let input = provide(authentication);
+    check_route()?;
+    let input = input?;
     validate_text(input.nickname, MAX_FIELD)?;
     validate_text(input.default_channel, MAX_FIELD)?;
     validate_text(input.metadata, MAX_METADATA)?;
@@ -138,8 +164,9 @@ pub fn encode<'a>(
     }
 
     let platform = match build.platform() {
-        MobileOs::Android => "Android",
-        MobileOs::Ios => "iOS",
+        ClientPlatform::Android => "Android",
+        ClientPlatform::Ios => "iOS",
+        ClientPlatform::Windows => "Windows",
     };
     let signature = encode_signature(build.signature());
     let offset = input.key_offset.to_string();
@@ -194,6 +221,7 @@ pub fn encode<'a>(
             }
         }
     }
+    check_route()?;
     consume(&command);
     Ok(())
 }
