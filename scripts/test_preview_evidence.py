@@ -27,10 +27,15 @@ class PreviewEvidenceTests(unittest.TestCase):
                         steps=[self.step])
         self.tree = preview.PREVIEW_TREE
         self.changed = False
+        self.roots = {"HEAD": "android\0scripts\0", "b" * 40: "android\0scripts\0"}
 
     def command(self, *args):
+        if args[:4] == ("git", "ls-tree", "--name-only", "-z"):
+            return self.roots[args[4]]
         if args[0:2] == ("git", "diff"):
-            self.assertEqual(set(args[args.index("--") + 1:]),
+            paths = args[args.index("--") + 1:]
+            self.assertTrue(all(p.startswith(":(icase,literal)") for p in paths))
+            self.assertEqual({p.removeprefix(":(icase,literal)") for p in paths},
                              {"android", ".github/workflows/android-preview.yml",
                               "scripts/preview_evidence.py", ".gitattributes", ".gitmodules"})
             if self.changed:
@@ -61,6 +66,13 @@ class PreviewEvidenceTests(unittest.TestCase):
     def test_changed_app_even_if_master_changed_too(self):
         self.tree = "c" * 40
         self.assertIsNone(self.check())
+
+    def test_ambiguous_windows_preview_directory_on_either_side(self):
+        for ref in self.roots:
+            for extra in ("Android", "ANDROID", "android.", "android "):
+                with self.subTest(ref=ref, extra=extra), patch.dict(
+                        self.roots, {ref: f"{extra}\0android\0scripts\0"}):
+                    self.assertIsNone(self.check())
 
     def test_untrusted_or_stale_run(self):
         for k, v in (("head_sha", "c" * 40), ("head_branch", "other"), ("event", "pull_request"),
