@@ -6,7 +6,7 @@ use ts6_session::ports::Clock;
 use ts6_session::transport::{init1::Response, Attempt, Failure};
 
 mod clientek;
-pub use clientek::{DisposableClientEk, UdpClientEk};
+pub use clientek::{DisposableClientEk, IdentityLevelWork, UdpClientEk};
 
 /// A fresh sample from the serialized setup owner. Unix seconds are for the
 /// license window. The original Init1 clock supplies the monotonic deadline.

@@ -139,6 +139,7 @@ fn open(
         attempt,
         clock,
         deadline_ms: SETUP_TIMEOUT_MS,
+        identity_level: profile.identity_level(),
         state: State::Opening(opening),
     };
     let mut last = None;

@@ -6,12 +6,12 @@ use std::{
     task::Poll,
     time::Duration,
 };
-use ts6_peer_proof::{ActiveSetup, DisposableClientEk, Error, UdpClientEk};
+use ts6_peer_proof::{ActiveSetup, DisposableClientEk, Error, IdentityLevelWork, UdpClientEk};
 use ts6_session::{
     ports::Clock,
     transport::{
         init1::{
-            udp::{AuthorizedOpening, LoopbackAuthorization, UdpOpening},
+            udp::{AuthorizedOpening, LoopbackAuthorization, UdpIssuedResponse, UdpOpening},
             ClientBuild,
         },
         resolver::{Answer, DnsError, PlatformDns, Query, Resolver},
@@ -39,6 +39,7 @@ pub enum Stage {
     Bind,
     Opening,
     Step4,
+    IdentityLevel,
     Agreement,
     InspectProof,
 }
@@ -105,6 +106,7 @@ enum State<'a, C> {
     Bind(AuthorizedOpening<C>),
     Opening(UdpOpening<C>),
     Step4(Box<UdpClientEk<C>>),
+    IdentityLevel(Box<(UdpIssuedResponse<C>, IdentityLevelWork)>),
     Agreement(Box<(Probe<'a, C, Sample<'a>>, DisposableClientEk)>),
     InspectProof(Box<(Handoff<'a, C>, DisposableClientEk)>),
     Cancelled(Stage),
@@ -119,6 +121,7 @@ pub struct Flow<'a, C> {
     attempt: Attempt,
     clock: C,
     deadline_ms: u64,
+    identity_level: u8,
     state: State<'a, C>,
 }
 
@@ -133,6 +136,7 @@ impl<'a, C: Clock + Clone + 'a> Flow<'a, C> {
             attempt,
             clock,
             deadline_ms,
+            identity_level: 0,
             state: State::Resolve,
         }
     }
@@ -144,6 +148,7 @@ impl<'a, C: Clock + Clone + 'a> Flow<'a, C> {
             State::Bind(_) => Stage::Bind,
             State::Opening(_) => Stage::Opening,
             State::Step4(_) => Stage::Step4,
+            State::IdentityLevel(_) => Stage::IdentityLevel,
             State::Agreement(_) => Stage::Agreement,
             State::InspectProof(_) => Stage::InspectProof,
             State::Cancelled(stage) | State::Finished(stage, _) => stage,
@@ -302,15 +307,25 @@ impl<'a, C: Clock + Clone + 'a> Flow<'a, C> {
                 Poll::Pending => State::Step4(step),
                 Poll::Ready(issued) => {
                     let (issued, key) = issued?;
-                    let probe = Probe::with_acks(
-                        issued,
-                        self.config.inputs,
-                        self.config.acks,
-                        self.config.active,
-                    )?;
-                    State::Agreement(Box::new((probe, key)))
+                    let work = key.begin_identity_level(self.identity_level)?;
+                    State::IdentityLevel(Box::new((issued, work)))
                 }
             },
+            State::IdentityLevel(mut pair) => {
+                match pair.1.poll(attempt, endpoint, &pair.0.origin()?) {
+                    Poll::Pending => State::IdentityLevel(pair),
+                    Poll::Ready(key) => {
+                        let key = key?;
+                        let probe = Probe::with_acks(
+                            pair.0,
+                            self.config.inputs,
+                            self.config.acks,
+                            self.config.active,
+                        )?;
+                        State::Agreement(Box::new((probe, key)))
+                    }
+                }
+            }
             State::Agreement(mut pair) => match pair.0.poll() {
                 Poll::Pending => State::Agreement(pair),
                 Poll::Ready(handoff) => State::InspectProof(Box::new((handoff?, pair.1))),
