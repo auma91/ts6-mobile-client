@@ -419,6 +419,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ts6-audio"
+version = "0.1.0"
+dependencies = [
+ "ts6-session",
+]
+
+[[package]]
 name = "ts6-command-frames"
 version = "0.0.0"
 dependencies = [
@@ -438,6 +445,7 @@ dependencies = [
  "getrandom",
  "p256",
  "sha2",
+ "ts6-audio",
  "ts6-command-frames",
  "ts6-peer-proof",
  "ts6-session",

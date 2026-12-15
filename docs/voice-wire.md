@@ -185,3 +185,19 @@ wrap, jitter, marker handling, revocation and slot reuse. The session tests
 also exercise muted join, gated capture, stale packet origin and reconnect
 with a synthetic peer, encoder and decoder. Opus interoperability, device
 audio and live packet transport remain unverified.
+
+## Encrypted room transport experiment
+
+[Media](../experiments/connection/media.rs) owns the connection's
+[VoiceFrames](../experiments/command-frames/voice.rs) for encrypted type 0
+traffic. Construct it once on the serialized session owner with the verified
+binding, matching local slot and independent starting positions. Keep it
+through room moves. Drop it on disconnect or uncertain authority.
+
+Use one immediate write per sealed capture or end marker. Never reuse a
+position after a failed write. A receiver needs independent evidence of
+the original encrypted datagram, its position, speaker and burst. Recheck
+the current roster before playout. A current slot alone cannot establish
+the origin of delayed speech. The experiment rejects plaintext, whisper
+and unverified traffic. Synthetic vectors cover both directions. Stock
+peer compatibility and device audio still require live validation.
