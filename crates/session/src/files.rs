@@ -79,6 +79,16 @@ impl Offer {
     }
 }
 
+/// A single negotiation validated by Files::approve. The backend receives
+/// only the wire command, never the picker handle or the rest of the offer.
+pub struct ApprovedTransfer(Command);
+
+impl ApprovedTransfer {
+    pub fn command(&self) -> Command {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IoError;
 
@@ -262,7 +272,7 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
         if access != offer.access {
             return Err(control::Error::Stale.into());
         }
-        self.submit_and_reconcile(Command {
+        let approved = ApprovedTransfer(Command {
             schema: control::SCHEMA,
             context,
             id: request,
@@ -272,7 +282,10 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
                 channel,
                 file: selection.file,
             },
-        })?;
+        });
+        let result = self.control.submit_transfer(approved);
+        self.reconcile();
+        result?;
         let id = ReceiptId { context, request };
         self.active.push(Active {
             progress: Progress {
@@ -416,6 +429,8 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
         self.reconcile();
     }
 
+    /// Supply the fresh candidate and its synchronized channel. A scoped driver
+    /// verifies both and binds the new context before Ready becomes visible.
     pub fn reconnect(
         &mut self,
         context: Context,
