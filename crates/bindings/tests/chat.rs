@@ -128,6 +128,64 @@ fn ready<F: Future>(future: F) -> F::Output {
 }
 
 #[test]
+fn channel_text_route_tracks_permission_and_settled_placement() {
+    let host = Host::default();
+    let session = open(&host);
+    assert!(session.channel_text_route().is_none());
+    session.enable_chat(host.payloads.clone()).unwrap();
+
+    let original = session.channel_text_route().unwrap();
+    let cursor = session.snapshot().cursor();
+    assert_eq!(original.context(), cursor.context);
+    assert_eq!(original.channel(), id(4));
+    assert_eq!(original.scope(), session.chat_view(cursor).unwrap().scope);
+    assert!(!original.can_send());
+
+    session
+        .replace_chat_membership(original.scope(), id(1), membership())
+        .unwrap();
+    assert!(session.channel_text_route().unwrap().can_send());
+    session
+        .invalidate_chat_membership(original.scope(), id(2))
+        .unwrap();
+    let revoked = session.channel_text_route().unwrap();
+    assert_eq!(revoked.scope(), original.scope());
+    assert!(!revoked.can_send());
+    session
+        .replace_chat_membership(original.scope(), id(3), membership())
+        .unwrap();
+
+    let context = original.context();
+    session
+        .submit(Command {
+            schema: SCHEMA,
+            context,
+            id: id(1),
+            intent: Intent::Move(id(5)),
+        })
+        .unwrap();
+    assert!(session.channel_text_route().is_none());
+    session
+        .update(context, 1, Update::MoveConfirmed(id(1), id(5)))
+        .unwrap();
+    assert_eq!(session.channel_text_route().unwrap().channel(), id(5));
+    session
+        .update(context, 2, Update::Placement(id(4)))
+        .unwrap();
+    let returned = session.channel_text_route().unwrap();
+    assert_eq!(returned.channel(), original.channel());
+    assert_ne!(returned.scope(), original.scope());
+    assert!(!returned.can_send());
+    assert_eq!(
+        session.replace_chat_membership(original.scope(), id(4), membership()),
+        Err(STALE)
+    );
+
+    assert_eq!(ready(session.close()).view.phase, Phase::Closed);
+    assert!(session.channel_text_route().is_none());
+}
+
+#[test]
 fn opt_in_preserves_control_cursor_and_returns_bounded_owned_redacted_text() {
     let host = Host::default();
     let session = open(&host);
