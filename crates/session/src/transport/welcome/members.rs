@@ -279,9 +279,9 @@ impl Welcome {
                     return Ok(Step::Collecting);
                 }
                 members.invalidate();
-                if !members.boundary_seen
-                    && matches!(name, b"notifyclientmoved" | b"notifyclientleftview")
-                {
+                // A completed member view can go stale while login drains its
+                // final receipt. Only a proven remote change preserves placement.
+                if matches!(name, b"notifyclientmoved" | b"notifyclientleftview") {
                     remote_change(command, members.local_slot.ok_or(WelcomeError::Unexpected)?)?;
                     return Ok(Step::Collecting);
                 }

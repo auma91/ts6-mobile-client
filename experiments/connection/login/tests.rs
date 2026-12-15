@@ -727,6 +727,12 @@ fn public_handoff_preserves_welcome_receipts_and_encrypted_channel_positions() {
 }
 
 #[test]
+fn remote_change_after_member_completion_preserves_login_receipt_and_chat() {
+    handoff("departure", None);
+    handoff("move", None);
+}
+
+#[test]
 fn handoff_rejects_stale_evidence_and_unsettled_login_without_io() {
     use established::Error::{Cancelled, ClockReversed, Expired, Stale, Unsettled};
     for (case, error) in [
@@ -785,19 +791,29 @@ fn prepare_channel<'a>(
     through_tree(wire, &mut login, queue);
     assert!(!login.settled().unwrap());
     let members = login.complete_member_view(auth.token(), id(6)).unwrap();
+    let mut last = 6;
     if case != "outstanding" {
-        // Only the real clientinit receipt settles the batch. A guessed
-        // ACK for the next send consumes its position even on a miss.
-        for (position, target) in [(31, 32), (32, 31)] {
-            wire.reads
-                .borrow_mut()
-                .push_back(packet(position, 6, &[0, target]));
-            assert!(matches!(login.step(id(7)), Ok(Step::Progress)));
-            assert_eq!(login.settled().unwrap(), target == 31);
+        // A guessed ACK for the next send consumes its position even on a miss.
+        wire.reads.borrow_mut().push_back(packet(31, 6, &[0, 32]));
+        assert!(matches!(login.step(id(7)), Ok(Step::Progress)));
+        assert!(!login.settled().unwrap());
+
+        match case {
+            "departure" => wire.command(5, b"notifyclientleftview clid=8 reasonid=8"),
+            "move" => wire.command(5, b"notifyclientmoved clid=8 ctid=9"),
+            _ => {}
         }
+        wire.reads.borrow_mut().push_back(packet(32, 6, &[0, 31]));
+        if matches!(case, "departure" | "move") {
+            assert!(matches!(login.step(id(7)).unwrap(), Step::Collecting));
+            assert!(!login.settled().unwrap());
+            last = 7;
+        }
+        assert!(matches!(login.step(id(last + 1)), Ok(Step::Progress)));
+        assert!(login.settled().unwrap());
     }
     let continuation = login.finish().unwrap();
-    assert_eq!(continuation.last_sequence(), 6);
+    assert_eq!(continuation.last_sequence(), last);
     PendingChannel {
         registration,
         continuation,
@@ -842,6 +858,9 @@ fn handoff(case: &str, rejection: Option<established::Error>) {
     let ready =
         Driver::ready_with_members(&driver, context(), &keys, Fixed, Fixed, Some(members)).unwrap();
     let mut control = ready.control;
+    let changed = matches!(case, "departure" | "move");
+    assert_eq!(ready.members.is_none(), changed);
+    assert_eq!(control.snapshot().view.channel, Some(id(4)));
     let payloads = Payloads::default();
     let mut chat = Chat::new(&control, payloads.clone());
     let scope = chat.sync(&control).unwrap();
@@ -872,35 +891,37 @@ fn handoff(case: &str, rejection: Option<established::Error>) {
     }
     wire.live.set(Some(live));
     // A transfer must not drain queued ingress or retry a setup write.
-    wire.sequence.set(Some(id(7)));
+    // Each intervening remote command consumes one sequence and one ACK.
+    let (sequence, setup_writes, offset) = if changed { (8, 7, 6) } else { (7, 6, 5) };
+    wire.sequence.set(Some(id(sequence)));
     wire.command(0, INIT);
     let result = registration.continue_login(issued, payloads, continuation);
     assert_eq!(wire.reads.borrow().len(), 1);
-    assert_eq!(wire.writes.borrow().len(), 6);
+    assert_eq!(wire.writes.borrow().len(), setup_writes);
     if let Some(error) = rejection {
         assert_eq!(result.err(), Some(error), "{case}");
         return;
     }
     let mut channel = result.unwrap();
-    let stamp = ready
-        .members
-        .unwrap()
-        .publish(
-            &driver,
-            &control,
-            &mut Roster::new(&control),
-            MemberId(id(7)),
-            |uid| match uid {
-                "self" => Some(MemberId(id(7))),
-                "peer" => Some(MemberId(id(8))),
-                _ => None,
-            },
-        )
-        .unwrap();
-    assert_eq!(stamp.sequence, id(6));
+    if let Some(members) = ready.members {
+        let stamp = members
+            .publish(
+                &driver,
+                &control,
+                &mut Roster::new(&control),
+                MemberId(id(7)),
+                |uid| match uid {
+                    "self" => Some(MemberId(id(7))),
+                    "peer" => Some(MemberId(id(8))),
+                    _ => None,
+                },
+            )
+            .unwrap();
+        assert_eq!(stamp.sequence, id(6));
+    }
     // Exact welcome retries get their original ACK without another command.
     assert!(matches!(channel.step(), Ok(channel::Step::Progress)));
-    assert_eq!(wire.writes.borrow()[6], wire.writes.borrow()[1]);
+    assert_eq!(wire.writes.borrow()[setup_writes], wire.writes.borrow()[1]);
     assert!(matches!(channel.step(), Ok(channel::Step::IdleUntil(END))));
     if case == "sequence" {
         wire.sequence.set(Some(id(6)));
@@ -918,7 +939,7 @@ fn handoff(case: &str, rejection: Option<established::Error>) {
     let mut channel = bridge.channel.take().unwrap();
     assert!(matches!(channel.step(), Ok(channel::Step::Progress)));
     assert_eq!(
-        client_command(&wire.writes.borrow()[7], 32),
+        client_command(&wire.writes.borrow()[setup_writes + 1], 32),
         b"sendtextmessage targetmode=2 msg=next return_code=2"
     );
     for (position, wake) in [(31, Duration::from_millis(251)), (33, END)] {
@@ -928,15 +949,18 @@ fn handoff(case: &str, rejection: Option<established::Error>) {
         assert!(matches!(channel.step(), Ok(channel::Step::Progress)));
         assert!(matches!(channel.step(), Ok(channel::Step::IdleUntil(t)) if t == wake));
     }
-    wire.command(5, b"error id=0 msg=ok return_code=2");
+    wire.command(offset, b"error id=0 msg=ok return_code=2");
     let channel::Step::Outcome(frame) = channel.step().unwrap() else {
         panic!("missing authenticated channel outcome")
     };
-    assert_eq!(&wire.writes.borrow()[8][8..13], &[0, 36, 0, 1, 6]);
-    assert_eq!((frame.context, frame.sequence), (issued, 7));
+    assert_eq!(
+        &wire.writes.borrow()[setup_writes + 2][8..13],
+        &[0, 31 + offset as u8, 0, 1, 6]
+    );
+    assert_eq!((frame.context, frame.sequence), (issued, sequence));
     queue.borrow_mut().push_back(frame);
     assert!(matches!(driver.borrow_mut().poll(),
-        Some((ctx, Event::Update(7, Update::Ack(request, true)))) if ctx == issued && request == id(11)));
+        Some((ctx, Event::Update(seq, Update::Ack(request, true)))) if ctx == issued && seq == sequence && request == id(11)));
 }
 
 #[test]
@@ -1079,18 +1103,25 @@ fn post_tree_local_ambiguous_or_malformed_events_retire_login() {
         b"notifyclientmoved clid=8 ctid=x",
         b"notifyclientleftviewextra clid=8",
         b"error id=1",
+        QUIT,
     ] {
-        check(|setup, auth| {
-            let wire = Wire::default();
-            let mut login = wire.login(setup, auth);
-            through_tree(&wire, &mut login, &mut VecDeque::new());
-            wire.command(5, change);
-            assert!(matches!(
-                login.step(id(6)),
-                Err(Error::Welcome(_) | Error::ServerError)
-            ));
-            assert_eq!(login.finish().err(), Some(Error::Closed));
-        });
+        for completed in [false, true] {
+            check(|setup, auth| {
+                let wire = Wire::default();
+                let mut login = wire.login(setup, auth);
+                through_tree(&wire, &mut login, &mut VecDeque::new());
+                let _members =
+                    completed.then(|| login.complete_member_view(auth.token(), id(6)).unwrap());
+                wire.command(5, change);
+                wire.reads.borrow_mut().push_back(packet(31, 6, &[0, 31]));
+                assert!(matches!(
+                    login.step(id(if completed { 7 } else { 6 })),
+                    Err(Error::Welcome(_) | Error::ServerError)
+                ));
+                assert_eq!(login.finish().err(), Some(Error::Closed));
+                assert_eq!(wire.reads.borrow().len(), 1);
+            });
+        }
     }
 }
 
