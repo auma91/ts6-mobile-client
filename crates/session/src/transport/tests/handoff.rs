@@ -19,6 +19,28 @@ fn queue_failure(lab: &Lab, reason: Failure) {
 }
 
 #[test]
+fn failed_authentication_key_lookup_releases_the_unadmitted_connection() {
+    let (mut driver, lab, _) = start();
+    verify(&mut driver, &lab);
+    let locked = MockKey {
+        locked: true,
+        ..keys()
+    };
+    assert_eq!(
+        driver.authenticate(context(), &locked),
+        Err(Failure::Authentication)
+    );
+    assert_eq!(driver.phase(), Phase::Closed);
+    assert_eq!(lab.identity.get(), None);
+    assert_eq!(lab.frame_polls.get(), 0);
+    assert_eq!(lab.quits.get(), 0);
+    assert_eq!(lab.live.get(), 0);
+    let next = Context::new(context().server, context().identity, id(4));
+    assert_eq!(driver.start(next, None), Err(Failure::Authentication));
+    assert_eq!(lab.resolutions.get(), 1);
+}
+
+#[test]
 fn retry_ban_survives_the_final_poll_even_at_the_setup_deadline() {
     for at_deadline in [true, false] {
         let (driver, lab, time) = connected();
