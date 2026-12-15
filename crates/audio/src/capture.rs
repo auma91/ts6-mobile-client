@@ -1,0 +1,185 @@
+use crate::{
+    ring::Ring, AudioCapture, AudioSource, PcmFrame, FRAME_SAMPLES, RING_FRAMES, SAMPLE_RATE_HZ,
+};
+use std::sync::{Arc, Mutex, PoisonError};
+use ts6_session::{
+    control::{Control, Error},
+    ports::{Clock, Transport},
+};
+
+pub const MAX_CAPTURE_AGE_MS: u64 = 80;
+
+type Registration = (CaptureCallback, CaptureSender);
+type Handoff = Arc<Mutex<Option<Registration>>>;
+
+/// Device audio port owned by the session. A start creates an isolated ring.
+pub struct CaptureSource {
+    handoff: Handoff,
+    active: Option<Arc<Ring>>,
+}
+
+/// Non-real-time handoff from a successful session capture start.
+pub struct CaptureRegistrations(Handoff);
+
+/// Unique input endpoint bound to the original session capture token.
+pub struct CaptureCallback {
+    ring: Arc<Ring>,
+    registration: AudioCapture,
+    pending: PcmFrame,
+    pending_samples: usize,
+    first_sample_ms: u64,
+}
+
+/// Unique drain endpoint. PCM is delivered only through a gated send.
+pub struct CaptureSender {
+    ring: Arc<Ring>,
+    registration: AudioCapture,
+    expired_frames: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptureStats {
+    pub overrun_frames: u64,
+    pub expired_frames: u64,
+}
+
+pub fn capture_source() -> (CaptureSource, CaptureRegistrations) {
+    let handoff = Handoff::default();
+    (
+        CaptureSource {
+            handoff: Arc::clone(&handoff),
+            active: None,
+        },
+        CaptureRegistrations(handoff),
+    )
+}
+
+impl AudioSource for CaptureSource {
+    fn start(&mut self, registration: AudioCapture) -> Result<(), Error> {
+        self.stop_and_purge();
+        let ring = Arc::new(Ring::new());
+        let endpoints = (
+            CaptureCallback {
+                ring: Arc::clone(&ring),
+                registration,
+                pending: [0; FRAME_SAMPLES],
+                pending_samples: 0,
+                first_sample_ms: 0,
+            },
+            CaptureSender {
+                ring: Arc::clone(&ring),
+                registration,
+                expired_frames: 0,
+            },
+        );
+        self.active = Some(ring);
+        *self.handoff.lock().unwrap_or_else(PoisonError::into_inner) = Some(endpoints);
+        Ok(())
+    }
+
+    fn stop_and_purge(&mut self) {
+        if let Some(ring) = self.active.take() {
+            ring.close();
+        }
+        self.handoff
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+}
+
+impl Drop for CaptureSource {
+    fn drop(&mut self) {
+        self.stop_and_purge();
+    }
+}
+
+impl CaptureRegistrations {
+    /// Claim one callback and one sender after the session accepts a fresh
+    /// press. This control-plane handoff may take a lock.
+    pub fn take(&mut self) -> Option<(CaptureCallback, CaptureSender)> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
+impl CaptureCallback {
+    pub fn registration(&self) -> AudioCapture {
+        self.registration
+    }
+
+    /// Copy device PCM. Timestamp the slice's first sample on the sender's
+    /// monotonic clock, in milliseconds. Return complete frames published.
+    pub fn capture(&mut self, mut pcm: &[i16], first_sample_ms: u64) -> usize {
+        let mut copied = 0;
+        let mut published = 0;
+        while !pcm.is_empty() && self.ring.is_open() {
+            if self.pending_samples == 0 {
+                self.first_sample_ms =
+                    first_sample_ms.saturating_add((copied / (SAMPLE_RATE_HZ / 1_000)) as u64);
+            }
+            let count = (FRAME_SAMPLES - self.pending_samples).min(pcm.len());
+            let end = self.pending_samples + count;
+            self.pending[self.pending_samples..end].copy_from_slice(&pcm[..count]);
+            self.pending_samples = end;
+            copied += count;
+            pcm = &pcm[count..];
+            if end == FRAME_SAMPLES {
+                published += usize::from(self.ring.push(&self.pending, self.first_sample_ms));
+                self.pending_samples = 0;
+            }
+        }
+        published
+    }
+}
+
+impl Drop for CaptureCallback {
+    fn drop(&mut self) {
+        self.ring.close();
+    }
+}
+
+impl CaptureSender {
+    /// Invoke a synchronous send on the serialized session owner. The closure
+    /// performs the actual send. A deferred transport must revalidate the
+    /// original registration again at its final send boundary.
+    pub fn transmit_next<T: Transport, C: Clock, R>(
+        &mut self,
+        session: &Control<T, CaptureSource, C>,
+        now_ms: u64,
+        send: impl FnOnce(&PcmFrame, u64) -> R,
+    ) -> Option<R> {
+        if !session.can_transmit_audio(self.registration) {
+            return None;
+        }
+        let mut pcm = [0; FRAME_SAMPLES];
+        // A concurrent producer can refill the ring. Limit work per poll.
+        for _ in 0..RING_FRAMES {
+            let timestamp = self.ring.pop(&mut pcm)?;
+            if !now_ms
+                .checked_sub(timestamp)
+                .is_some_and(|age| age <= MAX_CAPTURE_AGE_MS)
+            {
+                self.expired_frames = self.expired_frames.saturating_add(1);
+                continue;
+            }
+            if self.ring.is_open() && session.can_transmit_audio(self.registration) {
+                return Some(send(&pcm, timestamp));
+            }
+            break;
+        }
+        None
+    }
+
+    pub fn stats(&self) -> CaptureStats {
+        CaptureStats {
+            overrun_frames: self.ring.overruns(),
+            expired_frames: self.expired_frames,
+        }
+    }
+}
+
+impl Drop for CaptureSender {
+    fn drop(&mut self) {
+        self.ring.close();
+    }
+}
