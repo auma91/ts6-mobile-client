@@ -20,7 +20,7 @@ Run the socket-free check from the repository root with a synthetic address.
 `[IPv6]:port` on stdin, followed by EOF. The address is limited to 260 bytes,
 with an optional final LF or CRLF. The port must be explicit and between 1
 and 65535. The check accepts only the address and rejects URLs, userinfo and
-extra lines. Other modes never read stdin. The check reads no configuration
+extra lines. Loopback modes never read stdin. The check reads no configuration
 from files or environment variables and emits only fixed messages.
 
 | Exit | Address check result |
@@ -33,6 +33,59 @@ from files or environment variables and emits only fixed messages.
 
 The check makes no DNS queries and opens no sockets. It establishes no trust,
 does not log in and leaves the connection gated pending approval.
+
+## Windows direct name preview
+
+[resolve-address.ps1](resolve-address.ps1) is the foreground owner of a
+standalone, synchronous DNS preflight. **It can send a real DNS query.**
+Use it only on an approved Windows DNS path. Cargo offline mode applies
+only to the build. The Rust example no longer accepts `--resolve-address`.
+
+Build the matching validator from this directory in a trusted checkout on a
+fixed local drive. The path from `target` to the executable must have no
+junctions or symbolic links.
+
+```powershell
+cargo build --offline --locked -j2 --release --example connect --target-dir target
+```
+
+The operator must run the system's 64-bit Windows PowerShell 5.1 as the
+top-level foreground process with these exact arguments in order,
+`-NoLogo -NoProfile -NonInteractive -File <absolute-path-to-resolve-address.ps1>`.
+Use FullLanguage only where already permitted. No execution policy override,
+background job, wrapper that outlives its caller, or script arguments.
+Supply a private stdin pipe with one ASCII name of at least two labels,
+an explicit port and EOF, within the offline check's byte and newline limits.
+The final root dot is optional. Never put the endpoint on a command line,
+in history, files or logs. Do not supply credentials or identity data.
+
+1. The owner uses only `target\release\examples\connect.exe` relative to
+   this script. It sends the address to `--check-address` over stdin. It
+   requires exit 6, the exact name report and empty stderr. A stopped
+   pipeline, failed check or unexpected response cannot authorize DNS.
+2. The same PowerShell process imports the system DnsClient module and
+   calls `Resolve-DnsName -Type A_AAAA -DnsOnly -NoHostsFile` for the exact
+   rooted name. It rejects other owners, aliases and non-answer records.
+   It starts no DNS child and performs no SRV, nickname or fallback lookup.
+3. The offline `--preview-answers` mode reads the original port, 1 to 16
+   records (`1 <IPv4>` or `28 <IPv6>`) and a final dot, each on its own
+   LF-terminated line. A malformed, truncated, oversized or unsafe record
+   invalidates the entire batch.
+   The local resolver previews the first IP with that port and discards it.
+   Neither Rust invocation can send to the server, establish trust or log in.
+
+The owner is silent. Normal completion exits 0 for a valid preview or 1
+for failure. Discard interrupted runs regardless of the host exit code.
+Each offline child has a five-second exit wait. Reading stdin, module loading
+and foreground DNS can block. Ctrl+C can interrupt the pipeline but cannot
+recall a query already submitted to Windows. No detached DNS helper can
+survive owner termination. OS caching, logging and upstream recursion are
+outside this probe's control.
+
+**Live Windows verification is pending.** Socket-free tests cover the CLI
+parser, exact check report and synthetic answer batches. Verify cancellation
+during validation, module loading, privacy and actual DNS egress separately
+on an authorized host. No server traffic is approved by this preflight.
 
 ## Coordinator example
 
@@ -179,6 +232,7 @@ cargo clippy --offline --locked -j2 --all-targets -- -D warnings
 cargo build --offline --locked -j2 --example connect
 cargo test --offline --locked -j2 --all-targets --no-run
 cargo test --offline --locked -j2 --lib
+cargo test --offline --locked -j2 --example connect -- --skip connection_modes
 ```
 
 The [socket-free owner tests](flow_tests.rs) stop before socket acquisition
