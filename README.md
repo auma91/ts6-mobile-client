@@ -9,3 +9,5 @@ Start with the [product and feature matrix](docs/product.md), [screen concepts](
 See the [project backlog](BACKLOG.md) for milestones and tasks.
 
 See [engineering setup](docs/engineering-setup.md) for Codex, PStack, and the development workflow.
+
+Run `python scripts/check_contract.py` with stable Rust and Python 3.11+ to verify the [offline session scenarios](fixtures/README.md), fixture hashes and snapshot traces.
