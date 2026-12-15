@@ -306,6 +306,18 @@ fn every_split_preserves_the_inclusive_send_deadline() {
 }
 
 #[test]
+fn a_frame_started_partway_through_a_callback_already_has_an_anchor() {
+    for (middle, next) in [(29, 38), (31, 42)] {
+        let (owner, mut input, mut sender) = armed(config(1));
+        assert_eq!(input.capture(&[1000; 1440], 0), 1);
+        assert_eq!(input.capture(&[1000; 480], middle), 1);
+        assert_eq!(input.capture(&[499; FRAME_SAMPLES], next), 0);
+        assert!(sender.is_closed());
+        assert_blocked(&owner, &mut sender, 121);
+    }
+}
+
+#[test]
 fn a_split_cannot_grant_a_second_tick_of_continuity_tolerance() {
     for start in [20, 40] {
         for split in [false, true] {
