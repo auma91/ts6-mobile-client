@@ -6,6 +6,7 @@
 use std::num::NonZeroU64;
 
 pub mod control;
+pub mod files;
 pub mod ports;
 pub mod transport;
 
