@@ -75,15 +75,67 @@ synchronous send closure. The owner serializes send with Control mutations.
 Once mute or release closes the gate, the worker suppresses an unsent marker.
 `encode_client_payload` is a serialization function for pre-encoded speech.
 
-Receive delivers a stable member ID, the wire sequence and either borrowed
-Opus or an end marker. The receive worker owns decoder state, playout
-indices and mixer lifetime. Use the stable member ID for the mixer and
-retire affected decoder and playout state on scope or route loss. The
-mixer expects a sequence that advances once per 20 ms of playout. A live
-adapter must establish how wire gaps, end markers and burst restarts map to
-that cadence before feeding wire sequences into it.
+## Receive playout
 
-Synthetic tests cover layouts and limits, delayed packets across a room
-change and slot reuse, capture age across encoding, and stable identity at
-the mixer boundary. The Opus codec and packet transport still require live
-verification.
+`wire::playout::Playout` accepts the mapped output of `Room::receive` and
+owns the encoded reorder window and PCM `Mixer`. A caller-supplied
+`Decoder` validates each admitted Opus packet and writes into a fixed
+960-sample buffer. Only a successful report of exactly 960 samples admits
+PCM. This contract represents one 20 ms, 48 kHz mono frame per audio packet.
+The decoder validates duration and format, bounds its work per packet and
+starts with empty state for each member. The worker calls reset before
+reusing decoder state after loss, decode failure, burst replacement or
+cancellation.
+
+Before using this bridge, verify that a burst's 16-bit sequence advances
+once per audio frame position and that an end marker uses the following
+sequence. The adapter supplies the authenticated burst generation and
+exact first sequence for each packet, plus the local receive route ID
+assigned before queuing. The first sequence stays fixed within the burst.
+The offset from that sequence uses wrapping subtraction, so a burst can
+cross wire zero. A generation must advance for each verified start
+and before sequence positions repeat. The final offset is reserved for an
+end marker. A timeout, an out-of-window sequence or a jump to a lower
+sequence cannot establish a restart. Withhold packets when the transport
+lacks packet-specific evidence for the burst or cannot establish the
+sequence mapping. This applies in particular if parent packet IDs include
+gaps unrelated to lost 20 ms speech. Stock interoperability still requires
+verification of these assumptions and original packet provenance.
+
+The worker aligns each burst to the mixer's cadence with the existing
+40 ms jitter delay and an eight-position receive window. It drops late,
+duplicate and out-of-window packets before decode. On each tick it decodes
+at most one packet per speaker in sequence. Gaps bounded by later audio
+or an in-window end marker use the mixer's existing one-frame half-amplitude
+concealment, then silence. Even a late marker closes the sequence range.
+The marker itself produces no PCM or concealment tick. An unknown tail
+stops at the last evidenced position. A stalled worker skips elapsed ticks and discards old
+encoded frames. Verified evidence of a newer generation retires the old
+decoder and any still-buffered frames from that burst. Conflicting evidence
+for a generation retires that generation.
+
+On the serialized session owner, call `Playout::sync` with the current
+`Room` and a fresh route ID on route replacement. Synchronize immediately
+on any Control or roster change and pass `None` when admission is lost,
+including on deafen, pending movement or disconnect. Assign increasing IDs
+to new playback routes. Publish slot-to-member changes with
+a fresh roster observation before receiving or mixing again. The bridge
+checks the authenticated slot map on each packet and suspends playback
+on a conflicting slot/member association within a binding. A fresh
+binding is required to resume. Mixer slots use stable member IDs. Each
+binding holds at most 16 associations, including retired bursts, to
+prevent a delayed packet from reopening a freed slot. Use the same
+monotonic millisecond clock for sync, receive admission and mix ticks.
+
+The host queues mixed PCM through the current `PlaybackWriter` on the
+same serialized owner. Stop the old writer when its route or scope is
+revoked, including member changes that retire the roster scope and
+`SlotConflict` errors. This also discards audio queued in the playback ring or partially
+consumed by its callback. Create a fresh route and quiesce the retired
+device callback as required by the playback contract. The host handles
+audio already submitted to the native device. Packet buffering, decoder
+calls, mixer setup and route teardown stay off the real-time callback.
+
+Synthetic tests exercise the actual room admission and mixer, including
+wrap, jitter, marker handling, revocation and slot reuse. They use stub
+PCM and leave the Opus codec and live packet transport unverified.
