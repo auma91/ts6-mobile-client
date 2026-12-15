@@ -263,7 +263,7 @@ internal fun Inbox(
             } else {
                 candidates.forEach { thread ->
                     val last = adapter.messages(state, thread.id).lastOrNull()
-                    val unread = if (thread.id in state.read) 0 else thread.unread
+                    val unread = thread.unreadCount(state)
                     Row(
                         Modifier.fillMaxWidth().defaultMinSize(minHeight = 64.dp)
                             .clickable(role = Role.Button) { openChat(thread.id) }
@@ -431,6 +431,7 @@ internal fun Chat(
     thread: Thread,
     viewState: ChatViewState,
     messages: List<Message>,
+    firstUnreadMessageId: String?,
     online: Boolean,
     draft: String,
     viewportHeight: Dp,
@@ -571,7 +572,12 @@ internal fun Chat(
                             )
                         }
                     } else {
-                        items(matching.asReversed(), key = { it.id }) { message -> MessageRow(message) }
+                        items(matching.asReversed(), key = { it.id }) { message ->
+                            Column {
+                                if (query.isBlank() && message.id == firstUnreadMessageId) UnreadDivider()
+                                MessageRow(message)
+                            }
+                        }
                         item {
                             SectionLabel("TODAY", Modifier.padding(horizontal = 16.dp, vertical = 14.dp).semantics { heading() })
                         }
@@ -684,6 +690,24 @@ private fun ChatAccessNotice(message: String, online: Boolean) {
         style = MaterialTheme.typography.bodyMedium,
         modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp).semantics { liveRegion = LiveRegionMode.Polite },
     )
+}
+
+@Composable
+private fun UnreadDivider() {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Rule(Modifier.weight(1f))
+        Text(
+            "Unread messages",
+            color = LocalPalette.current.accent,
+            style = MaterialTheme.typography.labelLarge,
+            modifier = Modifier.semantics { heading() },
+        )
+        Rule(Modifier.weight(1f))
+    }
 }
 
 @Composable

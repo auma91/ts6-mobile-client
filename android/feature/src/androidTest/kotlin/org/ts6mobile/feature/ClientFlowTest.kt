@@ -42,6 +42,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pressKey
@@ -463,6 +464,89 @@ class ClientFlowTest {
         }
         compose.onNodeWithText("Meet near the lodge").assertIsDisplayed()
         compose.onNodeWithText("Saved in demo · Now").assertIsDisplayed()
+    }
+
+    @Test
+    fun unreadDividerStaysWithTheSameMessageUntilTheConversationIsReopened() {
+        val adapter = RecordingSession()
+        val viewport = mutableStateOf(640.dp)
+        compose.setContent {
+            Box(Modifier.size(320.dp, viewport.value).consumeWindowInsets(WindowInsets.safeDrawing.union(WindowInsets.ime))) {
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale = 1f)) {
+                    ClientApp(adapter)
+                }
+            }
+        }
+        val divider = compose.onNode(hasText("Unread messages") and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading))
+        val firstUnread = compose.onNodeWithText("Same group for the next hike?")
+        val alreadyRead = compose.onNodeWithText("I have the trail map.")
+        compose.onNodeWithText("Mira").performClick()
+        compose.runOnIdle { assertTrue(DemoThreadIds.Mira in requireNotNull(adapter.state).read) }
+        assertTrue(alreadyRead.getUnclippedBoundsInRoot().bottom < divider.getUnclippedBoundsInRoot().top)
+        assertTrue(divider.getUnclippedBoundsInRoot().bottom < firstUnread.getUnclippedBoundsInRoot().top)
+
+        val reply = compose.onNodeWithText("I'll bring a compass.")
+        compose.onNode(composer).performTextInput("I'll bring a compass.")
+        compose.onNodeWithContentDescription("Send demo message").performClick()
+        reply.assertIsDisplayed()
+        assertTrue(divider.getUnclippedBoundsInRoot().bottom < firstUnread.getUnclippedBoundsInRoot().top)
+
+        compose.runOnIdle { viewport.value = 304.dp }
+        compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex)).performScrollToIndex(3)
+        compose.onNodeWithContentDescription("Jump to latest").performClick()
+        reply.assertIsDisplayed()
+
+        compose.runOnIdle { viewport.value = 120.dp }
+        compose.onNode(composer).assertIsDisplayed().performTextInput("Keep this draft")
+        compose.runOnIdle { viewport.value = 640.dp }
+        assertTrue(divider.getUnclippedBoundsInRoot().bottom < firstUnread.getUnclippedBoundsInRoot().top)
+
+        compose.onNodeWithContentDescription("Search this conversation").performClick()
+        compose.onNode(hasTestTag(ChatSearchTag) and hasSetTextAction()).performTextInput("Same group")
+        firstUnread.assertIsDisplayed()
+        compose.onNodeWithText("Unread messages").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Close chat search").performClick()
+        divider.assertIsDisplayed()
+        compose.onNode(composer).assertTextContains("Keep this draft")
+
+        compose.onNodeWithContentDescription("Back").performClick()
+        compose.onNodeWithText("Jonah").performClick()
+        compose.onNodeWithText("West ridge?").assertIsDisplayed()
+        compose.onNodeWithText("Unread messages").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Back").performClick()
+        compose.onNodeWithText("Mira").performClick()
+        compose.onNode(composer).assertTextContains("Keep this draft")
+        compose.onNodeWithText("Unread messages").assertDoesNotExist()
+    }
+
+    @Test
+    fun incompleteHistoryOnlyMarksAnAvailableUnreadMessageAndKeepsTheUnreadCount() {
+        val showOneUnread = mutableStateOf(false)
+        val adapter = object : SessionAdapter by DemoSessionAdapter {
+            override fun messages(state: SessionState, thread: ThreadId): List<Message> {
+                val messages = DemoSessionAdapter.messages(state, thread)
+                if (thread != DemoThreadIds.Mira) return messages
+                return messages.filter {
+                    !it.initiallyUnread || (showOneUnread.value && it.id == "mira-3")
+                }
+            }
+        }
+        compose.setContent { ClientApp(adapter) }
+        val mira = compose.onNode(hasText("Mira") and SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "2 unread"))
+        val divider = compose.onNodeWithText("Unread messages")
+
+        mira.performClick()
+        compose.onNodeWithText("We’re meeting in Campfire.").assertIsDisplayed()
+        divider.assertDoesNotExist()
+        compose.onNodeWithContentDescription("Back").performClick()
+
+        compose.runOnIdle { showOneUnread.value = true }
+        mira.performClick()
+        divider.assertIsDisplayed()
+        val availableUnread = compose.onNodeWithText("Count me in!")
+        assertTrue(divider.getUnclippedBoundsInRoot().bottom < availableUnread.getUnclippedBoundsInRoot().top)
+        compose.onNodeWithContentDescription("Back").performClick()
+        mira.assertIsDisplayed()
     }
 
     @Test
