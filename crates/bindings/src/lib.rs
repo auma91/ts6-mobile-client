@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
+use std::fmt;
 use std::future::{poll_fn, Future};
 use std::mem::{self, size_of};
 use std::pin::Pin;
@@ -30,6 +31,21 @@ pub const MAX_BATCH_BYTES: usize = 8 * 1024;
 pub const MAX_HISTORY_PAYLOAD_BYTES: usize = HISTORY * size_of::<Change>();
 const MAX_CHANGES_BY_BYTES: usize = (MAX_BATCH_BYTES - size_of::<Batch>()) / size_of::<Change>();
 const _: () = assert!(MAX_CHANGES_BY_BYTES > 0 && MAX_BATCH_CHANGES <= HISTORY);
+
+/// A room and its optional server-confirmed display name, owned by the caller.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NamedRoom {
+    pub room: Room,
+    pub name: Option<String>,
+}
+
+impl fmt::Debug for NamedRoom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NamedRoom")
+            .field("room", &self.room)
+            .finish_non_exhaustive()
+    }
+}
 
 /// The current view, including pending outcomes, and all unacknowledged terminal
 /// receipts at the same revision. Receipt identities can refer to earlier epochs.
@@ -136,6 +152,27 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
     pub fn tree(&self, cursor: Cursor) -> Result<Vec<Room>, Error> {
         match &self.lock().owner {
             Owner::Open(control) => control.tree(cursor).map(<[Room]>::to_vec),
+            Owner::Closing { .. } => Err(Error::Closed),
+            Owner::Closed(recovery) if cursor == recovery.snapshot.cursor() => Ok(Vec::new()),
+            Owner::Closed(_) => Err(Error::Stale),
+        }
+    }
+
+    /// Copy room metadata and names in tree order under one lock. The read uses
+    /// the same cursor and shutdown rules as [Self::tree] and inherits the
+    /// admitted tree and display name size limits.
+    pub fn named_tree(&self, cursor: Cursor) -> Result<Vec<NamedRoom>, Error> {
+        match &self.lock().owner {
+            Owner::Open(control) => control
+                .tree(cursor)?
+                .iter()
+                .map(|&room| {
+                    Ok(NamedRoom {
+                        room,
+                        name: control.room_name(cursor, room.id)?.map(str::to_owned),
+                    })
+                })
+                .collect(),
             Owner::Closing { .. } => Err(Error::Closed),
             Owner::Closed(recovery) if cursor == recovery.snapshot.cursor() => Ok(Vec::new()),
             Owner::Closed(_) => Err(Error::Stale),
