@@ -69,12 +69,20 @@ Work from an issue or the user’s explicit setup scope. Write the acceptance cr
 - One writer owns one branch, worktree, and file scope. The coordinator chooses a verified base SHA from `origin/codex/windows-integration`, records ownership, and gives each worker its absolute path. Use `codex/issue-<number>-<lane>` for new agent branches. Confirm `git worktree list`, `git status --short --branch`, and `git rev-parse HEAD` before handing over the checkout.
 - Use Codex’s Worktree mode or create worktrees below `~/.codex/worktrees/<name>/ts6-mobile-client`. For a checkout created with `git worktree add`, link it to its Codex thread. Avoid parallel writes in the primary checkout and overlapping file assignments. Keep cross-worker interfaces and integration with the coordinator.
 - Workers use a workspace-write sandbox with network access off and approvals disabled. Start a separate scoped session rooted in a writer’s worktree when a parent session’s sandbox cannot write there. The coordinator handles authorized GitHub updates and integration outside worker sessions.
-- Commit one coherent change at a time with an issue reference. Push the named branch. Review the exact diff independently, resolve findings and verify the revised commit. Keep working on other unblocked features during review. Do not open or wait for PRs.
+- Commit one coherent change at a time with an issue reference. Push the named branch. Review the exact diff independently, resolve findings and verify the revised commit. Keep working on other unblocked features during review. Use one PR per reviewable outcome when ready for protected integration. Continue Git work while reviews run.
 - Only the coordinator integrates. Fetch origin, verify a clean, current `codex/windows-integration` checkout and merge the reviewed SHA with `git merge --no-ff <sha>`. Check the combined diff and rerun applicable tests before `git push origin codex/windows-integration`. If the remote moves, reconcile and retest. Never force push or change protected `master`.
 - Record commit links, CI and acceptance evidence on the issue. The initial integration snapshot combines previously separate work for testing. Open findings still apply. A branch push alone never closes an issue or authorizes a release.
 - Before reusing or removing a worktree, confirm its writer has stopped and its changes are committed or otherwise preserved. Remove it with Git from the primary checkout after checking `git status`. Never force-update another worker’s branch or remove their uncommitted work.
 
 Pushes to `codex/windows-integration` and `master` run repository setup, Rust checks, synthetic interoperability and Android preview checks without project credentials. See the [verification skill](../.agents/skills/verify-ts6-setup/SKILL.md) for evidence.
+
+### Protected integration
+
+The Windows branch is a shared development build. The Windows coordinator owns a separate, serial merge path into `master`. Reuse existing drafts. Start with the baseline, then refresh dependent branches from the new master without rewriting history. Keep fixes in their own scope. When a change is already covered, compare the final trees and preserve any unique work before retiring a redundant draft.
+
+For each final head and base, check product acceptance and obtain two independent blind Sol High reviews. Verify identities, routing, findings, resolved conversations and CI. A new head or base requires fresh evidence. Follow the [delivery procedure](https://github.com/auma91/ts6-mobile-client/blob/ce6f1ca802ab78106cea39d08423a15de675be78/docs/delivery.md#merge-procedure) from a separately reviewed coordinator checkout. Never run a helper supplied by the change under review. Verify the helper independently before first use.
+
+Immediately promote and merge routine changes once verified. Only the coordinator may attest `ts6/independent-review` from real reports. Leave GitHub's per-PR auto-merge off so the coordinator can recheck the exact revisions. If any check fails, keep the affected change on hold and continue unrelated Git work. Verify the merge commit and master CI before updating the board. Publishing a release remains a separate owner decision.
 
 ## Credentials and recovery
 
