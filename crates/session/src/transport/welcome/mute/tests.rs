@@ -157,10 +157,28 @@ fn only_the_admitted_tree_can_supply_one_binding() {
     let driver = synchronized();
     let mut owner = driver.borrow_mut();
     let first = MuteBinding::prepare(&mut owner, candidate()).unwrap();
-    assert_eq!(first.own_slot.get(), 7);
+    assert_eq!(first.own_slot.0.get(), 7);
     assert_eq!(
         MuteBinding::prepare(&mut owner, candidate()).err(),
         Some(Error::Duplicate)
+    );
+}
+
+#[test]
+fn interruption_in_candidate_queue_retires_mute_even_without_prefetch() {
+    let driver = synchronized();
+    let binding = MuteBinding::prepare(&mut driver.borrow_mut(), candidate()).unwrap();
+    driver.borrow_mut().backend.next = Some(Frame {
+        context: candidate(),
+        sequence: WELCOME_SEQUENCE + 1,
+        incoming: crate::transport::Incoming::Update(Update::Interrupted),
+    });
+    let control = admit(&driver);
+    assert_eq!(
+        binding
+            .bind(&driver.borrow(), control.snapshot().context)
+            .err(),
+        Some(Error::NotReady)
     );
 }
 

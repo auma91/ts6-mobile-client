@@ -70,13 +70,14 @@ pub struct InitialView {
     pub(super) rooms: Vec<Room>,
     pub(super) names: BTreeMap<ChannelId, DisplayName>,
     member_origin: Option<members::Origin>,
-    mute_slot: Option<mute::OwnSlot>,
+    mute_slot: Option<std::sync::Arc<mute::OwnSlot>>,
 }
 
 pub struct Welcome {
     token: SetupToken,
     pending: Option<Pending>,
     members: Option<members::Collector>,
+    mute_origin: Option<std::sync::Arc<mute::OwnSlot>>,
 }
 
 impl Welcome {
@@ -88,6 +89,7 @@ impl Welcome {
                 ..Pending::default()
             }),
             members: None,
+            mute_origin: None,
         }
     }
 
@@ -107,7 +109,9 @@ impl Welcome {
     fn decode(&mut self, command: &[u8]) -> Result<Step, Error> {
         let mut pending = self.pending.take().ok_or(Error::Finished)?;
         let step = pending.apply(self.token, command)?;
-        if !matches!(step, Step::Complete(_)) {
+        if let Step::Complete(view) = &step {
+            self.mute_origin = view.mute_slot.clone();
+        } else {
             self.pending = Some(pending);
         }
         Ok(step)
@@ -235,7 +239,9 @@ impl Pending {
             rooms,
             names: std::mem::take(&mut self.names),
             member_origin: None,
-            mute_slot: Some(mute::OwnSlot(self.assigned.ok_or(Error::MissingPlacement)?)),
+            mute_slot: Some(std::sync::Arc::new(mute::OwnSlot(
+                self.assigned.ok_or(Error::MissingPlacement)?,
+            ))),
         })
     }
 }
