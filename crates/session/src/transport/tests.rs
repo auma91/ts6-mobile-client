@@ -380,7 +380,8 @@ fn stale_and_early_frames_cannot_skip_admission_or_revive_a_terminal_epoch() {
     assert_eq!(driver.poll(), Some((context(), Event::Admitted)));
     frame(&lab, context(), 1, Incoming::Synchronized(id(4)));
     assert_eq!(driver.poll(), None);
-    frame(&lab, context(), 3, Incoming::Terminated(Failure::Banned));
+    let origin = FailureOrigin::Setup(lab.setup.get().unwrap());
+    lab.frame.set(Some(Err((origin, Failure::Banned))));
     assert_eq!(
         driver.poll(),
         Some((context(), Event::Failed(Failure::Banned)))
@@ -625,18 +626,20 @@ fn equal_epoch_drivers_reject_foreign_and_setup_work() {
 
 #[test]
 fn handoff_keeps_a_queued_terminal_error_from_the_same_connection() {
-    let (driver, lab, time) = connected();
-    let origin = FailureOrigin::Setup(lab.setup.get().unwrap());
-    lab.frame.set(Some(Err((origin, Failure::Kicked))));
-    let control = client(&driver, time);
-    let scope = control.snapshot().context;
-    assert_eq!(
-        driver.borrow_mut().poll(),
-        Some((scope, Event::Failed(Failure::Kicked)))
-    );
-    assert_eq!(driver.borrow().phase(), Phase::Closed);
-    assert_eq!(lab.live.get(), 0);
-    assert_eq!(lab.quits.get(), 0);
+    for reason in [Failure::Kicked, Failure::Banned, Failure::Lost] {
+        let (driver, lab, time) = connected();
+        let origin = FailureOrigin::Setup(lab.setup.get().unwrap());
+        lab.frame.set(Some(Err((origin, reason))));
+        let control = client(&driver, time);
+        let scope = control.snapshot().context;
+        assert_eq!(
+            driver.borrow_mut().poll(),
+            Some((scope, Event::Failed(reason)))
+        );
+        assert_eq!(driver.borrow().phase(), Phase::Closed);
+        assert_eq!(lab.live.get(), 0);
+        assert_eq!(lab.quits.get(), 0);
+    }
 }
 
 struct SlowKey<'a> {

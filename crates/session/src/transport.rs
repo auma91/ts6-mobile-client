@@ -87,7 +87,6 @@ pub enum Incoming {
     Admitted,
     Synchronized(ChannelId),
     Update(Update),
-    Terminated(Failure),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,9 +175,11 @@ pub trait Backend {
     /// Supply strictly increasing positive sequence numbers within the epoch.
     /// Report admission immediately, then confirm synchronized placement.
     /// Report independent authoritative placement even if a request expired.
-    /// A terminal result means the link is already unusable. Report connection
-    /// failures with their original token or issued context. Frames, including
-    /// delayed updates, always require their exact registration context.
+    /// Report terminal connection failures (including bans, kicks and setup
+    /// link loss) only as Err with the token or scope captured at registration.
+    /// Err means the connection is already unusable. A sequenced Update::Lost
+    /// is an observation for its exact bound context, never a setup failure.
+    /// Do not re-label queued events when bind_context changes the registration.
     fn poll_frame(
         &mut self,
         connection: &mut Self::Connection,
@@ -636,14 +637,10 @@ impl<B: Backend, C: Clock> Driver<B, C> {
 
     fn on_frame(state: State<B>, frame: Frame) -> Result<(State<B>, Option<Event>), Failure> {
         match (state, frame.incoming) {
-            (
-                State::Ready(..),
-                Incoming::Update(Update::Lost) | Incoming::Terminated(Failure::Lost),
-            ) => Ok((
+            (State::Ready(..), Incoming::Update(Update::Lost)) => Ok((
                 State::Closed,
                 Some(Event::Update(frame.sequence, Update::Lost)),
             )),
-            (_, Incoming::Terminated(reason)) => Err(reason),
             (_, Incoming::Update(Update::Lost)) => Err(Failure::Lost),
             (State::Authenticating(connection), Incoming::Admitted) => {
                 Ok((State::Synchronizing(connection), Some(Event::Admitted)))
