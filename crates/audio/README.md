@@ -36,7 +36,7 @@ Each replay includes these checks.
   20 ms old. A delayed send hits the inclusive 80 ms age limit.
 - Play 2,000 synthetic 200 Hz frames with speech-like envelopes through the
   mixer. The seeded schedule removes three isolated frames per hundred and
-  adds 0–30 ms of arrival delay, including reordering. Check every rendered
+  adds 0â€“30 ms of arrival delay, including reordering. Check every rendered
   frame, including the 60 half-amplitude repeats. Deliberately skip three
   mixer deadlines after the stream and require immediate recovery with no
   replay burst.
@@ -56,6 +56,14 @@ wait per callback is a hang watchdog, separate from the simulated deadlines.
 The older free-running contention test in `tests/capture.rs` retries full
 and empty rings, so its overrun and underrun counts vary with scheduling.
 
-This exercise covers portable PCM and session behavior only. Codec behavior,
-speech intelligibility, network interoperability, allocation tracing, device
-timing and real audio routes remain unverified.
+## Related checks
+
+The [allocator experiment](../../experiments/allocations/README.md) counts
+Rust allocator operations during the callback bodies in a standalone
+test process. The [Windows codec experiment](../../experiments/opus/README.md)
+runs three Opus bitrates and checks recovery after simulated loss. Neither
+test harness is part of the client.
+
+These are synthetic checks. Speech intelligibility, system processing,
+native allocation, network interoperability, device timing and physical
+audio routes still need evidence.
