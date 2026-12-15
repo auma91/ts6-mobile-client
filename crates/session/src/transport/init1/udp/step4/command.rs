@@ -1,4 +1,6 @@
-use super::{check_scope, check_time, BoundSocket, Datagram, Issued, LiveResponse, Received};
+use super::{
+    check_scope, check_time, complete_send, BoundSocket, Datagram, Issued, LiveResponse, Received,
+};
 use crate::transport::init1::udp::MAX_RECEIVES_PER_POLL;
 use crate::transport::init1::{Clock, Response, SERVER_HEADER};
 use crate::transport::{Attempt, Failure};
@@ -9,6 +11,9 @@ use std::task::Poll;
 const MAX_COMMAND_DATAGRAM: usize = 2 * 1024;
 const MAX_DEFRAMED_COMMAND: usize = 16 * 1024;
 const INIT1_MAGIC: &[u8] = SERVER_HEADER.split_at(8).0;
+const ACK_DATAGRAM_LEN: usize = 15;
+const C2S_TYPE_OFFSET: usize = 12;
+const ACK_TYPE: u8 = 6;
 
 #[cfg(test)]
 mod tests;
@@ -19,6 +24,14 @@ mod tests;
 /// Output remains untrusted. Deframing runs synchronously on the owner loop.
 pub trait InitialCommandDeframer {
     fn receive(&mut self, datagram: &[u8]) -> Result<Option<Vec<u8>>, Failure>;
+
+    /// Take the optional encrypted C2S ACK queued by the preceding `receive`.
+    /// The driver calls this once for each successful result, including
+    /// `Ok(None)`. Queue an ACK only for an accepted command fragment or its
+    /// exact retransmit. The deframer owns acceptance and ACK construction.
+    fn take_ack(&mut self) -> Option<[u8; 15]> {
+        None
+    }
 }
 
 /// Owns the original loopback socket, issued response and deframer. Drop to
@@ -42,10 +55,11 @@ impl<C: Clock> super::UdpIssuedResponse<C> {
 }
 
 impl<C: Clock, D: InitialCommandDeframer> UdpCommandReceive<C, D> {
-    /// Check up to eight receives on the owner loop. An exact step-3 duplicate
-    /// gets one replay attempt and ends the turn. On a complete command, call
-    /// `consume` once, synchronously, with the original response, attempt,
-    /// actual source and deframed bytes. Run bounded work in the callback.
+    /// Check up to eight receives and attempt at most one send on the owner
+    /// loop. A replay or ACK send ends socket I/O for the turn. Retry an unsent
+    /// ACK before receiving again. Once a complete command's required ACK is
+    /// sent, call `consume` once, synchronously, with the original response,
+    /// attempt, actual source and deframed bytes. Run bounded work in the callback.
     /// After `Pending`, schedule another turn with a callback for that turn.
     pub fn poll<T>(
         &mut self,
@@ -74,6 +88,13 @@ impl<C: Clock> UdpCommandHandoff<C> {
 struct CommandReceive<C, S, D> {
     issued: Issued<C, S>,
     deframer: D,
+    pending_ack: Option<PendingAck>,
+}
+
+struct PendingAck {
+    packet: [u8; ACK_DATAGRAM_LEN],
+    source: SocketAddr,
+    command: Option<Vec<u8>>,
 }
 
 type CommandPoll<C, S, T> = Poll<Result<(CommandSocket<C, S>, T), Failure>>;
@@ -81,7 +102,11 @@ type CommandPoll<C, S, T> = Poll<Result<(CommandSocket<C, S>, T), Failure>>;
 impl<C: Clock, S: Datagram, D: InitialCommandDeframer> CommandReceive<C, S, D> {
     fn new(issued: Issued<C, S>, deframer: D) -> Result<Self, Failure> {
         issued.live.check_time()?;
-        Ok(Self { issued, deframer })
+        Ok(Self {
+            issued,
+            deframer,
+            pending_ack: None,
+        })
     }
 
     fn poll<T>(
@@ -94,47 +119,89 @@ impl<C: Clock, S: Datagram, D: InitialCommandDeframer> CommandReceive<C, S, D> {
         let original_attempt = receiving.issued.bound.attempt;
         let approved_endpoint = receiving.issued.bound.endpoint;
         check_scope(original_attempt, approved_endpoint, attempt, endpoint)?;
+        let Some((source, command)) = receiving.poll_command()? else {
+            *active = Some(receiving);
+            return Poll::Pending;
+        };
+        let Issued { bound, live } = receiving.issued;
+        let LiveResponse {
+            response,
+            clock,
+            deadline_ms,
+        } = live;
+        let held = CommandSocket {
+            bound,
+            clock,
+            deadline_ms,
+        };
+        drop(receiving.deframer);
+        check_time(&held.clock, held.deadline_ms)?;
+        let output = consume(response, original_attempt, source, &command);
+        check_time(&held.clock, held.deadline_ms)?;
+        Poll::Ready(Ok((held, output?)))
+    }
+
+    fn poll_command(&mut self) -> Result<Option<(SocketAddr, Vec<u8>)>, Failure> {
+        if let Some(pending) = self.pending_ack.take() {
+            return self.send_ack(pending);
+        }
+        let approved_endpoint = self.issued.bound.endpoint;
         for _ in 0..MAX_RECEIVES_PER_POLL {
-            let (source, datagram) =
-                match receiving.issued.bound.receive(&mut receiving.issued.live)? {
-                    Received::Datagram(source, bytes) => (source, bytes),
-                    Received::Interrupted => continue,
-                    Received::Empty | Received::Replay(_) => break,
-                };
+            let (source, datagram) = match self.issued.bound.receive(&mut self.issued.live)? {
+                Received::Datagram(source, bytes) => (source, bytes),
+                Received::Interrupted => continue,
+                Received::Empty | Received::Replay(_) => break,
+            };
             if source != approved_endpoint
                 || !(1..=MAX_COMMAND_DATAGRAM).contains(&datagram.len())
                 || datagram.starts_with(INIT1_MAGIC)
             {
                 continue;
             }
-            receiving.issued.live.check_time()?;
-            let command = receiving.deframer.receive(datagram);
-            receiving.issued.live.check_time()?;
-            let Some(command) = command? else {
-                continue;
-            };
-            if !(1..=MAX_DEFRAMED_COMMAND).contains(&command.len()) {
-                return Poll::Ready(Err(Failure::Protocol));
+            self.issued.live.check_time()?;
+            let deframed = self
+                .deframer
+                .receive(datagram)
+                .map(|command| (command, self.deframer.take_ack()));
+            self.issued.live.check_time()?;
+            let (command, ack) = deframed?;
+            if command
+                .as_ref()
+                .is_some_and(|bytes| !(1..=MAX_DEFRAMED_COMMAND).contains(&bytes.len()))
+            {
+                return Err(Failure::Protocol);
             }
-            let Issued { bound, live } = receiving.issued;
-            let LiveResponse {
-                response,
-                clock,
-                deadline_ms,
-            } = live;
-            let held = CommandSocket {
-                bound,
-                clock,
-                deadline_ms,
-            };
-            drop(receiving.deframer);
-            check_time(&held.clock, held.deadline_ms)?;
-            let output = consume(response, original_attempt, source, &command);
-            check_time(&held.clock, held.deadline_ms)?;
-            return Poll::Ready(Ok((held, output?)));
+            if let Some(packet) = ack {
+                // The fixed length covers the tag, two big-endian IDs, type
+                // and two encrypted bytes. Only the unflagged ACK type is allowed.
+                if packet[C2S_TYPE_OFFSET] != ACK_TYPE {
+                    return Err(Failure::Protocol);
+                }
+                return self.send_ack(PendingAck {
+                    packet,
+                    source,
+                    command,
+                });
+            }
+            if let Some(command) = command {
+                return Ok(Some((source, command)));
+            }
         }
-        *active = Some(receiving);
-        Poll::Pending
+        Ok(None)
+    }
+
+    fn send_ack(&mut self, pending: PendingAck) -> Result<Option<(SocketAddr, Vec<u8>)>, Failure> {
+        let Issued { bound, live } = &mut self.issued;
+        // The source was matched before deframing; the bound endpoint cannot
+        // change, and every retry poll rechecks the attempt and endpoint.
+        live.check_time()?;
+        let sent = bound.socket.send_to(&pending.packet, bound.endpoint);
+        live.check_time()?;
+        if !complete_send(sent, pending.packet.len())? {
+            self.pending_ack = Some(pending);
+            return Ok(None);
+        }
+        Ok(pending.command.map(|command| (pending.source, command)))
     }
 }
 

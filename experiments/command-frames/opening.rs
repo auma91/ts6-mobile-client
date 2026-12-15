@@ -1,4 +1,4 @@
-//! Receive only the first pre-key server Command. Anyone can forge these packets.
+//! First pre-key server Command and optional ACKs. Anyone can forge these packets.
 
 use super::{
     CommandCipher, Datagram, BOUNDARY, DATAGRAM_LIMIT, MODERN_COMMAND, SERVER_HEADER_LEN, TAG_LEN,
@@ -10,6 +10,7 @@ const OVERHEAD: usize = TAG_LEN + SERVER_HEADER_LEN;
 const MAX_COMMAND: usize = 16 * 1024;
 const MAX_PACKETS: usize = MAX_COMMAND.div_ceil(DATAGRAM_LIMIT - OVERHEAD);
 const PREFIX: &[u8] = b"initivexpand2 ";
+const ACK: u8 = 6;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum OpeningError {
@@ -72,6 +73,11 @@ impl OpeningReceiver {
     /// Gaps and bad tags at the next ID consume nothing. Never skip a packet.
     /// A conflicting copy of any accepted datagram ends this attempt.
     pub fn receive(&mut self, datagram: &[u8]) -> Result<OpeningEvent, OpeningError> {
+        self.accept(datagram).map(|(event, _)| event)
+    }
+
+    // The index identifies the same accepted packet on every exact retry.
+    fn accept(&mut self, datagram: &[u8]) -> Result<(OpeningEvent, usize), OpeningError> {
         if matches!(self.state, State::Failed) {
             return Err(OpeningError::Failed);
         }
@@ -85,7 +91,7 @@ impl OpeningReceiver {
         let index = usize::from(id.wrapping_sub(self.first_id));
         if let Some(previous) = self.accepted.get(index) {
             return if previous.as_bytes() == datagram {
-                Ok(OpeningEvent::Retransmission)
+                Ok((OpeningEvent::Retransmission, index))
             } else {
                 Err(self.fail(OpeningError::ConflictingReplay))
             };
@@ -116,20 +122,17 @@ impl OpeningReceiver {
             return Err(self.fail(OpeningError::LimitExceeded));
         }
         bytes.extend_from_slice(&body);
-        let known = bytes.len().min(PREFIX.len());
-        if bytes[..known] != PREFIX[..known]
-            || (complete && !single_envelope(bytes, &self.accepted))
-        {
+        if !single_envelope(bytes, &self.accepted, complete) {
             return Err(self.fail(OpeningError::InvalidEnvelope));
         }
         self.accepted
             .push(Datagram(Zeroizing::new(datagram.to_vec())));
         if !complete {
-            return Ok(OpeningEvent::Pending);
+            return Ok((OpeningEvent::Pending, index));
         }
         let command = UntrustedCommand(std::mem::take(bytes));
         self.state = State::Delivered;
-        Ok(OpeningEvent::Complete(command))
+        Ok((OpeningEvent::Complete(command), index))
     }
 
     /// Consume on timeout, cancellation or end of input. No prefix can be resumed.
@@ -148,13 +151,77 @@ impl OpeningReceiver {
     }
 }
 
+/// Opt in at the start of one pre-key attempt. ACKs convey no trust.
+pub struct OpeningWithAcks {
+    receiver: OpeningReceiver,
+    first_ack_id: u16,
+    client_id: u16,
+    acks: Vec<Datagram>,
+}
+
+impl OpeningWithAcks {
+    /// The server Command and client ACK sequences have independent starting IDs.
+    pub fn new(
+        first_command_id: u16,
+        first_ack_id: u16,
+        client_id: u16,
+        placeholder_key: [u8; 16],
+        placeholder_nonce: [u8; 16],
+    ) -> Self {
+        Self {
+            receiver: OpeningReceiver::new(first_command_id, placeholder_key, placeholder_nonce),
+            first_ack_id,
+            client_id,
+            acks: Vec::with_capacity(MAX_PACKETS),
+        }
+    }
+
+    /// Send the returned ACK on this attempt only. Exact repeats borrow the
+    /// original ACK, including after delivery. No error returns an ACK.
+    pub fn receive(&mut self, datagram: &[u8]) -> Result<(OpeningEvent, &Datagram), OpeningError> {
+        let (event, index) = match self.receiver.accept(datagram) {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                if matches!(self.receiver.state, State::Failed) {
+                    self.acks.clear();
+                }
+                return Err(error);
+            }
+        };
+        if !matches!(event, OpeningEvent::Retransmission) {
+            let Some(ack) = self.make_ack(index as u16) else {
+                self.acks.clear();
+                return Err(self.receiver.fail(OpeningError::Failed));
+            };
+            self.acks.push(ack);
+        }
+        Ok((event, &self.acks[index]))
+    }
+
+    // One slot per accepted packet (at most 34). Only the two-byte ID is sealed.
+    fn make_ack(&self, index: u16) -> Option<Datagram> {
+        let [hi, lo] = self.first_ack_id.wrapping_add(index).to_be_bytes();
+        let [client_hi, client_lo] = self.client_id.to_be_bytes();
+        let header = [hi, lo, client_hi, client_lo, ACK];
+        let mut body = self.receiver.first_id.wrapping_add(index).to_be_bytes();
+        let tag = CommandCipher::new((&*self.receiver.key).into())
+            .encrypt_in_place_detached((&*self.receiver.nonce).into(), &header, &mut body)
+            .ok()?;
+        Some(Datagram(Zeroizing::new(
+            [tag.as_slice(), &header, &body].concat(),
+        )))
+    }
+
+    /// End the attempt and discard all cached ACKs.
+    pub fn finish(self) -> Result<(), OpeningError> {
+        self.receiver.finish()
+    }
+}
+
 // Check one record only. Leave field semantics, escapes and decoding to the bridge.
-fn single_envelope(bytes: &[u8], preceding: &[Datagram]) -> bool {
+fn single_envelope(bytes: &[u8], preceding: &[Datagram], complete: bool) -> bool {
     let Some(fields) = bytes.strip_prefix(PREFIX) else {
-        return false;
-    };
-    let Ok(text) = std::str::from_utf8(fields) else {
-        return false;
+        return !complete && PREFIX.starts_with(bytes);
     };
     // A new command can look like the tail of a field. Check the joined bytes
     // at every continuation, including when a second name spans packets.
@@ -171,14 +238,33 @@ fn single_envelope(bytes: &[u8], preceding: &[Datagram]) -> bool {
             }
         }
     }
-    text.split(' ').all(|field| {
-        let Some((key, value)) = field.split_once('=') else {
-            return false;
+    // Only the last field can still be extended. Reject known malformed
+    // prefixes before acknowledging a fragment, even with a valid public tag.
+    let mut fields = fields.split(|&b| b == b' ').peekable();
+    while let Some(field) = fields.next() {
+        let partial = !complete && fields.peek().is_none();
+        let Some(eq) = field.iter().position(|&b| b == b'=') else {
+            return partial && (field.is_empty() || is_name(field));
         };
-        is_name(key.as_bytes())
-            && !value
-                .chars()
-                .any(|c| c == '|' || c.is_whitespace() || c.is_control())
+        if !is_name(&field[..eq]) || !valid_value(&field[eq + 1..], partial) {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_value(value: &[u8], partial: bool) -> bool {
+    let mut text = std::str::from_utf8(value);
+    if let Err(error) = text {
+        // Only an unfinished scalar at the very end may straddle datagrams.
+        if !partial || error.error_len().is_some() {
+            return false;
+        }
+        text = std::str::from_utf8(&value[..error.valid_up_to()]);
+    }
+    text.is_ok_and(|s| {
+        s.chars()
+            .all(|c| c != '|' && !c.is_whitespace() && !c.is_control())
     })
 }
 

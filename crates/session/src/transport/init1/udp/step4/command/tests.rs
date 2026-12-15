@@ -35,6 +35,269 @@ fn unexpected_callback(
     panic!("unexpected command handoff")
 }
 
+const FRAGMENT_ACK: [u8; 15] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 0x12, 0x34, 0x56, 0x78, 6, 0x91, 0xAB,
+];
+const FINAL_ACK: [u8; 15] = [
+    8, 7, 6, 5, 4, 3, 2, 1, 0x12, 0x35, 0x56, 0x78, 6, 0xCD, 0xEF,
+];
+
+type AckDeframe = Result<(Option<Vec<u8>>, Option<[u8; 15]>), Failure>;
+
+struct AckDeframer<F> {
+    deframe: F,
+    ack: Option<[u8; 15]>,
+    takes: usize,
+}
+
+impl<F: FnMut(&[u8]) -> AckDeframe> InitialCommandDeframer for AckDeframer<F> {
+    fn receive(&mut self, datagram: &[u8]) -> Result<Option<Vec<u8>>, Failure> {
+        assert!(self.ack.is_none());
+        let (command, ack) = (self.deframe)(datagram)?;
+        self.ack = ack;
+        Ok(command)
+    }
+
+    fn take_ack(&mut self) -> Option<[u8; 15]> {
+        self.takes += 1;
+        self.ack.take()
+    }
+}
+
+fn receiving_ack<F>(
+    fixture: &mut Fixture,
+    deframe: F,
+) -> Option<CommandReceive<Time, FakeSocket, AckDeframer<F>>>
+where
+    F: FnMut(&[u8]) -> AckDeframe,
+{
+    let deframer = AckDeframer {
+        deframe,
+        ack: None,
+        takes: 0,
+    };
+    Some(CommandReceive::new(issue(fixture).unwrap(), deframer).unwrap())
+}
+
+#[test]
+fn acknowledges_fragments_and_exact_retransmits_with_one_send_per_turn() {
+    let mut fixture = Fixture::new();
+    let mut active = receiving_ack(&mut fixture, |packet| match packet {
+        [0] => Ok((None, None)),
+        [1] => Ok((None, Some(FRAGMENT_ACK))),
+        [2] => Ok((Some(vec![42]), Some(FINAL_ACK))),
+        _ => panic!("unexpected datagram in deframer"),
+    });
+    fixture.queue(vec![2], WRONG_PORT);
+    for _ in 0..6 {
+        fixture.queue(vec![0], ENDPOINT);
+    }
+    fixture.queue(vec![1], ENDPOINT);
+    fixture.queue(challenge(), ENDPOINT);
+    fixture.queue(vec![1], ENDPOINT);
+    fixture.queue(vec![2], ENDPOINT);
+    fixture
+        .io
+        .borrow_mut()
+        .send_outcomes
+        .push_back(Err(ErrorKind::WouldBlock.into()));
+
+    let before = fixture.io.borrow().receives;
+    assert!(CommandReceive::poll(&mut active, ATTEMPT, ENDPOINT, unexpected_callback).is_pending());
+    assert_eq!(fixture.io.borrow().receives - before, MAX_RECEIVES_PER_POLL);
+    assert_eq!(active.as_ref().unwrap().deframer.takes, 7);
+    assert_eq!(
+        fixture.io.borrow().sends[3..],
+        [(FRAGMENT_ACK.to_vec(), ENDPOINT)]
+    );
+
+    assert!(CommandReceive::poll(&mut active, ATTEMPT, ENDPOINT, unexpected_callback).is_pending());
+    assert_eq!(active.as_ref().unwrap().deframer.takes, 7);
+    assert_eq!(fixture.io.borrow().receives - before, MAX_RECEIVES_PER_POLL);
+    assert_eq!(
+        fixture.io.borrow().sends[4..],
+        [(FRAGMENT_ACK.to_vec(), ENDPOINT)]
+    );
+
+    assert!(CommandReceive::poll(&mut active, ATTEMPT, ENDPOINT, unexpected_callback).is_pending());
+    assert_eq!(active.as_ref().unwrap().deframer.takes, 7);
+    assert_eq!(fixture.io.borrow().sends.len(), 6);
+    assert_eq!(fixture.io.borrow().sends[5], fixture.io.borrow().sends[2]);
+
+    assert!(CommandReceive::poll(&mut active, ATTEMPT, ENDPOINT, unexpected_callback).is_pending());
+    assert_eq!(active.as_ref().unwrap().deframer.takes, 8);
+    assert_eq!(
+        fixture.io.borrow().sends[6..],
+        [(FRAGMENT_ACK.to_vec(), ENDPOINT)]
+    );
+
+    let result = CommandReceive::poll(
+        &mut active,
+        ATTEMPT,
+        ENDPOINT,
+        |_, attempt, source, bytes| {
+            assert_eq!((attempt, source, bytes), (ATTEMPT, ENDPOINT, &[42][..]));
+            assert_eq!(
+                fixture.io.borrow().sends[7..],
+                [(FINAL_ACK.to_vec(), ENDPOINT)]
+            );
+            Ok(())
+        },
+    );
+    assert!(matches!(result, Poll::Ready(Ok(_))));
+}
+
+#[test]
+fn retries_the_same_ack_before_reading_or_delivering_the_command() {
+    let mut fixture = Fixture::new();
+    let mut active = receiving_ack(&mut fixture, |packet| {
+        assert_eq!(packet, [1]);
+        Ok((Some(vec![42]), Some(FINAL_ACK)))
+    });
+    fixture.queue(vec![1], ENDPOINT);
+    fixture.queue(challenge(), ENDPOINT);
+    fixture.io.borrow_mut().send_outcomes.extend([
+        Err(ErrorKind::WouldBlock.into()),
+        Err(ErrorKind::Interrupted.into()),
+    ]);
+    let before = fixture.io.borrow().receives;
+
+    for attempts in 1..=2 {
+        assert!(
+            CommandReceive::poll(&mut active, ATTEMPT, ENDPOINT, unexpected_callback).is_pending()
+        );
+        let io = fixture.io.borrow();
+        assert_eq!(
+            io.sends[3..],
+            vec![(FINAL_ACK.to_vec(), ENDPOINT); attempts]
+        );
+        assert_eq!(io.receives, before + 1);
+        assert_eq!(active.as_ref().unwrap().deframer.takes, 1);
+    }
+    let result = CommandReceive::poll(
+        &mut active,
+        ATTEMPT,
+        ENDPOINT,
+        |_, attempt, source, bytes| {
+            assert_eq!((attempt, source, bytes), (ATTEMPT, ENDPOINT, &[42][..]));
+            let io = fixture.io.borrow();
+            assert_eq!(io.sends[3..], vec![(FINAL_ACK.to_vec(), ENDPOINT); 3]);
+            assert_eq!(io.receives, before + 1);
+            assert_eq!(io.incoming.len(), 1);
+            Ok(())
+        },
+    );
+    assert!(matches!(result, Poll::Ready(Ok(_))));
+}
+
+#[test]
+fn rejects_non_ack_types_and_invalid_commands_before_sending() {
+    for (packet_type, command) in [(2, None), (7, None), (0x86, None), (6, Some(vec![]))] {
+        let mut fixture = Fixture::new();
+        let mut ack = FINAL_ACK;
+        ack[12] = packet_type;
+        let mut command = command;
+        let mut active = receiving_ack(&mut fixture, |_| Ok((command.take(), Some(ack))));
+        fixture.queue(vec![1], ENDPOINT);
+
+        assert!(matches!(
+            CommandReceive::poll(&mut active, ATTEMPT, ENDPOINT, unexpected_callback),
+            Poll::Ready(Err(Failure::Protocol))
+        ));
+        assert_eq!(fixture.io.borrow().sends.len(), 3);
+        assert!(fixture.io.borrow().dropped);
+    }
+}
+
+#[test]
+fn partial_ack_send_or_io_failure_closes_without_handoff() {
+    for outcome in [Ok(14), Err(ErrorKind::ConnectionReset.into())] {
+        let mut fixture = Fixture::new();
+        let mut active = receiving_ack(&mut fixture, |_| Ok((Some(vec![42]), Some(FINAL_ACK))));
+        fixture.queue(vec![1], ENDPOINT);
+        fixture.io.borrow_mut().send_outcomes.push_back(outcome);
+
+        assert!(matches!(
+            CommandReceive::poll(&mut active, ATTEMPT, ENDPOINT, unexpected_callback),
+            Poll::Ready(Err(Failure::Lost))
+        ));
+        assert!(active.is_none());
+        assert!(fixture.io.borrow().dropped);
+    }
+}
+
+#[test]
+fn stale_attempt_endpoint_change_expiry_and_cancel_drop_pending_ack() {
+    for (attempt, endpoint, error) in [
+        (
+            Attempt {
+                epoch: NonZeroU64::new(2).unwrap(),
+                ..ATTEMPT
+            },
+            ENDPOINT,
+            Some(Failure::Stale),
+        ),
+        (ATTEMPT, WRONG_PORT, Some(Failure::Endpoint)),
+        (ATTEMPT, ENDPOINT, Some(Failure::Timeout)),
+        (ATTEMPT, ENDPOINT, None),
+    ] {
+        let mut fixture = Fixture::new();
+        let mut active = receiving_ack(&mut fixture, |_| Ok((Some(vec![42]), Some(FINAL_ACK))));
+        fixture.queue(vec![1], ENDPOINT);
+        fixture
+            .io
+            .borrow_mut()
+            .send_outcomes
+            .push_back(Err(ErrorKind::WouldBlock.into()));
+        assert!(
+            CommandReceive::poll(&mut active, ATTEMPT, ENDPOINT, unexpected_callback).is_pending()
+        );
+        let receives = fixture.io.borrow().receives;
+
+        if let Some(error) = error {
+            if error == Failure::Timeout {
+                fixture.time.0.set(DEADLINE);
+            }
+            assert!(matches!(
+                CommandReceive::poll(&mut active, attempt, endpoint, unexpected_callback),
+                Poll::Ready(Err(actual)) if actual == error
+            ));
+            assert!(active.is_none());
+        }
+        drop(active);
+        let io = fixture.io.borrow();
+        assert_eq!(io.sends[3..], [(FINAL_ACK.to_vec(), ENDPOINT)]);
+        assert_eq!(io.receives, receives);
+        assert!(io.dropped);
+    }
+}
+
+#[test]
+fn expiry_during_ack_preparation_or_send_closes_without_handoff() {
+    for during_send in [false, true] {
+        let mut fixture = Fixture::new();
+        let time = fixture.time.clone();
+        let mut active = receiving_ack(&mut fixture, |_| {
+            if !during_send {
+                time.0.set(DEADLINE);
+            }
+            Ok((Some(vec![42]), Some(FINAL_ACK)))
+        });
+        fixture.queue(vec![1], ENDPOINT);
+        if during_send {
+            fixture.io.borrow_mut().advance_time_on_send = Some((time.clone(), DEADLINE));
+        }
+
+        assert!(matches!(
+            CommandReceive::poll(&mut active, ATTEMPT, ENDPOINT, unexpected_callback),
+            Poll::Ready(Err(Failure::Timeout))
+        ));
+        let io = fixture.io.borrow();
+        assert_eq!(io.sends.len(), 3 + usize::from(during_send));
+        assert!(io.dropped);
+    }
+}
+
 #[test]
 fn filters_and_bounds_receives_then_replays_before_completing_the_command() {
     const COMMAND: &[u8] = concat!(

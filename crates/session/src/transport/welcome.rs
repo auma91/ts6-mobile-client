@@ -12,6 +12,8 @@ use crate::ChannelId;
 use std::collections::BTreeMap;
 use std::num::NonZeroU16;
 
+pub mod members;
+
 #[cfg(test)]
 mod tests;
 
@@ -66,11 +68,13 @@ pub struct InitialView {
     pub(super) channel: ChannelId,
     pub(super) rooms: Vec<Room>,
     pub(super) names: BTreeMap<ChannelId, DisplayName>,
+    member_origin: Option<members::Origin>,
 }
 
 pub struct Welcome {
     token: SetupToken,
     pending: Option<Pending>,
+    members: Option<members::Collector>,
 }
 
 impl Welcome {
@@ -81,6 +85,7 @@ impl Welcome {
                 remaining: MAX_WELCOME,
                 ..Pending::default()
             }),
+            members: None,
         }
     }
 
@@ -91,6 +96,13 @@ impl Welcome {
         if self.token != source {
             return Err(Error::Stale);
         }
+        if let Some(members) = &mut self.members {
+            members.invalidate();
+        }
+        self.decode(command)
+    }
+
+    fn decode(&mut self, command: &[u8]) -> Result<Step, Error> {
         let mut pending = self.pending.take().ok_or(Error::Finished)?;
         let step = pending.apply(self.token, command)?;
         if !matches!(step, Step::Complete(_)) {
@@ -220,6 +232,7 @@ impl Pending {
             channel,
             rooms,
             names: std::mem::take(&mut self.names),
+            member_origin: None,
         })
     }
 }

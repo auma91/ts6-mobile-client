@@ -56,6 +56,34 @@ checks both the original monotonic deadline and the license window. Use
 the material immediately on that setup and drop any pending candidate on
 cancellation. The material remains unconfirmed even when every check passes.
 
+## Disposable clientek self-check
+
+For a synthetic exchange only, use [`DisposableClientEk::prepare`](handshake/clientek.rs)
+with the solved challenge, original attempt and endpoint. Init1 checks the
+attempt, endpoint and deadline before the provider draws a fresh P-256 key
+from OS entropy (at most eight scalar draws) and a separate ten-byte alpha.
+If the deadline passes during generation, timeout takes precedence over an
+entropy error. Keep the returned pair together on the serialized setup owner. Issue
+the response locally with `first`, then consume it with `derive_candidate`.
+Drop both halves on cancellation, expiry or failure. The existing
+`OsDisposable` path still discards its key before drawing alpha.
+
+`DisposableClientEk::inspect` consumes the key and candidate on every outcome.
+It compares both original step-4 coordinates and alpha with the locally
+generated values. The candidate supplies the exact 32-byte Edwards public
+key and 54-byte beta used in agreement. The disposable key signs their
+concatenation with P-256 ECDSA and SHA-256, then leaves scope. The local
+command is `clientek ek=<public> proof=<DER signature>` with standard padded
+Base64 and each slash escaped as `\/`. The command fits in 299 bytes.
+Fresh checks of the attempt, endpoint, cancellation, original deadline
+and license window bracket both signing and local verification. Only a
+success or error returns. Only synthetic unit tests can inspect wire bytes.
+
+This self-check shows that the disposable key matches the issued point.
+Anyone can replay a signed license and supply a different beta. The proof
+does not establish server possession, grant trust, record approval, authorize
+disclosure or permit a login. There is no send path or saved identity here.
+
 ## Local agreement only
 
 [`derive_exchange`](exchange.rs) requires the original decoded reply,
@@ -138,11 +166,15 @@ establish local behavior only.
 to issue step 4, then feed a synthetic signed expansion command through
 the bridge. They compare the derived IV with the synthetic server's own
 agreement and cover source, pin, scope and deadline failures through handoff.
+[Disposable proof tests](handshake/clientek_tests.rs) decode the issued
+point and generated command, verify the exact signed bytes, substitute
+coordinates and alpha independently, and cancel at each check.
 
 ## Sources and dependencies
 
 Behavioral references from HoneyBBQ at `bbf22d8bc5323c33399cc71fb2e076588b757323`
-include the [second handshake](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/handshake/crypt-init2.ts),
+include the [clientek proof and command](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/handshake.ts),
+[second handshake](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/handshake/crypt-init2.ts),
 [license blocks](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/handshake/license.ts),
 [session cryptography](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/crypto/crypt.ts),
 [identity encoding](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/crypto/identity.ts)
