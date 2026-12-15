@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "ts6-codec-probe"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "Apache-2.0"
+
+[[bin]]
+name = "codec"
+path = "codec.rs"
+
+[dependencies]
+audiopus = { version = "=0.3.0-rc.0", features = ["coder"] }
+ts6-audio = { path = "../../crates/audio" }
