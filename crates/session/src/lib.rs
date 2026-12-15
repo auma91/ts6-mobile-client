@@ -5,6 +5,7 @@
 
 use std::num::NonZeroU64;
 
+pub mod chat;
 pub mod control;
 pub mod files;
 pub mod ports;
