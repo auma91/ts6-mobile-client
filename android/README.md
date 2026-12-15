@@ -1,6 +1,6 @@
 # Native Android preview
 
-The debug app hosts the [Compose feature](feature/README.md) with local synthetic data. The presentation adapter supplies demonstration state. It has no server, capture or media implementation. The app manifest requests no internet, microphone or camera access. The release variant is disabled until the live session and release checks are ready. A restart resets the demo.
+The debug app hosts the [Compose feature](feature/README.md) with local synthetic data. The presentation adapter supplies demonstration state. It has no server, capture or media implementation. The app manifest requests no internet, microphone or camera access. The release variant is disabled until the live session and release checks are ready. A new process resets the demo. Resizing retains the active conversation and cancels unconfirmed share requests.
 
 ## Reproduce on Windows
 
@@ -20,7 +20,7 @@ adb -s $env:ANDROID_SERIAL shell am start -W -n org.ts6mobile.preview/org.ts6mob
 adb -s $env:ANDROID_SERIAL shell am instrument -w org.ts6mobile.feature.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
-Require the runner to report all five tests passing. A successful shell exit alone can hide failed assertions. Repeat at 360 ? 720 dp light, 320 ? 640 dp dark with 200% font scale, and 1200 ? 840 dp dark. Inspect focus order, the keyboard, minimized call controls and Stop separately. Preserve failures and compare the same APK after changes to emulator settings. [Release gates](../docs/verification.md) still apply.
+Require the runner to report all nine tests passing. A successful shell exit alone can hide failed assertions. Repeat at 360 x 720 dp light, 320 x 640 dp dark with 200% font scale, and 1200 x 840 dp dark. Inspect focus order, the keyboard, minimized call controls and Stop separately. Preserve failures and compare the same APK after changes to emulator settings. [Release gates](../docs/verification.md) still apply.
 
 ## Tool and dependency boundaries
 

@@ -1,6 +1,6 @@
 # Android demo feature
 
-`org.ts6mobile.feature.ClientApp()` opens the native Material 3 Compose preview. Northstar, its conversations and its media are deterministic synthetic data. The demo keeps state in memory and uses locally drawn illustrations. Recreating the root starts a fresh demo session.
+`org.ts6mobile.feature.ClientApp()` opens the native Material 3 Compose preview. Northstar, its conversations and its media are deterministic synthetic data. The demo keeps state in memory and uses locally drawn illustrations. Activity recreation retains the call, conversation, drafts, selection and preferences in memory. It cancels pending share consent. A fresh process starts a new demo.
 
 ## Try the preview
 
@@ -14,6 +14,6 @@ The `SessionAdapter` port keeps the Compose presentation separate from the fixtu
 
 ## Verification
 
-Run `DemoSessionTest` in the feature JVM unit-test task and `ClientFlowTest` in the connected Compose test task. See the [build and emulator instructions](../README.md). The fixture tests cover denied moves, explicit unmute, scoped chat, offline send rejection and stale consent. The Compose tests cover navigation, denied permission, connection recovery, search, chat, profile and persistent Stop.
+Run `DemoSessionTest` in the feature JVM unit-test task and both `ClientFlowTest` and `ClientRecreationTest` in the connected Compose test task. See the [build and emulator instructions](../README.md). The fixture tests cover denied moves, explicit unmute, scoped chat, offline send rejection and stale consent. The Compose tests cover navigation, denied permission, connection recovery, search, chat, profile and persistent Stop.
 
 Review day and night on a narrow phone and a tablet, including IME insets, 200% text, RTL, TalkBack, keyboard traversal and disabled system animations. Keep full accessibility, device and server validation open until reviewed evidence is available.

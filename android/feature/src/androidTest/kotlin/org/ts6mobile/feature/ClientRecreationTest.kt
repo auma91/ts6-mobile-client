@@ -3,6 +3,7 @@ package org.ts6mobile.feature
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
@@ -72,6 +73,8 @@ class ClientRecreationTest {
         compose.onNodeWithContentDescription("Profile, Kai").performClick()
         compose.onNodeWithContentDescription("Settings").performClick()
         compose.onNodeWithText("Find a setting").performTextInput("appearance")
-        compose.onNodeWithText("Dark").performScrollTo().assertIsSelected()
+        compose.onNode(
+            hasText("Dark") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton),
+        ).performScrollTo().assertIsDisplayed().assertIsSelected()
     }
 }
