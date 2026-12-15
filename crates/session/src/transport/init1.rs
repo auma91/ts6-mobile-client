@@ -12,7 +12,9 @@ use std::net::SocketAddr;
 use std::num::NonZeroU32;
 
 mod puzzle;
+mod response;
 pub use puzzle::{Puzzle, SolvedChallenge};
+pub use response::{DisposableProvider, DisposablePublic, Response};
 
 #[cfg(test)]
 mod puzzle_tests;
@@ -21,6 +23,7 @@ mod tests;
 
 const CLIENT_HEADER: &[u8; 13] = b"TS3INIT1\x00\x65\x00\x00\x08";
 const SERVER_HEADER: &[u8; 11] = b"TS3INIT1\x00\x65\x08";
+const CHALLENGE_LEN: usize = 64 + 64 + 4 + 100;
 const MAX_LEVEL: u32 = 4_000_000;
 const RETRY_MS: u64 = 1_000;
 
@@ -98,6 +101,7 @@ enum State {
 /// OS-random nonce and wall time in Unix seconds. Deadlines use monotonic time.
 pub struct Opening<C> {
     clock: C,
+    revision: NonZeroU32,
     attempt: Attempt,
     endpoint: SocketAddr,
     deadline_ms: u64,
@@ -127,6 +131,7 @@ impl<C: Clock> Opening<C> {
         bytes[22..26].copy_from_slice(&nonce);
         Self {
             clock,
+            revision: build.revision,
             attempt,
             endpoint,
             deadline_ms,
@@ -198,7 +203,7 @@ impl<C: Clock> Opening<C> {
                 self.state = State::Echo;
                 Ok(None)
             }
-            (State::AwaitChallenge, [3, fields @ ..]) if fields.len() == 232 => {
+            (State::AwaitChallenge, [3, fields @ ..]) if fields.len() == CHALLENGE_LEN => {
                 self.state = State::Closed;
                 let (x, rest) = fields.split_at(64);
                 let (modulus, rest) = rest.split_at(64);
