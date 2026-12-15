@@ -9,6 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 mod files;
+mod welcome_flow;
 
 fn id(n: u64) -> NonZeroU64 {
     NonZeroU64::new(n).unwrap()
