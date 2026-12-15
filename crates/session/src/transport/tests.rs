@@ -8,6 +8,8 @@ use crate::ports::AudioSource;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+mod files;
+
 fn id(n: u64) -> NonZeroU64 {
     NonZeroU64::new(n).unwrap()
 }
@@ -545,15 +547,25 @@ fn dispatch(
     sequence: u64,
     update: Update,
 ) {
+    let (origin, seq, received) = poll_update(driver, lab, sequence, update);
+    assert_eq!(origin, control.snapshot().context);
+    control.update(origin, seq, received).unwrap();
+}
+
+fn poll_update(
+    driver: &RefCell<TestDriver>,
+    lab: &Lab,
+    sequence: u64,
+    update: Update,
+) -> (Context, u64, Update) {
     let scope = lab.registration.get().unwrap();
-    assert_eq!(scope, control.snapshot().context);
     frame(lab, scope, sequence, Incoming::Update(update));
     let event = driver.borrow_mut().poll();
     let Some((origin, Event::Update(seq, received))) = event else {
         panic!("expected {update:?} at {sequence}, got {event:?}");
     };
     assert_eq!((origin, seq, received), (scope, sequence, update));
-    control.update(origin, seq, received).unwrap();
+    (origin, seq, received)
 }
 
 #[test]
@@ -710,9 +722,7 @@ fn handoff_reconnect_timeout_allows_the_same_owner_to_retry() {
             Driver::reconnect(&driver, candidate, &slow, &mut control)
         };
         assert_eq!(result, Err(Error::Closed));
-        if !expire_in_bind {
-            assert_eq!(control.snapshot(), before);
-        }
+        assert_eq!(control.snapshot(), before);
         assert_eq!(control.snapshot().view.phase, ControlPhase::Reconnecting);
         assert_eq!(driver.borrow().phase(), Phase::Closed);
         assert_eq!(lab.registration.take().is_some(), expire_in_bind);

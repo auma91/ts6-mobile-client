@@ -1,82 +1,13 @@
+mod common;
+
+use common::{id, press, session, submit};
 use std::{
-    num::NonZeroU64,
     sync::{Arc, Barrier},
     thread,
     time::{Duration, Instant},
 };
-use ts6_audio::{
-    capture_source, playback, CaptureRegistrations, CaptureSource, PcmFrame, FRAME_MS,
-    FRAME_SAMPLES, MAX_CAPTURE_AGE_MS, RING_FRAMES,
-};
-use ts6_session::{
-    control::{
-        Capability, Command, Context, Control, Error, Evidence, Intent, Permissions, Update, SCHEMA,
-    },
-    ports::mock::{FakeClock, MockKey, MockTransport},
-};
-
-type Session = Control<MockTransport, CaptureSource, FakeClock>;
-
-fn id(n: u64) -> NonZeroU64 {
-    NonZeroU64::new(n).unwrap()
-}
-
-fn session() -> (Session, CaptureRegistrations) {
-    let candidate = Context::new(id(7), id(8), id(1));
-    let keys = MockKey {
-        server: candidate.server,
-        identity: candidate.identity,
-        locked: false,
-    };
-    let (source, registrations) = capture_source();
-    let channel = id(9);
-    let mut session = Control::ready(
-        candidate,
-        channel,
-        &keys,
-        MockTransport::default(),
-        source,
-        FakeClock::default(),
-    )
-    .unwrap();
-    let context = session.snapshot().context;
-    session
-        .update(
-            context,
-            1,
-            Update::Permissions(
-                channel,
-                Permissions {
-                    talk: Capability::Available(Evidence::Synthetic),
-                    ..Permissions::default()
-                },
-            ),
-        )
-        .unwrap();
-    session
-        .update(context, 2, Update::MicPermission(true))
-        .unwrap();
-    (session, registrations)
-}
-
-fn submit(session: &mut Session, request: u64, intent: Intent) {
-    session
-        .submit(Command {
-            context: session.snapshot().context,
-            id: id(request),
-            intent,
-            schema: SCHEMA,
-        })
-        .unwrap();
-}
-
-fn press(session: &mut Session, request: u64) {
-    submit(
-        session,
-        request,
-        Intent::Press(session.snapshot().view.capture_generation),
-    );
-}
+use ts6_audio::{playback, PcmFrame, FRAME_MS, FRAME_SAMPLES, MAX_CAPTURE_AGE_MS, RING_FRAMES};
+use ts6_session::control::{Command, Error, Intent, SCHEMA};
 
 // Original deterministic 1 kHz triangle wave sampled at 48 kHz.
 fn tone() -> PcmFrame {
