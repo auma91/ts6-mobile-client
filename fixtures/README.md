@@ -7,7 +7,7 @@ python scripts/check_contract.py
 cargo test --locked --offline -p ts6-session --features fixtures --test ports
 ```
 
-Pass `--kotlinc <path-to-kotlinc>` to the Python command for the JVM comparison. On Windows, Android Studio may include `plugins/Kotlin/kotlinc/bin/kotlinc.bat`. Put Java on PATH. Kotlin compares all four Rust traces against the expected values and checks privacy invariants and contiguous revisions. The JVM check must reject traces with false acceptance, a missing timeout error, missing or reordered revisions, a changed intermediate outcome, an admitted stale callback or altered capability evidence in a snapshot or delta. Android ABI and generated binding checks run separately.
+Pass `--kotlinc <path-to-kotlinc>` to the Python command for the JVM comparison. On Windows, Android Studio may include `plugins/Kotlin/kotlinc/bin/kotlinc.bat`. Put Java on PATH. Kotlin compares all five Rust traces against the expected values and checks privacy invariants and contiguous revisions. The JVM check rejects corrupted traces that alter acknowledgements, deadlines, revision order, capability evidence, move reasons, retry conditions or broadcast outcomes. It also rejects changes that drop recovered outcomes or reopen capture after resync. Android ABI and generated binding checks run separately.
 
 The [SHA-256 manifest](session.sha256) covers the UTF-8 input files including headers and final LF. Normalize CRLF to LF before hashing for older Windows checkouts. The Python check runs the locked offline Rust suite with all features, compares each version's two emitted traces against the expected columns and prints a digest for one pass. For each snapshot hash concatenate all columns after the first four, separated by tabs, with one LF per row and no header. Keep old vectors intact when introducing a new version.
 
@@ -52,8 +52,8 @@ Get-FileHash "$out\classes.dex" | Format-List
 
 1. Select the test emulator explicitly using `adb -s <emulator>` for each operation. Check `shell getprop ro.product.cpu.abilist` and `shell getprop ro.dalvik.vm.native.bridge`. Record translation separately from native hardware.
 2. For each supported ABI, push only the just-built test executables printed by Cargo into a fresh directory under `/data/local/tmp`. Set their mode to 555. Run each with `--test-threads=1 --show-output`. Require exit zero for the unit, replay and port suites.
-3. Compare the lines beginning with `TS6` and a tab against the Windows output of `cargo test --workspace --all-features --locked --offline -- --show-output`. Compare in order **within each version** since Cargo may run the binaries in different orders. Require 70 v1, 78 v2, 100 v3 and 48 v4 rows, including both passes.
-4. To test ART, retain the DEX from the reader build, put it at the test root with mode 444 and place all four TSVs under `fixtures/`. From that root feed the Android rows without their leading `TS6` field and tab into `CLASSPATH=classes.dex dalvikvm ContractReaderKt`. Require all four versions to pass. Run one negative replay with the first `uncertain` outcome replaced by `accepted` and another with the first `+:2,+:3` capability field replaced by `+:1,+:3`. Require a nonzero exit with a snapshot mismatch for each. Discard the test emulator state.
+3. Compare the lines beginning with `TS6` and a tab against the Windows output of `cargo test --workspace --all-features --locked --offline -- --show-output`. Compare in order **within each version** since Cargo may run the binaries in different orders. Require 70 v1, 78 v2, 100 v3, 48 v4 and 104 v5 rows, including both passes.
+4. To test ART, retain the DEX from the reader build, put it at the test root with mode 444 and place all five TSVs under `fixtures/`. From that root feed the Android rows without their leading `TS6` field and tab into `CLASSPATH=classes.dex dalvikvm ContractReaderKt`. Require all five versions to pass. Run one negative replay with the first `uncertain` outcome replaced by `accepted` and another with the first `+:2,+:3` capability field replaced by `+:1,+:3`. Require a nonzero exit with a snapshot mismatch for each. Discard the test emulator state.
 
 This tests the native Rust executables and the separate Kotlin reader. Generated bindings, app packaging, user interface, devices and live interoperability have their own gates.
 
@@ -136,3 +136,21 @@ The `capabilities` action takes the current channel in A and a scenario in B. Ev
 | 4 | `!:2:2` | `!:2:2` |
 
 Changing only evidence or a reason publishes a delta and preserves capture authorization. An identical update leaves the revision unchanged. Revoking availability closes the affected gate and purges microphone samples when talk is revoked. Placement changes, disconnect and close reset both feature capabilities to unknown. Once reconnect admits a candidate for key unlock, that epoch is spent even if unlock fails. Unlock failure disconnects that candidate and preserves the published context and revision. Later attempts must use a higher epoch.
+
+## Version 5
+
+[Session v5](session-v5.tsv) exercises control schema 4. A move denial includes the original receipt identity and target. The adapter emits `MoveDenied` with a reason it can establish for that request. A legacy negative `Ack` retains the generic `Denied` outcome. A contradictory acknowledgement or placement still requires resynchronization.
+
+| Move denial code | Reason | Retry code | Condition for a new user request |
+| --- | --- | --- | --- |
+| 1 | Channel full | 1 | Space is available |
+| 2 | Password required | 2 | Supply a password |
+| 3 | Password rejected | 2 | Supply a corrected password |
+| 4 | Missing permission | 3 | Authorization has changed |
+| 5 | Unspecified | 4 | No retry guidance is available |
+
+The engine never retries a move automatically. Denials carry only stable codes and opaque IDs. The broadcast result codes are 1 for started after consent and negotiated startup, 2 for picker canceled, 3 for failed and 4 for unconfirmed on a legacy negative callback. Only a matching confirmed start opens sharing. Lifecycle and privacy actions can close it before a callback, after which that callback is rejected.
+
+Each delta and snapshot contains the latest movement receipt and the latest reported broadcast result. The latter remains available until another broadcast result replaces it, even across reconnect. Use the full original context and request ID to correlate it with the intent. Use the current share state to render capture activity. After `Resync`, fetch the current snapshot and call `terminal_receipts(snapshot.cursor())` to recover earlier unacknowledged move outcomes. Handle and acknowledge them by original identity. If the cursor has advanced, fetch a fresh snapshot before reading the list. The bounds remain 64 changes, 32 KiB of change payloads and 64 write receipts including reserved pending slots.
+
+V5 encodes a typed move denial as `epoch:request:channel:denied:reason:retry` and a broadcast result as `epoch:request:outcome`. It appends the broadcast result to each v4 delta and adds the broadcast result and comma-separated terminal receipts before the snapshot's probe column. The `deny_move` and `broadcast_complete` actions take the request ID and a result code. `duplicate_denial` reuses the last event sequence, `overflow` publishes A safety interruptions before the next read and `ack_receipt` acknowledges a receipt in its original epoch. The vectors cover late and stale callbacks, overflow, reconnect and capture staying closed during recovery.

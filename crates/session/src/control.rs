@@ -12,7 +12,7 @@ mod tests;
 #[cfg(any(test, feature = "fixtures"))]
 use crate::ports::mock::{FakeClock, MockAudio, MockTransport};
 
-pub const SCHEMA: u32 = 3;
+pub const SCHEMA: u32 = 4;
 pub const HISTORY: usize = 64;
 /// Pending writes reserve capacity until their terminal receipts are acknowledged.
 pub const RECEIPT_CAPACITY: usize = 64;
@@ -118,6 +118,38 @@ pub enum DenialReason {
     PermissionMissing = 2,
 }
 
+/// Stable, request-specific reasons supplied by the server for a denied move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum MoveDenial {
+    Full = 1,
+    PasswordRequired = 2,
+    PasswordRejected = 3,
+    PermissionMissing = 4,
+    Unspecified = 5,
+}
+
+/// Conditions for submitting a new move at the user's request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum MoveRetry {
+    WhenSpaceAvailable = 1,
+    WithPassword = 2,
+    AfterPermissionChange = 3,
+    Unknown = 4,
+}
+
+impl MoveDenial {
+    pub fn retry(self) -> MoveRetry {
+        match self {
+            Self::Full => MoveRetry::WhenSpaceAvailable,
+            Self::PasswordRequired | Self::PasswordRejected => MoveRetry::WithPassword,
+            Self::PermissionMissing => MoveRetry::AfterPermissionChange,
+            Self::Unspecified => MoveRetry::Unknown,
+        }
+    }
+}
+
 /// Stable codes for an unavailable feature path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
@@ -182,13 +214,17 @@ pub enum Update {
     Placement(ChannelId),
     Permissions(ChannelId, Permissions),
     MicPermission(bool),
+    /// Legacy acknowledgement with no request-specific reason.
     Ack(RequestId, bool),
     /// Authoritative placement bundled with a positive ACK for a move request.
     MoveConfirmed(RequestId, ChannelId),
-    /// True only after both picker consent and negotiated media startup.
+    /// Legacy callback. True requires both picker consent and negotiated media startup.
+    /// False gives no reason.
     BroadcastResult(RequestId, bool),
     Interrupted,
     Lost,
+    MoveDenied(RequestId, MoveDenial),
+    BroadcastCompleted(RequestId, BroadcastOutcome),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,6 +235,18 @@ pub enum Outcome {
     Uncertain,
     /// Local transfer cleanup completed. Server completion and rollback remain unverified.
     Aborted,
+    MoveDenied(MoveDenial),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum BroadcastOutcome {
+    /// Both picker consent and negotiated media startup were confirmed.
+    Started = 1,
+    Canceled = 2,
+    Failed = 3,
+    /// A legacy callback said startup did not complete.
+    Unconfirmed = 4,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,6 +259,12 @@ pub struct Receipt {
 pub struct ReceiptId {
     pub context: Context,
     pub request: RequestId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BroadcastReceipt {
+    pub identity: ReceiptId,
+    pub outcome: BroadcastOutcome,
 }
 
 impl Receipt {
@@ -242,6 +296,8 @@ pub struct View {
     pub movement: Option<Receipt>,
     pub message: Option<Receipt>,
     pub transfer: Option<Receipt>,
+    /// Latest reported broadcast outcome, independent of current capture state.
+    pub broadcast_result: Option<BroadcastReceipt>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -342,6 +398,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
             movement: None,
             message: None,
             transfer: None,
+            broadcast_result: None,
         };
         Ok(Self {
             state: Snapshot {
@@ -772,37 +829,35 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         }
     }
 
-    fn acknowledge_move(
-        &mut self,
-        id: RequestId,
-        target: ChannelId,
-        accepted: bool,
-    ) -> Result<(), Error> {
-        let placed = self.state.view.channel == Some(target);
+    fn acknowledge_move(&mut self, id: RequestId, target: ChannelId) -> Result<(), Error> {
         if self.move_acknowledged {
-            if accepted {
-                return Err(Error::Duplicate);
-            }
-            self.end(Phase::Reconnecting);
-            return Ok(());
+            return Err(Error::Duplicate);
         }
         self.transport.complete(self.state.context, id);
-        if accepted {
-            self.move_acknowledged = true;
-            if placed {
-                self.finish_write(Write::Move, Outcome::Accepted);
-            }
-        } else if placed {
-            self.end(Phase::Reconnecting);
-        } else {
-            self.finish_write(Write::Move, Outcome::Denied);
-            self.apply(Event::MoveResult(id, false));
+        self.move_acknowledged = true;
+        if self.state.view.channel == Some(target) {
+            self.finish_write(Write::Move, Outcome::Accepted);
         }
         Ok(())
     }
 
+    fn deny_move(&mut self, id: RequestId, target: ChannelId, reason: Option<MoveDenial>) {
+        if !self.move_acknowledged {
+            self.transport.complete(self.state.context, id);
+        }
+        if self.move_acknowledged || self.state.view.channel == Some(target) {
+            self.end(Phase::Reconnecting);
+        } else {
+            self.finish_write(
+                Write::Move,
+                reason.map_or(Outcome::Denied, Outcome::MoveDenied),
+            );
+            self.apply(Event::MoveResult(id, false));
+        }
+    }
+
     /// Sequence is the adapter's ordered event ID within the current epoch.
-    /// An unmatched move ACK returns `WrongTarget` after applying its placement.
+    /// An unmatched paired move result returns `WrongTarget` after applying placement.
     pub fn update(&mut self, context: Context, sequence: u64, update: Update) -> Result<(), Error> {
         self.check_event(context, sequence)?;
         let view = self.state.view;
@@ -849,7 +904,11 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                 };
                 if let Some((_, target)) = self.pending_move().filter(|(pending, _)| *pending == id)
                 {
-                    self.acknowledge_move(id, target, accepted)?;
+                    if accepted {
+                        self.acknowledge_move(id, target)?;
+                    } else {
+                        self.deny_move(id, target, None);
+                    }
                 } else if matches_pending(before.message, id) {
                     self.finish_write(Write::Message, result);
                     self.transport.complete(context, id);
@@ -859,6 +918,13 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                 } else {
                     return Err(Error::WrongTarget);
                 }
+            }
+            Update::MoveDenied(id, reason) => {
+                let Some((_, target)) = self.pending_move().filter(|(pending, _)| *pending == id)
+                else {
+                    return Err(Error::WrongTarget);
+                };
+                self.deny_move(id, target, Some(reason));
             }
             Update::MoveConfirmed(id, channel) => {
                 let Some((_, target)) = self.pending_move().filter(|(pending, _)| *pending == id)
@@ -871,16 +937,31 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                     self.end(Phase::Reconnecting);
                 } else {
                     if !self.move_acknowledged {
-                        self.acknowledge_move(id, channel, true)?;
+                        self.acknowledge_move(id, channel)?;
                     }
                     self.place(channel);
                 }
             }
-            Update::BroadcastResult(id, accepted) => {
+            Update::BroadcastResult(id, _) | Update::BroadcastCompleted(id, _) => {
                 if before.share != Share::Choosing(id) {
                     return Err(Error::WrongTarget);
                 }
-                self.apply(Event::BroadcastResult(id, accepted));
+                let outcome = match update {
+                    Update::BroadcastCompleted(_, outcome) => outcome,
+                    Update::BroadcastResult(_, true) => BroadcastOutcome::Started,
+                    _ => BroadcastOutcome::Unconfirmed,
+                };
+                self.apply(Event::BroadcastResult(
+                    id,
+                    outcome == BroadcastOutcome::Started,
+                ));
+                self.state.view.broadcast_result = Some(BroadcastReceipt {
+                    identity: ReceiptId {
+                        context,
+                        request: id,
+                    },
+                    outcome,
+                });
             }
             Update::Interrupted => self.apply(Event::Interrupted),
             Update::Lost => self.end(Phase::Reconnecting),
