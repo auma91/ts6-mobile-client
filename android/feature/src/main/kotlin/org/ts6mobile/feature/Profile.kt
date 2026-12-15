@@ -4,7 +4,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
@@ -122,9 +121,8 @@ internal fun Settings(
     openConnection: () -> Unit,
     openIdentity: () -> Unit,
     back: () -> Unit,
-) = BoxWithConstraints(Modifier.fillMaxSize()) {
+) {
     val p = LocalPalette.current
-    val short = maxHeight < 240.dp
     var appearanceExpanded by remember { mutableStateOf(false) }
     val voice = listOf(
         Setting("Microphone", if (micAllowed) "Demo permission on" else "Demo permission off", Glyph.Mic, openMic, "audio permissions"),
@@ -137,7 +135,8 @@ internal fun Settings(
     val groups = mapOf("VOICE" to voice, "PERSONAL" to personal).mapValues { (_, settings) ->
         settings.filter { it.matches(query.trim()) }
     }.filterValues { it.isNotEmpty() }
-    Column(Modifier.fillMaxSize()) {
+    val scroll = rememberScrollState()
+    SearchPane(controls = { short ->
         if (!short) PageTitle("Settings", "Local demo", leading = { GlyphButton(Glyph.Back, "Back", back) })
         Row(
             Modifier.fillMaxWidth().padding(start = if (short) 8.dp else 16.dp, end = 16.dp),
@@ -146,8 +145,9 @@ internal fun Settings(
             if (short) GlyphButton(Glyph.Back, "Back", back)
             Finder(query, search, "Find a setting", Modifier.weight(1f), short = short, showSearchIcon = !short)
         }
+    }) { modifier, short ->
         Column(
-            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(top = if (short) 4.dp else 12.dp),
+            modifier.verticalScroll(scroll).padding(top = if (short) 4.dp else 12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             if (short) Text(
