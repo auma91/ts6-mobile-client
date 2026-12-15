@@ -99,8 +99,8 @@ fn check_activation() {
         press(&mut session, 1);
         let (mut input, mut sender) = registrations.take_voice_activation(settings).unwrap();
         calls.capture(&mut input, &quiet, 0, 0);
-        calls.capture(&mut input, &loud, 20, 1);
-        calls.capture(&mut input, &loud[..480], 50, 1);
+        calls.capture(&mut input, &loud[..480], 20, 0);
+        calls.capture(&mut input, &loud, 30, 2);
         assert_eq!(
             sender.transmit_next(&session, 60, |pcm, ms| (*pcm, ms)),
             Some(([1000; FRAME_SAMPLES], 20))
