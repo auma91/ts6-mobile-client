@@ -35,7 +35,7 @@ pub(crate) struct Gate {
     settings: VoiceActivation,
     frame_start_ms: u64,
     expected_start_ms: u64,
-    observed_start_ms: u64,
+    observed_start_ms: Option<u64>,
     last_slice: Option<(u64, usize)>,
     active: bool,
     remaining: u8,
@@ -47,7 +47,7 @@ impl Gate {
             settings,
             frame_start_ms: 0,
             expected_start_ms: 0,
-            observed_start_ms: 0,
+            observed_start_ms: None,
             last_slice: None,
             active: false,
             remaining: 0,
@@ -74,13 +74,17 @@ impl Gate {
             let Some(offset) = Self::offset(self.expected_start_ms, pending, timestamp) else {
                 return false;
             };
-            self.observed_start_ms = timestamp.saturating_sub(offset);
+            // The first observation anchors this frame. A later fragment
+            // cannot shift the next boundary by spending rounding twice.
+            self.observed_start_ms
+                .get_or_insert(timestamp.saturating_sub(offset));
             if pending == 0 {
+                self.expected_start_ms = timestamp;
                 self.frame_start_ms = Self::align(self.frame_start_ms, timestamp);
             }
         } else {
             self.expected_start_ms = timestamp;
-            self.observed_start_ms = timestamp;
+            self.observed_start_ms = Some(timestamp);
             self.frame_start_ms = timestamp;
         }
         self.last_slice = Some((timestamp, length));
@@ -98,7 +102,11 @@ impl Gate {
     }
 
     pub(crate) fn decide(&mut self, pcm: &PcmFrame) -> Decision {
-        let Some(next) = self.observed_start_ms.checked_add(FRAME_MS) else {
+        let anchor = self
+            .observed_start_ms
+            .take()
+            .unwrap_or(self.expected_start_ms);
+        let Some(next) = anchor.checked_add(FRAME_MS) else {
             return Decision::Close;
         };
         let Some(nominal) = self.frame_start_ms.checked_add(FRAME_MS) else {
@@ -106,7 +114,6 @@ impl Gate {
         };
         self.frame_start_ms = Self::align(nominal, next);
         self.expected_start_ms = next;
-        self.observed_start_ms = next;
         // Compare squared RMS without division or rounding. Even i16::MIN
         // squares in i32, and the 960-sample sum is at most 960 * 2^30.
         let energy: u64 = pcm.iter().map(|&s| i32::from(s).pow(2) as u64).sum();
