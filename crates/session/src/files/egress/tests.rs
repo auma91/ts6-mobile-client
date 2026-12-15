@@ -25,6 +25,7 @@ fn endpoint(n: u8) -> SocketAddr {
 enum Step {
     Register,
     RegisteredInspect,
+    AfterClockRead,
     Submit,
     Cancel,
     Inspect,
@@ -34,7 +35,9 @@ enum Step {
     AfterWrite,
     Open,
     Read,
+    PrepareStage,
     Stage,
+    PreparePublish,
     Publish,
     Cleanup,
 }
@@ -168,7 +171,12 @@ impl Transport for Lab {
 
 impl Clock for Lab {
     fn now_ms(&self) -> u64 {
-        self.record().now
+        let mut log = self.record();
+        let now = log.now;
+        if let Some(request) = log.registrations.last().map(|(id, _)| id.request) {
+            log.advance(Step::AfterClockRead, request);
+        }
+        now
     }
 }
 
@@ -211,16 +219,25 @@ impl FileIo for Lab {
         Ok(usize::from(!log.staged.contains(&id)))
     }
 
-    fn stage(&mut self, id: ReceiptId, _: &[u8]) -> Result<(), IoError> {
+    fn stage(&mut self, id: ReceiptId, _: &[u8], deadline: IoDeadline<'_>) -> Result<(), IoError> {
+        self.record().advance(Step::PrepareStage, id.request);
+        deadline.check()?;
         let mut log = self.record();
         log.staged.push(id);
         log.advance(Step::Stage, id.request);
         Ok(())
     }
 
-    fn publish(&mut self, id: ReceiptId, _: Offer) -> Result<(), PublishError> {
+    fn publish(
+        &mut self,
+        id: ReceiptId,
+        _: Offer,
+        deadline: IoDeadline<'_>,
+    ) -> Result<(), PublishError> {
+        assert!(self.record().staged.contains(&id));
+        self.record().advance(Step::PreparePublish, id.request);
+        deadline.check().map_err(|_| PublishError::Expired)?;
         let mut log = self.record();
-        assert!(log.staged.contains(&id));
         log.published.push(id);
         log.advance(Step::Publish, id.request);
         Ok(())
@@ -442,6 +459,45 @@ fn a_timeout_due_during_final_inspection_can_invalidate_the_offer_before_send() 
 }
 
 #[test]
+fn cancellation_during_control_admission_cannot_submit_a_revoked_offer() {
+    for denied in [true, false] {
+        let (mut files, lab) = client();
+        let first = admit(&mut files, 1, Direction::Download);
+        let offer = files
+            .offer(Selection {
+                direction: Direction::Upload,
+                file: id(2),
+                local: id(102),
+            })
+            .unwrap();
+        // Files samples just before the first ACK expires. Control sees it due.
+        lab.record().now = control::ACK_TIMEOUT_MS - 1;
+        lab.record().expire = Some((Step::AfterClockRead, id(2), control::ACK_TIMEOUT_MS));
+        if denied {
+            lab.record().deny_on = Some(Step::Cancel);
+        } else {
+            lab.record().revise_on = Some(Step::Cancel);
+        }
+        let sends = lab.record().sends;
+        let result = files.approve(offer, id(2));
+        let submitted = lab.record().sends - sends;
+        assert_eq!(submitted, 0);
+        assert_eq!(result, Err(control::Error::Stale.into()));
+        assert_eq!(lab.record().denied, denied);
+        assert_eq!(lab.record().revision, u64::from(!denied));
+        assert_eq!(
+            files.control().transfer_outcome(first.id),
+            Some(Outcome::Uncertain)
+        );
+        assert_eq!(files.progress().unwrap().id, first.id);
+        assert!(files.active_progress().next().is_none());
+        assert!(lab.record().registrations.is_empty());
+        assert!(lab.record().negotiations.is_empty());
+        lab.no_attempts();
+    }
+}
+
+#[test]
 fn submit_changes_retire_the_new_negotiation_before_returning_its_receipt() {
     for denied in [true, false] {
         let (mut files, lab) = client();
@@ -592,6 +648,53 @@ fn token_write_rechecks_the_earlier_deadline_inside_the_callback() {
         assert_eq!(log.drops, [route.id]);
         assert!(log.registrations.is_empty() && log.tokens.is_empty());
         assert!(log.writes.is_empty() && log.staged.is_empty());
+    }
+}
+
+#[test]
+fn data_preparation_cannot_send_at_the_effective_deadline() {
+    check_preparation(Step::PrepareStage, Direction::Upload, 0);
+}
+
+#[test]
+fn data_preparation_cannot_publish_at_the_effective_deadline() {
+    check_preparation(Step::PreparePublish, Direction::Download, 1);
+}
+
+fn check_preparation(step: Step, direction: Direction, offset: u64) {
+    // Publication gets the renewed idle interval after a timely first chunk.
+    let idle = if offset == 1 { 120 } else { 100 };
+    for (absolute, boundary, error) in [
+        (200, idle, Error::IdleTimeout),
+        (idle, idle, Error::IdleTimeout),
+        (50, 50, control::Error::Stale.into()),
+    ] {
+        let (mut files, lab) = client();
+        let route = Route {
+            deadline_ms: absolute,
+            ..admit(&mut files, 1, direction)
+        };
+        ack(&mut files, route, 1);
+        files.approve_endpoint(route).unwrap();
+        files.connect_transfer(route.id).unwrap();
+        assert_eq!(files.poll_transfer(route.id), Poll::Ready(Ok(())));
+        if offset == 1 {
+            lab.record().now = 20;
+            files.pump(route.id, 0).unwrap();
+        }
+        lab.record().now = boundary - 1;
+        lab.record().expire = Some((step, route.file, boundary));
+        files.pump(route.id, offset).unwrap();
+        let progress = files.progress().unwrap();
+        assert_eq!(progress.bytes, offset);
+        assert_eq!(progress.status, Status::Failed(error));
+        let log = lab.record();
+        assert!(log.expire.is_none());
+        assert_eq!(log.staged.len() as u64, offset);
+        assert!(log.published.is_empty());
+        assert_eq!(log.cleaned, [route.id]);
+        assert_eq!(log.drops, [route.id]);
+        assert!(log.registrations.is_empty());
     }
 }
 
@@ -1130,6 +1233,7 @@ fn no_callback_retains_an_expired_socket_or_renews_an_expired_idle_budget() {
             assert_eq!(log.writes, [route.id]);
         }
         if step == Step::Publish {
+            assert_eq!(log.published, [route.id]);
             assert_eq!(files.progress().unwrap().status, Status::Uncertain);
         } else {
             assert_eq!(
@@ -1279,11 +1383,11 @@ fn driver_binds_before_send_and_cannot_retarget_a_cancelled_callback_or_ack() {
     assert_eq!(driver.borrow_mut().poll(), None);
     lab.no_attempts();
     lab.respond(next.id, next);
-    let ack = Incoming::Update(Update::Ack(next.id.request, true));
-    frame(candidate, 4, ack);
+    let ack = || Incoming::Update(Update::Ack(next.id.request, true));
+    frame(candidate, 4, ack());
     assert_eq!(driver.borrow_mut().poll(), None);
     assert!(files.approve_endpoint(next).is_err());
-    frame(next.id.context, 4, ack);
+    frame(next.id.context, 4, ack());
     let Some((scope, Event::Update(seq, update))) = driver.borrow_mut().poll() else {
         panic!("missing scoped acknowledgement")
     };
@@ -1292,7 +1396,7 @@ fn driver_binds_before_send_and_cannot_retarget_a_cancelled_callback_or_ack() {
     files.approve_endpoint(next).unwrap();
     files.connect_transfer(next.id).unwrap();
     assert_eq!(files.poll_transfer(next.id), Poll::Ready(Ok(())));
-    frame(scope, 5, ack);
+    frame(scope, 5, ack());
     assert_eq!(driver.borrow_mut().poll(), None);
     assert!(files.connect_transfer(next.id).is_err());
     files.close();
