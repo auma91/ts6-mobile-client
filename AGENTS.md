@@ -12,4 +12,4 @@ Use `$ts6-project-workflow` for planning and tracking project work. [BACKLOG.md]
 
 Use PStack selectively. Follow [model routing](docs/pstack-routing.md) for every delegation. Use a separate GPT-6.3 Astra principal for planning and major decisions. Only pinned Sol workers may research, compete, implement or review. Stop dispatch if verification fails.
 
-Give each writing agent its own worktree and branch. Review its diff, verify the issue’s acceptance criteria, and link the evidence in the PR. [Engineering setup](docs/engineering-setup.md) covers bootstrap, integration, and recovery.
+Give each writing agent its own worktree and branch. Review its diff, verify the issue’s acceptance criteria, and link the evidence in the PR. [Engineering setup](docs/engineering-setup.md) covers bootstrap and recovery. Follow [verified delivery](docs/delivery.md) for scheduling and automatic routine merges. Keep releases and consequential decisions with the owner. Use `$ts6-progress` for product updates.

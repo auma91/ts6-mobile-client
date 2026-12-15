@@ -1,0 +1,202 @@
+"""Coordinator-only GitHub delivery. Read-only unless --land is given.
+
+Run a reviewed copy, never a script taken from a PR under evaluation.
+See docs/delivery.md for independent review evidence and escalation boundaries.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+REPO = "auma91/ts6-mobile-client"
+OWNER = "auma91"
+CONTEXT = "ts6/independent-review"
+ACTIONS = 15368
+OID = re.compile("[0-9a-f]{40}")
+QUERY = """query($n:Int!) {
+  repository(owner:"auma91", name:"ts6-mobile-client") {
+    pullRequest(number:$n) {
+      id state isDraft headRefOid baseRefOid baseRefName headRefName
+      author {login} headRepository {nameWithOwner} mergeable reviewDecision
+      autoMergeRequest {enabledAt}
+      reviewThreads(first:100) {nodes {isResolved} pageInfo {hasNextPage}}
+      latestReviews(first:100) {nodes {state} pageInfo {hasNextPage}}
+      reviewRequests(first:1) {totalCount}
+    }
+  }
+}"""
+
+
+class Hold(Exception):
+    pass
+
+
+def require(condition, reason):
+    if not condition:
+        raise Hold(reason)
+
+
+def api(path, method="GET", **data):
+    cmd = ["gh", "api", "--hostname", "github.com", "--method", method,
+           "graphql" if path == "graphql" else f"repos/{REPO}/{path}"]
+    if data:
+        cmd += ["--input", "-"]
+    result = subprocess.run(cmd, input=json.dumps(data) if data else None, capture_output=True,
+                            text=True, encoding="utf-8", timeout=45)
+    require(result.returncode == 0, f"GitHub {method} {path} failed. Recheck live state before retry.")
+    value = json.loads(result.stdout)
+    require(not isinstance(value, dict) or not value.get("errors"), "GitHub returned partial data")
+    return value
+
+
+def pull(number):
+    return api("graphql", "POST", query=QUERY, variables={"n": number})["data"]["repository"]["pullRequest"]
+
+
+def check_pr(pr, head, base):
+    require(pr["state"] == "OPEN" and pr["baseRefName"] == "master", "Expected open PR to master")
+    require(pr["headRefOid"] == head and pr["baseRefOid"] == base, "Revision changed")
+    require(pr["author"]["login"] == OWNER and pr["headRepository"]["nameWithOwner"] == REPO
+            and pr["headRefName"].startswith("codex/"), "Only project-owned codex branches")
+    require(pr["mergeable"] == "MERGEABLE" and not pr["autoMergeRequest"], "Conflict, unknown or already queued")
+    require(pr["reviewDecision"] in (None, "APPROVED") and pr["reviewRequests"]["totalCount"] == 0,
+            "Review still requested or changes required")
+    for key in ("reviewThreads", "latestReviews"):
+        require(not pr[key]["pageInfo"]["hasNextPage"], "Review list incomplete")
+    require(all(t["isResolved"] for t in pr["reviewThreads"]["nodes"]), "Unresolved conversation")
+    require(all(r["state"] != "CHANGES_REQUESTED" for r in pr["latestReviews"]["nodes"]),
+            "Requested changes remain")
+
+
+def check_rules(rules):
+    require(any(rule["type"] == "pull_request" and rule["parameters"]["required_review_thread_resolution"]
+                for rule in rules), "Required PR protection missing")
+    checks = {(item["context"], item.get("integration_id"))
+              for r in rules if r["type"] == "required_status_checks"
+              and r["parameters"]["strict_required_status_checks_policy"]
+              for item in r["parameters"]["required_status_checks"]}
+    require(("repository-setup", ACTIONS) in checks and any(name == CONTEXT for name, _ in checks),
+            "Required checks or strict up-to-date policy missing")
+
+
+def check_runs(runs, statuses, head, required):
+    require(runs["total_count"] == len(runs["check_runs"]) and len(statuses["statuses"]) < 100,
+            "Incomplete check list")
+    passed = set()
+    for run in runs["check_runs"]:
+        require(run["head_sha"] == head and run["status"] == "completed"
+                and run["conclusion"] == "success", "A check is pending or did not pass")
+        require(run["name"] != CONTEXT, "Unexpected duplicate review check")
+        if run["app"]["id"] == ACTIONS:
+            passed.add(run["name"])
+    require(required <= passed, "Missing required Actions checks: " + ", ".join(sorted(required - passed)))
+    for status in statuses["statuses"]:
+        if status["context"] == CONTEXT:
+            require(status["creator"]["login"] == OWNER, "Unexpected review publisher")
+        else:
+            require(status["state"] == "success", "External status is pending or failed")
+
+
+def nonempty(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def check_record(record, number, head, base):
+    require(record["repo"] == REPO and record["pr"] == number and record["head"] == head
+            and record["base"] == base, "Evidence is for another change")
+    require(record["scope"] in ("routine", "owner-approved"), "Owner decision required")
+    if record["scope"] == "owner-approved":
+        require(nonempty(record["owner_decision"]), "Missing owner decision")
+    require(record["blockers"] == [] and record["approved"] is True, "Unresolved product or safety gate")
+    require(all(nonempty(record[key]) for key in ("acceptance", "verification", "privacy")),
+            "Missing acceptance, test or privacy evidence")
+    require(isinstance(record["implementation"], list) and record["implementation"]
+            and all(nonempty(i) for i in record["implementation"]), "Missing implementer identities")
+    people = {i.strip().casefold() for i in record["implementation"]}
+    reports = set()
+    require(len(record["reviews"]) == 2, "Two blind Sol reviews required")
+    for review in record["reviews"]:
+        reviewer = review["worker"].strip().casefold()
+        require(reviewer and reviewer not in people, "Duplicate reviewer or self-review")
+        people.add(reviewer)
+        require(review["head"] == head and review["base"] == base and review["result"] == "PASS"
+                and review["findings"] == [], "Stale or incomplete review")
+        require(review["model"] == "gpt-6.2-sol" and review["effort"] == "high"
+                and review["guard_verified"] is True, "Unverified reviewer routing")
+        require(nonempty(review["report"]), "Missing independent report")
+        reports.add(hashlib.sha256(review["report"].strip().encode()).hexdigest())
+    require(len(reports) == 2, "Duplicate report")
+    return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+
+
+def verify(number, head, base):
+    pr = pull(number)
+    check_pr(pr, head, base)
+    check_rules(api("rules/branches/master"))
+    comparison = api(f"compare/{base}...{head}?per_page=1")
+    require(comparison["status"] == "ahead" and comparison["merge_base_commit"]["sha"] == base,
+            "Refresh from master and repeat verification")
+    tree = api(f"git/trees/{head}")
+    require(not tree["truncated"], "Incomplete root tree")
+    required = {"repository-setup"}
+    if any(item["path"] == "Cargo.toml" for item in tree["tree"]):
+        required.add("session-contract")
+    check_runs(api(f"commits/{head}/check-runs?per_page=100"),
+               api(f"commits/{head}/status?per_page=100"), head, required)
+    return pr
+
+
+def deliver(number, head, base, record=None, land=False):
+    require(number > 0 and OID.fullmatch(head) and OID.fullmatch(base), "Use full head and master SHAs")
+    require(not land or record is not None, "Cannot merge without independent review")
+    digest = check_record(record, number, head, base) if record is not None else None
+    pr = verify(number, head, base)
+    if not land:
+        print("Read-only checks passed.", "Review record validated." if digest else "Review record still required.")
+        return
+    require(api("user")["login"] == OWNER, "Wrong coordinator account")
+    if pr["isDraft"]:
+        mutation = """mutation($id:ID!) {
+          markPullRequestReadyForReview(input:{pullRequestId:$id}) {pullRequest {isDraft headRefOid}}
+        }"""
+        ready = api("graphql", "POST", query=mutation, variables={"id": pr["id"]})
+        changed = ready["data"]["markPullRequestReadyForReview"]["pullRequest"]
+        require(not changed["isDraft"] and changed["headRefOid"] == head, "PR changed on promotion")
+    pr = verify(number, head, base)
+    require(not pr["isDraft"], "PR returned to draft")
+    # No private identity, raw reviewer message or local path may leave the machine.
+    api(f"statuses/{head}", "POST", state="success", context=CONTEXT,
+        description=f"PR #{number} | 2 independent reviews passed | base {base[:10]} | record {digest[:16]}",
+        target_url=f"https://github.com/{REPO}/pull/{number}")
+    current = pull(number)
+    check_pr(current, head, base)
+    require(not current["isDraft"], "PR returned to draft")
+    result = api(f"pulls/{number}/merge", "PUT", sha=head, merge_method="merge")
+    require(result["merged"] is True and OID.fullmatch(result["sha"]), "Merge unconfirmed")
+    merged = api(f"pulls/{number}")
+    require(merged["merged"] is True and merged["head"]["sha"] == head
+            and merged["merge_commit_sha"] == result["sha"], "Check merge result before board updates")
+    print(f"Merged #{number} at {result['sha']}. Verify master CI and issue acceptance before marking Done.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pr", type=int)
+    parser.add_argument("--head", required=True)
+    parser.add_argument("--base", required=True)
+    parser.add_argument("--record", type=Path, help="Local coordinator evidence, outside tracked files")
+    parser.add_argument("--land", action="store_true", help="Promote, attest and merge the verified PR now")
+    args = parser.parse_args()
+    try:
+        record = json.loads(args.record.read_text(encoding="utf-8-sig")) if args.record else None
+        deliver(args.pr, args.head, args.base, record, args.land)
+    except (Hold, OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired) as exc:
+        message = str(exc) if isinstance(exc, Hold) else f"Invalid or unavailable evidence ({type(exc).__name__})"
+        sys.exit(f"HOLD: {message}")
+
+
+if __name__ == "__main__":
+    main()

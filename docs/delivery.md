@@ -1,0 +1,42 @@
+# Verified delivery for Windows and Mac
+
+The owner authorized automatic integration of routine, reviewed project work. This is separate from publishing an app. Keep the current goal alive across review and CI waits. PStack supplies bounded implementation and review passes. The coordinator owns scheduling and merging under this repository policy.
+
+## Scheduling loop
+
+1. Refresh the [board](https://github.com/users/auma91/projects/4), open PRs, active writers and reviews. Follow real blocker links. Claim distinct files in separate worktrees. Record the acceptance criteria, branch and owner on the issue. Keep the oldest release-blocking work moving.
+2. Recalculate capacity when a worker finishes, CI changes, an issue opens up or a probe fails. Count active workers across all sessions, including nested ones. Run `python scripts/delivery_capacity.py --writers 2 --reviewers 0 --ready 4 --reviews-due 2 --clean-batches 0 --failures 0 --verified` with **observed** counts. Reviews due counts individual seats. The output is a maximum. Fill free seats immediately without waiting for an entire wave. Retain six writer slots at most. Prioritize the independent reviewers of a waiting PR.
+3. Start with four total slots. After two complete batches without capacity or routing failures allow six, after four allow eight. Use the lower of that limit and host capacity. Existing sessions can retain a lower ceiling. Never restart one to change it. Reset the clean count on overload, keep existing work and CI running, stop new dispatch and use the returned delay for one fresh restricted read probe. Double delays from 30 seconds up to 10 minutes. Require a successful scoped write test before writing. A trust, model or sandbox mismatch needs a real fix before probing again. No substitute models, skipped review seats or parallel retry storms.
+4. PRs start as drafts. Keep building independent product work while a review or prerequisite waits. Isolated Android screens may use mock data while real integration is blocked. Protocol qualification and controlled test preparation can start early. Never infer live compatibility. Keep shared changes under a single owner. Push reviewed branches and add sanitized evidence.
+5. Run two blind [Sol reviews](pstack-routing.md) on the exact current head and master base. Give each reviewer the goal and acceptance criteria without the other report. Verify the PStack guard, model, effort, restrictions, separate identity, checkout and revision. Do not assign implementers to review their own change. Reproduce findings, fix and add regressions. Re-run verification on the final revision. Timeouts, missing reviewers, skipped required checks and unsupported claims cannot pass.
+6. Follow the merge procedure below immediately when eligible. Verify master CI, update the PR evidence and close completed issues on the board. Leave partial work open. Refresh dependencies and claim the next ready work. When independent tasks remain, a single blocker never ends the Windows milestone.
+
+## Scope
+
+The coordinator determines scope from the owner's instructions and the actual diff. Escalate material product or visual decisions, feature loss, consequential architecture, licensing, privacy or security changes, new costs or service dependencies, credentials or signing access, destructive operations and changes to the approval boundary. Wait for explicit owner authorization for the affected decision. Never publish, tag a release, upload binaries or change external services under a routine merge. This policy allows GitHub project tracking, CI and ordinary project PR integration.
+
+## Required evidence
+
+Use a trusted copy of `scripts/verified_delivery.py` from a separate coordinator checkout, never code from the PR being evaluated. Before the first integration use the inspected delivery branch. Set the GitHub CLI on PATH. The coordinator, not a worker, checks actual results against the issue and the [release criteria](verification.md), including native builds, screenshots, accessibility, hardware, interoperability and privacy checks wherever the change requires them. Link a redacted summary on the PR. Never claim that a partial change passed a device or release gate.
+
+Prepare a local JSON object under the primary checkout's ignored `.audit` directory. Use real, verified evidence only. Never copy this private file into a PR, branch or worker prompt.
+
+| Key | Value |
+| --- | --- |
+| `repo`, `pr`, `head`, `base` | `auma91/ts6-mobile-client`, numeric PR, full head and master commit IDs |
+| `scope` | `routine` or `owner-approved`. For the latter add `owner_decision` with the exact authorized scope |
+| `implementation` | List of implementer identities including the coordinator if it contributed |
+| `acceptance`, `verification`, `privacy` | Concrete results against acceptance criteria, applicable checks and data-handling review |
+| `approved`, `blockers` | Coordinator verdict as a boolean, plus a list of remaining findings or decisions. Only true and an empty list pass |
+| `reviews` | Two independent records. Each has `worker` (unique session identity, qualify repeated task names by parent), `head`, `base`, `model` (`gpt-6.2-sol`), `effort` (`high`), `guard_verified` (boolean), `result` (`PASS`), `findings` (empty list) and `report` (distinct final report text with actual evidence) |
+
+The coordinator verifies provenance against the actual worker events. The helper checks the record for consistency and posts only a digest, never the raw reports. This is a coordinator attestation from the owner account. It is not two GitHub account approvals or cryptographic proof of reviewer identity. Do not let PR authors supply their own attestation. Never run this helper with credentials from an untrusted branch or a PR-triggered workflow.
+
+## Merge procedure
+
+Run `python scripts/verified_delivery.py NUMBER --head FULL_HEAD_SHA --base FULL_MASTER_SHA --record PATH`. This inspects the current PR and evidence without writing. Omit the record only for preliminary diagnosis. From the same trusted checkout add `--land` to perform the reviewed merge. No routine owner prompt is needed.
+
+- Require a project-owned `codex/` branch into `master`, clean merge, current base, resolved conversations, no outstanding review requests, all checks successful and the expected Actions jobs. Rust checkouts require `session-contract`. The setup job also exercises the delivery tests after this workflow lands.
+- GitHub enforces the [master rules](../.github/verified-delivery.json), including an up-to-date branch, PR, resolved conversations, `repository-setup` from GitHub Actions and `ts6/independent-review`. Use the immediate head-pinned merge when green. Do not arm an unattended merge before a verdict. The GitHub auto-merge option alone cannot verify independent reports.
+- Any head or base change invalidates the record. Integrate current master in the PR branch without force-pushing. Rerun checks and review. If GitHub is still calculating, wait and verify again. On an ambiguous result, inspect live state before retrying. Never bypass protection or synthesize success. Hold a newly discovered blocker and invalidate the coordinator status on that head if previously set.
+- Keep parallel PRs open but merge serially. Land the approved baseline first. Refresh each dependent branch against actual master, then repeat. Retain the current review and board trail, and keep release decisions with the owner.

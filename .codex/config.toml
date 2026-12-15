@@ -10,7 +10,7 @@ network_access = false
 enabled = false
 default_subagent_model = "gpt-6.2-sol"
 default_subagent_reasoning_effort = "medium"
-max_threads = 4
+max_threads = 8
 max_depth = 2
 
 [plugins."pstack@ts6-mobile-client"]

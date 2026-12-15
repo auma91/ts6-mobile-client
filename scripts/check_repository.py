@@ -32,7 +32,7 @@ def check_routing():
     check(config["model_reasoning_effort"] == agents["default_subagent_reasoning_effort"] == "medium", "routine effort")
     check(config["sandbox_mode"] == "workspace-write" and config["sandbox_workspace_write"]["network_access"] is False, "restricted worker sandbox")
     check(agents["enabled"] is False, "plain repo sessions must not enable unguarded delegation")
-    check(1 <= agents["max_threads"] <= 4 and 1 <= agents["max_depth"] <= 2, "bounded worker fan-out")
+    check(1 <= agents["max_threads"] <= 8 and 1 <= agents["max_depth"] <= 2, "bounded worker fan-out")
 
     manifest = json.loads((ROOT / ".agents/plugins/marketplace.json").read_text(encoding="utf-8"))
     pstack = next(entry for entry in manifest["plugins"] if entry["name"] == "pstack")
@@ -83,7 +83,8 @@ def check_hook(model):
 
 def check_repository_files():
     for path in (
-        "AGENTS.md", "README.md", "BACKLOG.md", "docs/pstack-routing.md", "docs/engineering-setup.md",
+        "docs/delivery.md", "scripts/verified_delivery.py", "scripts/delivery_capacity.py",
+        ".agents/skills/ts6-progress/SKILL.md", "AGENTS.md", "README.md", "BACKLOG.md", "docs/pstack-routing.md", "docs/engineering-setup.md",
         "docs/macos-setup.md", "scripts/run_pstack.py", ".agents/skills/verify-ts6-setup/SKILL.md", ".github/ISSUE_TEMPLATE/epic.yml",
         ".github/ISSUE_TEMPLATE/work-item.yml",
     ):
