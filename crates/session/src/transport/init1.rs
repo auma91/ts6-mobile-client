@@ -11,11 +11,20 @@ use crate::ports::Clock;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 
+mod puzzle;
+mod response;
+pub use puzzle::{Puzzle, SolvedChallenge};
+pub use response::{DisposableProvider, DisposablePublic, Response};
+pub mod udp;
+
+#[cfg(test)]
+mod puzzle_tests;
 #[cfg(test)]
 mod tests;
 
 const CLIENT_HEADER: &[u8; 13] = b"TS3INIT1\x00\x65\x00\x00\x08";
 const SERVER_HEADER: &[u8; 11] = b"TS3INIT1\x00\x65\x08";
+const CHALLENGE_LEN: usize = 64 + 64 + 4 + 100;
 const MAX_LEVEL: u32 = 4_000_000;
 const RETRY_MS: u64 = 1_000;
 
@@ -68,8 +77,8 @@ impl<'a> ClientBuild<'a> {
     }
 }
 
-/// Untrusted input for a later phase. No arithmetic, identity disclosure or
-/// automatic response is performed at this boundary.
+/// Untrusted input for [Opening::into_puzzle]. Receipt alone starts no work.
+#[derive(PartialEq, Eq)]
 pub struct Challenge {
     pub attempt: Attempt,
     pub endpoint: SocketAddr,
@@ -93,11 +102,14 @@ enum State {
 /// OS-random nonce and wall time in Unix seconds. Deadlines use monotonic time.
 pub struct Opening<C> {
     clock: C,
+    revision: NonZeroU32,
     attempt: Attempt,
     endpoint: SocketAddr,
     deadline_ms: u64,
     retry_at: u64,
     state: State,
+    // Bind the public, mutable return value to exactly what this socket received.
+    received: Option<Challenge>,
     // Fixed-size storage for the two client datagrams. Never a user secret.
     bytes: [u8; 38],
 }
@@ -120,11 +132,13 @@ impl<C: Clock> Opening<C> {
         bytes[22..26].copy_from_slice(&nonce);
         Self {
             clock,
+            revision: build.revision,
             attempt,
             endpoint,
             deadline_ms,
             retry_at: 0,
             state: State::Hello,
+            received: None,
             bytes,
         }
     }
@@ -190,16 +204,16 @@ impl<C: Clock> Opening<C> {
                 self.state = State::Echo;
                 Ok(None)
             }
-            (State::AwaitChallenge, [3, fields @ ..]) if fields.len() == 232 => {
+            (State::AwaitChallenge, [3, fields @ ..]) if fields.len() == CHALLENGE_LEN => {
                 self.state = State::Closed;
                 let (x, rest) = fields.split_at(64);
                 let (modulus, rest) = rest.split_at(64);
                 let (level, opaque) = rest.split_at(4);
                 let level = u32::from_be_bytes(level.try_into().map_err(|_| Failure::Protocol)?);
-                if level > MAX_LEVEL {
+                if level > MAX_LEVEL || modulus == [0; 64] {
                     return Err(Failure::Protocol);
                 }
-                Ok(Some(Challenge {
+                let challenge = Challenge {
                     attempt,
                     endpoint: source,
                     deadline_ms: self.deadline_ms,
@@ -207,7 +221,9 @@ impl<C: Clock> Opening<C> {
                     modulus: modulus.try_into().map_err(|_| Failure::Protocol)?,
                     level,
                     opaque: opaque.try_into().map_err(|_| Failure::Protocol)?,
-                }))
+                };
+                self.received = Some(Challenge { ..challenge });
+                Ok(Some(challenge))
             }
             _ => Ok(None),
         }
