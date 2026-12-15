@@ -34,7 +34,9 @@ impl<P: ChannelPort> Channel<P> {
             return Err(Failure::InvalidState);
         }
         let deadline_ms = deadline_ms.min(clock.now_ms().saturating_add(QUIT_TIMEOUT_MS));
-        self.state.quitting.set(true);
+        self.state
+            .quit_deadline
+            .set(Some(Duration::from_millis(deadline_ms)));
         let drain = self.outcomes.begin_quit(
             self.route.setup,
             self.route.context,
