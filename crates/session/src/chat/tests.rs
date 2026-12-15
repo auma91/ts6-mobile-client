@@ -677,7 +677,7 @@ fn released_private_echo_cannot_replay_after_history_eviction() {
 }
 
 #[test]
-fn released_receipts_cannot_admit_denied_or_unseen_echoes() {
+fn accepted_text_survives_receipt_release_until_an_exact_echo_arrives() {
     let mut f = Fixture::new();
     f.allow(1);
     let text = "private text with no echo";
@@ -699,9 +699,19 @@ fn released_receipts_cannot_admit_denied_or_unseen_echoes() {
     f.chat
         .acknowledge_attempt(&mut f.control, lost_echo)
         .unwrap();
+    assert_eq!(f.chat.accepted_without_echo().count(), 1);
     assert_eq!(
-        f.receive(3, LOCAL, Target::Peer(PEER), text, Some(lost_echo)),
-        Err(UNKNOWN)
+        f.chat
+            .accepted_without_echo()
+            .next()
+            .unwrap()
+            .payload()
+            .text(),
+        text
+    );
+    assert_eq!(
+        f.receive(3, LOCAL, Target::Server, text, Some(lost_echo)),
+        Err(WRONG)
     );
     let unknown = ReceiptId {
         request: id(3),
@@ -712,8 +722,106 @@ fn released_receipts_cannot_admit_denied_or_unseen_echoes() {
         Err(UNKNOWN)
     );
     assert_eq!(f.chat.history().count(), 0);
-    f.receive(5, PEER, Target::Peer(LOCAL), "uncorrelated inbound", None)
+    assert_eq!(
+        f.receive(5, LOCAL, Target::Peer(PEER), "changed", Some(lost_echo)),
+        Err(WRONG)
+    );
+    assert_eq!(
+        f.receive(6, PEER, Target::Peer(LOCAL), text, Some(lost_echo)),
+        Err(WRONG)
+    );
+    assert_eq!(f.chat.accepted_without_echo().count(), 1);
+    f.receive(7, LOCAL, Target::Peer(PEER), text, Some(lost_echo))
         .unwrap();
+    assert_eq!(f.chat.accepted_without_echo().count(), 0);
+    assert_eq!(f.chat.history().count(), 1);
+    assert_eq!(f.chat.history().next().unwrap().echo(), Some(lost_echo));
+    assert_eq!(
+        f.receive(8, LOCAL, Target::Peer(PEER), text, Some(lost_echo)),
+        Err(DUPLICATE)
+    );
+    f.receive(9, PEER, Target::Peer(LOCAL), "uncorrelated inbound", None)
+        .unwrap();
+}
+
+#[test]
+fn two_owners_exchange_private_payloads_without_sharing_receipt_state() {
+    let mut a = Fixture::new();
+    let mut b = Fixture::with_identity(id(3));
+    a.allow(1);
+    b.chat
+        .replace_membership(
+            &b.control,
+            b.scope,
+            id(1),
+            Membership {
+                local: PEER,
+                peers: &[Peer {
+                    uid: LOCAL,
+                    channel: Some(ROOM),
+                    send_private: ALLOWED,
+                }],
+                send_server: ALLOWED,
+                send_channel: ALLOWED,
+            },
+        )
+        .unwrap();
+    fn exchange(from: &mut Fixture, uid: Id, to: &mut Fixture, peer: Id, body: &str) {
+        let draft = from.draft(Target::Peer(peer), body);
+        let receipt = from.send(draft, 1).unwrap();
+        let payload = from.seen.borrow_mut().pop().unwrap();
+        let Intent::Send { target, .. } = payload.command().intent else {
+            panic!("expected chat")
+        };
+        to.receive(2, uid, target, payload.text(), None).unwrap();
+        let incoming = to.chat.history().last().unwrap();
+        assert_eq!(incoming.sender(), uid);
+        assert_eq!(incoming.conversation(), Target::Peer(uid));
+        assert_eq!(incoming.text(), body);
+        assert_eq!(incoming.echo(), None);
+        assert_eq!(from.last().outcome(), Outcome::Pending);
+        from.event(Update::Ack(receipt.request, true)).unwrap();
+        from.chat
+            .acknowledge_attempt(&mut from.control, receipt)
+            .unwrap();
+        assert_eq!(
+            from.chat
+                .accepted_without_echo()
+                .next()
+                .unwrap()
+                .payload()
+                .text(),
+            body
+        );
+    }
+    exchange(&mut a, LOCAL, &mut b, PEER, "ready?");
+    exchange(&mut b, PEER, &mut a, LOCAL, "ready");
+    assert_eq!(a.chat.history().count(), 1);
+    assert_eq!(b.chat.history().count(), 1);
+}
+
+#[test]
+fn accepted_messages_without_server_echo_are_bounded_and_never_replayed() {
+    let mut f = Fixture::new();
+    f.allow(1);
+    let mut ids = Vec::new();
+    for request in 1..=MAX_HISTORY as u64 + 1 {
+        let draft = f.draft(Target::Server, "accepted");
+        let receipt = f.send(draft, request).unwrap();
+        ids.push(receipt);
+        f.event(Update::Ack(receipt.request, true)).unwrap();
+        f.chat.acknowledge_attempt(&mut f.control, receipt).unwrap();
+    }
+    assert_eq!(f.chat.attempts().count(), 0);
+    assert_eq!(f.chat.accepted_without_echo().count(), MAX_HISTORY);
+    assert_eq!(
+        f.receive(2, LOCAL, Target::Server, "accepted", Some(ids[0])),
+        Err(UNKNOWN)
+    );
+    f.receive(3, LOCAL, Target::Server, "accepted", Some(ids[1]))
+        .unwrap();
+    assert_eq!(f.chat.accepted_without_echo().count(), MAX_HISTORY - 1);
+    assert_eq!(f.seen.borrow().len(), ids.len());
 }
 
 #[test]
