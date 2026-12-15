@@ -11,6 +11,11 @@ use crate::ports::Clock;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 
+mod puzzle;
+pub use puzzle::{Puzzle, SolvedChallenge};
+
+#[cfg(test)]
+mod puzzle_tests;
 #[cfg(test)]
 mod tests;
 
@@ -68,8 +73,8 @@ impl<'a> ClientBuild<'a> {
     }
 }
 
-/// Untrusted input for a later phase. No arithmetic, identity disclosure or
-/// automatic response is performed at this boundary.
+/// Untrusted input for [Opening::into_puzzle]. Receipt alone starts no work.
+#[derive(PartialEq, Eq)]
 pub struct Challenge {
     pub attempt: Attempt,
     pub endpoint: SocketAddr,
@@ -98,6 +103,8 @@ pub struct Opening<C> {
     deadline_ms: u64,
     retry_at: u64,
     state: State,
+    // Bind the public, mutable return value to exactly what this socket received.
+    received: Option<Challenge>,
     // Fixed-size storage for the two client datagrams. Never a user secret.
     bytes: [u8; 38],
 }
@@ -125,6 +132,7 @@ impl<C: Clock> Opening<C> {
             deadline_ms,
             retry_at: 0,
             state: State::Hello,
+            received: None,
             bytes,
         }
     }
@@ -196,10 +204,10 @@ impl<C: Clock> Opening<C> {
                 let (modulus, rest) = rest.split_at(64);
                 let (level, opaque) = rest.split_at(4);
                 let level = u32::from_be_bytes(level.try_into().map_err(|_| Failure::Protocol)?);
-                if level > MAX_LEVEL {
+                if level > MAX_LEVEL || modulus == [0; 64] {
                     return Err(Failure::Protocol);
                 }
-                Ok(Some(Challenge {
+                let challenge = Challenge {
                     attempt,
                     endpoint: source,
                     deadline_ms: self.deadline_ms,
@@ -207,7 +215,9 @@ impl<C: Clock> Opening<C> {
                     modulus: modulus.try_into().map_err(|_| Failure::Protocol)?,
                     level,
                     opaque: opaque.try_into().map_err(|_| Failure::Protocol)?,
-                }))
+                };
+                self.received = Some(Challenge { ..challenge });
+                Ok(Some(challenge))
             }
             _ => Ok(None),
         }
