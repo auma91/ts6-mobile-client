@@ -21,6 +21,20 @@ Keep the same encrypted port, sequencing, retransmission history and session
 deadline. Never reopen the socket to simulate this handoff. Publish any
 complete member evidence before pumping the channel.
 
+Revoke the membership witness at the source on a gap, unsubscribe or loss
+of visibility, including during `Backend::bind_context`. Before `finish()`,
+call `Login::invalidate_member_view` with the original setup token. After
+`finish()`, call `Continuation::invalidate_member_view` with that token.
+If ownership has already transferred, drop the channel before publication
+to retire the unpublished witness. Never reuse a revoked view.
+
+Supply Chat's membership and permissions separately from the roster.
+Even a receive-only member needs this feed. After enabling Chat, use the
+current chat scope and next dense sequence with
+`Session::replace_chat_membership` before routing text. On loss of this
+evidence, withdraw the route and call `Session::invalidate_chat_membership`.
+An observed name or roster stamp cannot grant permission.
+
 For native callers, publish `Session::channel_text_route` through
 `Route::from_projection` between session operations. Transport callbacks
 read the published sample without reentering the lock. After releasing the
