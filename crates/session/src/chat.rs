@@ -186,9 +186,25 @@ impl Payloads {
     /// Called synchronously by `Transport::enqueue`. Checks the draft handle,
     /// target, request, schema, and full admitted context before taking the text.
     pub fn take(&self, command: Command) -> Option<Payload> {
+        self.take_prepared(command, |_| Ok(()))
+            .ok()
+            .map(|(payload, ())| payload)
+    }
+
+    /// Keep the payload staged unless preparation succeeds under the slot lock.
+    fn take_prepared<R>(
+        &self,
+        command: Command,
+        prepare: impl FnOnce(&Payload) -> Result<R, control::Error>,
+    ) -> Result<(Payload, R), control::Error> {
         let mut slot = self.slot.lock().expect("chat payload slot poisoned");
-        let staged = slot.as_mut().filter(|staged| staged.command == command)?;
-        staged.payload.take()
+        let staged = slot
+            .as_mut()
+            .filter(|staged| staged.command == command)
+            .ok_or(control::Error::Unverified)?;
+        let prepared = prepare(staged.payload.as_ref().ok_or(control::Error::Unverified)?)?;
+        let payload = staged.payload.take().expect("prepared a staged payload");
+        Ok((payload, prepared))
     }
 
     pub(crate) fn stage(&self, payload: Payload) -> Result<Handoff<'_>, control::Error> {
@@ -647,11 +663,31 @@ impl Chat {
         sequence: Id,
         incoming: Incoming<'_>,
     ) -> Result<(), Error> {
+        let channel = self.begin_receive(control, scope, sequence)?;
+        self.project_incoming(scope, channel, sequence, incoming)
+    }
+
+    fn begin_receive<T: Transport, A: AudioSource, C: Clock>(
+        &mut self,
+        control: &Control<T, A, C>,
+        scope: Scope,
+        sequence: Id,
+    ) -> Result<ChannelId, Error> {
         let channel = self.check_scope(control, scope)?;
         if !self.advance(sequence)? {
             self.access = None;
             return Err(Error::Gap);
         }
+        Ok(channel)
+    }
+
+    fn project_incoming(
+        &mut self,
+        scope: Scope,
+        channel: ChannelId,
+        sequence: Id,
+        incoming: Incoming<'_>,
+    ) -> Result<(), Error> {
         let access = self.access.as_ref().ok_or(control::Error::Unverified)?;
         let local = self.local.expect("known membership has a local UID");
         let conversation = access.conversation(channel, local, &incoming)?;

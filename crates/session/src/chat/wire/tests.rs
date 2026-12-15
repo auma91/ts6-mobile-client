@@ -29,6 +29,7 @@ struct Adapter {
     payloads: Payloads,
     bound: Option<Context>,
     writes: Rc<RefCell<Vec<Vec<u8>>>>,
+    write_error: Option<control::Error>,
 }
 
 impl Transport for Adapter {
@@ -68,7 +69,7 @@ impl Transport for Adapter {
 
         write_channel_text(&self.payloads, command, live, Some(ROOM), |bytes| {
             self.writes.borrow_mut().push(bytes.to_vec());
-            Ok(())
+            self.write_error.map_or(Ok(()), Err)
         })?;
         assert_eq!(try_write(command, live, Some(ROOM)), Err(Unverified));
         Ok(())
@@ -88,12 +89,19 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_write_error(None)
+    }
+
+    fn with_write_error(write_error: Option<control::Error>) -> Self {
         let keys = MockKey {
             server: id(1),
             identity: id(2),
             locked: false,
         };
-        let adapter = Adapter::default();
+        let adapter = Adapter {
+            write_error,
+            ..Adapter::default()
+        };
         let payloads = adapter.payloads.clone();
         let writes = adapter.writes.clone();
         let control = Control::ready(
@@ -162,6 +170,42 @@ impl Fixture {
             resolve,
         )
     }
+}
+
+#[test]
+fn unsupported_text_preserves_draft_and_request_before_writer_failure() {
+    let mut fixture = Fixture::with_write_error(Some(control::Error::Busy));
+    let scope = fixture.membership(1, ALLOWED);
+    let text = "left\u{1f}right";
+    let unsupported = fixture
+        .chat
+        .draft(&fixture.control, scope, Target::Channel(ROOM), text)
+        .unwrap();
+    let request = id(1);
+    assert_eq!(
+        fixture
+            .chat
+            .send(&mut fixture.control, unsupported, request),
+        Err(control::Error::Unsupported.into())
+    );
+    assert_eq!(fixture.chat.draft_text(unsupported), Some(text));
+    assert_eq!(fixture.chat.attempts().count(), 0);
+    assert!(fixture.control.snapshot().view.message.is_none());
+    assert!(fixture.writes.borrow().is_empty());
+
+    let valid = fixture
+        .chat
+        .draft(&fixture.control, scope, Target::Channel(ROOM), "valid")
+        .unwrap();
+    assert_eq!(
+        fixture.chat.send(&mut fixture.control, valid, request),
+        Err(crate::chat::Error::HandoffUncertain)
+    );
+    assert!(fixture.chat.draft_text(valid).is_none());
+    let attempt = fixture.chat.attempts().next().unwrap();
+    assert_eq!(attempt.identity().request, request);
+    assert_eq!(attempt.outcome(), Outcome::Uncertain);
+    assert_eq!(fixture.writes.borrow().len(), 1);
 }
 
 const NOTICE: &[u8] = b"notifytextmessage targetmode=2 msg=hi invokerid=9 invokername=Riley";
@@ -262,12 +306,57 @@ fn rejects_unmapped_and_out_of_room_slot_mappings() {
         fixture.notify(scope, 2, NOTICE, |_, _, _| None),
         Err(Error::UnmappedSender)
     );
-    fixture.membership(2, ALLOWED);
     assert_eq!(
         fixture.notify(scope, 3, NOTICE, |_, _, _| mapped(REMOTE)),
         Err(Error::Chat(control::Error::WrongTarget.into()))
     );
     assert_eq!(fixture.chat.history().count(), 0);
+}
+
+#[test]
+fn rejected_notification_advances_once_and_a_real_gap_still_invalidates_membership() {
+    let mut fixture = Fixture::new();
+    let scope = fixture.membership(1, ALLOWED);
+    assert_eq!(
+        fixture.notify(scope, 2, NOTICE, |_, _, _| None),
+        Err(Error::UnmappedSender)
+    );
+    assert_eq!(fixture.chat.history().count(), 0);
+    fixture
+        .notify(scope, 3, NOTICE, |_, _, _| mapped(PEER))
+        .unwrap();
+    assert_eq!(fixture.chat.history().next().unwrap().sequence(), id(3));
+    assert_eq!(
+        fixture.notify(scope, 2, NOTICE, |_, _, _| panic!("replayed slot lookup")),
+        Err(Error::Chat(control::Error::Duplicate.into()))
+    );
+
+    let malformed = b"notifytextmessage targetmode=2 targetmode=2";
+    assert_eq!(
+        fixture.notify(scope, 4, malformed, |_, _, _| panic!(
+            "malformed input reached slot lookup"
+        )),
+        Err(Error::Malformed)
+    );
+    fixture
+        .notify(scope, 5, NOTICE, |_, _, _| mapped(PEER))
+        .unwrap();
+    assert_eq!(
+        fixture.notify(scope, 7, malformed, |_, _, _| panic!(
+            "gap reached slot lookup"
+        )),
+        Err(Error::Chat(crate::chat::Error::Gap))
+    );
+    assert_eq!(
+        fixture.notify(scope, 8, NOTICE, |_, _, _| mapped(PEER)),
+        Err(Error::Chat(control::Error::Unverified.into()))
+    );
+    assert_eq!(fixture.chat.history().count(), 2);
+    let scope = fixture.membership(9, ALLOWED);
+    fixture
+        .notify(scope, 10, NOTICE, |_, _, _| mapped(PEER))
+        .unwrap();
+    assert_eq!(fixture.chat.history().count(), 3);
 }
 
 #[test]
@@ -317,13 +406,13 @@ fn a_known_slot_cannot_authorize_a_missing_or_different_uid() {
     let mut fixture = Fixture::new();
     let scope = fixture.membership(1, ALLOWED);
     let notice = br"notifytextmessage targetmode=2 msg=hello invokerid=9 invokeruid=fixture\/peer+token= invokername=Riley";
-    for wire_uid in [
-        None,
-        Some("fixture/Peer+token="),
-        Some("fixture/other+token="),
+    for (sequence, wire_uid) in [
+        (2, None),
+        (3, Some("fixture/Peer+token=")),
+        (4, Some("fixture/other+token=")),
     ] {
         assert_eq!(
-            fixture.notify(scope, 2, notice, |_, _, _| Some(SlotIdentity {
+            fixture.notify(scope, sequence, notice, |_, _, _| Some(SlotIdentity {
                 chat_uid: PEER,
                 wire_uid
             })),
@@ -374,13 +463,17 @@ fn rejects_previous_room_and_epoch_before_slot_lookup() {
         stale
     );
     assert_eq!(fixture.chat.history().count(), 0);
+    fixture
+        .notify(current, 2, NOTICE, |_, _, _| mapped(PEER))
+        .unwrap();
+    assert_eq!(fixture.chat.history().next().unwrap().sequence(), id(2));
 }
 
 #[test]
 fn rejects_ambiguous_fields_before_identity_lookup() {
     let mut fixture = Fixture::new();
     let scope = fixture.membership(1, ALLOWED);
-    for field in [
+    let ambiguous_fields = [
         "targetmode=2",
         "msg=hi",
         "invokerid=9",
@@ -405,10 +498,11 @@ fn rejects_ambiguous_fields_before_identity_lookup() {
         r"timestamp=1\s2",
         "",
         "bare",
-    ] {
+    ];
+    for (sequence, field) in (2..).zip(ambiguous_fields) {
         let raw = format!("{} {field}", std::str::from_utf8(NOTICE).unwrap());
         assert_eq!(
-            fixture.notify(scope, 2, raw.as_bytes(), |_, _, _| panic!()),
+            fixture.notify(scope, sequence, raw.as_bytes(), |_, _, _| panic!()),
             Err(Error::Malformed)
         );
     }
