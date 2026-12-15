@@ -34,7 +34,7 @@ pub enum Resolution {
 pub struct ResolutionPlan<'a> {
     pub input: &'a str,
     pub queries: &'a [Query<'a>],
-    pub expected: Option<Resolution>,
+    pub expected: Resolution,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -108,7 +108,7 @@ pub enum Event<'a> {
     Checkpoint(Phase),
     Query(Query<'a>),
     Resolved(Resolution),
-    DialSession(SocketAddr),
+    DialSession(SocketAddr, u64),
     DialOther(OtherRoute),
     PeerSeen(Peer),
     Identify(Peer, ClientMetadata<'a>),
@@ -123,7 +123,7 @@ pub enum Event<'a> {
     Acquire(Resource),
     Release(Resource),
     CloseRequested,
-    Quit,
+    Quit(u64),
     Closed,
     CompletionArrived,
     Publish,
@@ -214,7 +214,7 @@ struct Attempt {
     began_at: u64,
     queries: usize,
     resolved: Option<Resolution>,
-    destination: Option<SocketAddr>,
+    session_dial: Option<(SocketAddr, u64)>,
     trusted_peer: Option<Peer>,
     peer_changed: bool,
     transfers: HashMap<u64, Transfer>,
@@ -233,7 +233,7 @@ impl Attempt {
             began_at,
             queries: 0,
             resolved: None,
-            destination: None,
+            session_dial: None,
             trusted_peer: None,
             peer_changed: false,
             transfers: HashMap::new(),
@@ -317,14 +317,18 @@ impl<'a> Monitor<'a> {
             Event::CloseRequested => {
                 attempt.close_requested_at.get_or_insert(at_ms);
             }
-            Event::Quit => {
+            Event::Quit(socket) => {
                 if attempt.closed {
                     return Err(Violation::LateAction);
                 }
                 if attempt.close_elapsed(at_ms)? > CLOSE_LIMIT_MS {
                     return Err(Violation::CloseDeadline);
                 }
-                if attempt.quit || !attempt.phase.admitted() {
+                if attempt.quit
+                    || !attempt.phase.admitted()
+                    || attempt.session_dial.map(|(_, id)| id) != Some(socket)
+                    || attempt.resources.get(&Resource::Socket(socket)) != Some(&true)
+                {
                     return Err(Violation::CloseOrder);
                 }
                 attempt.quit = true;
@@ -336,12 +340,13 @@ impl<'a> Monitor<'a> {
                 if attempt.resources.values().any(|active| *active) {
                     return Err(Violation::ResourceLeak);
                 }
-                let expected = self
-                    .policy
-                    .resolution
-                    .as_ref()
-                    .and_then(|plan| plan.expected);
-                if expected != attempt.resolved {
+                if attempt.phase.admitted() && !attempt.quit {
+                    return Err(Violation::CloseOrder);
+                }
+                let expected = self.policy.resolution.as_ref().map(|plan| plan.expected);
+                let canceled_lookup =
+                    attempt.phase == Phase::Resolution && attempt.resolved.is_none();
+                if !canceled_lookup && expected != attempt.resolved {
                     return Err(Violation::Resolution);
                 }
                 attempt.closed = true;
@@ -387,7 +392,7 @@ impl<'a> Monitor<'a> {
                 } else {
                     elapsed < RESOLUTION_LIMIT_MS
                 };
-                if Some(outcome) != plan.expected
+                if outcome != plan.expected
                     || attempt.queries != plan.queries.len()
                     || attempt.resolved.is_some()
                     || !on_time
@@ -396,21 +401,23 @@ impl<'a> Monitor<'a> {
                 }
                 attempt.resolved = Some(outcome);
             }
-            Event::DialSession(target) => {
+            Event::DialSession(target, socket) => {
                 if attempt.resolved != Some(Resolution::Endpoint(target))
-                    || attempt.destination.is_some()
+                    || attempt.session_dial.is_some()
+                    || attempt.resources.contains_key(&Resource::Socket(socket))
                 {
                     return Err(Violation::Route);
                 }
                 if policy.identification.is_none() {
                     return Err(Violation::Identification);
                 }
-                attempt.destination = Some(target);
+                attempt.session_dial = Some((target, socket));
             }
             Event::DialOther(_) => return Err(Violation::Route),
             Event::PeerSeen(peer) => {
-                attempt.peer_changed |=
-                    attempt.destination != Some(peer.target) || policy.expected_peer != peer.id;
+                attempt.peer_changed |= attempt.session_dial.map(|(target, _)| target)
+                    != Some(peer.target)
+                    || policy.expected_peer != peer.id;
                 attempt.trusted_peer = (!attempt.peer_changed).then_some(peer);
             }
             Event::Identify(peer, tuple) => {
@@ -468,6 +475,7 @@ impl<'a> Monitor<'a> {
                     || now_ms >= transfer.expires_at
                     || attempt.trusted_peer.is_none()
                     || transfer.socket.is_some()
+                    || attempt.session_dial.map(|(_, id)| id) == Some(socket)
                     || attempt.resources.contains_key(&Resource::Socket(socket))
                     || !attempt.transfer_sockets.insert(socket)
                 {
@@ -501,7 +509,7 @@ impl<'a> Monitor<'a> {
             Event::CompletionArrived | Event::Publish => {}
             Event::Begin(_)
             | Event::CloseRequested
-            | Event::Quit
+            | Event::Quit(_)
             | Event::Closed
             | Event::Release(_) => {
                 unreachable!("lifecycle events are handled before active events");
