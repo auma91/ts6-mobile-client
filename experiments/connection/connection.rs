@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::{net::SocketAddr, task::Poll};
-use ts6_command_frames::opening::{OpeningEvent, OpeningReceiver};
+use ts6_command_frames::opening::{OpeningEvent, OpeningReceiver, OpeningWithAcks};
 use ts6_peer_proof::{derive_candidate, ActiveSetup, CandidateSession, Error, SessionMaterial};
 use ts6_session::{
     ports::Clock,
@@ -24,14 +24,50 @@ pub struct Inputs<'a> {
     pub authorized_root: &'a [u8; 32],
 }
 
-struct Deframer(OpeningReceiver);
+/// Opt in only when the owner authorizes ACK traffic on this exact setup.
+/// Neither ID comes from the untrusted incoming command.
+pub struct AckConfig {
+    pub first_ack_id: u16,
+    pub client_id: u16,
+}
+
+enum Deframer {
+    Passive(OpeningReceiver),
+    Acknowledging {
+        receiver: OpeningWithAcks,
+        pending: Option<[u8; 15]>,
+    },
+}
 
 impl InitialCommandDeframer for Deframer {
     fn receive(&mut self, datagram: &[u8]) -> Result<Option<Vec<u8>>, Failure> {
         // Even gaps and tag failures end this probe. Never restart or fall back.
-        match self.0.receive(datagram).map_err(|_| Failure::Protocol)? {
+        let event = match self {
+            Self::Passive(receiver) => receiver.receive(datagram).map_err(|_| Failure::Protocol)?,
+            Self::Acknowledging { receiver, pending } => {
+                if pending.is_some() {
+                    return Err(Failure::InvalidState);
+                }
+                let (event, packet) = receiver.receive(datagram).map_err(|_| Failure::Protocol)?;
+                *pending = Some(
+                    packet
+                        .as_bytes()
+                        .try_into()
+                        .map_err(|_| Failure::Protocol)?,
+                );
+                event
+            }
+        };
+        match event {
             OpeningEvent::Pending | OpeningEvent::Retransmission => Ok(None),
             OpeningEvent::Complete(command) => Ok(Some(command.as_bytes().to_vec())),
+        }
+    }
+
+    fn take_ack(&mut self) -> Option<[u8; 15]> {
+        match self {
+            Self::Passive(_) => None,
+            Self::Acknowledging { pending, .. } => pending.take(),
         }
     }
 }
@@ -79,20 +115,51 @@ impl<'a, C: Clock + 'a, A: FnMut() -> Option<ActiveSetup> + 'a> Probe<'a, C, A> 
     pub fn new(
         issued: UdpIssuedResponse<C>,
         inputs: Inputs<'a>,
+        activation: A,
+    ) -> Result<Self, Error> {
+        Self::start(issued, inputs, None, activation)
+    }
+
+    /// Same owner contract as [Self::new], with explicit pre-key ACKs.
+    /// An ACK only confirms fragment receipt. It precedes pin verification
+    /// and is never evidence of server identity or client admission.
+    pub fn with_acks(
+        issued: UdpIssuedResponse<C>,
+        inputs: Inputs<'a>,
+        acks: AckConfig,
+        activation: A,
+    ) -> Result<Self, Error> {
+        Self::start(issued, inputs, Some(acks), activation)
+    }
+
+    fn start(
+        issued: UdpIssuedResponse<C>,
+        inputs: Inputs<'a>,
+        acks: Option<AckConfig>,
         mut activation: A,
     ) -> Result<Self, Error> {
         if inputs.pin.is_empty() {
             return Err(Error::MissingPin);
         }
         let live = activation().ok_or(Error::SetupExpiredOrChanged)?;
-        let opening = OpeningReceiver::new(
-            inputs.first_id,
-            inputs.placeholder_key,
-            inputs.placeholder_nonce,
-        );
-        let receive = issued
-            .into_command_receive(Deframer(opening))
-            .map_err(Error::Init1)?;
+        let opening = match acks {
+            None => Deframer::Passive(OpeningReceiver::new(
+                inputs.first_id,
+                inputs.placeholder_key,
+                inputs.placeholder_nonce,
+            )),
+            Some(ids) => Deframer::Acknowledging {
+                receiver: OpeningWithAcks::new(
+                    inputs.first_id,
+                    ids.first_ack_id,
+                    ids.client_id,
+                    inputs.placeholder_key,
+                    inputs.placeholder_nonce,
+                ),
+                pending: None,
+            },
+        };
+        let receive = issued.into_command_receive(opening).map_err(Error::Init1)?;
         Ok(Self {
             active: Some((receive, activation)),
             scope: Scope {

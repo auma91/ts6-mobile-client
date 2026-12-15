@@ -7,7 +7,7 @@ mod support;
 use support::*;
 
 fn deframer() -> Deframer {
-    Deframer(OpeningReceiver::new(FIRST_ID, KEY, NONCE))
+    Deframer::Passive(OpeningReceiver::new(FIRST_ID, KEY, NONCE))
 }
 
 #[test]
