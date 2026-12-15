@@ -263,7 +263,7 @@ internal fun Inbox(
             } else {
                 candidates.forEach { thread ->
                     val last = adapter.messages(state, thread.id).lastOrNull()
-                    val unread = if (thread.id in state.read) 0 else thread.unread
+                    val unread = thread.unreadCount(state)
                     Row(
                         Modifier.fillMaxWidth().defaultMinSize(minHeight = 64.dp)
                             .clickable(role = Role.Button) { openChat(thread.id) }
@@ -431,6 +431,7 @@ internal fun Chat(
     thread: Thread,
     viewState: ChatViewState,
     messages: List<Message>,
+    firstUnreadMessageId: String?,
     online: Boolean,
     draft: String,
     viewportHeight: Dp,
@@ -471,7 +472,9 @@ internal fun Chat(
         !roomAccess -> Outcome.RoomRequired.message
         else -> null
     }
-    val canJumpToLatest = list.canScrollBackward && query.isBlank()
+    val inlineAccessNotice = if (short) accessNotice else null
+    val latestMessageId = matching.lastOrNull()?.id
+    val canJumpToLatest = latestMessageId != null && query.isBlank() && list.canScrollBackward
     val jumpToLatest: () -> Unit = { scope.launch { list.scrollToItem(0) } }
     val toggleSearch: () -> Unit = {
         if (searchOpen) viewState.query = ""
@@ -558,24 +561,40 @@ internal fun Chat(
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
             // Reclaim the list when the viewport can show a readable portion of a message.
             if (maxHeight >= 48.dp) {
+                // Keep message widths steady as the inline jump button appears and disappears.
+                val inlineJumpSpace = if (inlineEditor && query.isBlank()) 48.dp else 0.dp
                 LazyColumn(
-                    Modifier.fillMaxSize(), state = list, reverseLayout = true,
+                    Modifier.fillMaxSize().padding(end = inlineJumpSpace), state = list, reverseLayout = true,
                     verticalArrangement = Arrangement.Top,
                 ) {
-                    if (short && accessNotice != null) item { ChatAccessNotice(accessNotice, online) }
-                    if (matching.isEmpty()) {
+                    if (latestMessageId == null) {
                         item {
-                            EmptyState(
-                                if (query.isBlank()) "No messages yet" else "No messages found",
-                                if (query.isBlank()) "Try the composer with a sample message." else "Try a different search.",
-                            )
+                            Column {
+                                EmptyState(
+                                    if (query.isBlank()) "No messages yet" else "No messages found",
+                                    if (query.isBlank()) "Try the composer with a sample message." else "Try a different search.",
+                                )
+                                if (inlineAccessNotice != null) ChatAccessNotice(inlineAccessNotice, online)
+                            }
                         }
                     } else {
-                        items(matching.asReversed(), key = { it.id }) { message -> MessageRow(message) }
+                        items(matching.asReversed(), key = { it.id }) { message ->
+                            Column {
+                                // Keep the newest message at the bottom of index 0 as access changes.
+                                if (inlineAccessNotice != null && message.id == latestMessageId) {
+                                    ChatAccessNotice(inlineAccessNotice, online)
+                                }
+                                if (query.isBlank() && message.id == firstUnreadMessageId) UnreadDivider()
+                                MessageRow(message)
+                            }
+                        }
                         item {
                             SectionLabel("TODAY", Modifier.padding(horizontal = 16.dp, vertical = 14.dp).semantics { heading() })
                         }
                     }
+                }
+                if (inlineEditor && canJumpToLatest) {
+                    GlyphButton(Glyph.Down, "Jump to latest", jumpToLatest, Modifier.align(Alignment.BottomEnd))
                 }
             }
         }
@@ -684,6 +703,24 @@ private fun ChatAccessNotice(message: String, online: Boolean) {
         style = MaterialTheme.typography.bodyMedium,
         modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp).semantics { liveRegion = LiveRegionMode.Polite },
     )
+}
+
+@Composable
+private fun UnreadDivider() {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Rule(Modifier.weight(1f))
+        Text(
+            "Unread messages",
+            color = LocalPalette.current.accent,
+            style = MaterialTheme.typography.labelLarge,
+            modifier = Modifier.semantics { heading() },
+        )
+        Rule(Modifier.weight(1f))
+    }
 }
 
 @Composable
