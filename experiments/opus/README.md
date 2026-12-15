@@ -60,6 +60,28 @@ build reported D9002 for an ignored `-msse4.1` option. No SIMD performance
 claim follows. Live framing, speech, duplex latency, device processing
 and platform redistribution remain separate gates.
 
+## Native Session room speech
+
+The [Session room fixture](session_room.rs) gives the talker and listener
+separate native sessions. The listener completes a synthetic move into the
+room with capture closed. Each session binds its own enter-view roster.
+`transmit_room_next` encodes generated 48 kHz mono PCM at 32 kbit/s into a
+buffer capped at 256 bytes. The in-process fixture inserts the sender slot
+in the deframed server layout and attaches the original receiver scope,
+roster stamp, route and burst labels. These labels model authenticated
+parent evidence for the fixture.
+
+`receive_room_packet` admits the fixture to the room worker. `play_room_due`
+decodes with the same bounded per-speaker bank used by the room playout test
+and queues PCM for the playback callback. The callback samples must match
+an independent local decoder. The worker stops playback before publishing
+the replacement roster. Immediately after publication the test checks silence
+from the retired callback with a partially rendered frame, rejects a packet
+from the retired route and checks that the fresh callback stays silent at
+the old queued frame's deadline. The fresh route then plays a new burst
+after the jitter delay while the listener remains muted. The fixture uses
+generated PCM, local codec calls and a synthetic clock throughout.
+
 ## Two-way loopback
 
 The verifier also runs `duplex::opus_duplex_over_loopback`. Two Rust

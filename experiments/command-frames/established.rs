@@ -36,6 +36,7 @@ pub enum Error {
     Expired,
     RetryLimit,
     UnsentAck,
+    PrematureResponse,
     Io,
     Framing,
 }
@@ -72,6 +73,7 @@ struct Active<P> {
     frames: CommandsWithAcks,
     // Metadata only, in the same order as frames.pending().
     flight: Vec<Flight>,
+    wrote_command: bool,
     reply: Option<Reply>,
     duplicates_left: usize,
 }
@@ -126,6 +128,7 @@ impl<P: Port> Established<P> {
             now: Duration::ZERO,
             frames,
             flight: Vec::new(),
+            wrote_command: false,
             reply: None,
             duplicates_left: 2 * FRAGMENT_LIMIT,
         };
@@ -158,9 +161,58 @@ impl<P: Port> Established<P> {
         })
     }
 
+    /// Sample the live owner without consuming a position. A new protocol
+    /// phase must not inherit an unfinished request, reply or inbound prefix.
+    pub fn at_boundary(&mut self, binding: Binding) -> Result<bool, Error> {
+        self.run(binding, |active| {
+            Ok(active.flight.is_empty()
+                && active.reply.is_none()
+                && active.frames.at_command_boundary())
+        })
+    }
+
+    /// An unfinished prefix or held reply must drain before a later event
+    /// can certify membership. Outbound ACKs for the request may still arrive.
+    pub fn input_pending(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|active| active.reply.is_some() || !active.frames.at_command_boundary())
+    }
+
+    /// For strictly ordered request/response phases only. Reject even the
+    /// first authenticated response fragment before a full initial write.
+    /// This is local ordering evidence only, never proof of peer acceptance.
+    pub fn step_request(&mut self, binding: Binding) -> Result<Step, Error> {
+        self.run(binding, |active| active.step(true))
+    }
+
+    /// Consume this owner after a host-requested quit. A fully written
+    /// request may still await ACKs. Never retry, read or wait for a reply.
+    pub fn disconnect_once(mut self, binding: Binding, deadline: Duration) -> Result<(), Error> {
+        let active = self.0.as_mut().ok_or(Error::Closed)?;
+        active.deadline = active.deadline.min(deadline);
+        self.run(binding, |active| {
+            if !active.wrote_command || active.flight.iter().any(|f| f.last_sent.is_none()) {
+                return Err(Error::PrematureResponse);
+            }
+            if active.reply.is_some() || !active.frames.at_command_boundary() {
+                return Err(Error::Framing);
+            }
+            let quit = active
+                .frames
+                .seal_disconnect()
+                .map_err(|_| Error::Framing)?;
+            active.check()?;
+            if !send(&mut active.port, active.binding.peer, &quit)? {
+                return Err(Error::Io);
+            }
+            Ok(())
+        })
+    }
+
     /// At most one receive and one whole-datagram send. No internal waits.
     pub fn step(&mut self, binding: Binding) -> Result<Step, Error> {
-        self.run(binding, Active::step)
+        self.run(binding, |active| active.step(false))
     }
 
     fn run<T>(
@@ -204,7 +256,7 @@ impl<P: Port> Active<P> {
         Ok(cutoff)
     }
 
-    fn step(&mut self) -> Result<Step, Error> {
+    fn step(&mut self, require_write: bool) -> Result<Step, Error> {
         if self.reply.is_some() {
             return self.send_reply();
         }
@@ -236,6 +288,14 @@ impl<P: Port> Active<P> {
             Ok(pair) => pair,
             Err(error) => return rejected(error),
         };
+        // A matched ACK retires only an already-written fragment. A
+        // retransmission of a prior command cannot advance the new phase.
+        if require_write
+            && !matches!(event, CommandEvent::Retransmission)
+            && self.flight.iter().any(|f| f.last_sent.is_none())
+        {
+            return Err(Error::PrematureResponse);
+        }
         let command = match event {
             CommandEvent::Complete(body) => Some(body),
             CommandEvent::Pending => None,
@@ -295,6 +355,12 @@ impl<P: Port> Active<P> {
     }
 
     fn send_command(&mut self) -> Result<Step, Error> {
+        // Even a validated prefix can be the start of a placement change.
+        // Keep draining input and ACKing fragments, but defer all application
+        // writes until the caller can classify the complete inbound command.
+        if !self.frames.at_command_boundary() {
+            return Ok(Step::IdleUntil(self.cutoff()));
+        }
         // First unsent in wire order, then the oldest outstanding transmission.
         let Some((index, packet)) = self
             .flight
@@ -318,6 +384,7 @@ impl<P: Port> Active<P> {
         packet.writes.record(self.now, sent)?;
         if sent {
             packet.last_sent = Some(self.now);
+            self.wrote_command = true;
         }
         Ok(Step::Progress)
     }
