@@ -1,4 +1,5 @@
 mod established_udp;
+mod mute_flow;
 
 use super::*;
 use crate::channel::{self, Channel, ChannelPort, Ingress, Registration, Route};

@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU16;
 
 pub mod members;
+pub mod mute;
 
 #[cfg(test)]
 mod tests;
@@ -69,6 +70,7 @@ pub struct InitialView {
     pub(super) rooms: Vec<Room>,
     pub(super) names: BTreeMap<ChannelId, DisplayName>,
     member_origin: Option<members::Origin>,
+    mute_slot: Option<mute::OwnSlot>,
 }
 
 pub struct Welcome {
@@ -233,6 +235,7 @@ impl Pending {
             rooms,
             names: std::mem::take(&mut self.names),
             member_origin: None,
+            mute_slot: Some(mute::OwnSlot(self.assigned.ok_or(Error::MissingPlacement)?)),
         })
     }
 }
