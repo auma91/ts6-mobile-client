@@ -82,6 +82,8 @@ struct Peer {
     request: Request,
     nonce: [u8; 4],
     frames: [Vec<u8>; 2],
+    last_exchange: Option<(Vec<u8>, Vec<u8>)>,
+    withheld_cookie: bool,
 }
 
 impl Peer {
@@ -97,6 +99,28 @@ impl Peer {
             }
             Err(_) => return Err("peer receive failed"),
         };
+        let client = self.client;
+        if let Some(reply) = self.reply(packet, silent)? {
+            if server.send_to(reply, client).ok() != Some(reply.len()) {
+                return Err("peer send failed");
+            }
+        }
+        Ok(())
+    }
+
+    fn reply(&mut self, packet: &[u8], silent: bool) -> Result<Option<&[u8]>, &'static str> {
+        // The client may have retransmitted before our reply was processed.
+        // Resend only for a byte-identical copy, without advancing twice.
+        if self
+            .last_exchange
+            .as_ref()
+            .is_some_and(|(prior, _)| prior == packet)
+        {
+            return Ok(self
+                .last_exchange
+                .as_ref()
+                .map(|(_, reply)| reply.as_slice()));
+        }
         let header = packet.starts_with(b"TS3INIT1\0\x65\0\0\x08");
         let (next, reply) = match self.request {
             Request::Hello
@@ -106,7 +130,8 @@ impl Peer {
                     && packet[22..26] == self.nonce =>
             {
                 if silent {
-                    return Ok(());
+                    self.withheld_cookie = true;
+                    return Ok(None);
                 }
                 (Request::Echo, cookie(self.nonce))
             }
@@ -131,15 +156,12 @@ impl Peer {
             }
             Request::LastAck if valid_ack(packet, 0, FIRST_ID.wrapping_add(1)) => {
                 self.request = Request::Done;
-                return Ok(());
+                return Ok(None);
             }
             _ => return Err("unexpected opening packet or invalid ACK"),
         };
-        if server.send_to(&reply, self.client).ok() != Some(reply.len()) {
-            return Err("peer send failed");
-        }
         self.request = next;
-        Ok(())
+        Ok(Some(&self.last_exchange.insert((packet.to_vec(), reply)).1))
     }
 }
 
@@ -173,6 +195,8 @@ fn drive(
                 request: Request::Hello,
                 nonce: nonce(attempt),
                 frames: frames(),
+                last_exchange: None,
+                withheld_cookie: false,
             });
         }
         if let Some(peer) = &mut peer {
@@ -181,6 +205,17 @@ fn drive(
             }
         }
         if let Poll::Ready(outcome) = result {
+            if silent
+                && matches!(
+                    &outcome,
+                    Err(FlowError {
+                        cause: Cause::Transport(Failure::Timeout),
+                        ..
+                    })
+                )
+            {
+                check_timeout(before, peer.as_ref())?;
+            }
             if outcome.is_ok()
                 || matches!(
                     &outcome,
@@ -207,6 +242,14 @@ fn drive(
         thread::sleep(flow.poll_after());
     }
     Err("fixture deadline exceeded")
+}
+
+fn check_timeout(stage: Stage, peer: Option<&Peer>) -> Result<(), &'static str> {
+    if stage == Stage::Opening && peer.is_some_and(|peer| peer.withheld_cookie) {
+        Ok(())
+    } else {
+        Err("timeout before observing opening hello")
+    }
 }
 
 fn run(mode: Mode) -> Result<u8, &'static str> {
@@ -298,6 +341,42 @@ fn main() -> ExitCode {
             eprintln!("Fixture failed ({message})");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[test]
+fn peer_replays_exact_retries_and_requires_evidence_of_cookie_loss() {
+    let mut peer = Peer {
+        client: (Ipv4Addr::LOCALHOST, 1).into(),
+        request: Request::Hello,
+        nonce: RANDOM,
+        frames: [vec![], vec![]],
+        last_exchange: None,
+        withheld_cookie: false,
+    };
+    let mut hello = [0; 34];
+    hello[..13].copy_from_slice(b"TS3INIT1\0\x65\0\0\x08");
+    hello[22..26].copy_from_slice(&RANDOM);
+    assert!(check_timeout(Stage::Resolve, None).is_err());
+    assert!(check_timeout(Stage::Opening, Some(&peer)).is_err());
+    assert_eq!(peer.reply(&hello, true), Ok(None));
+    assert!(check_timeout(Stage::Opening, Some(&peer)).is_ok());
+    assert!(check_timeout(Stage::Bind, Some(&peer)).is_err());
+    for _ in 0..2 {
+        assert_eq!(
+            peer.reply(&hello, false),
+            Ok(Some(cookie(RANDOM).as_slice()))
+        );
+        assert!(peer.request == Request::Echo);
+    }
+    hello[21] ^= 1;
+    assert!(peer.reply(&hello, false).is_err());
+    let mut echo = hello[..18].to_vec();
+    echo[17] = 2;
+    echo.extend_from_slice(&cookie(RANDOM)[12..]);
+    for _ in 0..2 {
+        assert_eq!(peer.reply(&echo, false), Ok(Some(challenge().as_slice())));
+        assert!(peer.request == Request::Step4);
     }
 }
 
