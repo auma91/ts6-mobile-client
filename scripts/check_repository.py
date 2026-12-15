@@ -449,22 +449,48 @@ def check_linked_launcher():
                 "sandbox_workspace_write.network_access=false", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
                 "sandbox_workspace_write.exclude_slash_tmp=true",
             )) <= set(command), "linked launcher confines writes and disables network access and approvals")
-            launch.reset_mock()
+            for platform, mode, effort, options in (
+                ("win32", (), "high", high),
+                ("darwin", (), "medium", medium),
+                ("linux", (), "medium", medium),
+                ("linux", ("--high",), "high", high),
+            ):
+                name = f"{platform} linked writer {mode}"
+                with patch.object(sys, "platform", platform):
+                    launch.reset_mock()
+                    preflight.reset_mock()
+                    preflight.return_value = ("trusted", {sol: options})
+                    try:
+                        run_writer(*mode)
+                    except SystemExit as error:
+                        check(error.code == 0, f"{name} should launch, got {error}")
+                    command = launch.call_args.args[0]
+                    check(preflight.call_count == 2 and f'model_reasoning_effort="{effort}"' in command,
+                          f"{name} verifies both checkouts and selects {effort}")
+                    check(command[command.index("--model") + 1] == sol and f'model="{sol}"' in command,
+                          f"{name} pins Sol in CLI and config")
+                    launch.reset_mock()
+                    preflight.reset_mock()
+                    with patch("builtins.print") as message:
+                        run_writer(*mode, "--check")
+                    report = message.call_args.args[0]
+                    check(preflight.call_count == 2 and "both checkouts" in report
+                          and ("with High reasoning" in report) == (effort == "high"),
+                          f"{name} check verifies both checkouts with {effort}")
+                    launch.assert_not_called()
+
             preflight.reset_mock()
             preflight.return_value = ("trusted", {sol: medium})
-            try:
-                run_writer()
-            except SystemExit as error:
-                check(error.code == 0, "default linked writer launch")
-            check(preflight.call_count == 2 and 'model_reasoning_effort="medium"' in launch.call_args.args[0],
-                  "default linked writer uses both preflights and launches with explicit Medium")
+            with patch.object(sys, "platform", "win32"), patch.object(sys, "argv", ["run_pstack.py"]):
+                try:
+                    run_pstack.main()
+                except SystemExit as error:
+                    check(error.code == 0, f"Windows primary launch, got {error}")
+            check(preflight.call_count == 1 and launch.call_args.kwargs["cwd"] == primary
+                  and 'model_reasoning_effort="medium"' in launch.call_args.args[0],
+                  "Windows primary session still verifies and selects Medium")
             launch.reset_mock()
             preflight.reset_mock()
-            with patch("builtins.print") as message:
-                run_writer("--check")
-            check(preflight.call_count == 2 and "both checkouts" in message.call_args.args[0],
-                  "linked check reports trust for both roots without a session")
-            launch.assert_not_called()
 
             def expect_blocked(expected, *flags, path=writer):
                 try:
@@ -508,21 +534,13 @@ def check_linked_launcher():
                     preflight.assert_not_called()
 
             for platform, mode, model, effort, wrong_effort in (
-                ("win32", (), sol, "medium", high),
+                ("win32", (), sol, "high", medium),
+                ("linux", (), sol, "medium", high),
                 ("win32", ("--astra-code",), astra, "high", medium),
                 ("win32", ("--high",), sol, "high", medium),
                 ("linux", ("--high",), sol, "high", medium),
             ):
                 with patch.object(sys, "platform", platform):
-                    if platform == "linux":
-                        preflight.reset_mock(side_effect=True)
-                        try:
-                            run_writer(*mode)
-                        except SystemExit as error:
-                            check(error.code == 0, "Linux Sol High writer launch")
-                        check(preflight.call_count == 2 and 'model_reasoning_effort="high"' in launch.call_args.args[0],
-                              "Linux Sol High uses both preflights and launches with explicit High")
-                        launch.reset_mock()
                     absent = {name: efforts for name, efforts in full_catalog.items() if name != model}
                     unsupported = f"{model} does not advertise {effort}"
                     for flags in (mode, (*mode, "--check")):
