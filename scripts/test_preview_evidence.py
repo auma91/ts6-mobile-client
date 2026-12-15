@@ -77,6 +77,22 @@ class PreviewEvidenceTests(unittest.TestCase):
             with self.subTest(key=key), patch.dict(obj, {key: value}):
                 self.assertIsNone(self.check())
 
+    def test_malformed_run_cannot_authorize_reuse(self):
+        for key, value in (("created_at", None), ("created_at", True),
+                           ("id", False), ("run_attempt", 0), ("run_attempt", "2")):
+            with self.subTest(key=key), patch.dict(self.run_info, {key: value}):
+                self.assertIsNone(self.check())
+
+    def test_lookup_is_isolated_and_failure_runs_both_build_steps(self):
+        workflow = (Path(__file__).resolve().parents[1] / preview.WORKFLOW).read_text(encoding="utf-8")
+        tests, build = workflow.split("\n  android-preview:\n")
+        self.assertIn("test_preview_evidence.py", tests)
+        self.assertNotIn("test_preview_evidence.py", build)
+        self.assertIn("git show refs/remotes/origin/master:scripts/preview_evidence.py | python -IB -", build)
+        self.assertIn("continue-on-error: true", build.split("id: preview")[1].split("- name:")[0])
+        gate = "if: steps.preview.outcome != 'success' || steps.preview.outputs.reuse != 'true'"
+        self.assertEqual(build.count(gate), 2)
+
     def test_changed_inputs_and_incomplete_evidence_default_to_full_build(self):
         self.changed = True
         with patch.object(preview, "command", self.command), self.assertRaises(subprocess.CalledProcessError):
