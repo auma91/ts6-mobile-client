@@ -170,7 +170,11 @@ fn a_slow_device_clock_does_not_close_a_continuous_talk_burst() {
             let sent = sender
                 .transmit_next(&owner, timestamp + 20, |_, ts| ts)
                 .unwrap();
-            assert!(sent <= timestamp && timestamp - sent <= 1);
+            // Nominal frame time survives one tick of rounding in either
+            // direction. At the next tick, correct accumulated drift.
+            let correction = (index / 500 - 1).max(0);
+            assert_eq!(sent, (20 * index + sign * correction) as u64);
+            assert!(sent.abs_diff(timestamp) <= 1);
         }
     }
 }
@@ -231,6 +235,41 @@ fn contiguous_with_the_origin_is_not_enough_if_adjacent_slices_have_a_gap() {
     assert_eq!(input.capture(&[1000; 287], 16), 0);
     assert!(sender.is_closed());
     assert_blocked(&owner, &mut sender, 40);
+}
+
+#[test]
+fn a_fractional_slice_can_precede_the_predicted_frame_by_one_tick() {
+    let (owner, mut input, mut sender) = armed(config(0));
+    let loud = [1000; FRAME_SAMPLES];
+    assert_eq!(input.capture(&loud[..24], 0), 0);
+    for i in 0..11 {
+        assert_eq!(input.capture(&loud, i * FRAME_MS), 1);
+        assert!(sender
+            .transmit_next(&owner, i * FRAME_MS + 21, |_, _| ())
+            .is_some());
+    }
+    assert_eq!(input.capture(&loud[..937], 220), 1);
+    assert_eq!(input.capture(&loud[..959], 239), 1);
+    assert!(!sender.is_closed());
+    for _ in 0..2 {
+        assert!(sender.transmit_next(&owner, 260, |_, _| ()).is_some());
+    }
+}
+
+#[test]
+fn one_tick_of_clock_rounding_cannot_change_the_second_frame_deadline() {
+    for split in [19, 20, 21] {
+        for now in [100, 101] {
+            let (owner, mut input, mut sender) = armed(config(0));
+            input.capture(&[1000; 480], 0);
+            input.capture(&[1000; 480], 10);
+            input.capture(&[1000; 960], split);
+            assert_eq!(
+                sender.transmit_next(&owner, now, |_, ts| ts),
+                (now == 100).then_some(20)
+            );
+        }
+    }
 }
 
 #[test]

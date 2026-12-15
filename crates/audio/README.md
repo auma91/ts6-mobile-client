@@ -38,8 +38,11 @@ This handles -32768 without clipping, rounding or allocation.
   copying its first sample, check both the previous slice's end and the
   current frame start plus the buffered samples. A fractional offset can round
   to either adjacent millisecond. Allow at most 1 ms of drift from that
-  interval. A later observation cannot extend the current frame's deadline.
-  Apply drift correction to the next boundary without retiming queued PCM.
+  interval. Start the send clock at the first timestamp and advance by 20 ms
+  per frame. Ignore one tick of rounding in either direction. Correct only
+  excess drift before starting a frame, without retiming buffered or queued
+  PCM. The 80 ms deadline uses this sample clock. A device that drifts beyond
+  clock rounding requires resampling for sample-exact timing across callbacks.
   A rewind, gap, timestamp overflow or full-ring publication failure closes
   the ring, including while waiting for onset.
 
