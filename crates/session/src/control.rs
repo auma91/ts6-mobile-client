@@ -1,6 +1,7 @@
 //! Offline control boundary. All calls are serialized by one owner.
 //! The transport and device ports run outside a real-time callback.
-use crate::ports::{AudioSource, Clock, KeyPort, Transport};
+use crate::files::ApprovedTransfer;
+use crate::ports::{Admission, AudioSource, Clock, KeyPort, Transport};
 use crate::{ChannelId, Event, RequestId, Session, Share};
 use std::collections::VecDeque;
 use std::num::NonZeroU64 as Id;
@@ -74,18 +75,32 @@ impl Context {
         }
     }
 
-    fn admit(self, keys: &impl KeyPort, transport: &mut impl Transport) -> Result<Self, Error> {
+    fn admit(
+        self,
+        previous: Option<Context>,
+        channel: ChannelId,
+        keys: &impl KeyPort,
+        transport: &mut impl Transport,
+    ) -> Result<Self, Error> {
         static LAST: AtomicU64 = AtomicU64::new(0);
         // The caller may have copied a previous snapshot, even from another owner.
         let candidate = Self::new(self.server, self.identity, self.epoch);
-        let instance = keys
+        let result = keys
             .unlock_for_attempt(candidate)
             .and_then(|_| next_generation(&LAST))
-            .inspect_err(|_| transport.disconnect(candidate))?;
-        Ok(Self {
-            instance,
-            ..candidate
-        })
+            .and_then(|instance| {
+                let issued = Self {
+                    instance,
+                    ..candidate
+                };
+                transport.bind_scope(Admission {
+                    previous,
+                    channel,
+                    issued,
+                })?;
+                Ok(issued)
+            });
+        result.inspect_err(|_| transport.disconnect(candidate))
     }
 }
 
@@ -428,7 +443,7 @@ enum Write {
 
 impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
     /// Take ownership of synchronized transport at a confirmed placement.
-    /// On success, bind the adapter to the newly issued `snapshot().context`.
+    /// Scoped transports bind callbacks before the first snapshot is available.
     pub fn ready(
         context: Context,
         channel: ChannelId,
@@ -438,7 +453,8 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         clock: C,
     ) -> Result<Self, Error> {
         audio.stop_and_purge();
-        let context = context.admit(keys, &mut transport)?;
+        transport.check_attempt(None, context, channel)?;
+        let context = context.admit(None, channel, keys, &mut transport)?;
         let mut room = Session::default();
         room.apply(context.epoch.get(), Event::Ready(channel));
         let view = View {
@@ -677,6 +693,20 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
 
     /// An Ok result admits a command. Only a matching event confirms a write or startup.
     pub fn submit(&mut self, command: Command) -> Result<(), Error> {
+        self.submit_with(command, |transport| transport.enqueue(command))
+    }
+
+    pub(crate) fn submit_transfer(&mut self, approved: ApprovedTransfer) -> Result<(), Error> {
+        self.submit_with(approved.command(), |transport| {
+            transport.enqueue_transfer(approved)
+        })
+    }
+
+    fn submit_with(
+        &mut self,
+        command: Command,
+        enqueue: impl FnOnce(&mut T) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         use Intent::*;
         if command.schema != SCHEMA {
             return Err(Error::Schema);
@@ -717,7 +747,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                     return Err(Error::Busy);
                 }
                 self.apply(Event::Interrupted);
-                self.enqueue_write(command, before)?;
+                self.enqueue_write(enqueue, before)?;
                 self.cancel_channel_writes();
                 self.move_deadline = Some(self.ack_deadline());
                 self.move_acknowledged = false;
@@ -731,7 +761,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                 if is_pending(before.message) {
                     return Err(Error::Busy);
                 }
-                self.enqueue_write(command, before)?;
+                self.enqueue_write(enqueue, before)?;
                 self.message_deadline = Some(self.ack_deadline());
                 self.state.view.message = Some(pending);
             }
@@ -744,7 +774,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
                         return Err(Error::Busy);
                     }
                 }
-                self.enqueue_write(command, before)?;
+                self.enqueue_write(enqueue, before)?;
                 self.transfers.push_back((pending, self.ack_deadline()));
                 self.state.view.transfer = Some(pending);
             }
@@ -810,9 +840,13 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         Ok(())
     }
 
-    fn enqueue_write(&mut self, command: Command, before: View) -> Result<(), Error> {
+    fn enqueue_write(
+        &mut self,
+        enqueue: impl FnOnce(&mut T) -> Result<(), Error>,
+        before: View,
+    ) -> Result<(), Error> {
         self.require_receipt_space()
-            .and_then(|()| self.transport.enqueue(command))
+            .and_then(|()| enqueue(&mut self.transport))
             .inspect_err(|error| {
                 // A closed send is synchronous link loss. No later poll is required.
                 if *error == Error::Closed {
@@ -1165,7 +1199,7 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
     }
 
     /// Admit a synchronized transport context at an epoch newer than every prior attempt.
-    /// On success, bind new callbacks to the newly issued `snapshot().context`.
+    /// Only publish the new epoch after the transport accepts its callback scope.
     pub fn reconnect(
         &mut self,
         context: Context,
@@ -1185,8 +1219,9 @@ impl<T: Transport, A: AudioSource, C: Clock> Control<T, A, C> {
         {
             return Err(Error::Stale);
         }
+        self.transport.check_attempt(Some(old), context, channel)?;
         self.highest_attempted_epoch = context.epoch;
-        self.state.context = context.admit(keys, &mut self.transport)?;
+        self.state.context = context.admit(Some(old), channel, keys, &mut self.transport)?;
         self.sequence = 0;
         self.last_id = 0;
         self.history.clear();
