@@ -1,6 +1,9 @@
 //! Decode authenticated TeamSpeak client-entry notifications at a completed view boundary.
 
-use super::{DisplayName, Member, MemberId, Roster, Stamp, TalkPower, MAX_MEMBERS, MAX_NAME_BYTES};
+use super::{
+    DisplayName, Member, MemberId, Roster, SlotBinding, SlotBindings, Stamp, TalkPower,
+    MAX_MEMBERS, MAX_NAME_BYTES,
+};
 use crate::control::Control;
 use crate::ports::{AudioSource, Clock, Transport};
 use crate::ChannelId;
@@ -67,8 +70,9 @@ impl Roster {
     /// once. Query rows (client_type=1) have no roster entry.
     ///
     /// The trusted lookup consistently resolves decoded UIDs to stable IDs in
-    /// this context. An unresolved user rejects the baseline. Slots identify the
-    /// local row and detect duplicates. Raw UIDs stay within decoding and lookup.
+    /// this context. An unresolved user rejects the baseline. The roster keeps
+    /// user slot bindings and their decoded UIDs only when the baseline installs.
+    /// [Roster::resolve_slot] requires the original batch stamp.
     pub fn replace_from_enter_view<'a, T: Transport, A: AudioSource, C: Clock>(
         &mut self,
         control: &Control<T, A, C>,
@@ -88,9 +92,15 @@ impl Roster {
             }
             payloads.push(command.payload);
         }
-        let members = decode(&payloads, &batch, lookup)?;
-        self.install(current, batch.stamp, batch.local_member, &members)
-            .map_err(Error::Roster)
+        let (members, slots) = decode(&payloads, &batch, lookup)?;
+        self.install(
+            current,
+            batch.stamp,
+            batch.local_member,
+            &members,
+            Some(slots),
+        )
+        .map_err(Error::Roster)
     }
 }
 
@@ -98,7 +108,7 @@ fn decode(
     payloads: &[&[u8]],
     batch: &EnterViewBatch,
     mut lookup: impl FnMut(&str) -> Option<MemberId>,
-) -> Result<Vec<Member>, Error> {
+) -> Result<(Vec<Member>, SlotBindings), Error> {
     if payloads.len() > MAX_MEMBERS {
         return Err(Error::Limit);
     }
@@ -110,7 +120,11 @@ fn decode(
         remaining -= payload.len();
     }
 
-    let mut slots = BTreeSet::new();
+    let mut seen_slots = BTreeSet::new();
+    let mut slots = SlotBindings {
+        stamp: batch.stamp,
+        by_slot: BTreeMap::new(),
+    };
     let mut members = Vec::new();
     for payload in payloads {
         let text = std::str::from_utf8(payload).map_err(|_| Error::Malformed)?;
@@ -122,29 +136,38 @@ fn decode(
             return Err(Error::UnexpectedCommand);
         }
         for row in rows.split('|') {
-            if slots.len() >= MAX_MEMBERS {
+            if seen_slots.len() >= MAX_MEMBERS {
                 return Err(Error::Limit);
             }
-            if let Some(member) = decode_row(row, batch, &mut slots, &mut lookup)? {
+            if let Some((slot, member, server_uid)) =
+                decode_row(row, batch, &mut seen_slots, &mut lookup)?
+            {
+                slots.by_slot.insert(
+                    slot,
+                    SlotBinding {
+                        member: member.id,
+                        server_uid,
+                    },
+                );
                 members.push(member);
             }
         }
     }
-    Ok(members)
+    Ok((members, slots))
 }
 
 fn decode_row(
     row: &str,
     batch: &EnterViewBatch,
-    slots: &mut BTreeSet<NonZeroU16>,
+    seen_slots: &mut BTreeSet<NonZeroU16>,
     lookup: &mut impl FnMut(&str) -> Option<MemberId>,
-) -> Result<Option<Member>, Error> {
+) -> Result<Option<(NonZeroU16, Member, Box<str>)>, Error> {
     let fields = Fields::parse(row)?;
     let slot = u16::try_from(fields.number("clid")?)
         .ok()
         .and_then(NonZeroU16::new)
         .ok_or(Error::Malformed)?;
-    if !slots.insert(slot) {
+    if !seen_slots.insert(slot) {
         return Err(Error::Malformed);
     }
     let channel = fields.number("ctid")?;
@@ -168,12 +191,16 @@ fn decode_row(
     if (slot == batch.local_slot) != (id == batch.local_member) {
         return Err(Error::LocalIdentity);
     }
-    Ok(Some(Member {
-        id,
-        channel,
-        name,
-        talk_power: TalkPower::Unknown,
-    }))
+    Ok(Some((
+        slot,
+        Member {
+            id,
+            channel,
+            name,
+            talk_power: TalkPower::Unknown,
+        },
+        uid.into(),
+    )))
 }
 
 struct Fields<'a>(BTreeMap<&'a str, Cow<'a, str>>);
