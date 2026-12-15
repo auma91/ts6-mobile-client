@@ -37,6 +37,7 @@ mod jitter;
 mod mixer;
 mod playback;
 mod ring;
+pub mod wire;
 
 pub use activation::VoiceActivation;
 pub use capture::{
