@@ -13,6 +13,8 @@ See [direct connection and feature coverage](compatibility.md) for the expected 
 
 ## Implementation review
 
+The [adapter assessment](adapter-assessment.md) records the remaining barriers to live use. The [opening exchange](init1.md) ends before identity use. The separate [initial channel view](welcome.md) relies on authenticated, ordered input from a future adapter. No live login or subscription is established by these tests.
+
 | Candidate and depth | What is present and what to test | Decision |
 | --- | --- | --- |
 | ReSpeak [session](https://github.com/ReSpeak/tsclientlib/blob/master/tsclientlib/src/lib.rs), [resolver](https://github.com/ReSpeak/tsclientlib/blob/master/tsclientlib/src/resolver.rs), [manifest](https://github.com/ReSpeak/tsclientlib/blob/master/tsclientlib/Cargo.toml) · source | Mutable connection event stream, temporary disconnects, transfer handles and talk state fit a single owner. The default options select a Windows version and initialization supplies signature metadata. Nickname resolution can send a lookup to a service. Audit both before network use. [Pending-connect cancellation](https://github.com/ReSpeak/tsclientlib/issues/43) and [resolver dependency](https://github.com/ReSpeak/tsclientlib/issues/39) are reported issues, not verified findings for our eventual pin. | First adapter candidate. MIT OR Apache-2.0 declared. Audit [declarations](https://github.com/ReSpeak/tsdeclarations), generated data, actual defaults, TLS and dependency closure separately. Prove truthful authorized identification before live use. |

@@ -7,6 +7,7 @@ use crate::ChannelId;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroU64;
+pub mod actions;
 
 pub const MAX_MEMBERS: usize = 4096;
 pub const MAX_NAME_BYTES: usize = 256;

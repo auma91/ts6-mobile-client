@@ -1,6 +1,7 @@
 //! Host boundaries for the synchronous session contract. Mock ports never open devices.
-use crate::control::{AudioCapture, Command, Context, Error};
+use crate::control::{AudioCapture, Command, Context, Error, InitialTree};
 use crate::files::ApprovedTransfer;
+use crate::transport::{Failure, KeyRequest, SetupToken};
 use crate::{ChannelId, RequestId};
 use std::num::NonZeroU64;
 
@@ -9,13 +10,17 @@ pub trait Clock {
 }
 
 /// A one-use binding issued by Control only after the attempt's key lookup.
-pub struct Admission {
+pub struct Admission<'a> {
     pub(crate) previous: Option<Context>,
     pub(crate) channel: ChannelId,
     pub(crate) issued: Context,
+    // Only this synchronous bind can install the tree for the issued context.
+    pub(crate) initial: &'a mut InitialTree,
+    pub(crate) token: Option<SetupToken>,
+    pub(crate) handle: NonZeroU64,
 }
 
-impl Admission {
+impl Admission<'_> {
     pub fn context(&self) -> Context {
         self.issued
     }
@@ -27,7 +32,7 @@ pub trait Transport {
     fn check_attempt(
         &mut self,
         _previous: Option<Context>,
-        _candidate: Context,
+        _request: &mut KeyRequest,
         _channel: ChannelId,
     ) -> Result<(), Error> {
         Ok(())
@@ -43,7 +48,11 @@ pub trait Transport {
     /// Only Files can authorize a directed negotiation. Adapters which
     /// enforce consent at the wire boundary reject raw file commands.
     fn enqueue_transfer(&mut self, approved: ApprovedTransfer) -> Result<(), Error> {
-        self.enqueue(approved.command())
+        let command = approved.command();
+        if approved.into_negotiation().is_some() {
+            return Err(Error::Unsupported);
+        }
+        self.enqueue(command)
     }
     /// Retire only the matching request after its normalized acknowledgement.
     fn complete(&mut self, context: Context, id: RequestId);
@@ -70,6 +79,19 @@ pub trait KeyPort {
     /// can enforce the full context. Pair-based ports use the default lookup.
     fn unlock_for_attempt(&self, context: Context) -> Result<NonZeroU64, Error> {
         self.unlock(context.server, context.identity)
+    }
+
+    /// Check the verified peer for this setup without accessing local keys.
+    /// Pair-based ports alone cannot authorize Driver authentication.
+    fn verify_peer(&self, _token: SetupToken) -> Result<(), Failure> {
+        Err(Failure::Authentication)
+    }
+
+    /// Resolve the registered handle for this verified connection immediately
+    /// before authentication and again before admission. Reject stale evidence
+    /// before accessing the platform. Never cache the first lookup as the second.
+    fn unlock_for_connection(&self, _request: &KeyRequest) -> Result<NonZeroU64, Error> {
+        Err(Error::Unverified)
     }
 }
 
@@ -146,6 +168,16 @@ pub mod mock {
         pub locked: bool,
     }
     impl KeyPort for MockKey {
+        #[cfg(test)]
+        fn verify_peer(&self, _: SetupToken) -> Result<(), Failure> {
+            Ok(())
+        }
+
+        #[cfg(test)]
+        fn unlock_for_connection(&self, request: &KeyRequest) -> Result<NonZeroU64, Error> {
+            self.unlock_for_attempt(request.context())
+        }
+
         fn unlock(&self, server: NonZeroU64, identity: NonZeroU64) -> Result<NonZeroU64, Error> {
             if self.locked || (server, identity) != (self.server, self.identity) {
                 Err(Error::KeyUnavailable)

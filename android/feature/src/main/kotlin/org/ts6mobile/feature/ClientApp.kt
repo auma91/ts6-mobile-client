@@ -29,6 +29,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,7 +51,9 @@ import kotlin.time.TimeSource
 internal sealed interface Page {
     data object Inbox : Page
     data object Tree : Page
-    data class Chat(val thread: ThreadId) : Page
+    class Chat(val thread: ThreadId) : Page {
+        var firstUnreadMessageId by mutableStateOf<String?>(null)
+    }
     data object Stage : Page
     data object Profile : Page
     data object Settings : Page
@@ -188,8 +191,12 @@ private fun PreviewState.Content() {
     }
 
     fun openChat(id: ThreadId) {
+        val current = navigation.last()
+        if (current is Page.Chat && current.thread == id) {
+            showOverlay(null)
+            return
+        }
         showPage(Page.Chat(id))
-        submit(Intent.Read(id))
     }
 
     fun openStage() {
@@ -253,9 +260,9 @@ private fun PreviewState.Content() {
                 val largeType = LocalDensity.current.fontScale >= 1.6f
                 val short = maxHeight < 360.dp
                 val compactCall = short || (page is Page.Chat && maxWidth < 440.dp && largeType)
-                val tightCall = page is Page.Chat && maxHeight < 200.dp
                 val split = maxWidth >= 760.dp && !largeType
                 val railVisible = page == Page.Inbox || page == Page.Tree || split
+                val tightCall = maxHeight < 200.dp && (page is Page.Chat || page == Page.Settings || railVisible)
                 Column(Modifier.fillMaxSize()) {
                     if (call != null && activeRoom != null && page != Page.Stage) {
                         CallStrip(
@@ -273,7 +280,7 @@ private fun PreviewState.Content() {
                                 portrait = adapter.identity.portrait,
                                 online = session.online,
                                 inVoice = call != null,
-                                unread = adapter.threads.filter { it.id !in session.read }.sumOf { it.unread },
+                                unread = adapter.threads.sumOf { it.unreadCount(session) },
                                 openInbox = { navigateTo(listOf(Page.Inbox)) },
                                 openServer = { navigateTo(listOf(Page.Inbox, Page.Tree)) },
                                 add = { showOverlay(Overlay.About) },
@@ -308,10 +315,32 @@ private fun PreviewState.Content() {
                                 )
                                 is Page.Chat -> BoxWithConstraints(Modifier.fillMaxSize()) {
                                     val thread = page.thread
+                                    val conversation = adapter.threads.first { it.id == thread }
+                                    val chatSession = session
+                                    val messages = adapter.messages(chatSession, thread)
+                                    val unreadCount = conversation.unreadCount(chatSession)
+                                    val availableUnread = if (unreadCount > 0) {
+                                        messages.filter { it.isUnreadIncoming }
+                                    } else {
+                                        emptyList()
+                                    }
+                                    val availableUnreadId = availableUnread.firstOrNull()?.id
+                                    if (availableUnreadId != null) {
+                                        SideEffect {
+                                            if (navigation.last() === page && session === chatSession) {
+                                                if (page.firstUnreadMessageId == null) {
+                                                    page.firstUnreadMessageId = availableUnreadId
+                                                }
+                                                // Keep the badge until the loaded history accounts for every unread message.
+                                                if (availableUnread.size == unreadCount) submit(Intent.Read(thread))
+                                            }
+                                        }
+                                    }
                                     Chat(
-                                        thread = adapter.threads.first { it.id == thread },
+                                        thread = conversation,
                                         viewState = conversations.getValue(thread),
-                                        messages = adapter.messages(session, thread),
+                                        messages = messages,
+                                        firstUnreadMessageId = page.firstUnreadMessageId ?: availableUnreadId,
                                         online = session.online, draft = drafts[thread].orEmpty(),
                                         viewportHeight = maxHeight,
                                         roomAccess = adapter.rooms.none { it.thread == thread && it.id != session.call?.room },
