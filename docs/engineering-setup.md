@@ -56,6 +56,9 @@ From the trusted primary checkout, check an assigned linked worktree and start i
 ```powershell
 python scripts/run_pstack.py --check --worktree "C:\path\to\writer"
 python scripts/run_pstack.py --worktree "C:\path\to\writer"
+# Optional direct Astra High slot, only for a separately assigned complex implementation.
+python scripts/run_pstack.py --check --astra-code --worktree "C:\path\to\writer"
+python scripts/run_pstack.py --astra-code --worktree "C:\path\to\writer"
 ```
 
 The launcher verifies the worktree’s Git registration and compares its Codex config, hook definition, guard script, Sol role, and plugin marketplace with the primary checkout. Only Git's LF and CRLF line endings may differ. It checks live hook trust from both roots. In the linked checkout, Codex can report the primary hook or the matching linked hook. Either source must be trusted. Any other source blocks the launch. The writer starts with the assigned worktree as its working directory, a workspace-write sandbox, network access off, and approvals disabled. Add `--high` for a complex engineering task.
@@ -86,6 +89,8 @@ gh issue list --repo auma91/ts6-mobile-client --state all
 Work from an issue or the user’s explicit setup scope. Write the acceptance criteria and dependencies before starting. For each handoff record the branch, commit, exact check, result, and issue or Actions URL. Use the board’s **Todo**, **In Progress**, and **Done** states. Record blockers on the issue while they persist. Close an issue and mark **Done** after its acceptance checks and any required merge. The [project workflow skill](../.agents/skills/ts6-project-workflow/SKILL.md) covers routine updates.
 
 ## Worktrees and reviewed integration
+
+Apply the [Windows worker pool](pstack-routing.md#windows-worker-pool) before scheduling. The launcher sets the eight-thread override only for new principal sessions. The active coordinator can schedule across existing worktrees now. A direct Astra coding session requires a registered linked worktree and retains all writer restrictions. Its role cannot spawn subagents.
 
 - One writer owns one branch, worktree, and file scope. The coordinator chooses a verified base SHA from `origin/codex/windows-integration`, records ownership, and gives each worker its absolute path. Use `codex/issue-<number>-<lane>` for new agent branches. Confirm `git worktree list`, `git status --short --branch`, and `git rev-parse HEAD` before handing over the checkout.
 - Use Codex’s Worktree mode or create worktrees below `~/.codex/worktrees/<name>/ts6-mobile-client`. For a checkout created with `git worktree add`, link it to its Codex thread. Avoid parallel writes in the primary checkout and overlapping file assignments. Keep cross-worker interfaces and integration with the coordinator.

@@ -4,12 +4,12 @@ The product baseline and compact illustrated night direction are approved. Read 
 
 ## Session 3 · Windows
 
-Use a fresh interactive Codex CLI session in the trusted checkout. Launch from PowerShell with `python scripts/run_pstack.py --principal`. The designated coordinator is GPT-6.3 Astra High. Only GPT-6.2 Sol workers may be dispatched. The coordinator schedules work, owns interfaces, reviews changes and integrates evidence. Keep product decisions with the owner.
+Use a fresh interactive Codex CLI session in the trusted checkout. Launch from PowerShell with `python scripts/run_pstack.py --principal`. The designated coordinator is GPT-6.3 Astra High. Use the [adaptive Windows pool](pstack-routing.md#windows-worker-pool) for up to eight workers across all worktrees. The coordinator schedules work, owns interfaces, reviews changes and integrates evidence. Keep product decisions with the owner.
 
 Enter this in the new session.
 
 ```text
-/goal Execute Session 3 in docs/sessions.md. Complete all feasible Windows work on the portable Rust engine and polished Android release candidate. Start with the live routing and worktree checks and issue #3. Follow the approved design, real server compatibility matrix and release gates. Coordinate Sol-only workers. Continue independent work when blocked. Finish with verified evidence, synchronized GitHub tracking and a pushed docs/MAC_HANDOFF.md, then notify the owner to switch to Mac. Do not publish releases.
+/goal Execute Session 3 in docs/sessions.md. Complete all feasible Windows work on the portable Rust engine and polished Android release candidate. Start with the live routing and worktree checks and issue #3. Follow the approved design, real server compatibility matrix and release gates. Use verified Sol subagents and at most two direct Astra High coding sessions. Continue independent work when blocked. Finish with verified evidence, synchronized GitHub tracking and a pushed docs/MAC_HANDOFF.md, then notify the owner to switch to Mac. Do not publish releases.
 ```
 
 ### Entry checks
@@ -23,7 +23,7 @@ Enter this in the new session.
 
 Prioritize the shared Rust engine. Prove safe channel moves and cleanup after failed identity unlock. Resolve [adapter blockers](protocol-provenance.md) and test direct server entry, truthful client identity, server trust and cancellation. On authorized servers, prove login, channel listing, two-way chat with a stock peer, reconnect and duplex voice. Keep simulated and live results separate.
 
-Use the live dependency graph and [worktree procedure](engineering-setup.md). Keep Git development and [protected PR integration](engineering-setup.md#protected-integration) moving independently. Run independent work on voice, storage, bindings and interoperability as prerequisites clear, with up to four verified workers. Use Android to exercise the engine first. Preserve a dedicated polish pass against [DESIGN.md](../DESIGN.md) before release. Continue until Windows gates pass or every remaining Windows action has a specific external blocker. Xcode alone never ends Windows work.
+Use the live dependency graph and [worktree procedure](engineering-setup.md). Keep Git development and [protected PR integration](engineering-setup.md#protected-integration) moving independently. Run independent work on voice, storage, bindings and interoperability as prerequisites clear, using the current pool allowance. Use Android to exercise the engine first. Preserve a dedicated polish pass against [DESIGN.md](../DESIGN.md) before release. Continue until Windows gates pass or every remaining Windows action has a specific external blocker. Xcode alone never ends Windows work.
 
 Test direct TS3 and TS6 connections, identity, permissions, messaging, files, duplex voice, reconnect, background audio, Bluetooth, secure storage, accessibility, display performance, screen viewing and broadcasting with stock peers. Cover feasible desktop and Discord-style features, CI, emulator and physical hardware, APK and AAB checks. Use authorized isolated targets only. Track regressions and retest fixes. No Apple frontend, integration, Xcode or remote Mac builds on Windows. Ask for product tradeoffs, consequential changes, missing access and irreversible actions only.
 
