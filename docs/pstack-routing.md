@@ -24,11 +24,13 @@ Windows samples CPU, available RAM and free checkout space. At 60%, 75% and 90% 
 
 Reserve at most two slots for distinct, exceptionally complex implementation tasks, such as Rust protocol lifetime or audio concurrency. Use GPT-6.3 Astra High directly in a restricted linked worktree with delegation disabled. Prefer one direct writer over adding a supervisor for it. Use GPT-6.2 Sol High for all other Windows implementation and for the single independent review of each change. Run the review alongside CI and keep the same reviewer for fixes. See [verified delivery](delivery.md). Native subagent routing stays Sol-only, including when the coordinator is Astra. Keep the Mac phase on its existing policy.
 
+On Windows, the launcher defaults to Sol High for `--worktree`. Both checkouts must advertise High for the selected model, including when running `--check`. On Mac and Linux, linked Sol writers default to Medium and can select High with `--high`.
+
 If Astra is unavailable, confirm that its writer has stopped or never started. Preserve its changes and reassign that slot explicitly to verified GPT-6.2 Sol High. Never substitute Astra for Sol or change an active writer in place. Do not use a fallback to work around a trust, sandbox, model mismatch or permission failure.
 
 ## Upstream role overrides
 
-For Session 3, the Windows pool rules above take precedence over the role defaults below. Use High for every implementation and independent review.
+For Windows Session 3, use High for every implementation and independent review. Apply the role defaults below to other work.
 
 This table overrides every row of PStack’s `plugins/pstack/models.json` for this repository. The Codex port’s `setup-pstack` ordinarily writes user-level instructions, so the repo instructions and native agent configuration carry the policy here.
 
@@ -48,7 +50,7 @@ This table overrides every row of PStack’s `plugins/pstack/models.json` for th
 | `thermos reviewers` | GPT-6.2 Sol at high if the role is explicitly enabled. The skill is disabled in this repo |
 | `no-comments reviewer` | GPT-6.2 Sol at medium if the role is explicitly enabled. The skill is disabled in this repo |
 
-Default reasoning effort is medium. Apply the same rule to unlisted dispatches, including architect helpers, verification, and the review that follows `show-me-your-work`. The same-family review can validate the trail. When PStack requires cross-family review, record that gate as pending and route it to the principal for a separate decision. Keep mandatory independence checks open when their requirements remain unmet.
+Within these role defaults, use Medium for unlisted dispatches, including architect helpers, verification, and the review that follows `show-me-your-work`. The same-family review can validate the trail. When PStack requires cross-family review, record that gate as pending and route it to the principal for a separate decision. Keep mandatory independence checks open when their requirements remain unmet.
 
 The upstream port permits `auto`, inheritance, role defaults, nearest-model retries, and sequential degradation for some skills. The guard rejects model substitution and missing model, role or effort. Verify the fork mode in the native request as well. Omission can inherit context. A sequential check can be recorded as such when useful, with no claim that it satisfied independent review. A rejected model or missing worker remains a blocker.
 
