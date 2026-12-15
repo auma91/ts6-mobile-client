@@ -232,6 +232,7 @@ internal fun Finder(
 private fun SearchLayout(
     modifier: Modifier,
     searching: Boolean = true,
+    minControlWidth: Dp = 152.dp,
     controls: @Composable () -> Unit,
     results: @Composable BoxWithConstraintsScope.() -> Unit,
 ) {
@@ -244,8 +245,11 @@ private fun SearchLayout(
     ) { children, limits ->
         val width = limits.maxWidth
         val height = limits.maxHeight
-        val beside = searching && height < 144.dp.roundToPx() && width >= 480.dp.roundToPx()
-        val fieldWidth = if (beside) width / 2 else width
+        // A call can leave less than one field of height in each split pane.
+        val landscape = height < 144.dp.roundToPx() && width >= 480.dp.roundToPx()
+        val singleRow = height < 104.dp.roundToPx() && width >= (minControlWidth + 96.dp).roundToPx()
+        val beside = searching && (landscape || singleRow)
+        val fieldWidth = if (beside) maxOf(width / 2, minControlWidth.roundToPx()) else width
         val field = children[0].measure(Constraints(minWidth = fieldWidth, maxWidth = fieldWidth, maxHeight = height))
         val x = if (beside) fieldWidth else 0
         val y = if (beside) 0 else field.height
@@ -259,11 +263,12 @@ private fun SearchLayout(
 
 @Composable
 internal fun SearchPane(
+    minControlWidth: Dp = 152.dp,
     controls: @Composable (short: Boolean) -> Unit,
-    results: @Composable (Modifier, short: Boolean) -> Unit,
+    results: @Composable BoxWithConstraintsScope.(Modifier, short: Boolean) -> Unit,
 ) = BoxWithConstraints(Modifier.fillMaxSize()) {
     val short = maxHeight < 240.dp
-    SearchLayout(Modifier.fillMaxSize(), controls = { controls(short) }) {
+    SearchLayout(Modifier.fillMaxSize(), minControlWidth = minControlWidth, controls = { controls(short) }) {
         results(Modifier.fillMaxSize(), short)
     }
 }
@@ -291,6 +296,7 @@ internal fun Inbox(
             short = short, showSearchIcon = !short,
         )
     }) { modifier, short ->
+        val narrow = maxWidth < 200.dp
         Column(modifier.verticalScroll(scroll).padding(vertical = 12.dp)) {
             if (short && query.isBlank()) title()
             val connected = adapter.rooms.firstOrNull { it.id == state.call?.room }
@@ -322,12 +328,14 @@ internal fun Inbox(
                         Modifier.fillMaxWidth().defaultMinSize(minHeight = 64.dp)
                             .clickable(role = Role.Button) { openChat(thread.id) }
                             .semantics { if (unread > 0) stateDescription = "$unread unread" }
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                            .padding(horizontal = if (narrow) 4.dp else 16.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(if (narrow) 4.dp else 12.dp),
                     ) {
-                        if (thread.portrait != null) Avatar(thread.portrait, Modifier.size(40.dp))
-                        else Symbol(Glyph.Hash, Modifier.size(40.dp).padding(9.dp))
+                        if (!narrow) {
+                            if (thread.portrait != null) Avatar(thread.portrait, Modifier.size(40.dp))
+                            else Symbol(Glyph.Hash, Modifier.size(40.dp).padding(9.dp))
+                        }
                         Column(Modifier.weight(1f)) {
                             Text(thread.title, color = p.ink, style = MaterialTheme.typography.titleMedium)
                             val prefix = if (last?.fromSelf == true) "You: " else ""
@@ -346,7 +354,7 @@ internal fun Inbox(
                             }
                         }
                     }
-                    Rule(Modifier.padding(start = 68.dp, end = 16.dp))
+                    Rule(Modifier.padding(start = if (narrow) 4.dp else 68.dp, end = 16.dp))
                 }
             }
         }
@@ -503,7 +511,7 @@ internal fun Chat(
     val short = viewportHeight < 360.dp
     // Keep navigation and the active field on one row when the IME leaves little height.
     val searchOpen = viewState.searchOpen
-    val inlineEditor = viewportHeight < 128.dp || (searchOpen && viewportHeight < 180.dp)
+    val inlineEditor = viewportHeight < 128.dp
     val query = viewState.query
     var followSend by remember(viewState) { mutableStateOf(false) }
     var focusSearch by remember(viewState) { mutableStateOf(false) }
@@ -600,13 +608,28 @@ internal fun Chat(
             leading = { GlyphButton(Glyph.Back, "Back", back) },
             trailing = { GlyphButton(searchGlyph, searchLabel, toggleSearch) },
         )
-        SearchLayout(Modifier.weight(1f).fillMaxWidth(), searching = searchOpen, controls = {
+        val searchWidth = if (inlineEditor) 224.dp else 168.dp
+        SearchLayout(Modifier.weight(1f).fillMaxWidth(), searching = searchOpen, minControlWidth = searchWidth, controls = {
             if (searchOpen) {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = if (inlineEditor) 0.dp else 16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (inlineEditor) GlyphButton(Glyph.Back, "Back", back)
+                    if (inlineEditor) {
+                        Column(
+                            Modifier.widthIn(max = 88.dp).defaultMinSize(48.dp, 48.dp).clip(corners)
+                                .clickable(role = Role.Button, onClick = back).semantics { contentDescription = "Back" },
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            Symbol(Glyph.Back, Modifier.size(18.dp), p.ink)
+                            Text(
+                                thread.title, modifier = Modifier.semantics { heading() },
+                                color = p.ink, style = MaterialTheme.typography.labelSmall.copy(lineHeight = TextUnit.Unspecified),
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                     Finder(
                         query, { viewState.query = it }, "Search messages",
                         Modifier.weight(1f).focusRequester(searchFocus).testTag(ChatSearchTag),
@@ -622,6 +645,7 @@ internal fun Chat(
             if (maxHeight >= 48.dp || (searchOpen && maxHeight > 0.dp)) {
                 // Keep message widths steady as the inline jump button appears and disappears.
                 val inlineJumpSpace = if (inlineEditor && query.isBlank()) 48.dp else 0.dp
+                val compactMatch = searchOpen && maxWidth < 240.dp
                 LazyColumn(
                     Modifier.fillMaxSize().padding(end = inlineJumpSpace), state = list, reverseLayout = true,
                     verticalArrangement = Arrangement.Top,
@@ -644,7 +668,7 @@ internal fun Chat(
                                     ChatAccessNotice(inlineAccessNotice, online)
                                 }
                                 if (query.isBlank() && message.id == firstUnreadMessageId) UnreadDivider()
-                                MessageRow(message)
+                                MessageRow(message, compactMatch)
                             }
                         }
                         item {
@@ -782,13 +806,13 @@ private fun UnreadDivider() {
 }
 
 @Composable
-private fun MessageRow(message: Message) {
+private fun MessageRow(message: Message, compact: Boolean) {
     val p = LocalPalette.current
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+        Modifier.fillMaxWidth().padding(horizontal = if (compact) 6.dp else 16.dp, vertical = if (compact) 2.dp else 10.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Avatar(message.sender.portrait, Modifier.size(34.dp))
+        if (!compact) Avatar(message.sender.portrait, Modifier.size(34.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(message.sender.name, color = p.ink, style = MaterialTheme.typography.titleMedium)
             Text(
