@@ -1,14 +1,16 @@
 //! Compare the room receive path to a separate reference decoder per speaker.
 //! Only locally generated synthetic packets may reach these decoders.
-use super::*;
-use audiopus::coder::GenericCtl;
+use super::{
+    room_codec::{decode_frame, DecoderBank, LocalEncoder},
+    signal, Channels, Decoder, FRAME_MS, FRAME_SAMPLES, MAX_BYTES, RATE,
+};
 use std::num::{NonZeroU16, NonZeroU64};
 use ts6_audio::{
     wire::{
         playout::{self, Burst, Playout},
-        IncomingPacket, LocalSlot, MappedSpeaker, OpusFrame, PacketKind, PacketOrigin, Room,
+        IncomingPacket, LocalSlot, MappedSpeaker, PacketKind, PacketOrigin, Room,
     },
-    PacketAdmission, JITTER_DELAY_MS, MAX_SPEAKERS,
+    PacketAdmission, JITTER_DELAY_MS,
 };
 use ts6_session::{
     control::{Context, Control, Room as Channel},
@@ -18,72 +20,6 @@ use ts6_session::{
         MemberId, Roster, Stamp,
     },
 };
-
-struct Slot {
-    owner: Option<MemberId>,
-    decoder: Option<Decoder>,
-}
-
-struct Bank(Vec<Slot>);
-
-impl Bank {
-    fn new() -> audiopus::Result<Self> {
-        let mut slots = Vec::with_capacity(MAX_SPEAKERS);
-        for _ in 0..MAX_SPEAKERS {
-            slots.push(Slot {
-                owner: None,
-                decoder: Some(Decoder::new(RATE, Channels::Mono)?),
-            });
-        }
-        Ok(Self(slots))
-    }
-}
-
-impl playout::Decoder for Bank {
-    fn reset(&mut self, member: MemberId) {
-        if let Some(slot) = self.0.iter_mut().find(|s| s.owner == Some(member)) {
-            slot.owner = None;
-            if let Some(decoder) = &mut slot.decoder {
-                if decoder.reset_state().is_err() {
-                    // Do not reuse a decoder with unknown history.
-                    slot.decoder = None;
-                }
-            }
-        }
-    }
-
-    fn decode(
-        &mut self,
-        member: MemberId,
-        opus: OpusFrame<'_>,
-        out: &mut PcmFrame,
-    ) -> Option<usize> {
-        let bytes = opus.as_bytes();
-        if !accepts(bytes) {
-            return None;
-        }
-        let slot = self
-            .0
-            .iter()
-            .position(|s| s.owner == Some(member))
-            .or_else(|| {
-                self.0
-                    .iter()
-                    .position(|s| s.owner.is_none() && s.decoder.is_some())
-            })?;
-        let state = &mut self.0[slot];
-        state.owner = Some(member);
-        state
-            .decoder
-            .as_mut()?
-            .decode(
-                Some(packet::Packet::try_from(bytes).ok()?),
-                out.as_mut_slice().try_into().ok()?,
-                false,
-            )
-            .ok()
-    }
-}
 
 fn id(n: u64) -> NonZeroU64 {
     NonZeroU64::new(n).unwrap()
@@ -167,14 +103,10 @@ fn two_room_streams_match_independent_decoders_across_wrap() {
     });
     let room = Room::current(&control, &mut roster, local).unwrap();
     let scope = room.scope();
-    let mut playout = Playout::new(Bank::new().unwrap());
+    let mut playout = Playout::new(DecoderBank::new().unwrap());
     let route = id(1);
     playout.sync(Some(&room), route, 0).unwrap();
-    let encoders = [0, 1].map(|_| {
-        let mut encoder = Encoder::new(RATE, Channels::Mono, Application::Voip).unwrap();
-        encoder.set_bitrate(Bitrate::BitsPerSecond(32000)).unwrap();
-        encoder
-    });
+    let mut encoders = [0, 1].map(|_| LocalEncoder::new().unwrap());
     let mut references = [0, 1].map(|_| Decoder::new(RATE, Channels::Mono).unwrap());
     let mut due = std::collections::VecDeque::new();
     let burst = Burst {
@@ -197,15 +129,12 @@ fn two_room_streams_match_independent_decoders_across_wrap() {
                 } else {
                     let input = signal(usize::from(index) + 77 * i);
                     let n = encoders[i].encode(&input, &mut payload[5..]).unwrap();
-                    assert!(accepts(&payload[5..5 + n]));
                     let mut pcm = [0; FRAME_SAMPLES];
-                    let pkt = packet::Packet::try_from(&payload[5..5 + n]).unwrap();
-                    assert_eq!(
-                        references[i]
-                            .decode(Some(pkt), pcm.as_mut_slice().try_into().unwrap(), false)
-                            .unwrap(),
-                        FRAME_SAMPLES
-                    );
+                    assert!(decode_frame(
+                        &mut references[i],
+                        &payload[5..5 + n],
+                        &mut pcm
+                    ));
                     for (out, sample) in sum.iter_mut().zip(pcm) {
                         *out = out.saturating_add(sample);
                     }
