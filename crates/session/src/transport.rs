@@ -124,26 +124,29 @@ pub enum FailureOrigin {
     Bound(Context),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Incoming {
     Admitted,
     Synchronized(ChannelId),
+    /// Synchronized placement and its complete tree share one sequence.
+    Welcome(welcome::InitialView),
     Update(Update),
 }
 
 impl Incoming {
-    fn placement(self) -> Option<ChannelId> {
+    fn placement(&self) -> Option<ChannelId> {
         match self {
+            Self::Welcome(view) => Some(view.channel),
             Self::Synchronized(channel)
             | Self::Update(Update::Placement(channel) | Update::MoveConfirmed(_, channel)) => {
-                Some(channel)
+                Some(*channel)
             }
             _ => None,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Frame {
     pub context: Context,
     pub sequence: u64,
@@ -263,7 +266,7 @@ enum State<B: Backend> {
     Verified(B::Connection),
     Authenticating(B::Connection),
     Synchronizing(B::Connection),
-    AwaitingControl(ChannelId, B::Connection),
+    AwaitingControl(ChannelId, Option<welcome::InitialView>, B::Connection),
     Ready(Writes<B::Request>, B::Connection),
     Closing(B::Connection),
     Closed,
@@ -582,7 +585,7 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         if self.last != Some(candidate) {
             return Err(Error::Stale);
         }
-        let State::AwaitingControl(channel, _) = self.state else {
+        let State::AwaitingControl(channel, ..) = self.state else {
             return Err(Error::NotReady);
         };
         if self.clock.now_ms() >= self.deadline {
@@ -601,7 +604,7 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         let issued = admission.issued;
         let candidate = Context::new(issued.server, issued.identity, issued.epoch);
         self.check_attempt(admission.previous, candidate, admission.channel)?;
-        let State::AwaitingControl(channel, mut connection) = self.take_state() else {
+        let State::AwaitingControl(channel, view, mut connection) = self.take_state() else {
             unreachable!()
         };
         self.backend.bind_context(&mut connection, issued);
@@ -632,6 +635,13 @@ impl<B: Backend, C: Clock> Driver<B, C> {
                 Error::WrongTarget
             });
         }
+        // AwaitingControl freezes the synchronization sequence. Inspection
+        // only prefetched later frames, so the first bound update stays next.
+        if let Some(view) = view {
+            admission.initial.sequence = self.sequence;
+            admission.initial.rooms = view.rooms;
+            admission.initial.names = view.names;
+        }
         self.last = Some(issued);
         self.owner = Some(issued);
         self.state = State::Ready(writes, connection);
@@ -657,7 +667,7 @@ impl<B: Backend, C: Clock> Driver<B, C> {
                     }
                     queue.dead.get_or_insert(reason);
                 }
-                Poll::Ready(Ok(frame)) if frame.sequence > self.sequence => {
+                Poll::Ready(Ok(frame)) if self.fresh_frame(&frame) => {
                     if Some(frame.context) == bound.or(self.last) {
                         match frame.incoming {
                             Incoming::Admitted => queue.admitted = true,
@@ -749,7 +759,7 @@ impl<B: Backend, C: Clock> Driver<B, C> {
     fn release(&mut self, state: State<B>) -> Option<Failure> {
         let (mut connection, bound, admitted, limit) = match state {
             State::Authenticating(connection) => (connection, None, false, self.deadline),
-            State::Synchronizing(connection) | State::AwaitingControl(_, connection) => {
+            State::Synchronizing(connection) | State::AwaitingControl(_, _, connection) => {
                 (connection, None, true, self.deadline)
             }
             State::Ready(writes, connection) => {
@@ -761,6 +771,21 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         };
         let queue = self.inspect_queue(&mut connection, bound, |_| {});
         self.finish_connection(connection, queue, admitted, limit)
+    }
+
+    fn fresh_frame(&self, frame: &Frame) -> bool {
+        if frame.sequence <= self.sequence {
+            return false;
+        }
+        // A welcome belongs only to its original setup, even during queue
+        // inspection. A retagged view must never advance the bound stream.
+        let Incoming::Welcome(view) = &frame.incoming else {
+            return true;
+        };
+        self.setup_token == Some(view.token)
+            && self.last.is_some_and(|scope| {
+                frame.context == Context::new(scope.server, scope.identity, scope.epoch)
+            })
     }
 
     fn owns_failure(&self, bound: Option<Context>, origin: FailureOrigin) -> bool {
@@ -845,7 +870,7 @@ impl<B: Backend, C: Clock> Driver<B, C> {
                         }
                         Err(_) => return Ok((state, None)),
                     };
-                    if frame.sequence <= self.sequence {
+                    if !self.fresh_frame(&frame) {
                         return Ok((state, None));
                     }
                     if frame.context != context {
@@ -924,9 +949,16 @@ impl<B: Backend, C: Clock> Driver<B, C> {
                 Ok((State::Synchronizing(connection), Some(Event::Admitted)))
             }
             (State::Synchronizing(connection), Incoming::Synchronized(channel)) => Ok((
-                State::AwaitingControl(channel, connection),
+                State::AwaitingControl(channel, None, connection),
                 Some(Event::Ready(channel)),
             )),
+            (State::Synchronizing(connection), Incoming::Welcome(view)) => {
+                let channel = view.channel;
+                Ok((
+                    State::AwaitingControl(channel, Some(view), connection),
+                    Some(Event::Ready(channel)),
+                ))
+            }
             (State::Ready(mut writes, connection), Incoming::Update(update)) => {
                 let event = writes
                     .accept(update)

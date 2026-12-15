@@ -87,6 +87,13 @@ impl Drop for Lease {
     }
 }
 impl Lab {
+    fn has_frame(&self) -> bool {
+        let pending = self.frame.take();
+        let present = pending.is_some();
+        self.frame.set(pending);
+        present
+    }
+
     fn advance_clock(&self) {
         if let Some(time) = self.expire_on_callback.take() {
             assert_eq!(time.0.replace(SETUP_TIMEOUT_MS), SETUP_TIMEOUT_MS - 1);
@@ -169,11 +176,19 @@ impl Backend for Rc<Lab> {
     fn poll_frame(&mut self, _: &mut Lease) -> Poll<Result<Frame, (FailureOrigin, Failure)>> {
         self.advance_clock();
         self.frame_polls.set(self.frame_polls.get() + 1);
+        let pending = self.frame.take();
         if self.repeat_frame.get() {
-            return Poll::Ready(self.frame.get().unwrap());
+            let Some(Ok(Frame {
+                context,
+                sequence,
+                incoming: Incoming::Synchronized(channel),
+            })) = &pending
+            else {
+                panic!("expected a repeated placement")
+            };
+            frame(self, *context, *sequence, Incoming::Synchronized(*channel));
         }
-        self.frame
-            .take()
+        pending
             .or_else(|| self.queued.borrow_mut().pop_front())
             .map_or(Poll::Pending, Poll::Ready)
     }
@@ -343,7 +358,7 @@ fn close_during_sync_or_handoff_drives_only_one_quit_to_a_fixed_deadline() {
         assert_eq!(driver.poll(), None);
         assert_eq!(driver.phase(), Phase::Closed);
         assert_eq!(lab.live.get(), 0);
-        assert!(lab.frame.get().is_some());
+        assert!(lab.has_frame());
         drop(driver);
         assert_eq!(lab.quits.get(), 1);
     }
@@ -710,7 +725,7 @@ fn equal_epoch_drivers_reject_foreign_and_setup_work() {
     // Work queued before the handoff must never acquire the new registration.
     frame(&lab, context(), 90, Incoming::Update(Update::Lost));
     assert_eq!(driver.borrow_mut().poll(), None);
-    assert!(lab.frame.get().is_some());
+    assert!(lab.has_frame());
     assert!(matches!(
         Driver::ready(
             &driver,
@@ -725,7 +740,7 @@ fn equal_epoch_drivers_reject_foreign_and_setup_work() {
     let scope = control.snapshot().context;
     assert_eq!(lab.registration.get(), Some(scope));
     assert_eq!(driver.borrow_mut().poll(), None);
-    assert!(lab.frame.get().is_none());
+    assert!(!lab.has_frame());
     assert_eq!(scope.epoch, foreign.epoch);
     assert_ne!(scope, foreign);
     assert_eq!(lab.identity.get(), other_lab.identity.get());
@@ -1397,7 +1412,7 @@ fn backpressure_is_recoverable_but_a_closed_send_drops_the_connection_and_siblin
     assert_eq!(driver.phase(), Phase::Closed);
 }
 
-fn start_next(driver: &mut TestDriver, lab: &Lab, previous: Context, current: Context) {
+fn admit_next(driver: &mut TestDriver, lab: &Lab, previous: Context, current: Context) {
     driver.start(current, None).unwrap();
     let tag = Attempt::from(current);
     lab.resolved.set(Some(Ok((tag, address()))));
@@ -1411,6 +1426,10 @@ fn start_next(driver: &mut TestDriver, lab: &Lab, previous: Context, current: Co
     assert_eq!(lab.identity.take(), Some(current));
     frame(lab, current, 1, Incoming::Admitted);
     assert_eq!(driver.poll(), Some((current, Event::Admitted)));
+}
+
+fn start_next(driver: &mut TestDriver, lab: &Lab, previous: Context, current: Context) {
+    admit_next(driver, lab, previous, current);
     frame(lab, current, 2, Incoming::Synchronized(id(4)));
     assert_eq!(driver.poll(), Some((current, Event::Ready(id(4)))));
 }
