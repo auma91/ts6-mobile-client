@@ -6,15 +6,7 @@ use eax::{
     Eax,
 };
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
-use std::{cell::Cell, net::SocketAddr, task::Poll};
-use ts6_session::{
-    ports::Clock,
-    transport::{
-        init1::{ClientBuild, MobileOs},
-        resolver::{Answer, DnsError, PlatformDns, Query, Resolver},
-        Attempt,
-    },
-};
+use ts6_session::transport::init1::{ClientBuild, MobileOs};
 
 pub const KEY: [u8; 16] = [0x59; 16];
 pub const NONCE: [u8; 16] = [0xb7; 16];
@@ -24,50 +16,14 @@ pub const DEADLINE: u64 = 5_000;
 pub const NOW: u64 = 0x50e2_2700 + 50;
 pub const PIN_SEED: u8 = 41;
 
-#[derive(Clone, Copy)]
-pub struct Time<'a>(pub &'a Cell<u64>);
-
-impl Clock for Time<'_> {
-    fn now_ms(&self) -> u64 {
-        self.0.get()
-    }
-}
-
-pub struct NoDns;
-
-impl PlatformDns for NoDns {
-    type Handle = ();
-    fn start(&mut self, _: &Query) -> Result<(), DnsError> {
-        panic!("loopback literal only")
-    }
-    fn poll(&mut self, _: &mut ()) -> Poll<(Query, Answer)> {
-        unreachable!()
-    }
-    fn draw(&mut self, _: u32) -> u32 {
-        unreachable!()
-    }
-}
-
-pub fn preview(attempt: Attempt, addr: SocketAddr, clock: Time<'_>) -> Resolver<NoDns, Time<'_>> {
-    assert!(addr.is_ipv4() && addr.ip().is_loopback());
-    let mut resolver = Resolver::new(attempt.server, &addr.to_string(), NoDns, clock, DEADLINE)
-        .expect("literal route");
-    let mut op = resolver.resolve(attempt, DEADLINE).expect("resolve");
-    assert_eq!(
-        resolver.poll_resolution(&mut op),
-        Poll::Ready(Ok((attempt, addr)))
-    );
-    resolver
-}
-
 pub fn build() -> ClientBuild<'static> {
     ClientBuild::new(MobileOs::Android, "Synthetic probe", &[42; 64], 81).expect("test descriptor")
 }
 
-pub fn cookie() -> Vec<u8> {
+pub fn cookie(nonce: [u8; 4]) -> Vec<u8> {
     let mut packet = b"TS3INIT1\0\x65\x08\x01".to_vec();
     packet.extend([29; 16]);
-    packet.extend(RANDOM.into_iter().rev());
+    packet.extend(nonce.into_iter().rev());
     packet
 }
 
@@ -159,4 +115,19 @@ pub fn frames() -> [Vec<u8>; 2] {
         fragment(FIRST_ID, &start),
         fragment(FIRST_ID.wrapping_add(1), &end),
     ]
+}
+
+pub fn valid_ack(packet: &[u8], id: u16, command: u16) -> bool {
+    if packet.len() != 15 {
+        return false;
+    }
+    let (tag, rest) = packet.split_at(8);
+    let (header, payload) = rest.split_at(5);
+    let [hi, lo] = id.to_be_bytes();
+    let mut decoded = payload.to_vec();
+    header == [hi, lo, 0x02, 0x31, 6]
+        && Eax::<Aes128, U8>::new((&KEY).into())
+            .decrypt_in_place_detached((&NONCE).into(), header, &mut decoded, tag.into())
+            .is_ok()
+        && decoded == command.to_be_bytes()
 }
