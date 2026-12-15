@@ -123,9 +123,7 @@ impl Route {
         let snapshot = control.snapshot();
         let view = snapshot.view;
         if view.phase != Phase::Ready
-            || view
-                .movement
-                .is_some_and(|m| m.outcome == Outcome::Pending)
+            || view.movement.is_some_and(|m| m.outcome == Outcome::Pending)
         {
             return None;
         }
