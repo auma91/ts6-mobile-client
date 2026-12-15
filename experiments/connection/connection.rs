@@ -1,6 +1,8 @@
 //! One loopback Init1 exchange through unconfirmed agreement. No trust grant.
 #![forbid(unsafe_code)]
 
+pub mod flow;
+
 use std::{net::SocketAddr, task::Poll};
 use ts6_command_frames::opening::{OpeningEvent, OpeningReceiver, OpeningWithAcks};
 use ts6_peer_proof::{derive_candidate, ActiveSetup, CandidateSession, Error, SessionMaterial};
@@ -16,6 +18,7 @@ use ts6_session::{
 
 /// Caller-selected public framing inputs and independently obtained configuration.
 /// Never learn the pin or root from the command being processed.
+#[derive(Clone, Copy)]
 pub struct Inputs<'a> {
     pub first_id: u16,
     pub placeholder_key: [u8; 16],
@@ -26,6 +29,7 @@ pub struct Inputs<'a> {
 
 /// Opt in only when the owner authorizes ACK traffic on this exact setup.
 /// Neither ID comes from the untrusted incoming command.
+#[derive(Clone, Copy)]
 pub struct AckConfig {
     pub first_ack_id: u16,
     pub client_id: u16,
