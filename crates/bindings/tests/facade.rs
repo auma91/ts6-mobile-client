@@ -19,18 +19,17 @@ use ts6_session::control::{
 use ts6_session::ports::mock::{FakeClock, MockAudio, MockKey, MockTransport};
 use ts6_session::ports::{AudioSource, Transport};
 
+#[path = "facade/driver.rs"]
+mod driver;
+
 fn id(value: u64) -> NonZeroU64 {
     NonZeroU64::new(value).unwrap()
 }
 
 type Fixture = Session<MockTransport, MockAudio, FakeClock>;
 
-fn context() -> Context {
-    Context {
-        server: id(1),
-        identity: id(2),
-        epoch: id(3),
-    }
+fn candidate() -> Context {
+    Context::new(id(1), id(2), id(3))
 }
 
 fn keys(context: Context) -> MockKey {
@@ -42,7 +41,7 @@ fn keys(context: Context) -> MockKey {
 }
 
 fn fixture() -> Fixture {
-    let context = context();
+    let context = candidate();
     Session::open(
         Control::ready(
             context,
@@ -113,6 +112,46 @@ fn send(context: Context, request: u64) -> Command {
             draft: id(request),
         },
     )
+}
+
+#[test]
+fn equal_epoch_sessions_isolate_commands_callbacks_cursors_and_receipts() {
+    let first = fixture();
+    let second = fixture();
+    let old = first.snapshot();
+    let current = second.snapshot();
+    assert_eq!(old.context.epoch, current.context.epoch);
+    assert_ne!(old.context, current.context);
+    let mut subscriber = second.subscribe().unwrap();
+    assert_eq!(
+        ready(subscriber.next_batch(old.cursor(), 1)),
+        Ok(Batch::Resync)
+    );
+    assert_eq!(second.tree(old.cursor()), Err(Error::Stale));
+    first.submit(send(old.context, 1)).unwrap();
+    for stale in [candidate(), old.context] {
+        assert_eq!(second.submit(send(stale, 1)), Err(Error::Stale));
+        assert_eq!(second.replace_tree(stale, 99, &[]), Err(Error::Stale));
+        assert_eq!(second.update(stale, 99, Update::Lost), Err(Error::Stale));
+    }
+    assert_eq!(second.snapshot(), current);
+    second.submit(send(current.context, 1)).unwrap();
+    let ack = Update::Ack(id(1), true);
+    first.update(old.context, 1, ack).unwrap();
+    assert_eq!(second.update(old.context, 1, ack), Err(Error::Stale));
+    second.update(current.context, 1, ack).unwrap();
+    let foreign = first.recover().terminal_receipts[0].identity();
+    let own = second.recover().terminal_receipts[0].identity();
+    assert_eq!(
+        subscriber.acknowledge_receipt(foreign),
+        Err(Error::WrongTarget)
+    );
+    ready(second.close());
+    assert_eq!(
+        subscriber.acknowledge_receipt(foreign),
+        Err(Error::WrongTarget)
+    );
+    subscriber.acknowledge_receipt(own).unwrap();
 }
 
 #[test]
@@ -337,15 +376,18 @@ fn invalid_cursor_and_epoch_resync_with_prior_epoch_receipts() {
     let waker = Waker::from(wakes.clone());
     let mut wait = subscriber.next_batch(old, 1);
     assert!(poll(&mut wait, &waker).is_pending());
-    let context = Context {
-        epoch: id(old.context.epoch.get() + 1),
-        ..old.context
-    };
+    let context = Context::new(
+        old.context.server,
+        old.context.identity,
+        id(old.context.epoch.get() + 1),
+    );
     session.reconnect(context, id(5), &keys(context)).unwrap();
     assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
     assert_eq!(poll(&mut wait, &waker), Poll::Ready(Ok(Batch::Resync)));
     let recovery = session.recover();
-    assert_eq!(recovery.snapshot.context, context);
+    assert_eq!(recovery.snapshot.context, session.snapshot().context);
+    assert_eq!(recovery.snapshot.context.epoch, context.epoch);
+    assert_ne!(recovery.snapshot.context, context);
     assert_eq!(recovery.terminal_receipts.len(), 1);
     assert_eq!(recovery.terminal_receipts[0].command, pending);
     assert_eq!(recovery.terminal_receipts[0].outcome, Outcome::Uncertain);
@@ -422,7 +464,7 @@ fn start_capture<T: Transport, A: AudioSource>(session: &Session<T, A, FakeClock
 #[test]
 fn competing_closes_wake_once_and_release_ports_while_session_is_retained() {
     let counts = Arc::new(PortCounts::default());
-    let context = context();
+    let context = candidate();
     let session = Session::open(
         Control::ready(
             context,
@@ -436,6 +478,7 @@ fn competing_closes_wake_once_and_release_ports_while_session_is_retained() {
     );
     assert_eq!(Arc::strong_count(&counts), 3);
     start_capture(&session);
+    let context = session.snapshot().context;
     let pending = send(context, 2);
     session.submit(pending).unwrap();
 
@@ -530,9 +573,9 @@ fn close_purges_capture_before_waking_the_subscriber() {
         let buffer = Arc::new(Mutex::new(Buffer::default()));
         let session = Session::open(
             Control::ready(
-                context(),
+                candidate(),
                 id(4),
-                &keys(context()),
+                &keys(candidate()),
                 MockTransport::default(),
                 Audio(buffer.clone()),
                 FakeClock::default(),
@@ -594,14 +637,12 @@ fn close_retires_a_wait_while_the_producers_wake_is_in_flight() {
 fn existing_subscriber_acknowledges_shutdown_receipts_by_exact_identity() {
     let session = fixture();
     let mut subscriber = session.subscribe().unwrap();
-    let old = context();
-    let current = Context {
-        epoch: id(4),
-        ..old
-    };
+    let old = session.snapshot().context;
+    let current = Context::new(old.server, old.identity, id(4));
     session.submit(send(old, 1)).unwrap();
     session.update(old, 1, Update::Lost).unwrap();
     session.reconnect(current, id(5), &keys(current)).unwrap();
+    let current = session.snapshot().context;
     let pending = send(current, 1);
     session.submit(pending).unwrap();
 
@@ -621,20 +662,13 @@ fn existing_subscriber_acknowledges_shutdown_receipts_by_exact_identity() {
         }),
         Err(Error::WrongTarget)
     );
-    for wrong in [
-        Context {
-            server: id(9),
-            ..current
-        },
-        Context {
-            identity: id(9),
-            ..current
-        },
-        Context {
-            epoch: id(9),
-            ..current
-        },
-    ] {
+    let mut wrong_server = current;
+    wrong_server.server = id(9);
+    let mut wrong_identity = current;
+    wrong_identity.identity = id(9);
+    let mut wrong_epoch = current;
+    wrong_epoch.epoch = id(9);
+    for wrong in [wrong_server, wrong_identity, wrong_epoch] {
         assert_eq!(
             subscriber.acknowledge_receipt(ReceiptId {
                 context: wrong,
@@ -680,7 +714,7 @@ fn bounded(test: impl FnOnce() + Send + 'static) {
 
 struct HostTransport {
     inner: MockTransport,
-    on_disconnect: Option<Box<dyn FnOnce() + Send>>,
+    on_disconnect: Option<Box<dyn FnOnce(Context) + Send>>,
     on_drop: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -700,7 +734,7 @@ impl Transport for HostTransport {
     fn disconnect(&mut self, context: Context) {
         self.inner.disconnect(context);
         if let Some(callback) = self.on_disconnect.take() {
-            callback();
+            callback(context);
         }
     }
 }
@@ -718,9 +752,9 @@ type HostSession = Session<HostTransport, MockAudio, FakeClock>;
 fn host_session(transport: HostTransport) -> HostSession {
     Session::open(
         Control::ready(
-            context(),
+            candidate(),
             id(4),
-            &keys(context()),
+            &keys(candidate()),
             transport,
             MockAudio::default(),
             FakeClock::default(),
@@ -732,11 +766,13 @@ fn host_session(transport: HostTransport) -> HostSession {
 #[test]
 fn transport_drop_joins_a_worker_reporting_a_late_update() {
     bounded(|| {
+        let (registration, registered) = mpsc::channel();
         let (stop, stopping) = mpsc::channel::<Arc<HostSession>>();
         let worker = thread::spawn(move || {
+            let context = registered.recv_timeout(TIMEOUT).unwrap();
             let session = stopping.recv_timeout(TIMEOUT).unwrap();
             assert_eq!(
-                session.update(context(), 1, Update::Ack(id(1), true)),
+                session.update(context, 1, Update::Ack(id(1), true)),
                 Err(Error::Closed)
             );
             session.recover()
@@ -753,7 +789,9 @@ fn transport_drop_joins_a_worker_reporting_a_late_update() {
                 on_disconnect: None,
             })
         });
-        session.submit(send(context(), 1)).unwrap();
+        let context = session.snapshot().context;
+        registration.send(context).unwrap();
+        session.submit(send(context, 1)).unwrap();
         let closed = ready(session.close());
         let at_drop = joined.recv_timeout(TIMEOUT).unwrap();
         assert_eq!(at_drop.snapshot, closed);
@@ -773,12 +811,9 @@ fn disconnect_can_reenter_while_a_competing_close_waits_for_the_final_snapshot()
             let weak = weak.clone();
             let notified = competing.clone();
             host_session(HostTransport {
-                on_disconnect: Some(Box::new(move || {
+                on_disconnect: Some(Box::new(move |context| {
                     let session = weak.upgrade().unwrap();
-                    assert_eq!(
-                        session.update(context(), 1, Update::Lost),
-                        Err(Error::Closed)
-                    );
+                    assert_eq!(session.update(context, 1, Update::Lost), Err(Error::Closed));
                     entered.send(()).unwrap();
                     release.recv_timeout(TIMEOUT).unwrap();
                 })),
@@ -790,7 +825,8 @@ fn disconnect_can_reenter_while_a_competing_close_waits_for_the_final_snapshot()
                 })),
             })
         });
-        session.submit(send(context(), 1)).unwrap();
+        let context = session.snapshot().context;
+        session.submit(send(context, 1)).unwrap();
         let before = session.recover();
         let mut subscriber = session.subscribe().unwrap();
         let mut wait = subscriber.next_batch(before.snapshot.cursor(), 1);
@@ -803,7 +839,7 @@ fn disconnect_can_reenter_while_a_competing_close_waits_for_the_final_snapshot()
         assert_eq!(session.recover(), before);
         assert_eq!(session.snapshot(), before.snapshot);
         assert_eq!(waking.try_recv(), Err(mpsc::TryRecvError::Empty));
-        assert_eq!(session.submit(send(context(), 2)), Err(Error::Closed));
+        assert_eq!(session.submit(send(context, 2)), Err(Error::Closed));
         assert!(matches!(session.subscribe(), Err(Error::Closed)));
         assert_eq!(poll(&mut wait, &waker), Poll::Ready(Err(Error::Closed)));
         drop(wait);

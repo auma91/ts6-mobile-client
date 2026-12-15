@@ -1,8 +1,9 @@
 //! Single-owner transport for the serialized session loop. No live backend.
 //!
 //! Start an epoch, poll for the destination preview, approve it, then explicitly
-//! authenticate only after verification. Hand the synchronized placement and
-//! a reference to a `RefCell<Driver<_, _>>` to [`crate::control::Control::ready`].
+//! authenticate only after verification. On [`Event::Ready`], pass the candidate
+//! to [`Driver::ready`] or [`Driver::reconnect`]. These bind new backend callbacks
+//! to the issued snapshot context before enabling sends and updates.
 //! Finish each poll borrow before dispatching its result. The owner serializes
 //! updates with local events, calls Control::tick on its clock and continues
 //! polling after disconnect until [`Phase::Closed`]. Close Control on terminal
@@ -10,9 +11,10 @@
 //!
 //! Live use still requires cleared identification, trust, egress, cancellation
 //! and stock-peer evidence per docs/protocol-provenance.md.
-use crate::control::{Command, Context, Error, Intent, Update, SCHEMA};
-use crate::ports::{Clock, Transport};
+use crate::control::{Command, Context, Control, Error, Intent, Update, SCHEMA};
+use crate::ports::{AudioSource, Clock, KeyPort, Transport};
 use crate::{ChannelId, RequestId};
+use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::num::{NonZeroU16, NonZeroU64};
 use std::task::Poll;
@@ -76,6 +78,7 @@ pub enum Event {
     Resolved(SocketAddr),
     Verified,
     Admitted,
+    /// Placement is synchronized. The candidate still needs Control admission.
     Ready(ChannelId),
     Update(u64, Update),
     Failed(Failure),
@@ -89,6 +92,7 @@ pub enum Phase {
     Verified,
     Authenticating,
     Synchronizing,
+    AwaitingControl,
     Ready,
     Closing,
     Closed,
@@ -132,11 +136,18 @@ pub trait Backend {
         connection: &mut Self::Connection,
         context: Context,
     ) -> Result<(), Failure>;
+    /// Install the issued scope for new callback registrations on this handle.
+    /// Already queued work (including errors) must retain its original scope.
+    fn bind_context(&mut self, connection: &mut Self::Connection, issued: Context);
     /// Supply strictly increasing positive sequence numbers within the epoch.
     /// Report admission immediately, then confirm synchronized placement.
     /// Report independent authoritative placement even if a request expired.
-    /// A terminal result means the link is already unusable.
-    fn poll_frame(&mut self, connection: &mut Self::Connection) -> Poll<Result<Frame, Failure>>;
+    /// A terminal result means the link is already unusable. Errors must carry
+    /// the same registration context as frames, captured at their origin.
+    fn poll_frame(
+        &mut self,
+        connection: &mut Self::Connection,
+    ) -> Poll<Result<Frame, (Context, Failure)>>;
     /// Admit once or reject without side effects. Closed means link loss.
     fn send(
         &mut self,
@@ -155,6 +166,7 @@ enum State<B: Backend> {
     Verified(B::Connection),
     Authenticating(B::Connection),
     Synchronizing(B::Connection),
+    AwaitingControl(ChannelId, B::Connection),
     Ready(Writes<B::Request>, B::Connection),
     Closing(B::Connection),
     Closed,
@@ -251,6 +263,8 @@ pub struct Driver<B: Backend, C: Clock> {
     state: State<B>,
     // Retain the high-water mark even when a setup operation fails.
     last: Option<Context>,
+    // Only the previously bound Control may reconnect this driver.
+    owner: Option<Context>,
     deadline: u64,
     sequence: u64,
 }
@@ -271,6 +285,7 @@ impl<B: Backend, C: Clock> Driver<B, C> {
             clock,
             state: State::Closed,
             last: None,
+            owner: None,
             deadline: 0,
             sequence: 0,
         }
@@ -284,6 +299,9 @@ impl<B: Backend, C: Clock> Driver<B, C> {
     ) -> Result<(), Failure> {
         if !matches!(self.state, State::Closed) {
             return Err(Failure::InvalidState);
+        }
+        if context != Context::new(context.server, context.identity, context.epoch) {
+            return Err(Failure::Stale);
         }
         if self.last.is_some_and(|old| {
             old.server != context.server
@@ -307,6 +325,7 @@ impl<B: Backend, C: Clock> Driver<B, C> {
             State::Verified(_) => Phase::Verified,
             State::Authenticating(_) => Phase::Authenticating,
             State::Synchronizing(_) => Phase::Synchronizing,
+            State::AwaitingControl(..) => Phase::AwaitingControl,
             State::Ready(..) => Phase::Ready,
             State::Closing(_) => Phase::Closing,
             State::Closed => Phase::Closed,
@@ -349,6 +368,72 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         Ok(())
     }
 
+    /// Admit the synchronized candidate and register only its newly issued scope.
+    /// Finish the poll borrow before calling. The confirmed channel stays internal.
+    pub fn ready<'a, A: AudioSource, K: Clock>(
+        driver: &'a RefCell<Self>,
+        candidate: Context,
+        keys: &impl KeyPort,
+        audio: A,
+        clock: K,
+    ) -> Result<Control<&'a RefCell<Self>, A, K>, Error> {
+        let channel = driver.borrow_mut().placement(candidate)?;
+        let control = Control::ready(candidate, channel, keys, driver, audio, clock)?;
+        driver
+            .borrow_mut()
+            .bind(candidate, control.snapshot().context)?;
+        Ok(control)
+    }
+
+    /// Keep the original owner across reconnects, including failed attempts.
+    pub fn reconnect<A: AudioSource, K: Clock>(
+        driver: &RefCell<Self>,
+        candidate: Context,
+        keys: &impl KeyPort,
+        control: &mut Control<&RefCell<Self>, A, K>,
+    ) -> Result<(), Error> {
+        if driver.borrow().owner != Some(control.snapshot().context) {
+            return Err(Error::Stale);
+        }
+        let channel = driver.borrow_mut().placement(candidate)?;
+        control.reconnect(candidate, channel, keys)?;
+        let result = driver
+            .borrow_mut()
+            .bind(candidate, control.snapshot().context);
+        if result.is_err() {
+            control.close();
+        }
+        result
+    }
+
+    fn placement(&mut self, candidate: Context) -> Result<ChannelId, Error> {
+        if self.last != Some(candidate) {
+            return Err(Error::Stale);
+        }
+        let State::AwaitingControl(channel, _) = self.state else {
+            return Err(Error::NotReady);
+        };
+        if self.clock.now_ms() >= self.deadline {
+            let mut state = self.take_state();
+            self.expire_setup(&mut state);
+            return Err(Error::Closed);
+        }
+        Ok(channel)
+    }
+
+    fn bind(&mut self, candidate: Context, issued: Context) -> Result<(), Error> {
+        // Recheck after synchronous key and device work, before touching the handle.
+        self.placement(candidate)?;
+        let State::AwaitingControl(channel, mut connection) = self.take_state() else {
+            unreachable!()
+        };
+        self.backend.bind_context(&mut connection, issued);
+        self.last = Some(issued);
+        self.owner = Some(issued);
+        self.state = State::Ready(Writes::new(channel), connection);
+        Ok(())
+    }
+
     fn take_state(&mut self) -> State<B> {
         std::mem::replace(&mut self.state, State::Closed)
     }
@@ -363,6 +448,13 @@ impl<B: Backend, C: Clock> Driver<B, C> {
                 event.map(|event| (context, event))
             }
             Err(reason) => Some((context, Event::Failed(reason))),
+        }
+    }
+
+    // The setup budget is exhausted. Attempt quit, but never extend it.
+    fn expire_setup(&mut self, state: &mut State<B>) {
+        if let State::Synchronizing(connection) | State::AwaitingControl(_, connection) = state {
+            let _ = self.backend.quit(connection, self.deadline);
         }
     }
 
@@ -382,10 +474,7 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         if !matches!(state, State::Closed | State::Ready(..))
             && self.clock.now_ms() >= self.deadline
         {
-            // The setup budget is exhausted. Attempt quit, but never extend it.
-            if let State::Synchronizing(connection) = &mut state {
-                let _ = self.backend.quit(connection, self.deadline);
-            }
+            self.expire_setup(&mut state);
             return Err(Failure::Timeout);
         }
         match state {
@@ -428,7 +517,11 @@ impl<B: Backend, C: Clock> Driver<B, C> {
             | State::Synchronizing(ref mut connection)
             | State::Ready(_, ref mut connection) => {
                 if let Poll::Ready(result) = self.backend.poll_frame(connection) {
-                    let frame = result?;
+                    let frame = match result {
+                        Ok(frame) => frame,
+                        Err((scope, reason)) if scope == context => return Err(reason),
+                        Err(_) => return Ok((state, None)),
+                    };
                     if frame.context != context || frame.sequence <= self.sequence {
                         return Ok((state, None));
                     }
@@ -457,7 +550,7 @@ impl<B: Backend, C: Clock> Driver<B, C> {
                 Ok((State::Synchronizing(connection), Some(Event::Admitted)))
             }
             (State::Synchronizing(connection), Incoming::Synchronized(channel)) => Ok((
-                State::Ready(Writes::new(channel), connection),
+                State::AwaitingControl(channel, connection),
                 Some(Event::Ready(channel)),
             )),
             (State::Ready(mut writes, connection), Incoming::Update(update)) => {
@@ -536,7 +629,9 @@ impl<B: Backend, C: Clock> Transport for Driver<B, C> {
             return;
         }
         let mut connection = match self.take_state() {
-            State::Synchronizing(connection) | State::Ready(_, connection) => connection,
+            State::Synchronizing(connection)
+            | State::AwaitingControl(_, connection)
+            | State::Ready(_, connection) => connection,
             _ => return,
         };
         self.deadline = self.clock.now_ms().saturating_add(QUIT_TIMEOUT_MS);
@@ -557,7 +652,7 @@ impl<B: Backend, C: Clock> Drop for Driver<B, C> {
 }
 
 // Control owns the port while the serialized owner continues polling between calls.
-impl<B: Backend, C: Clock> Transport for &std::cell::RefCell<Driver<B, C>> {
+impl<B: Backend, C: Clock> Transport for &RefCell<Driver<B, C>> {
     fn enqueue(&mut self, command: Command) -> Result<(), Error> {
         self.borrow_mut().enqueue(command)
     }
