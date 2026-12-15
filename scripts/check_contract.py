@@ -13,7 +13,7 @@ FIXTURES = ROOT / "fixtures"
 def verify_inputs():
     manifest = (FIXTURES / "session.sha256").read_text(encoding="utf-8").splitlines()
     paths = sorted(FIXTURES.glob("session-v*.tsv"))
-    if [p.name for p in paths] != [f"session-v{version}.tsv" for version in range(1, 5)]:
+    if [p.name for p in paths] != [f"session-v{version}.tsv" for version in range(1, 7)]:
         raise SystemExit("Unexpected fixture set")
     hashes = []
     for path in paths:
@@ -93,9 +93,14 @@ def check_kotlin(compiler, trace, dex_tools):
 
 
 def check_kotlin_rejections(command, trace):
-    ack = next(line for line in trace.splitlines() if line.startswith("3\t0\t8\t8\tready\t"))
+    lines = trace.splitlines()
+    ack = next(line for line in lines if line.startswith("3\t0\t8\t8\tready\t"))
     snapshot, deltas = ack.rsplit("\t", 1)
     expiry, acceptance = deltas.split("|")
+    overflow = next(line for line in lines if line.startswith("5\t0\t7\t") and line.endswith("\tresync"))
+    stale = next(line for line in lines if line.startswith("5\t2\t7\t") or line.startswith("5\t2\t8\t"))
+    share_overflow = next(line for line in lines if line.startswith("6\t0\t7\t") and line.endswith("\tresync"))
+    share_reconnect = next(line for line in lines if line.startswith("6\t0\t8\t") and line.endswith("\tresync"))
     corruptions = [
         ("false acknowledgement", "uncertain", "accepted"),
         ("missing timeout error", "3\t13\t7\t3\treconnecting", "3\t0\t7\t3\treconnecting"),
@@ -106,6 +111,21 @@ def check_kotlin_rejections(command, trace):
         ("stale callback admitted", "\tdropped\t-", "\tqueued\t-"),
         ("corrupted snapshot capability evidence", "\t+:2,+:3\t", "\t+:1,+:3\t"),
         ("corrupted delta capability evidence", "~+:2,+:3~", "~+:1,+:3~"),
+        ("changed move denial reason", "7:7:20:denied:1:1", "7:7:20:denied:2:1"),
+        ("changed move retry condition", "~7:7:20:denied:1:1~", "~7:7:20:denied:1:4~"),
+        ("invented reason for legacy move ACK", "7:12:20:denied\t", "7:12:20:denied:5:4\t"),
+        ("changed picker cancellation", "7:2:2\t", "7:2:1\t"),
+        ("changed broadcast failure delta", "~7:3:3", "~7:3:2"),
+        ("missing move receipt after overflow", overflow, overflow.replace("7:7:20:denied:1:1,", "")),
+        ("missing broadcast result after overflow", overflow, overflow.replace("\t7:5:1\t", "\t-\t")),
+        ("capture reopened after overflow", overflow, overflow.replace("\toff\t", "\tlive\t")),
+        ("stale command outcome admitted", stale, stale.replace("5\t2\t", "5\t0\t", 1)),
+        ("missing earlier broadcast receipt after overflow", share_overflow,
+         share_overflow.replace("7:1:10:broadcast:2,", "")),
+        ("missing interrupted broadcast receipt on reconnect", share_reconnect,
+         share_reconnect.replace(",7:8:10:broadcast:5", "")),
+        ("interrupted broadcast recorded as started", "\t7:3:5\t", "\t7:3:1\t"),
+        ("old schema source choice admitted", "6\t1\t7\t2\t", "6\t0\t7\t2\t"),
     ]
     for label, original, replacement in corruptions:
         corrupted = trace.replace(original, replacement, 1)
