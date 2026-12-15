@@ -1,16 +1,19 @@
 """Start a project-scoped PStack session after checking the dispatch hook."""
 
 import argparse
+from concurrent.futures import Future
 import json
 import os
 from pathlib import Path
 import subprocess
 import threading
+import time
 import tomllib
 
 
 ROOT = Path(__file__).resolve().parent.parent
 HOOKS = Path(".codex/hooks.json")
+PREFLIGHT_TIMEOUT = 15
 WORKTREE_FILES = (
     Path(".codex/config.toml"), HOOKS, Path(".codex/hooks/require_sol.py"),
     Path(".codex/agents/ts6-sol.toml"), Path(".agents/plugins/marketplace.json"),
@@ -146,20 +149,58 @@ def hook_status(data, cwd, trusted_sources):
     return "trusted" if hook["trustStatus"] == "trusted" else "untrusted"
 
 
+def collect_preflight(stdout, cwd, trusted_sources, outcome):
+    try:
+        with stdout:
+            pending = {1: "initialize", 2: "hooks/list", 3: "model/list"}
+            results = {}
+            for line in stdout:
+                reply = json.loads(line)
+                method = pending.pop(reply.get("id"), None)
+                if method is None:
+                    continue
+                result = reply.get("result")
+                if "error" in reply or not isinstance(result, dict) or result.get("error") or result.get("errors"):
+                    raise ValueError(f"{method} did not return a successful result")
+                if method != "initialize":
+                    if not isinstance(result.get("data"), list):
+                        raise ValueError(f"{method} returned malformed data")
+                    results[method] = result["data"]
+                if not pending:
+                    break
+        if pending:
+            raise ValueError("Codex app server closed before completing preflight")
+        status = hook_status(results["hooks/list"], cwd, trusted_sources)
+        available = {entry["model"] for entry in results["model/list"]}
+    except Exception as error:
+        outcome.set_exception(error)
+    else:
+        outcome.set_result((status, available))
+
+
 def preflight(command, env, *, cwd=None, trusted_sources=None):
     cwd = ROOT if cwd is None else cwd
     if trusted_sources is None:
         trusted_sources = {cwd / HOOKS}
     try:
-        with subprocess.Popen(
+        process = subprocess.Popen(
             command + ["app-server", "--strict-config", "--listen", "stdio://"], cwd=cwd, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
-        ) as process:
-            timer = threading.Timer(15, process.kill)
-            timer.start()
-            try:
-                pending = {1: "initialize", 2: "hooks/list", 3: "model/list"}
-                results = {}
+        )
+        deadline = time.monotonic() + PREFLIGHT_TIMEOUT
+        try:
+            with process.stdin:
+                # A wrapper's child can keep stdout open even after the wrapper is killed.
+                # The daemon owns the pipe so the caller never has to join it or close a blocked read.
+                outcome = Future()
+                reader = threading.Thread(
+                    target=collect_preflight, args=(process.stdout, cwd, trusted_sources, outcome), daemon=True,
+                )
+                try:
+                    reader.start()
+                except RuntimeError:
+                    process.stdout.close()
+                    raise
                 for message in (
                     {"id": 1, "method": "initialize", "params": {"clientInfo": {
                         "name": "ts6-pstack-launcher", "version": "1.0.0",
@@ -170,29 +211,14 @@ def preflight(command, env, *, cwd=None, trusted_sources=None):
                 ):
                     process.stdin.write(json.dumps(message) + "\n")
                 process.stdin.flush()
-                for line in process.stdout:
-                    reply = json.loads(line)
-                    method = pending.pop(reply.get("id"), None)
-                    if method is None:
-                        continue
-                    result = reply.get("result")
-                    if "error" in reply or not isinstance(result, dict) or result.get("error") or result.get("errors"):
-                        raise ValueError(f"{method} did not return a successful result")
-                    if method != "initialize":
-                        if not isinstance(result.get("data"), list):
-                            raise ValueError(f"{method} returned malformed data")
-                        results[method] = result["data"]
-                    if not pending:
-                        break
-                if pending:
-                    raise ValueError("Codex app server closed or timed out before completing preflight")
-                status = hook_status(results["hooks/list"], cwd, trusted_sources)
-                available = {entry["model"] for entry in results["model/list"]}
-                return status, available
-            finally:
-                timer.cancel()
-                process.kill()
-    except (OSError, ValueError, KeyError, AttributeError, TypeError, RuntimeError) as error:
+                try:
+                    return outcome.result(timeout=max(0, deadline - time.monotonic()))
+                except TimeoutError:
+                    raise ValueError("Codex app server timed out before completing preflight") from None
+        finally:
+            process.kill()
+            process.wait(timeout=1)
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, RuntimeError, subprocess.TimeoutExpired) as error:
         detail = str(error) if type(error) is ValueError else "invalid response or app server startup failure"
         raise SystemExit(
             f"Codex preflight is unverified. {detail}. Check CLI startup and local state access."
