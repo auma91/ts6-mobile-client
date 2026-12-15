@@ -13,6 +13,8 @@ import verified_delivery as flow
 HEAD = "1" * 40
 BASE = "2" * 40
 MERGED = "3" * 40
+CURRENT_STATUSES = f"commits/{HEAD}/status?per_page=100"
+FULL_STATUSES = f"commits/{HEAD}/statuses?per_page=100"
 RULES = json.loads((Path(__file__).resolve().parents[1] / ".github/verified-delivery.json").read_text())["rules"]
 
 
@@ -61,8 +63,13 @@ class Delivery(unittest.TestCase):
             return {"truncated": False, "tree": [{"path": name} for name in self.root]}
         if path == f"commits/{HEAD}/check-runs?per_page=100":
             return {"check_runs": self.runs, "total_count": len(self.runs)}
-        if path == f"commits/{HEAD}/status?per_page=100":
-            return {"statuses": self.statuses}
+        if path == CURRENT_STATUSES:
+            current = {}
+            for status in self.statuses:
+                current.setdefault(status["context"], {key: status[key] for key in ("id", "context", "state")})
+            return {"sha": HEAD, "total_count": len(current), "statuses": list(current.values())}
+        if path == FULL_STATUSES:
+            return self.statuses[:100]
         if path == f"statuses/{HEAD}":
             self.assertEqual(method, "POST")
             self.assertEqual(data["context"], flow.CONTEXT)
@@ -71,9 +78,10 @@ class Delivery(unittest.TestCase):
             success = data["state"] == "success"
             self.calls.append("review" if success else "hold")
             self.pr["mergeStateStatus"] = "CLEAN" if success else "BLOCKED"
-            status = {"id": len(self.calls), "context": flow.CONTEXT, "state": data["state"],
+            status = {"id": max((item["id"] for item in self.statuses), default=0) + 1,
+                      "context": flow.CONTEXT, "state": data["state"],
                       "creator": {"login": flow.OWNER}}
-            self.statuses = [item for item in self.statuses if item["context"] != flow.CONTEXT] + [status]
+            self.statuses.insert(0, status)
             return status
         if path == "pulls/12/merge":
             self.assertEqual((method, data["sha"]), ("PUT", HEAD))
@@ -105,9 +113,15 @@ class Delivery(unittest.TestCase):
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(result))
 
     def test_dry_run_then_exact_merge(self):
+        self.statuses = [
+            {"id": 21, "context": "external", "state": "success", "creator": {"login": "ci-fixture"}},
+            {"id": 20, "context": flow.CONTEXT, "state": "failure", "creator": {"login": flow.OWNER}},
+            {"id": 19, "context": "external", "state": "failure", "creator": {"login": "ci-fixture"}},
+        ]
         with patch.object(flow.subprocess, "run", side_effect=self.fake_gh) as run:
             flow.deliver(12, HEAD, BASE, self.record)
             self.assertEqual(self.calls, [])
+            dry_run_calls = run.call_count
             flow.deliver(12, HEAD, BASE, self.record, True)
             self.assertEqual(self.calls, ["ready", "review", "merge"])
         requests = [tuple(call.args[0][5:7]) for call in run.call_args_list]
@@ -115,8 +129,12 @@ class Delivery(unittest.TestCase):
         start = requests.index(("POST", f"{repo}/statuses/{HEAD}"))
         stop = requests.index(("PUT", f"{repo}/pulls/12/merge"))
         self.assertIn(("GET", "user"), requests[:start])
+        promotion = requests.index(("GET", "user")) + 1
+        self.assertEqual(requests[promotion], ("POST", "graphql"))
+        self.assertIn(("GET", f"{repo}/{FULL_STATUSES}"), requests[dry_run_calls:promotion])
+        self.assertIn(("GET", f"{repo}/{FULL_STATUSES}"), requests[promotion + 1:start])
         for endpoint in ("rules/branches/master", f"commits/{HEAD}/check-runs?per_page=100",
-                         f"commits/{HEAD}/status?per_page=100", "git/ref/heads/master"):
+                         CURRENT_STATUSES, FULL_STATUSES, "git/ref/heads/master"):
             self.assertIn(("GET", f"{repo}/{endpoint}"), requests[start + 1:stop])
         self.assertEqual(requests[stop - 2:stop], [("POST", "graphql"), ("GET", f"{repo}/git/ref/heads/master")])
 
@@ -127,6 +145,25 @@ class Delivery(unittest.TestCase):
                 flow.deliver(12, HEAD, BASE, self.record, True)
         self.assertEqual(run.call_args.args[0], ["gh", "api", "--hostname", "github.com", "--method", "GET", "user"])
         self.assertEqual(self.calls, [])
+
+    def test_existing_review_publisher_must_be_confirmed_before_promotion_or_post(self):
+        for after_promotion in (False, True):
+            for creator in ({"login": "different-account"}, None):
+                self.calls.clear()
+                self.pr["isDraft"] = True
+                self.statuses = [{"id": 21, "context": flow.CONTEXT, "state": "success",
+                                  "creator": {"login": flow.OWNER}}]
+
+                def race(path, *args, **kwargs):
+                    result = self.fake(path, *args, **kwargs)
+                    if path == FULL_STATUSES and (not after_promotion or "ready" in self.calls):
+                        return [{**result[0], "creator": creator}]
+                    return result
+
+                with self.subTest(after_promotion=after_promotion, creator=creator), patch.object(flow, "api", race):
+                    with self.assertRaisesRegex(flow.Hold, "Unexpected review publisher"):
+                        flow.deliver(12, HEAD, BASE, self.record, True)
+                self.assertEqual(self.calls, ["ready"] if after_promotion else [])
 
     def test_user_is_repository_scoped_for_other_methods(self):
         with patch.object(flow.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="{}")) as run:
@@ -246,14 +283,15 @@ class Delivery(unittest.TestCase):
 
     def test_rules_and_checks_are_revalidated_after_attestation(self):
         runs = f"commits/{HEAD}/check-runs?per_page=100"
-        statuses = f"commits/{HEAD}/status?per_page=100"
         cases = (
             ("rules/branches/master", [], "Required PR protection"),
             (runs, {"check_runs": [], "total_count": 0}, "Missing required Actions checks"),
             (runs, {"check_runs": [{**self.runs[0], "head_sha": BASE}], "total_count": 1}, "did not pass"),
             (runs, {"check_runs": [{**self.runs[0], "status": "queued"}], "total_count": 1}, "pending"),
-            (statuses, {"statuses": [{"context": "external", "state": "failure"}]}, "External status"),
-            (statuses, {"statuses": []}, "attestation is missing"),
+            (CURRENT_STATUSES, {"sha": HEAD, "total_count": 1,
+                                "statuses": [{"id": 50, "context": "external", "state": "failure"}]},
+             "External status"),
+            (CURRENT_STATUSES, {"sha": HEAD, "total_count": 0, "statuses": []}, "attestation is missing"),
         )
         for endpoint, replacement, reason in cases:
             def race(path, *args, **kwargs):
@@ -267,18 +305,83 @@ class Delivery(unittest.TestCase):
                 flow.deliver(12, HEAD, BASE, self.record, True)
             self.assertEqual(self.calls, ["ready", "review", "hold"])
 
-    def test_superseded_or_wrong_publisher_attestation_blocks_merge(self):
+    def test_invalid_current_review_blocks_merge(self):
         for change, reason in (({"id": 999}, "superseded"), ({"state": "failure"}, "superseded"),
-                               ({"creator": {"login": "different-account"}}, "Unexpected review publisher")):
+                               ({"id": True}, "unconfirmed"), ({"state": None}, "unconfirmed")):
             def race(path, *args, **kwargs):
                 result = self.fake(path, *args, **kwargs)
-                if path == f"commits/{HEAD}/status?per_page=100" and "review" in self.calls:
-                    return {"statuses": [{**result["statuses"][0], **change}]}
+                if path == CURRENT_STATUSES and "review" in self.calls:
+                    return {**result, "statuses": [{**result["statuses"][0], **change}]}
                 return result
 
             self.calls.clear()
             self.pr["isDraft"] = True
             with self.subTest(change=change), patch.object(flow, "api", race), self.assertRaisesRegex(flow.Hold, reason):
+                flow.deliver(12, HEAD, BASE, self.record, True)
+            self.assertEqual(self.calls, ["ready", "review", "hold"])
+
+    def test_incomplete_or_duplicate_current_statuses_block_merge(self):
+        for defect in ("wrong commit", "duplicate review", "duplicate ID", "count mismatch", "full page"):
+            def race(path, *args, **kwargs):
+                result = self.fake(path, *args, **kwargs)
+                if path != CURRENT_STATUSES or "review" not in self.calls:
+                    return result
+                if defect == "wrong commit":
+                    return {**result, "sha": BASE}
+                if defect == "count mismatch":
+                    return {**result, "total_count": 2}
+                review = result["statuses"][0]
+                if defect == "duplicate review":
+                    return {**result, "total_count": 2, "statuses": [review, {**review, "id": 99}]}
+                if defect == "duplicate ID":
+                    return {**result, "total_count": 2, "statuses": [review, {**review, "context": "external"}]}
+                others = [{"id": i + 100, "context": f"external-{i}", "state": "success"} for i in range(99)]
+                return {**result, "total_count": 100, "statuses": [review, *others]}
+
+            self.calls.clear()
+            self.pr["isDraft"] = True
+            with self.subTest(defect=defect), patch.object(flow, "api", race), self.assertRaises(flow.Hold):
+                flow.deliver(12, HEAD, BASE, self.record, True)
+            self.assertEqual(self.calls, ["ready", "review", "hold"])
+
+    def test_invalid_full_review_proof_withdraws_attestation(self):
+        cases = {
+            "missing ID": lambda status: [{**status, "id": 99}],
+            "duplicate ID": lambda status: [status, {**status, "context": "external"}],
+            "wrong context": lambda status: [{**status, "context": "external"}],
+            "wrong state": lambda status: [{**status, "state": "failure"}],
+            "no creator": lambda status: [{key: value for key, value in status.items() if key != "creator"}],
+            "wrong creator": lambda status: [{**status, "creator": {"login": "different-account"}}],
+            "superseded during lookup": lambda status: [{**status, "id": 99}, status],
+            "potentially truncated": lambda status: [status, *(
+                {**status, "id": i + 100, "context": "external"} for i in range(99))],
+            "uncertain response": lambda status: {"statuses": [status]},
+        }
+        for defect, replacement in cases.items():
+            def race(path, *args, **kwargs):
+                result = self.fake(path, *args, **kwargs)
+                if path == FULL_STATUSES and "review" in self.calls:
+                    return replacement(result[0])
+                return result
+
+            self.calls.clear()
+            self.pr["isDraft"] = True
+            with self.subTest(defect=defect), patch.object(flow, "api", race), self.assertRaises(flow.Hold):
+                flow.deliver(12, HEAD, BASE, self.record, True)
+            self.assertEqual(self.calls, ["ready", "review", "hold"])
+
+    def test_create_status_response_must_confirm_exact_owner_attestation(self):
+        for change in ({"id": None}, {"id": True}, {"context": "external"}, {"state": "failure"},
+                       {"creator": None}, {"creator": {"login": "different-account"}}):
+            def race(path, *args, **kwargs):
+                result = self.fake(path, *args, **kwargs)
+                if kwargs.get("state") == "success":
+                    return {**result, **change}
+                return result
+
+            self.calls.clear()
+            self.pr["isDraft"] = True
+            with self.subTest(change=change), patch.object(flow, "api", race), self.assertRaises(flow.Hold):
                 flow.deliver(12, HEAD, BASE, self.record, True)
             self.assertEqual(self.calls, ["ready", "review", "hold"])
 
@@ -301,6 +404,29 @@ class Delivery(unittest.TestCase):
         with patch.object(flow, "api", timeout), self.assertRaises(TimeoutError):
             flow.deliver(12, HEAD, BASE, self.record, True)
         self.assertEqual(self.calls, ["ready", "review", "hold"])
+
+    def test_unavailable_full_status_lookup_withdraws_attestation(self):
+        def timeout(path, *args, **kwargs):
+            if path == FULL_STATUSES and "review" in self.calls:
+                raise subprocess.TimeoutExpired("fixture", 45)
+            return self.fake(path, *args, **kwargs)
+
+        with patch.object(flow, "api", timeout), self.assertRaises(subprocess.TimeoutExpired):
+            flow.deliver(12, HEAD, BASE, self.record, True)
+        self.assertEqual(self.calls, ["ready", "review", "hold"])
+
+    def test_unconfirmed_merge_and_withdrawal_are_held(self):
+        def unconfirmed(path, *args, **kwargs):
+            result = self.fake(path, *args, **kwargs)
+            if path == "pulls/12":
+                return {**result, "merge_commit_sha": BASE}
+            if kwargs.get("state") == "failure":
+                return {**result, "creator": None}
+            return result
+
+        with patch.object(flow, "api", unconfirmed), self.assertRaisesRegex(flow.Hold, "confirm review withdrawal"):
+            flow.deliver(12, HEAD, BASE, self.record, True)
+        self.assertEqual(self.calls, ["ready", "review", "merge", "hold"])
 
     def test_missing_failed_and_spoofed_ci(self):
         for change in ({"app": {"id": 0}}, {"conclusion": "failure"}, {"status": "queued"},
