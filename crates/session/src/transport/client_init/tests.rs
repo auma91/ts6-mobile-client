@@ -8,16 +8,10 @@ fn id(value: u64) -> NonZeroU64 {
 }
 
 fn setup() -> (Authentication, SetupBinding) {
-    let (authentication, binding) = unbound_setup();
-    (
-        authentication,
-        binding
-            .bind_endpoint(([127, 0, 0, 1], 9987).into())
-            .unwrap(),
-    )
+    setup_for(([127, 0, 0, 1], 9987).into())
 }
 
-fn unbound_setup() -> (Authentication, SetupBinding) {
+fn setup_for(endpoint: SocketAddr) -> (Authentication, SetupBinding) {
     let context = Context::new(id(1), id(2), id(3));
     let token = SetupToken::allocate().unwrap();
     (
@@ -28,6 +22,7 @@ fn unbound_setup() -> (Authentication, SetupBinding) {
         },
         VerifiedPeer {
             context,
+            endpoint,
             token,
             fingerprint: PeerFingerprint::new([5; 32]),
             client_init_taken: false,
@@ -56,7 +51,7 @@ fn input(nickname: &str) -> ClientInput<'_> {
 const PASSWORD_FIXTURE: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQ=";
 
 #[test]
-fn missing_or_remote_route_never_discloses_a_foreign_platform() {
+fn verified_remote_route_never_discloses_a_foreign_platform() {
     for (platform, matches_host) in [
         (ClientPlatform::Windows, cfg!(target_os = "windows")),
         (ClientPlatform::Android, cfg!(target_os = "android")),
@@ -66,13 +61,11 @@ fn missing_or_remote_route_never_discloses_a_foreign_platform() {
             continue;
         }
         let build = ClientBuild::new(platform, "Test 0.0", &[1; 64], 7).unwrap();
-        for remote in [false, true] {
-            let (authentication, mut binding) = unbound_setup();
-            if remote {
-                binding = binding
-                    .bind_endpoint(([192, 0, 2, 1], 9987).into())
-                    .unwrap();
-            }
+        for remote in [
+            ([192, 0, 2, 1], 9987).into(),
+            ([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1], 9987).into(),
+        ] {
+            let (authentication, binding) = setup_for(remote);
             assert_eq!(
                 encode(
                     &authentication,
@@ -94,7 +87,7 @@ fn windows_descriptor_uses_the_explicit_build_and_still_requires_a_matching_pin(
     let build = ClientBuild::new(ClientPlatform::Windows, "Test 0.0", &[1; 64], 7).unwrap();
     for pin in [PeerFingerprint::new([6; 32]), PeerFingerprint::new([5; 32])] {
         let (authentication, binding) = if cfg!(target_os = "windows") {
-            unbound_setup()
+            setup_for(([192, 0, 2, 1], 9987).into())
         } else {
             setup()
         };

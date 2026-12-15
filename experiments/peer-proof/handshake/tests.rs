@@ -37,11 +37,11 @@ fn newer_attempt() -> Attempt {
 }
 
 fn endpoint() -> SocketAddr {
-    ([192, 0, 2, 77], 9999).into()
+    ([127, 0, 0, 1], 9999).into()
 }
 
 fn other_endpoint() -> SocketAddr {
-    ([192, 0, 2, 77], 9998).into()
+    ([127, 0, 0, 1], 9998).into()
 }
 
 fn live() -> ActiveSetup {
@@ -97,7 +97,7 @@ fn solved(time: &Cell<u64>) -> SolvedChallenge<Time<'_>> {
     let endpoint = endpoint();
     let mut resolver = Resolver::new(
         attempt.server,
-        "192.0.2.77:9999",
+        &endpoint.to_string(),
         NoDns,
         Time(time),
         DEADLINE,
