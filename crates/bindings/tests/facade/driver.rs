@@ -168,16 +168,69 @@ fn synchronize(port: &Port<'_>, wire: &Wire, context: Context) -> FixtureKeys {
 
 fn open<'a, 'b>(port: &'a Port<'b>, wire: &Wire) -> Session<&'a Port<'b>, MockAudio, FakeClock> {
     let key = synchronize(port, wire, candidate());
-    Session::open(
-        Driver::ready(
-            port,
-            candidate(),
+    Session::open_driver(
+        port,
+        candidate(),
+        &key,
+        MockAudio::default(),
+        FakeClock::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn cancelled_setup_cannot_publish_and_a_late_cancel_cannot_close_a_session() {
+    let wire = Wire::default();
+    let port = RefCell::new(Driver::new(&wire, FakeClock::default()));
+    let first = candidate();
+    let key = synchronize(&port, &wire, first);
+    let poll_borrow = port.borrow_mut();
+    assert!(matches!(
+        Session::open_driver(
+            &port,
+            first,
             &key,
             MockAudio::default(),
-            FakeClock::default(),
-        )
-        .unwrap(),
+            FakeClock::default()
+        ),
+        Err(Error::Busy)
+    ));
+    drop(poll_borrow);
+    assert_eq!(port.borrow_mut().cancel_setup(first), Ok(Phase::Closing));
+    assert!(matches!(
+        Session::open_driver(
+            &port,
+            first,
+            &key,
+            MockAudio::default(),
+            FakeClock::default()
+        ),
+        Err(Error::NotReady)
+    ));
+    assert_eq!(wire.registration.get(), None);
+    assert!(port.borrow_mut().poll().is_none());
+    assert_eq!(port.borrow().phase(), Phase::Closed);
+
+    let second = Context::new(first.server, first.identity, id(first.epoch.get() + 1));
+    let key = synchronize(&port, &wire, second);
+    let session = Session::open_driver(
+        &port,
+        second,
+        &key,
+        MockAudio::default(),
+        FakeClock::default(),
     )
+    .unwrap();
+    let issued = session.snapshot().context;
+    for stale in [first, second, issued] {
+        assert_eq!(port.borrow_mut().cancel_setup(stale), Err(Failure::Stale));
+    }
+    assert_eq!(port.borrow().phase(), Phase::Ready);
+    session.submit(send(issued, 1)).unwrap();
+    assert_eq!(wire.sent.take(), Some(send(issued, 1)));
+    ready(session.close());
+    assert!(port.borrow_mut().poll().is_none());
+    assert_eq!(port.borrow().phase(), Phase::Closed);
 }
 
 #[test]
@@ -356,6 +409,25 @@ fn reconnect_binds_only_the_original_driver_and_preserves_callback_origins() {
 
     let next = Context::new(old.server, old.identity, id(5));
     let fresh = synchronize(&port, &wire, next);
+    let borrowed = port.borrow();
+    assert_eq!(
+        session.reconnect_driver(&port, next, &fresh),
+        Err(Error::Busy)
+    );
+    drop(borrowed);
+    // A second initial open must never consume a reconnect or its keys.
+    assert!(matches!(
+        Session::open_driver(
+            &port,
+            next,
+            &fresh,
+            MockAudio::default(),
+            FakeClock::default()
+        ),
+        Err(Error::Stale)
+    ));
+    assert_eq!(port.borrow().phase(), Phase::AwaitingControl);
+    assert_eq!(wire.registration.get(), None);
     session.reconnect_driver(&port, next, &fresh).unwrap();
     let issued = wire.registration.get().unwrap();
     assert_eq!(issued, session.snapshot().context);

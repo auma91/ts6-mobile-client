@@ -695,7 +695,10 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         audio: A,
         clock: K,
     ) -> Result<Control<&'a RefCell<Self>, A, K>, Error> {
-        let channel = driver.borrow_mut().placement(None, candidate)?;
+        let channel = driver
+            .try_borrow_mut()
+            .map_err(|_| Error::Busy)?
+            .placement(None, candidate)?;
         Control::ready(candidate, channel, keys, driver, audio, clock)
             .map_err(|rejected| rejected.error)
     }
@@ -708,10 +711,13 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         control: &mut Control<&RefCell<Self>, A, K>,
     ) -> Result<(), Error> {
         let previous = Some(control.snapshot().context);
-        if driver.borrow().owner != previous {
-            return Err(Error::Stale);
-        }
-        let placement = driver.borrow_mut().placement(previous, candidate);
+        let placement = {
+            let mut port = driver.try_borrow_mut().map_err(|_| Error::Busy)?;
+            if port.owner != previous {
+                return Err(Error::Stale);
+            }
+            port.placement(previous, candidate)
+        };
         if placement.is_err() && driver.borrow().terminal_failure(candidate) {
             control.close();
             return Err(Error::Closed);
@@ -1094,6 +1100,20 @@ impl<B: Backend, C: Clock> Driver<B, C> {
             _ => {}
         }
         queue.failure()
+    }
+
+    /// Cancel only an unbound setup attempt. A late UI cancellation cannot
+    /// disconnect a published session, even when passed its issued context.
+    /// Poll through Closing and once after cancellation for a retained denial.
+    /// Repeated calls never restart quit or extend the teardown deadline.
+    pub fn cancel_setup(&mut self, candidate: Context) -> Result<Phase, Failure> {
+        if self.last != Some(candidate)
+            || candidate != Context::new(candidate.server, candidate.identity, candidate.epoch)
+        {
+            return Err(Failure::Stale);
+        }
+        self.disconnect(candidate);
+        Ok(self.phase())
     }
 
     /// Abandon an in-progress quit immediately. Use the candidate for a
