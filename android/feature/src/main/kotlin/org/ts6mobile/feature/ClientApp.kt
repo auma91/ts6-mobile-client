@@ -1,6 +1,12 @@
 package org.ts6mobile.feature
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent as AndroidIntent
+import android.content.IntentFilter
+import android.os.PowerManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
@@ -32,6 +38,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.delay
 import kotlin.time.TimeSource
 
@@ -112,9 +122,6 @@ private fun PreviewState.Content() {
     val page = navigation.last()
     var overlay by remember(this) { mutableStateOf<Overlay?>(null) }
     var shareOptions by remember(this) { mutableStateOf(ShareOptions()) }
-    DisposableEffect(this) {
-        onDispose { cancelConsent() }
-    }
 
     fun showOverlay(target: Overlay?) {
         if (target != Overlay.ShareConsent) cancelConsent()
@@ -124,6 +131,40 @@ private fun PreviewState.Content() {
     fun dismiss() {
         showOverlay(null)
         if (session.outcome != null) submit(Intent.ClearOutcome)
+    }
+
+    fun interruptTransmission() {
+        val call = session.call
+        if (call?.mic == Mic.On || call?.share != null || session.consent != null) {
+            submit(Intent.InterruptTransmission)
+        }
+        if (overlay == Overlay.Share || overlay == Overlay.ShareConsent) showOverlay(null)
+    }
+
+    val activity = LocalActivity.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(this, activity, lifecycle) {
+        // Screen-off can arrive before the activity stops, including during a quick lock and wake.
+        val screenOff = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: AndroidIntent) {
+                if (intent.action == AndroidIntent.ACTION_SCREEN_OFF) interruptTransmission()
+            }
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) interruptTransmission()
+        }
+        if (activity != null) {
+            ContextCompat.registerReceiver(
+                activity, screenOff, IntentFilter(AndroidIntent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            if (activity.getSystemService(PowerManager::class.java)?.isInteractive == false) interruptTransmission()
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            activity?.unregisterReceiver(screenOff)
+            cancelConsent()
+        }
     }
 
     fun showPage(target: Page) {
@@ -196,13 +237,16 @@ private fun PreviewState.Content() {
                 Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.union(WindowInsets.ime))
                     .background(p.canvas),
             ) {
-                val split = maxWidth >= 760.dp && LocalDensity.current.fontScale < 1.6f
+                val largeType = LocalDensity.current.fontScale >= 1.6f
+                val short = maxHeight < 360.dp
+                val compactCall = short || (page is Page.Chat && maxWidth < 440.dp && largeType)
+                val split = maxWidth >= 760.dp && !largeType
                 val railVisible = page == Page.Inbox || page == Page.Tree || split
                 Column(Modifier.fillMaxSize()) {
                     if (call != null && activeRoom != null && page != Page.Stage) {
                         CallStrip(
                             server = adapter.serverName, room = activeRoom, call = call, elapsed = elapsed,
-                            expand = ::openStage, mic = ::toggleMic, stop = ::stopShare, leave = ::leave,
+                            expand = ::openStage, mic = ::toggleMic, stop = ::stopShare, leave = ::leave, compact = compactCall,
                         )
                     }
                     Row(Modifier.weight(1f)) {
@@ -261,6 +305,7 @@ private fun PreviewState.Content() {
                                         viewState = conversations.getValue(thread),
                                         messages = adapter.messages(session, thread),
                                         online = session.online, draft = drafts[thread].orEmpty(),
+                                        short = short,
                                         roomAccess = adapter.rooms.none { it.thread == thread && it.id != session.call?.room },
                                         edit = { drafts = drafts + (thread to it) },
                                         send = {

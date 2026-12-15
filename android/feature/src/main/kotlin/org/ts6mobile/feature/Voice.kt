@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.defaultMinSize
@@ -39,6 +40,8 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 
 @Composable
@@ -51,39 +54,97 @@ internal fun CallStrip(
     mic: () -> Unit,
     stop: () -> Unit,
     leave: () -> Unit,
+    compact: Boolean = false,
 ) {
     val p = LocalPalette.current
     Column(Modifier.background(p.rail).fillMaxWidth().padding(horizontal = 8.dp)) {
-        if (call.share != null) ShareStatus(call.share, stop, thumbnail = true)
-        Row(
-            Modifier.fillMaxWidth().defaultMinSize(minHeight = 56.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        if (compact) {
+            CompactCallControls(room, call, expand, mic, stop, leave)
+        } else {
+            if (call.share != null) ShareStatus(call.share, stop, thumbnail = true)
             Row(
-                Modifier.weight(1f).defaultMinSize(minHeight = 48.dp)
-                    .clip(corners).clickable(role = Role.Button, onClickLabel = "Expand demo call", onClick = expand)
-                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                Modifier.fillMaxWidth().defaultMinSize(minHeight = 56.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                VoiceBars()
-                Column(Modifier.weight(1f)) {
-                    Text(room.title, color = p.ink, style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        "$server · $elapsed · Mic ${if (call.mic == Mic.Off) "off" else "on"}",
-                        color = p.secondary, style = MaterialTheme.typography.bodyMedium,
-                    )
+                Row(
+                    Modifier.weight(1f).defaultMinSize(minHeight = 48.dp)
+                        .clip(corners).clickable(role = Role.Button, onClickLabel = "Expand demo call", onClick = expand)
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    VoiceBars()
+                    Column(Modifier.weight(1f)) {
+                        Text(room.title, color = p.ink, style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "$server · $elapsed · Mic ${if (call.mic == Mic.Off) "off" else "on"}",
+                            color = p.secondary, style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
                 }
+                MicButton(call, mic)
+                GlyphButton(Glyph.Leave, "Leave demo voice", leave, tint = p.danger)
             }
-            MicButton(call, mic)
-            GlyphButton(Glyph.Leave, "Leave demo voice", leave, tint = p.danger)
         }
     }
     Rule()
 }
 
 @Composable
-private fun MicButton(call: Call, action: () -> Unit) {
+private fun CompactCallControls(
+    room: Room,
+    call: Call,
+    expand: () -> Unit,
+    mic: () -> Unit,
+    stop: () -> Unit,
+    leave: () -> Unit,
+) {
+    val p = LocalPalette.current
+    val share = call.share
+    val statusStyle = MaterialTheme.typography.labelMedium.copy(lineHeight = TextUnit.Unspecified)
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(
+            Modifier.weight(1f).defaultMinSize(minHeight = 48.dp)
+                .clip(corners).clickable(role = Role.Button, onClickLabel = "Expand demo call", onClick = expand)
+                .padding(horizontal = 6.dp, vertical = 2.dp).semantics {
+                    if (share != null) {
+                        liveRegion = LiveRegionMode.Polite
+                        stateDescription = "Demo sharing. Device audio ${if (share.audio) "on" else "off"}"
+                    }
+                },
+            verticalArrangement = Arrangement.Center,
+        ) {
+            if (share == null) {
+                Text(
+                    room.title, color = p.ink, style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            } else {
+                Text(share.source.label, color = p.live, style = statusStyle)
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    when {
+                        share == null -> "Demo voice"
+                        share.audio -> "Audio on"
+                        else -> "Audio off"
+                    },
+                    color = p.secondary, style = statusStyle,
+                )
+                Symbol(Glyph.Expand, Modifier.size(16.dp), tint = p.secondary)
+            }
+        }
+        MicButton(call, mic, showState = true)
+        if (share == null) GlyphButton(Glyph.Leave, "Leave demo voice", leave, tint = p.danger)
+        else StopShareButton(stop, compact = true)
+    }
+}
+
+@Composable
+private fun MicButton(call: Call, action: () -> Unit, showState: Boolean = false) {
     val p = LocalPalette.current
     val isOff = call.mic == Mic.Off
     val label = when {
@@ -91,12 +152,22 @@ private fun MicButton(call: Call, action: () -> Unit) {
         isOff -> "Mic off. Unmute demo microphone"
         else -> "Mic on. Mute demo microphone"
     }
-    GlyphButton(
-        if (isOff) Glyph.MicOff else Glyph.Mic, label, action,
-        modifier = Modifier.semantics { stateDescription = if (isOff) "Mic off" else "Mic on" },
-        tint = if (isOff) p.danger else p.live,
-        enabled = !call.deafened,
-    )
+    val status = if (isOff) "Mic off" else "Mic on"
+    val tint = when {
+        call.deafened -> p.secondary
+        isOff -> p.danger
+        else -> p.live
+    }
+    Column(
+        Modifier.defaultMinSize(48.dp, 48.dp).clip(corners)
+            .clickable(enabled = !call.deafened, role = Role.Button, onClick = action)
+            .semantics { contentDescription = label; stateDescription = status }.padding(horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Symbol(if (isOff) Glyph.MicOff else Glyph.Mic, tint = tint)
+        if (showState) Text(status, color = tint, style = MaterialTheme.typography.labelMedium)
+    }
 }
 
 @Composable
@@ -117,11 +188,22 @@ private fun ShareStatus(share: ShareOptions, stop: () -> Unit, thumbnail: Boolea
                 color = p.secondary, style = MaterialTheme.typography.bodyMedium,
             )
         }
-        TextButton(
-            onClick = stop,
-            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                .semantics { contentDescription = "Stop sharing" },
-        ) { Text("Stop", color = p.danger, style = MaterialTheme.typography.titleMedium) }
+        StopShareButton(stop)
+    }
+}
+
+@Composable
+private fun StopShareButton(stop: () -> Unit, compact: Boolean = false) {
+    TextButton(
+        onClick = stop,
+        modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+            .semantics { contentDescription = "Stop sharing" },
+        contentPadding = PaddingValues(horizontal = 8.dp),
+    ) {
+        Text(
+            "Stop", color = LocalPalette.current.danger,
+            style = if (compact) MaterialTheme.typography.labelLarge else MaterialTheme.typography.titleMedium,
+        )
     }
 }
 

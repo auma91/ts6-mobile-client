@@ -16,6 +16,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.lifecycle.Lifecycle
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Rule
 import org.junit.Test
@@ -76,5 +78,47 @@ class ClientRecreationTest {
         compose.onNode(
             hasText("Dark") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton),
         ).performScrollTo().assertIsDisplayed().assertIsSelected()
+    }
+
+    @Test
+    fun stoppingTheActivityClearsShareAndMicAndDismissesPendingConsent() {
+        val adapter = RecordingSession()
+        val scenario = compose.activityRule.scenario
+        scenario.onActivity { it.setContent { ClientApp(adapter) } }
+        compose.onNodeWithContentDescription("Northstar server, demo online").performClick()
+        compose.onNodeWithText("Campfire").performClick()
+        compose.onNodeWithText("Join muted").performClick()
+        compose.onNodeWithText("Unmute").performClick()
+        compose.onNodeWithText("Allow demo microphone").performClick()
+        compose.onNodeWithText("Done").performScrollTo().performClick()
+        compose.onNodeWithText("Unmute").performClick()
+
+        compose.onNodeWithText("Share").performClick()
+        compose.onNodeWithText("Review demo consent").performScrollTo().performClick()
+        val consent = compose.runOnIdle { requireNotNull(adapter.state?.consent) }
+
+        scenario.moveToState(Lifecycle.State.CREATED).moveToState(Lifecycle.State.RESUMED)
+        compose.onNodeWithText("Confirm demo share").assertDoesNotExist()
+        compose.onNodeWithText("Your mic is off").assertIsDisplayed()
+        compose.runOnIdle {
+            val state = requireNotNull(adapter.state)
+            assertEquals(Call(consent.room), state.call)
+            assertNull(state.consent)
+            assertNull(DemoSessionAdapter.submit(state, Intent.ConfirmShare(consent.id)).call?.share)
+        }
+
+        // The same call can start a share again after fresh consent.
+        compose.onNodeWithText("Share").performClick()
+        compose.onNodeWithText("Review demo consent").performScrollTo().performClick()
+        compose.onNodeWithText("Start demo share").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Stop sharing").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Open channel chat").performClick()
+        compose.onNode(hasSetTextAction()).performTextInput("Draft during share")
+
+        scenario.moveToState(Lifecycle.State.CREATED).moveToState(Lifecycle.State.RESUMED)
+        compose.onNodeWithContentDescription("Stop sharing").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Mic off. Unmute demo microphone").assertIsDisplayed()
+        compose.onNodeWithText("Draft during share").assertIsDisplayed()
+        compose.runOnIdle { assertEquals(Call(consent.room), requireNotNull(adapter.state).call) }
     }
 }

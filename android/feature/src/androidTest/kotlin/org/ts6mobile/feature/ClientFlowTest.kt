@@ -1,9 +1,24 @@
 package org.ts6mobile.feature
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertWidthIsAtLeast
+import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.hasSetTextAction
@@ -12,6 +27,9 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Rule
 import org.junit.Test
@@ -41,6 +59,59 @@ class ClientFlowTest {
         compose.onNodeWithContentDescription("Stop sharing").performClick()
         compose.onNodeWithContentDescription("Stop sharing").assertDoesNotExist()
         compose.onNodeWithContentDescription("Mic off. Unmute demo microphone").assertIsDisplayed()
+    }
+
+    @Test
+    fun sharingLeavesRoomForMessagesSearchAndComposerAtLargeType() {
+        val adapter = RecordingSession()
+        val fontScale = mutableStateOf(1f)
+        val viewport = mutableStateOf(640.dp)
+        compose.setContent {
+            // These constraints represent the area remaining after safe drawing and keyboard insets.
+            Box(Modifier.size(320.dp, viewport.value).consumeWindowInsets(WindowInsets.safeDrawing.union(WindowInsets.ime))) {
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale.value)) {
+                    ClientApp(adapter)
+                }
+            }
+        }
+        openCampfire()
+        compose.onNodeWithText("Share").performClick()
+        compose.onNodeWithText("One app").performScrollTo().performClick()
+        compose.onNodeWithText("Review demo consent").performScrollTo().performClick()
+        compose.onNodeWithText("Start demo share").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Open channel chat").performClick()
+
+        compose.runOnIdle { fontScale.value = 2f }
+        val newestMessage = compose.onNodeWithText("Count me in!")
+        newestMessage.assertIsDisplayed()
+        assertEquals(newestMessage.getUnclippedBoundsInRoot(), newestMessage.getBoundsInRoot())
+        val source = compose.onNodeWithText("Entire screen", useUnmergedTree = true)
+        source.assertIsDisplayed()
+
+        compose.runOnIdle { viewport.value = 200.dp }
+        val send = compose.onNodeWithContentDescription("Send demo message")
+        val stop = compose.onNodeWithContentDescription("Stop sharing")
+        val mic = compose.onNodeWithContentDescription("Mic off. Unmute demo microphone")
+        for (control in listOf(send, stop, mic)) {
+            control.assertIsDisplayed().assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
+            assertEquals(control.getUnclippedBoundsInRoot(), control.getBoundsInRoot())
+        }
+        assertEquals(source.getUnclippedBoundsInRoot(), source.getBoundsInRoot())
+        compose.onNodeWithText("Mic off", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithContentDescription("Back").assertIsDisplayed()
+        compose.onNode(hasSetTextAction()).performTextInput("Bring a lantern")
+        compose.onNodeWithContentDescription("Search this conversation").performClick()
+        compose.onNode(hasSetTextAction()).performTextInput("Count")
+        compose.onNodeWithText("Count").assertIsDisplayed()
+        stop.assertIsDisplayed()
+        compose.onNodeWithContentDescription("Close chat search").performClick()
+        compose.onNodeWithText("Bring a lantern").assertIsDisplayed()
+        send.performClick()
+        assertEquals("Bring a lantern", compose.runOnIdle { adapter.state?.sent?.values?.single()?.single()?.body })
+        compose.runOnIdle { viewport.value = 256.dp }
+        stop.performClick()
+        stop.assertDoesNotExist()
+        mic.assertIsDisplayed()
     }
 
     @Test
@@ -84,15 +155,29 @@ class ClientFlowTest {
 
     @Test
     fun adapterLabelsReachTheServerRailAndSheets() {
+        val summit = RoomId("ridgeline/901")
+        val summitThread = ThreadId("ridgeline/channel/901")
+        val announcements = ThreadId("ridgeline/announcements")
+        var sentTo: ThreadId? = null
         val adapter = object : SessionAdapter by DemoSessionAdapter {
             override val serverName = "Ridgeline"
             override val serverChatGroup = "Commons"
+            override val serverThread = announcements
             override val identity = Member("Avery", Portrait.River, "Guide")
-            override val rooms = DemoSessionAdapter.rooms.map {
-                if (it.group == DemoSessionAdapter.serverChatGroup) it.copy(group = serverChatGroup) else it
-            }
+            override val rooms = DemoSessionAdapter.rooms + Room(summit, "Summit", "Hangouts", summitThread, emptyList())
             override val threads = DemoSessionAdapter.threads.map {
-                if (it.id == ThreadId.Server) it.copy(title = "Hall announcements") else it
+                if (it.id == DemoSessionAdapter.serverThread) it.copy(id = announcements, title = "Hall announcements") else it
+            } + Thread(summitThread, "Summit", "Channel chat")
+
+            override fun submit(state: SessionState, intent: Intent): SessionState {
+                if (intent is Intent.Join && intent.room == summit) return state.copy(call = Call(summit))
+                if (intent is Intent.Send) sentTo = intent.thread
+                return DemoSessionAdapter.submit(state, intent)
+            }
+
+            override fun messages(state: SessionState, thread: ThreadId): List<Message> = when (thread) {
+                announcements -> listOf(Message("notice-1", identity, "9:00", "Meet at the summit."))
+                else -> DemoSessionAdapter.messages(state, thread)
             }
         }
         compose.setContent { ClientApp(adapter) }
@@ -110,12 +195,22 @@ class ClientFlowTest {
 
         compose.onNodeWithContentDescription("Ridgeline server, demo online").performClick()
         compose.onNodeWithText("Ridgeline").assertIsDisplayed()
-        compose.onNodeWithText("Hall announcements").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Hall announcements").performScrollTo().performClick()
+        compose.onNodeWithText("Meet at the summit.").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Back").performClick()
         compose.onNodeWithContentDescription("Demo connection").performClick()
         compose.onNodeWithText("Ridgeline demo is online").assertIsDisplayed()
         compose.onNodeWithContentDescription("Close Demo connection").performClick()
         compose.onNodeWithText("Mira").performScrollTo().performClick()
         compose.onNodeWithText("RIDGELINE · SAMPLE PROFILE").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Close Mira").performClick()
+
+        compose.onNodeWithText("Summit").performScrollTo().performClick()
+        compose.onNodeWithText("Join muted").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Open channel chat").performClick()
+        compose.onNode(hasSetTextAction()).performTextInput("Found the trailhead")
+        compose.onNodeWithContentDescription("Send demo message").performClick()
+        assertEquals(summitThread, compose.runOnIdle { sentTo })
     }
 
     @Test

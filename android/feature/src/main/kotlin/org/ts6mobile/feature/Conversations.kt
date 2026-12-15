@@ -6,8 +6,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -42,6 +40,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -54,6 +54,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
@@ -174,20 +175,29 @@ internal fun PageTitle(
 }
 
 @Composable
-internal fun Finder(query: String, update: (String) -> Unit, label: String, modifier: Modifier = Modifier) {
+internal fun Finder(
+    query: String,
+    update: (String) -> Unit,
+    label: String,
+    modifier: Modifier = Modifier,
+    short: Boolean = false,
+) {
     val p = LocalPalette.current
+    val fieldStyle = if (short) MaterialTheme.typography.bodyMedium.copy(lineHeight = TextUnit.Unspecified)
+    else MaterialTheme.typography.bodyLarge
     OutlinedTextField(
         value = query,
         onValueChange = update,
-        label = { Text(label) },
-        modifier = modifier.fillMaxWidth(),
+        label = if (short) null else { { Text(label) } },
+        placeholder = if (short) { { Text(label, style = fieldStyle, maxLines = 1, overflow = TextOverflow.Ellipsis) } } else null,
+        modifier = modifier.fillMaxWidth().semantics { if (short) contentDescription = label },
         shape = corners,
         singleLine = true,
         leadingIcon = { Symbol(Glyph.Search, tint = p.secondary) },
         trailingIcon = if (query.isEmpty()) null else {
             { GlyphButton(Glyph.Close, "Clear search", { update("") }) }
         },
-        textStyle = MaterialTheme.typography.bodyLarge,
+        textStyle = fieldStyle,
     )
 }
 
@@ -285,9 +295,13 @@ internal fun ChannelTree(
 ) {
     val p = LocalPalette.current
     val term = query.trim()
+    val serverThread = adapter.threads.firstOrNull { it.id == adapter.serverThread }
     val groups = adapter.rooms.filter { room ->
         room.title.contains(term, ignoreCase = true) || room.members.any { it.name.contains(term, ignoreCase = true) }
     }.groupBy { it.group }
+    val sections = if (term.isEmpty() && serverThread != null && adapter.serverChatGroup !in groups) {
+        mapOf(adapter.serverChatGroup to emptyList<Room>()) + groups
+    } else groups
     val fontScale = LocalDensity.current.fontScale
     Column(Modifier.fillMaxSize()) {
         PageTitle(
@@ -300,8 +314,8 @@ internal fun ChannelTree(
             TextButton(onClick = connection, modifier = Modifier.padding(horizontal = 8.dp)) { Text("Restore demo connection") }
         }
         Column(Modifier.weight(1f).verticalScroll(scroll).padding(top = 12.dp, bottom = 12.dp)) {
-            if (groups.isEmpty()) EmptyState("No channels or people found", "Try another search.")
-            groups.forEach { (group, rooms) ->
+            if (sections.isEmpty()) EmptyState("No channels or people found", "Try another search.")
+            sections.forEach { (group, rooms) ->
                 val expanded = group !in collapsed || term.isNotEmpty()
                 Row(
                     Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp)
@@ -315,7 +329,7 @@ internal fun ChannelTree(
                     SectionLabel(group.uppercase(), Modifier.semantics { heading() })
                 }
                 if (expanded && group == adapter.serverChatGroup && term.isEmpty()) {
-                    adapter.threads.firstOrNull { it.id == ThreadId.Server }?.let { thread ->
+                    serverThread?.let { thread ->
                         LabeledRow(thread.title, glyph = Glyph.Hash, onClick = { chat(thread.id) })
                     }
                 }
@@ -398,6 +412,7 @@ internal fun Chat(
     messages: List<Message>,
     online: Boolean,
     draft: String,
+    short: Boolean,
     roomAccess: Boolean,
     edit: (String) -> Unit,
     send: () -> Unit,
@@ -407,6 +422,8 @@ internal fun Chat(
     val searchOpen = viewState.searchOpen
     val query = viewState.query
     var followSend by remember(viewState) { mutableStateOf(false) }
+    var focusSearch by remember(viewState) { mutableStateOf(false) }
+    val searchFocus = remember(viewState) { FocusRequester() }
     val list = remember(viewState) {
         LazyListState(viewState.firstVisibleItemIndex, viewState.firstVisibleItemScrollOffset)
     }
@@ -423,6 +440,21 @@ internal fun Chat(
     val focus = LocalFocusManager.current
     val largeType = LocalDensity.current.fontScale >= 1.6f
     val canSend = online && roomAccess && draft.isNotBlank()
+    val canJumpToLatest = list.canScrollBackward && query.isBlank()
+    val jumpToLatest: () -> Unit = { scope.launch { list.scrollToItem(0) } }
+    val toggleSearch: () -> Unit = {
+        if (searchOpen) viewState.query = ""
+        focusSearch = !searchOpen
+        viewState.searchOpen = !searchOpen
+    }
+    val searchGlyph = if (searchOpen) Glyph.Close else Glyph.Search
+    val searchLabel = if (searchOpen) "Close chat search" else "Search this conversation"
+    LaunchedEffect(focusSearch) {
+        if (focusSearch) {
+            searchFocus.requestFocus()
+            focusSearch = false
+        }
+    }
     LaunchedEffect(viewState, messages.size) {
         if (followSend && matching.isNotEmpty()) {
             followSend = false
@@ -430,57 +462,51 @@ internal fun Chat(
         }
     }
     Column(Modifier.fillMaxSize()) {
-        val editing = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-        if (editing && !searchOpen && LocalDensity.current.fontScale >= 1.6f) {
+        if (short) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 GlyphButton(Glyph.Back, "Back", back)
-                Text(
-                    thread.title, modifier = Modifier.weight(1f).semantics { heading() },
-                    color = p.ink, style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-                GlyphButton(Glyph.Search, "Search this conversation", { viewState.searchOpen = true })
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        thread.title, modifier = Modifier.semantics { heading() },
+                        color = p.ink, style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!largeType) Text("${thread.scope} · Demo", color = p.secondary, style = MaterialTheme.typography.labelMedium)
+                }
+                if (canJumpToLatest) GlyphButton(Glyph.Down, "Jump to latest", jumpToLatest)
+                GlyphButton(searchGlyph, searchLabel, toggleSearch)
             }
         } else PageTitle(
             thread.title, "${thread.scope} · Demo",
             leading = { GlyphButton(Glyph.Back, "Back", back) },
-            trailing = {
-                GlyphButton(
-                    if (searchOpen) Glyph.Close else Glyph.Search,
-                    if (searchOpen) "Close chat search" else "Search this conversation",
-                    {
-                        viewState.searchOpen = !searchOpen
-                        if (searchOpen) viewState.query = ""
-                    },
-                )
-            },
+            trailing = { GlyphButton(searchGlyph, searchLabel, toggleSearch) },
         )
-        if (searchOpen) Finder(query, { viewState.query = it }, "Search messages", Modifier.padding(horizontal = 16.dp))
-        if (!online || !roomAccess) {
-            Text(
-                if (online) Outcome.RoomRequired.message else "Offline · Your draft stays here",
-                color = if (online) p.secondary else p.danger,
-                style = MaterialTheme.typography.bodyMedium,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp).semantics { liveRegion = LiveRegionMode.Polite },
+        if (searchOpen) {
+            Finder(
+                query, { viewState.query = it }, "Search messages",
+                Modifier.padding(horizontal = 16.dp).focusRequester(searchFocus), short = short,
             )
         }
+        val showNotice = !online || !roomAccess
+        if (!short && showNotice) ChatAccessNotice(online)
         Rule()
-        if (matching.isEmpty()) {
-            Box(Modifier.weight(1f)) {
-                EmptyState(
-                    if (query.isBlank()) "No messages yet" else "No messages found",
-                    if (query.isBlank()) "Try the composer with a sample message." else "Try a different search.",
-                )
-            }
-        } else {
-            // Anchor at the newest message when the IME changes the viewport.
-            // Stable IDs keep the reader on the same message after scrolling up.
-            LazyColumn(
-                Modifier.weight(1f).fillMaxWidth(),
-                state = list,
-                reverseLayout = true,
-                verticalArrangement = Arrangement.Top,
-            ) {
+        // Anchor at the newest message when the IME changes the viewport.
+        // Stable IDs keep the reader on the same message after scrolling up.
+        LazyColumn(
+            Modifier.weight(1f).fillMaxWidth(),
+            state = list,
+            reverseLayout = true,
+            verticalArrangement = Arrangement.Top,
+        ) {
+            if (short && showNotice) item { ChatAccessNotice(online) }
+            if (matching.isEmpty()) {
+                item {
+                    EmptyState(
+                        if (query.isBlank()) "No messages yet" else "No messages found",
+                        if (query.isBlank()) "Try the composer with a sample message." else "Try a different search.",
+                    )
+                }
+            } else {
                 items(matching.asReversed(), key = { it.id }) { message ->
                     MessageRow(message)
                 }
@@ -489,37 +515,55 @@ internal fun Chat(
                 }
             }
         }
-        if (list.canScrollBackward && query.isBlank()) {
+        if (!short && canJumpToLatest) {
             TextButton(
-                onClick = { scope.launch { list.scrollToItem(0) } },
+                onClick = jumpToLatest,
                 modifier = Modifier.align(Alignment.CenterHorizontally),
             ) { Text("Jump to latest") }
         }
-        Rule()
-        Row(
-            Modifier.fillMaxWidth().background(p.canvas).padding(horizontal = 12.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.Bottom,
-        ) {
-            OutlinedTextField(
-                value = draft, onValueChange = edit, modifier = Modifier.weight(1f), shape = corners,
-                label = {
-                    Text(if (LocalDensity.current.fontScale >= 1.6f) "Message" else "Message ${thread.title}")
-                }, maxLines = 4,
-                textStyle = MaterialTheme.typography.bodyLarge,
-            )
-            GlyphButton(
-                Glyph.Send, "Send demo message", {
-                    followSend = query.isBlank() && !list.canScrollBackward
-                    send()
-                    // Free enough height to read the receipt and message together.
-                    if (largeType) focus.clearFocus()
-                },
-                modifier = Modifier.padding(bottom = 2.dp), tint = p.onAccent, fill = if (canSend) p.accent else p.field,
-                enabled = canSend,
-            )
+        // A short viewport has room for one editable field above the keyboard.
+        if (!short || !searchOpen) {
+            Rule()
+            val fieldStyle = if (short) MaterialTheme.typography.bodyMedium.copy(lineHeight = TextUnit.Unspecified)
+            else MaterialTheme.typography.bodyLarge
+            Row(
+                Modifier.fillMaxWidth().background(p.canvas)
+                    .padding(horizontal = 12.dp, vertical = if (short) 2.dp else 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Bottom,
+            ) {
+                OutlinedTextField(
+                    value = draft, onValueChange = edit, shape = corners,
+                    modifier = Modifier.weight(1f).semantics { if (short) contentDescription = "Message" },
+                    label = if (short) null else { { Text(if (largeType) "Message" else "Message ${thread.title}") } },
+                    placeholder = if (short) { { Text("Message", style = fieldStyle) } } else null,
+                    maxLines = if (short) 1 else 4,
+                    textStyle = fieldStyle,
+                )
+                GlyphButton(
+                    Glyph.Send, "Send demo message", {
+                        followSend = query.isBlank() && !list.canScrollBackward
+                        send()
+                        // Free enough height to read the receipt and message together.
+                        if (largeType) focus.clearFocus()
+                    },
+                    modifier = Modifier.padding(bottom = 2.dp), tint = p.onAccent, fill = if (canSend) p.accent else p.field,
+                    enabled = canSend,
+                )
+            }
         }
     }
+}
+
+@Composable
+private fun ChatAccessNotice(online: Boolean) {
+    val p = LocalPalette.current
+    Text(
+        if (online) Outcome.RoomRequired.message else "Offline · Your draft stays here",
+        color = if (online) p.secondary else p.danger,
+        style = MaterialTheme.typography.bodyMedium,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp).semantics { liveRegion = LiveRegionMode.Polite },
+    )
 }
 
 @Composable
