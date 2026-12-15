@@ -156,8 +156,12 @@ impl CaptureCallback {
         let mut published = 0;
         while !pcm.is_empty() && self.ring.is_open() {
             if self.pending_samples == 0 {
-                self.first_sample_ms =
-                    first_sample_ms.saturating_add((copied / (SAMPLE_RATE_HZ / 1_000)) as u64);
+                self.first_sample_ms = match &self.activation {
+                    Some(gate) => gate.frame_start(),
+                    None => {
+                        first_sample_ms.saturating_add((copied / (SAMPLE_RATE_HZ / 1_000)) as u64)
+                    }
+                };
             }
             let count = (FRAME_SAMPLES - self.pending_samples).min(pcm.len());
             let end = self.pending_samples + count;
@@ -176,7 +180,7 @@ impl CaptureCallback {
     fn publish_frame(&mut self) -> bool {
         // Decide even when full so that a closing frame revokes the backlog.
         if let Some(gate) = &mut self.activation {
-            match gate.decide(&self.pending, self.first_sample_ms) {
+            match gate.decide(&self.pending) {
                 Decision::Wait => return false,
                 Decision::Close => {
                     self.ring.close();
