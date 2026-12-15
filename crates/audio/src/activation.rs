@@ -35,7 +35,7 @@ pub(crate) struct Gate {
     settings: VoiceActivation,
     frame_start_ms: u64,
     expected_start_ms: u64,
-    observed_start_ms: u64,
+    crossing_start_ms: Option<u64>,
     last_slice: Option<(u64, usize)>,
     active: bool,
     remaining: u8,
@@ -47,7 +47,7 @@ impl Gate {
             settings,
             frame_start_ms: 0,
             expected_start_ms: 0,
-            observed_start_ms: 0,
+            crossing_start_ms: None,
             last_slice: None,
             active: false,
             remaining: 0,
@@ -67,6 +67,12 @@ impl Gate {
 
     /// Check adjacent slices as well as accumulated timing within a frame.
     pub(crate) fn begin_slice(&mut self, timestamp: u64, pending: usize, length: usize) -> bool {
+        // Check the entire slice before copying anything. A rounded frame
+        // anchor can fit even when this callback runs past the clock limit.
+        let duration_ms = length.div_ceil(SAMPLE_RATE_HZ / 1_000) as u64;
+        if timestamp.checked_add(duration_ms).is_none() {
+            return false;
+        }
         if let Some((last, samples)) = self.last_slice {
             if timestamp < last || Self::offset(last, samples, timestamp).is_none() {
                 return false;
@@ -74,13 +80,17 @@ impl Gate {
             let Some(offset) = Self::offset(self.expected_start_ms, pending, timestamp) else {
                 return false;
             };
-            self.observed_start_ms = timestamp.saturating_sub(offset);
             if pending == 0 {
+                self.expected_start_ms = timestamp;
                 self.frame_start_ms = Self::align(self.frame_start_ms, timestamp);
+            } else if length > FRAME_SAMPLES - pending {
+                // This slice supplies the first sample of the next frame.
+                // Carry its clock forward only when copying across the
+                // boundary. A slice ending *at* the boundary cannot move it.
+                self.crossing_start_ms = Some(timestamp.saturating_sub(offset));
             }
         } else {
             self.expected_start_ms = timestamp;
-            self.observed_start_ms = timestamp;
             self.frame_start_ms = timestamp;
         }
         self.last_slice = Some((timestamp, length));
@@ -98,7 +108,11 @@ impl Gate {
     }
 
     pub(crate) fn decide(&mut self, pcm: &PcmFrame) -> Decision {
-        let Some(next) = self.observed_start_ms.checked_add(FRAME_MS) else {
+        let anchor = self
+            .crossing_start_ms
+            .take()
+            .unwrap_or(self.expected_start_ms);
+        let Some(next) = anchor.checked_add(FRAME_MS) else {
             return Decision::Close;
         };
         let Some(nominal) = self.frame_start_ms.checked_add(FRAME_MS) else {
@@ -106,7 +120,6 @@ impl Gate {
         };
         self.frame_start_ms = Self::align(nominal, next);
         self.expected_start_ms = next;
-        self.observed_start_ms = next;
         // Compare squared RMS without division or rounding. Even i16::MIN
         // squares in i32, and the 960-sample sum is at most 960 * 2^30.
         let energy: u64 = pcm.iter().map(|&s| i32::from(s).pow(2) as u64).sum();

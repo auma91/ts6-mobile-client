@@ -38,7 +38,10 @@ This handles -32768 without clipping, rounding or allocation.
   copying its first sample, check both the previous slice's end and the
   current frame start plus the buffered samples. A fractional offset can round
   to either adjacent millisecond. Allow at most 1 ms of drift from that
-  interval. Start the send clock at the first timestamp and advance by 20 ms
+  interval. The slice containing a frame's first sample anchors that frame,
+  including when the slice spans a boundary. Finishing a partial frame
+  cannot shift the anchor for audio already buffered.
+  Start the send clock at the first timestamp and advance by 20 ms
   per frame. Ignore one tick of rounding in either direction. Correct only
   excess drift before starting a frame, without retiming buffered or queued
   PCM. The 80 ms deadline uses this sample clock. A device that drifts beyond

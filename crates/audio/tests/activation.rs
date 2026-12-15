@@ -306,10 +306,69 @@ fn every_split_preserves_the_inclusive_send_deadline() {
 }
 
 #[test]
+fn a_frame_started_partway_through_a_callback_already_has_an_anchor() {
+    for (middle, next) in [(29, 38), (31, 42)] {
+        let (owner, mut input, mut sender) = armed(config(1));
+        assert_eq!(input.capture(&[1000; 1440], 0), 1);
+        assert_eq!(input.capture(&[1000; 480], middle), 1);
+        assert_eq!(input.capture(&[499; FRAME_SAMPLES], next), 0);
+        assert!(sender.is_closed());
+        assert_blocked(&owner, &mut sender, 121);
+    }
+}
+
+#[test]
+fn a_split_cannot_grant_a_second_tick_of_continuity_tolerance() {
+    for start in [20, 40] {
+        for split in [false, true] {
+            for (middle, next) in [(9, 18), (11, 22)] {
+                let (owner, mut input, mut sender) = armed(config(1));
+                let loud = [1000; FRAME_SAMPLES];
+                if start == 40 {
+                    assert_eq!(input.capture(&loud, 20), 1);
+                }
+                if split {
+                    assert_eq!(input.capture(&loud[..480], start), 0);
+                    assert_eq!(input.capture(&loud[480..], start + middle), 1);
+                } else {
+                    assert_eq!(input.capture(&loud, start), 1);
+                }
+                assert_eq!(input.capture(&[499; FRAME_SAMPLES], start + next), 0);
+                assert!(sender.is_closed());
+                assert_blocked(&owner, &mut sender, start + next + 20);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_fragment_must_fit_on_the_clock_even_when_the_frame_anchor_fits() {
+    for queued in [false, true] {
+        let (owner, mut input, mut sender) = armed(config(1));
+        if queued {
+            assert_eq!(input.capture(&[1000; FRAME_SAMPLES], u64::MAX - 40), 1);
+        }
+        assert_eq!(input.capture(&[1000; 481], u64::MAX - 20), 0);
+        assert!(!sender.is_closed());
+        assert_eq!(input.capture(&[1000; 479], u64::MAX - 8), 0);
+        assert!(sender.is_closed());
+        assert_blocked(&owner, &mut sender, u64::MAX);
+    }
+    let (owner, mut input, mut sender) = armed(config(1));
+    assert_eq!(input.capture(&[1000; 481], u64::MAX - 20), 0);
+    assert_eq!(input.capture(&[1000; 479], u64::MAX - 10), 1);
+    assert_eq!(
+        sender.transmit_next(&owner, u64::MAX, |_, ts| ts),
+        Some(u64::MAX - 20)
+    );
+}
+
+#[test]
 fn an_old_onset_cannot_enable_quiet_audio_after_a_clock_gap_or_wrap() {
-    for (start, next) in [(0, 1000), (40, 20), (u64::MAX - 10, u64::MAX)] {
+    for (start, next) in [(0, 1000), (40, 20), (u64::MAX - 39, u64::MAX - 19)] {
         let (owner, mut input, mut sender) = armed(config(5));
-        input.capture(&[1000; FRAME_SAMPLES], start);
+        assert_eq!(input.capture(&[1000; FRAME_SAMPLES], start), 1);
+        assert!(!sender.is_closed());
         assert_eq!(input.capture(&[499; FRAME_SAMPLES], next), 0);
         assert!(sender.is_closed());
         assert_blocked(&owner, &mut sender, next);
@@ -378,11 +437,15 @@ fn revocation_or_sender_drop_racing_capture_is_terminal() {
         assert_eq!(input.capture(&loud, 0), 1);
         let barrier = Barrier::new(2);
         thread::scope(|scope| {
-            scope.spawn(|| {
-                barrier.wait();
+            // Unwinding the owner also disconnects the waiting callback.
+            let (retired, wait) = std::sync::mpsc::channel();
+            let sync = &barrier;
+            let worker = scope.spawn(move || {
+                sync.wait();
                 input.capture(&loud, 20);
-                barrier.wait();
+                wait.recv().unwrap();
                 assert_eq!(input.capture(&loud, 40), 0);
+                input
             });
             let mut sender = Some(sender);
             let ctx = owner.snapshot().context;
@@ -394,7 +457,8 @@ fn revocation_or_sender_drop_racing_capture_is_terminal() {
                 3 => owner.update(ctx, 3, Update::MicPermission(false)).unwrap(),
                 _ => drop(sender.take()),
             }
-            barrier.wait();
+            retired.send(()).unwrap();
+            let _input = worker.join().unwrap();
             if let Some(mut sender) = sender {
                 assert!(!owner.can_transmit_audio(token));
                 assert!(sender.is_closed());
