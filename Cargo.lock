@@ -15,6 +15,7 @@ version = "0.1.0"
 dependencies = [
  "ts6-audio",
  "ts6-session",
+ "ts6-store",
 ]
 
 [[package]]
