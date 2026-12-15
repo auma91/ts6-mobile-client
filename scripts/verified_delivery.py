@@ -234,7 +234,7 @@ def check_ancestry(base, head):
                 "Unconfirmed comparison history")
         seen.add(sha)
         require(sha == head or parents[0]["sha"] != base,
-                "An intermediate commit can advance master. Refresh after the next protected merge.")
+                "An intermediate commit can advance master. Use the same-base recovery in docs/delivery.md.")
         linked |= any(parent["sha"] == base for parent in parents)
     require(linked and head in seen, "Missing reviewed endpoints in comparison")
 
