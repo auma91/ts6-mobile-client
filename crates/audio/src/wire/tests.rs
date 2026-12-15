@@ -1,5 +1,6 @@
 use super::*;
 use crate::{capture_source, CaptureRegistrations, Mixer, PacketAdmission, SpeakerGain};
+use std::cell::Cell;
 use ts6_session::{
     control::{Capability, Command, Evidence, Intent, Permissions, SCHEMA},
     ports::mock::{FakeClock, MockKey, MockTransport},
@@ -137,6 +138,34 @@ fn mapping(scope: Scope, slot: NonZeroU16, member: u64) -> MappedSpeaker {
     }
 }
 
+fn origin(scope: Scope, sender: u64) -> PacketOrigin {
+    PacketOrigin {
+        scope,
+        room: scope.channel,
+        sender: MemberId(id(sender)),
+        slot: slot(0x1234),
+    }
+}
+
+fn packet(scope: Scope, sender: u64, bytes: &[u8]) -> IncomingPacket<'_> {
+    IncomingPacket::from_authenticated_parent(PacketKind::Voice, bytes, Some(origin(scope, sender)))
+        .unwrap()
+}
+
+struct CaptureClock(Cell<u64>);
+
+impl CaptureClock {
+    fn at(now_ms: u64) -> Self {
+        Self(Cell::new(now_ms))
+    }
+}
+
+impl Clock for CaptureClock {
+    fn now_ms(&self) -> u64 {
+        self.0.get()
+    }
+}
+
 #[test]
 fn client_bytes_use_parent_id_and_enforce_bounds() {
     let speech = Speech::Audio(OpusFrame::new(&[0x41, 0xb2]).unwrap());
@@ -187,38 +216,26 @@ fn receive_delivers_borrowed_opus_and_end_to_verified_member() {
         Some(mapping(scope, slot, 200))
     };
     let voice = &VOICE;
-    room.receive(
-        scope,
-        PacketKind::Voice,
-        voice,
-        lookup,
-        |member, seq, speech| {
-            assert_eq!(member, MemberId(id(200)));
-            assert_eq!(seq, 0xabcd);
-            let Speech::Audio(frame) = speech else {
-                panic!("expected speech")
-            };
-            assert_eq!(frame.as_bytes(), &voice[5..]);
-            assert_eq!(frame.as_bytes().as_ptr(), voice[5..].as_ptr());
-        },
-    )
+    room.receive(packet(scope, 200, voice), lookup, |member, seq, speech| {
+        assert_eq!(member, MemberId(id(200)));
+        assert_eq!(seq, 0xabcd);
+        let Speech::Audio(frame) = speech else {
+            panic!("expected speech")
+        };
+        assert_eq!(frame.as_bytes(), &voice[5..]);
+        assert_eq!(frame.as_bytes().as_ptr(), voice[5..].as_ptr());
+    })
     .unwrap();
-    room.receive(
-        scope,
-        PacketKind::Voice,
-        &END,
-        lookup,
-        |member, seq, speech| {
-            assert_eq!(member, MemberId(id(200)));
-            assert_eq!(seq, u16::MAX);
-            assert_eq!(speech, Speech::End);
-        },
-    )
+    room.receive(packet(scope, 200, &END), lookup, |member, seq, speech| {
+        assert_eq!(member, MemberId(id(200)));
+        assert_eq!(seq, u16::MAX);
+        assert_eq!(speech, Speech::End);
+    })
     .unwrap();
 
     let mut full = [0x56; MAX_SERVER_PAYLOAD_BYTES];
     full[..5].copy_from_slice(&[0, 0, 0x12, 0x34, 4]);
-    room.receive(scope, PacketKind::Voice, &full, lookup, |_, seq, speech| {
+    room.receive(packet(scope, 200, &full), lookup, |_, seq, speech| {
         assert_eq!(seq, 0);
         assert_eq!(speech, Speech::Audio(OpusFrame::new(&full[5..]).unwrap()));
     })
@@ -226,20 +243,14 @@ fn receive_delivers_borrowed_opus_and_end_to_verified_member() {
 }
 
 #[test]
-fn malformed_and_whisper_packets_stop_before_lookup() {
+fn malformed_and_whisper_packets_stop_at_ingress() {
     let mut f = Fixture::new();
     let room = Room::current(&f.control, &mut f.roster, f.local).unwrap();
     let scope = room.scope();
     let check = |kind, bytes: &[u8], expected| {
         assert_eq!(
-            room.receive(
-                scope,
-                kind,
-                bytes,
-                |_| panic!("unexpected lookup"),
-                |_, _, _| panic!("unexpected handoff"),
-            ),
-            Err(expected)
+            IncomingPacket::from_authenticated_parent(kind, bytes, Some(origin(scope, 200)),).err(),
+            Some(expected)
         );
     };
     for len in 0..SERVER_HEADER_BYTES {
@@ -276,9 +287,7 @@ fn slot_evidence_must_match_scope_slot_and_current_remote_membership() {
     let deliver = |_: MemberId, _: u16, _: Speech<'_>| panic!("unexpected handoff");
     assert_eq!(
         room.receive(
-            old,
-            PacketKind::Voice,
-            &VOICE,
+            packet(old, 200, &VOICE),
             |_| panic!("stale packet"),
             deliver
         ),
@@ -289,27 +298,124 @@ fn slot_evidence_must_match_scope_slot_and_current_remote_membership() {
         Some(mapping(old, raw_slot, 201)),
         Some(mapping(current, slot(55), 201)),
         Some(mapping(current, raw_slot, 100)),
-        Some(mapping(current, raw_slot, 200)),
-        Some(mapping(current, raw_slot, 300)),
         Some(mapping(current, raw_slot, u64::from(raw_slot.get()))),
     ] {
-        for packet in [&VOICE[..], &END[..]] {
+        for bytes in [&VOICE[..], &END[..]] {
             assert_eq!(
-                room.receive(current, PacketKind::Voice, packet, |_| bad, deliver),
+                room.receive(packet(current, 201, bytes), |_| bad, deliver),
                 Err(Error::UnmappedSpeaker)
             );
         }
     }
+    for sender in [200, 300] {
+        // Matching transport evidence cannot replace current room membership.
+        assert_eq!(
+            room.receive(
+                packet(current, sender, &VOICE),
+                |slot| Some(mapping(current, slot, sender)),
+                deliver,
+            ),
+            Err(Error::UnmappedSpeaker)
+        );
+    }
     assert_eq!(
         room.receive(
-            current,
-            PacketKind::Voice,
-            &VOICE,
+            packet(current, 201, &VOICE),
             |slot| Some(mapping(current, slot, 201)),
             |speaker, _, _| speaker,
         ),
         Ok(MemberId(id(201)))
     );
+}
+
+#[test]
+fn delayed_old_room_packets_cannot_inherit_the_reused_slot() {
+    let mut f = Fixture::new();
+    let old = Room::current(&f.control, &mut f.roster, f.local)
+        .unwrap()
+        .scope();
+    let old_origin = origin(old, 200);
+    let payloads = [&VOICE[..], &END[..]];
+    let queued = payloads.map(|bytes| packet(old, 200, bytes));
+
+    let context = f.control.snapshot().context;
+    f.control
+        .update(context, 4, ts6_session::control::Update::Placement(id(20)))
+        .unwrap();
+    f.replace(2, &[member(100, 20), member(200, 20), member(300, 20)]);
+    let room = Room::current(&f.control, &mut f.roster, f.local).unwrap();
+    let current = room.scope();
+    let lookup = |slot| Some(mapping(current, slot, 300));
+    let deliver = |_: MemberId, _: u16, _: Speech<'_>| panic!("unexpected handoff");
+
+    for (bytes, queued) in payloads.into_iter().zip(queued) {
+        assert_eq!(
+            room.receive(queued, |_| panic!("stale packet reached lookup"), deliver),
+            Err(Error::StaleScope)
+        );
+        let late =
+            IncomingPacket::from_authenticated_parent(PacketKind::Voice, bytes, Some(old_origin))
+                .unwrap();
+        assert_eq!(
+            room.receive(late, |_| panic!("stale packet reached lookup"), deliver),
+            Err(Error::StaleScope)
+        );
+        assert_eq!(
+            IncomingPacket::from_authenticated_parent(PacketKind::Voice, bytes, None).err(),
+            Some(Error::MissingPacketOrigin)
+        );
+        let restamped = PacketOrigin {
+            scope: current,
+            ..old_origin
+        };
+        assert_eq!(
+            IncomingPacket::from_authenticated_parent(PacketKind::Voice, bytes, Some(restamped))
+                .err(),
+            Some(Error::PacketOriginMismatch)
+        );
+
+        // Even if an adapter incorrectly restamps both scope and room, the
+        // authenticated old sender does not match the reused slot's occupant.
+        let restamped = PacketOrigin {
+            room: id(20),
+            ..restamped
+        };
+        let delayed =
+            IncomingPacket::from_authenticated_parent(PacketKind::Voice, bytes, Some(restamped))
+                .unwrap();
+        assert_eq!(
+            room.receive(delayed, lookup, deliver),
+            Err(Error::UnmappedSpeaker)
+        );
+        assert_eq!(
+            room.receive(packet(current, 300, bytes), lookup, |speaker, _, _| speaker),
+            Ok(MemberId(id(300)))
+        );
+    }
+}
+
+#[test]
+fn authenticated_slot_and_sender_are_checked_at_ingress() {
+    let mut f = Fixture::new();
+    let scope = Room::current(&f.control, &mut f.roster, f.local)
+        .unwrap()
+        .scope();
+    for (evidence, expected) in [
+        (
+            PacketOrigin {
+                slot: slot(0x4321),
+                ..origin(scope, 200)
+            },
+            Error::PacketOriginMismatch,
+        ),
+        (origin(scope, 100), Error::InvalidSpeaker),
+    ] {
+        assert_eq!(
+            IncomingPacket::from_authenticated_parent(PacketKind::Voice, &VOICE, Some(evidence))
+                .err(),
+            Some(expected)
+        );
+    }
 }
 
 #[test]
@@ -367,9 +473,7 @@ fn deafen_blocks_handoff_and_undeafen_does_not_revive_old_packets() {
     let room = Room::current(&f.control, &mut f.roster, f.local).unwrap();
     assert_eq!(
         room.receive(
-            old,
-            PacketKind::Voice,
-            &VOICE,
+            packet(old, 200, &VOICE),
             |_| panic!("stale packet"),
             |_, _, _| panic!("unexpected handoff"),
         ),
@@ -391,7 +495,7 @@ fn capture_to_wire_keeps_the_pcm_age_token_and_ring_gates() {
         room.transmit_next(
             &f.control,
             &mut sender,
-            81,
+            &CaptureClock::at(81),
             0,
             |_, _| panic!("expired PCM"),
             |_| panic!("unexpected send"),
@@ -403,7 +507,7 @@ fn capture_to_wire_keeps_the_pcm_age_token_and_ring_gates() {
         room.transmit_next(
             &f.control,
             &mut sender,
-            120,
+            &CaptureClock::at(120),
             0xabcd,
             |frame, output| {
                 assert_eq!(frame, &pcm);
@@ -434,7 +538,7 @@ fn capture_to_wire_keeps_the_pcm_age_token_and_ring_gates() {
         room.transmit_next(
             &f.control,
             &mut sender,
-            140,
+            &CaptureClock::at(140),
             1,
             |_, _| panic!("retired PCM"),
             |_| panic!("unexpected send"),
@@ -445,6 +549,36 @@ fn capture_to_wire_keeps_the_pcm_age_token_and_ring_gates() {
         room.transmit_end(&f.control, token, 1, |_| panic!("retired marker")),
         Ok(None)
     );
+}
+
+#[test]
+fn encoding_rechecks_capture_deadline_and_clock_regression_before_send() {
+    for (start, finish, expected) in [(80, 81, None), (79, 80, Some(())), (80, 79, None)] {
+        let mut f = Fixture::new();
+        f.press(1);
+        let (mut callback, mut sender) = f.registrations.take().unwrap();
+        assert_eq!(callback.capture(&[30; crate::FRAME_SAMPLES], 0), 1);
+        let room = Room::current(&f.control, &mut f.roster, f.local).unwrap();
+        let clock = CaptureClock::at(start);
+        let encoded = Cell::new(false);
+        assert_eq!(
+            room.transmit_next(
+                &f.control,
+                &mut sender,
+                &clock,
+                42,
+                |_, output| {
+                    encoded.set(true);
+                    clock.0.set(finish);
+                    output[0] = 0x11;
+                    Some(1)
+                },
+                |packet| assert_eq!(packet, [0, 42, 4, 0x11]),
+            ),
+            Ok(expected)
+        );
+        assert!(encoded.get());
+    }
 }
 
 #[test]
@@ -469,7 +603,7 @@ fn invalid_encoder_results_and_ring_closure_never_send() {
             room.transmit_next(
                 &f.control,
                 &mut sender,
-                at + crate::FRAME_MS,
+                &CaptureClock::at(at + crate::FRAME_MS),
                 42,
                 |_, _| result,
                 |_| panic!("unexpected send"),
@@ -482,7 +616,7 @@ fn invalid_encoder_results_and_ring_closure_never_send() {
         room.transmit_next(
             &f.control,
             &mut sender,
-            100,
+            &CaptureClock::at(100),
             42,
             |_, output| {
                 drop(callback);
@@ -504,9 +638,7 @@ fn synthetic_decoder_hands_pcm_to_existing_mixer_by_stable_id() {
     assert!(mixer.set_gain(id(200), SpeakerGain::UNITY));
     let pcm = [30; crate::FRAME_SAMPLES];
     room.receive(
-        scope,
-        PacketKind::Voice,
-        &VOICE,
+        packet(scope, 200, &VOICE),
         |slot| Some(mapping(scope, slot, 200)),
         |member, _, speech| {
             assert!(matches!(speech, Speech::Audio(_)));

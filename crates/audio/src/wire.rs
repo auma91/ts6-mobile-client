@@ -1,6 +1,6 @@
 //! Deframed TeamSpeak room speech. See `docs/voice-wire.md` for the adapter contract.
 
-use crate::{AudioCapture, CaptureSender, CaptureSource, PcmFrame};
+use crate::{AudioCapture, CaptureSender, CaptureSource, PcmFrame, MAX_CAPTURE_AGE_MS};
 use std::collections::BTreeMap;
 use std::num::{NonZeroU16, NonZeroU64};
 use ts6_session::{
@@ -29,6 +29,8 @@ pub enum Error {
     Roster(roster::Error),
     MembershipUnavailable,
     StaleScope,
+    MissingPacketOrigin,
+    PacketOriginMismatch,
     LocalIdentity,
     InvalidSpeaker,
     UnmappedSpeaker,
@@ -93,6 +95,71 @@ pub struct Scope {
     local: LocalSlot,
 }
 
+/// Provenance authenticated for this specific parent packet before queuing.
+/// The room, sender and slot describe the original transmission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PacketOrigin {
+    pub scope: Scope,
+    pub room: ChannelId,
+    pub sender: MemberId,
+    pub slot: NonZeroU16,
+}
+
+/// Parsed room speech bound to its original authenticated packet evidence.
+pub struct IncomingPacket<'a> {
+    origin: PacketOrigin,
+    sequence: u16,
+    speech: Speech<'a>,
+}
+
+impl<'a> IncomingPacket<'a> {
+    /// Construct at authenticated ingress before queuing speech. The origin
+    /// must come from the authenticated parent carrying these deframed bytes.
+    /// A scope sampled on arrival and an identity inferred from the current
+    /// slot map cannot supply this evidence.
+    pub fn from_authenticated_parent(
+        kind: PacketKind,
+        bytes: &'a [u8],
+        origin: Option<PacketOrigin>,
+    ) -> Result<Self, Error> {
+        if kind == PacketKind::Whisper {
+            return Err(Error::Whisper);
+        }
+        let origin = origin.ok_or(Error::MissingPacketOrigin)?;
+        if origin.room != origin.scope.channel {
+            return Err(Error::PacketOriginMismatch);
+        }
+        if bytes.len() > MAX_SERVER_PAYLOAD_BYTES {
+            return Err(Error::Oversized);
+        }
+        let ([seq_hi, seq_lo, slot_hi, slot_lo, codec], body) = bytes
+            .split_first_chunk::<SERVER_HEADER_BYTES>()
+            .ok_or(Error::Truncated)?;
+        if *codec != OPUS_VOICE {
+            return Err(Error::UnsupportedCodec);
+        }
+        let slot = NonZeroU16::new(u16::from_be_bytes([*slot_hi, *slot_lo]))
+            .filter(|slot| *slot != origin.scope.local.slot)
+            .ok_or(Error::InvalidSpeaker)?;
+        if origin.slot != slot {
+            return Err(Error::PacketOriginMismatch);
+        }
+        if origin.sender == origin.scope.local.member {
+            return Err(Error::InvalidSpeaker);
+        }
+        let speech = if body.is_empty() {
+            Speech::End
+        } else {
+            Speech::Audio(OpusFrame(body))
+        };
+        Ok(Self {
+            origin,
+            sequence: u16::from_be_bytes([*seq_hi, *seq_lo]),
+            speech,
+        })
+    }
+}
+
 /// Evidence from the authenticated adapter's slot-to-UID map for this scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MappedSpeaker {
@@ -151,67 +218,42 @@ impl<'a> Room<'a> {
         self.scope
     }
 
-    /// Resolve and deliver a deframed packet at the current receive boundary.
-    /// The lookup must consult the adapter's current authenticated map. Keep
-    /// the packet's original scope across queues and serialize handoff with
-    /// roster and Control updates.
+    /// Revalidate the original packet evidence against the adapter's current
+    /// authenticated slot map and serialize handoff with roster and Control
+    /// updates.
     pub fn receive<R>(
         &self,
-        original_scope: Scope,
-        kind: PacketKind,
-        bytes: &[u8],
+        packet: IncomingPacket<'_>,
         lookup: impl FnOnce(NonZeroU16) -> Option<MappedSpeaker>,
         deliver: impl FnOnce(MemberId, u16, Speech<'_>) -> R,
     ) -> Result<R, Error> {
-        if original_scope != self.scope {
+        let origin = packet.origin;
+        if origin.scope != self.scope {
             return Err(Error::StaleScope);
         }
-        if kind == PacketKind::Whisper {
-            return Err(Error::Whisper);
-        }
-        if bytes.len() > MAX_SERVER_PAYLOAD_BYTES {
-            return Err(Error::Oversized);
-        }
-        let ([seq_hi, seq_lo, slot_hi, slot_lo, codec], body) = bytes
-            .split_first_chunk::<SERVER_HEADER_BYTES>()
-            .ok_or(Error::Truncated)?;
-        if *codec != OPUS_VOICE {
-            return Err(Error::UnsupportedCodec);
-        }
-        let slot = NonZeroU16::new(u16::from_be_bytes([*slot_hi, *slot_lo]))
-            .filter(|slot| *slot != self.scope.local.slot)
-            .ok_or(Error::InvalidSpeaker)?;
-        let speaker = lookup(slot).ok_or(Error::UnmappedSpeaker)?;
+        let speaker = lookup(origin.slot).ok_or(Error::UnmappedSpeaker)?;
         if speaker.scope != self.scope
-            || speaker.slot != slot
-            || speaker.member == self.scope.local.member
+            || speaker.slot != origin.slot
+            || speaker.member != origin.sender
             || !self
                 .members
-                .get(&speaker.member)
+                .get(&origin.sender)
                 .is_some_and(|member| member.channel == self.scope.channel)
         {
             return Err(Error::UnmappedSpeaker);
         }
-        let speech = if body.is_empty() {
-            Speech::End
-        } else {
-            Speech::Audio(OpusFrame(body))
-        };
-        Ok(deliver(
-            speaker.member,
-            u16::from_be_bytes([*seq_hi, *seq_lo]),
-            speech,
-        ))
+        Ok(deliver(origin.sender, packet.sequence, packet.speech))
     }
 
     /// Encode and send one admitted PCM frame through the existing capture
     /// path. The encoder writes into a 484-byte slice and reports its length.
-    /// The parent reserves the packet ID and sends synchronously in `send`.
+    /// Use the device's monotonic capture clock. The parent reserves the packet
+    /// ID and sends synchronously in `send`.
     pub fn transmit_next<R>(
         &self,
         control: &Control<impl Transport, CaptureSource, impl Clock>,
         sender: &mut CaptureSender,
-        now_ms: u64,
+        capture_clock: &impl Clock,
         parent_packet_id: u16,
         encode: impl FnOnce(&PcmFrame, &mut [u8]) -> Option<usize>,
         send: impl FnOnce(&[u8]) -> R,
@@ -220,8 +262,15 @@ impl<'a> Room<'a> {
             return Err(Error::StaleScope);
         }
         let mut output = [0; MAX_CLIENT_PAYLOAD_BYTES];
-        let Some(length) = sender.transmit_next(control, now_ms, |pcm, _| {
-            encode(pcm, &mut output[CLIENT_HEADER_BYTES..])
+        let admitted_ms = capture_clock.now_ms();
+        let Some(Some(length)) = sender.transmit_next(control, admitted_ms, |pcm, captured_ms| {
+            let started_ms = capture_clock.now_ms();
+            if !capture_is_fresh(captured_ms, admitted_ms, started_ms) {
+                return None;
+            }
+            let length = encode(pcm, &mut output[CLIENT_HEADER_BYTES..]);
+            let finished_ms = capture_clock.now_ms();
+            capture_is_fresh(captured_ms, started_ms, finished_ms).then_some(length)
         }) else {
             return Ok(None);
         };
@@ -256,6 +305,13 @@ impl<'a> Room<'a> {
         write_client_header(&mut output, parent_packet_id);
         Ok(Some(send(&output)))
     }
+}
+
+fn capture_is_fresh(captured_ms: u64, previous_ms: u64, now_ms: u64) -> bool {
+    now_ms >= previous_ms
+        && now_ms
+            .checked_sub(captured_ms)
+            .is_some_and(|age| age <= MAX_CAPTURE_AGE_MS)
 }
 
 /// Serialize an encoded frame or end marker into caller-owned space. This
