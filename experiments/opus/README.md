@@ -34,6 +34,16 @@ does not qualify it for use on untrusted inputs.
 
 ## Interpret the result
 
+The [room playout test](room.rs) routes two local Opus streams through
+the visible roster and the room speech decoder. Each speaker contributes
+64 frames of 20 ms, crosses sequence rollover and sends a burst end marker.
+The mixer output must match the saturated sum of two independent reference
+decoders sample by sample after the jitter delay. The marker tick must be
+silent. A fixed bank gives each active speaker independent codec history.
+Only locally generated packets reach this test adapter. The setup, room,
+speaker mapping and packet origin are synthetic. This test cannot verify
+remote authentication, burst provenance or microphone and speaker routes.
+
 Each of three target bitrates runs 1,000 deterministic 20 ms tone frames.
 The test drops 30 isolated packets per rate and requests packet loss
 concealment from the decoder. It checks sample counts, bit-exact transfer
