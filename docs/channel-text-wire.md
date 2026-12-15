@@ -2,6 +2,12 @@
 
 The codec lives in `ts6_session::chat::wire`. Its inputs are an admitted Control command for sending and a complete authenticated command payload for receiving. The transport still owns packet authentication, reassembly, ordering and connection lifetime.
 
+## Native Rust Session
+
+Give the backend a clone of `Payloads` and pass the same handoff to `Session::enable_chat`. Use `Session::draft_chat` and `Session::send_chat` for outgoing text. After polling a correlated `Event::Update` from the Driver, release the Driver borrow and pass its original context, sequence and update to `Session::update`. Read the resulting receipt and chat projection through `Session::recover` and `Session::chat_view`.
+
+Publish a completed enter view with `Session::replace_roster_from_enter_view`. Pass the original `EnterViewBatch`, the originally stamped commands and the adapter's trusted UID lookup. The iterator and lookup run under the Session lock. Deliver the unchanged `RosterChannelNotification` through `Session::receive_roster_channel_text`, which reads Control and applies the roster and Chat checks under the same lock. Supply Chat membership and send permissions separately through `Session::replace_chat_membership`. Displayed roster rows provide scoped sender identity evidence. Effective talk capability comes from Control permissions.
+
 ## Send
 
 Use `outcome::CommandOutcomes::write_channel_text` in `Backend::send` or `Transport::enqueue` after reserving write capacity. Pass the original `Command`, the `Payloads` shared with `Chat` and the settled room. Pass `None` for an unsettled or unknown room. The codec checks schema, the full admitted context and the channel target, then encodes the exact staged payload before taking it once. Validation, tracking capacity and code exhaustion can reject before handoff, preserving the draft. A write error after handoff retires correlation and leaves Chat uncertain. Discard queued transport output when its route becomes stale and never retry a taken payload.
@@ -60,3 +66,5 @@ The pinned HoneyBBQ command tracker supplies a numeric `return_code` and matches
 ReSpeak's `Messages.toml` at `83cb8a94b65021bb8ec4beb339e5bfbdd93df60f` is a static reference for the optional escaped invoker UID and timestamp. The Rust tests use original synthetic strings and identities. [Pinned ReSpeak declarations](https://github.com/ReSpeak/tsdeclarations/tree/83cb8a94b65021bb8ec4beb339e5bfbdd93df60f)
 
 Run `cargo test --locked --offline -j2 -p ts6-session --lib chat::wire` for synthetic codec and session cases. Stock peer interoperability remains unverified.
+
+Run `cargo test --locked --offline -j2 -p ts6-bindings --all-features --lib chat::wire_tests` for the native Rust Session with a mock backend. The tests exercise staged command encoding, authenticated success and denial correlation through Driver, same-room sender mapping, and rejection of delayed events after reconnect and slot reuse.
