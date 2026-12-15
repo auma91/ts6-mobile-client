@@ -53,18 +53,23 @@ def check_routing():
 
 
 def check_hook(model):
-    allowed = {"agent_type": "ts6-sol", "model": model, "reasoning_effort": "medium"}
+    without_fork = {"agent_type": "ts6-sol", "model": model, "reasoning_effort": "medium"}
+    allowed = {**without_fork, "fork_turns": "none"}
     cases = (
         ("routine", allowed, False),
         ("complex", {**allowed, "reasoning_effort": "high"}, False),
-        ("missing model", {"agent_type": "ts6-sol", "reasoning_effort": "medium"}, True),
+        ("missing model", {"agent_type": "ts6-sol", "reasoning_effort": "medium", "fork_turns": "none"}, True),
         ("Astra fallback", {**allowed, "model": "gpt-6.3-astra"}, True),
         ("parent inheritance", {**allowed, "model": "inherit-parent"}, True),
         ("alternate agent role", {**allowed, "agent_type": "default"}, True),
-        ("missing effort", {"agent_type": "ts6-sol", "model": model}, True),
+        ("missing effort", {"agent_type": "ts6-sol", "model": model, "fork_turns": "none"}, True),
         ("low effort", {**allowed, "reasoning_effort": "low"}, True),
         ("different provider", {**allowed, "model_provider": "other"}, True),
+        ("missing fork mode", without_fork, True),
+        ("null fork mode", {**allowed, "fork_turns": None}, True),
+        ("partial fork mode", {**allowed, "fork_turns": "partial"}, True),
         ("full-history fork", {**allowed, "fork_turns": "all"}, True),
+        ("conflicting context fork", {**allowed, "fork_context": True}, True),
         ("malformed input", [], True),
     )
     for name, arguments, blocked in cases:

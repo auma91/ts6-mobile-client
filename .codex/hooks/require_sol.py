@@ -36,7 +36,7 @@ def main():
         result = deny("TS6 workers require explicit medium or high reasoning effort.")
     elif request.get("model_provider", "openai") != "openai":
         result = deny("TS6 workers require the OpenAI provider.")
-    elif request.get("fork_context") is True or request.get("fork_turns") == "all":
+    elif request.get("fork_context") is True or request.get("fork_turns") != "none":
         result = deny("Start TS6 workers from a scoped brief so the pinned agent role applies.")
     else:
         result = {}
