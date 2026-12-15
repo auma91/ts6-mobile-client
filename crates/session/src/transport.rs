@@ -2,8 +2,9 @@
 //!
 //! Start an epoch, poll for the destination preview, approve it, then explicitly
 //! authenticate only after verification. On [`Event::Ready`], pass the candidate
-//! to [`Driver::ready`] or [`Driver::reconnect`]. These bind new backend callbacks
-//! to the issued snapshot context before enabling sends and updates.
+//! to [`Driver::ready`] or [`Driver::reconnect`]. When Files owns Control, pass
+//! the candidate and synchronized channel to [`crate::files::Files::reconnect`].
+//! All paths bind new backend callbacks before enabling sends and updates.
 //! Finish each poll borrow before dispatching its result. The owner serializes
 //! updates with local events, calls Control::tick on its clock and continues
 //! polling after disconnect until [`Phase::Closed`]. Close Control on terminal
@@ -11,8 +12,9 @@
 //!
 //! Live use still requires cleared identification, trust, egress, cancellation
 //! and stock-peer evidence per docs/protocol-provenance.md.
-use crate::control::{Command, Context, Control, Error, Intent, Update, SCHEMA};
-use crate::ports::{AudioSource, Clock, KeyPort, Transport};
+use crate::control::{Command, Context, Control, Error, Intent, Update, RECEIPT_CAPACITY, SCHEMA};
+use crate::files::ApprovedTransfer;
+use crate::ports::{Admission, AudioSource, Clock, KeyPort, Transport};
 use crate::{ChannelId, RequestId};
 use std::cell::RefCell;
 use std::net::SocketAddr;
@@ -208,18 +210,25 @@ enum State<B: Backend> {
     Closed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Message,
+    Move,
+    Transfer,
+}
+
 struct Pending<R> {
     id: RequestId,
+    kind: Kind,
     responded: bool,
     _operation: R,
 }
 
 // Mirror only the in-flight wire operations. Control owns placement, outcomes
-// and acknowledgement timeouts. There is no retry queue or transfer path.
+// and acknowledgement timeouts. Files owns data I/O after negotiation.
 struct Writes<R> {
     last_id: u64,
-    message: Option<Pending<R>>,
-    movement: Option<Pending<R>>,
+    pending: Vec<Pending<R>>,
     // Only a change from the last wire placement can settle a move.
     channel: ChannelId,
     awaiting_placement: Option<RequestId>,
@@ -229,21 +238,19 @@ impl<R> Writes<R> {
     fn new(channel: ChannelId) -> Self {
         Self {
             last_id: 0,
-            message: None,
-            movement: None,
+            pending: Vec::new(),
             channel,
             awaiting_placement: None,
         }
     }
 
     fn retire(&mut self, id: RequestId, cancel: bool) {
-        for slot in [&mut self.message, &mut self.movement] {
-            if slot
-                .as_ref()
-                .is_some_and(|p| p.id == id && (cancel || p.responded))
-            {
-                *slot = None;
-            }
+        if let Some(index) = self
+            .pending
+            .iter()
+            .position(|p| p.id == id && (cancel || p.responded))
+        {
+            self.pending.swap_remove(index);
         }
         if cancel && self.awaiting_placement == Some(id) {
             self.awaiting_placement = None;
@@ -261,8 +268,12 @@ impl<R> Writes<R> {
             }
             Update::Permissions(..) => return true,
             Update::Ack(id, _) => {
-                if let Some(message) = self.message.as_mut().filter(|p| p.id == id) {
-                    return !std::mem::replace(&mut message.responded, true);
+                if let Some(write) = self
+                    .pending
+                    .iter_mut()
+                    .find(|p| p.id == id && p.kind != Kind::Move)
+                {
+                    return !std::mem::replace(&mut write.responded, true);
                 }
                 id
             }
@@ -272,9 +283,9 @@ impl<R> Writes<R> {
         };
 
         if let Some(pending) = self
-            .movement
-            .as_mut()
-            .filter(|p| p.id == id && !p.responded)
+            .pending
+            .iter_mut()
+            .find(|p| p.id == id && p.kind == Kind::Move && !p.responded)
         {
             pending.responded = true;
         } else if matches!(update, Update::Ack(_, true)) || self.awaiting_placement != Some(id) {
@@ -299,7 +310,7 @@ pub struct Driver<B: Backend, C: Clock> {
     state: State<B>,
     // Retain the high-water mark even when a setup operation fails.
     last: Option<Context>,
-    // Follow the owning Control even if its newly admitted link expires at bind.
+    // Keep the last admitted owner across failed attempts.
     owner: Option<Context>,
     setup_token: Option<SetupToken>,
     deadline: u64,
@@ -312,29 +323,6 @@ impl From<Context> for Attempt {
             server: context.server,
             epoch: context.epoch,
         }
-    }
-}
-
-// Control commits an epoch as soon as unlock succeeds. Reject a late result
-// here so a reconnect keeps its previous snapshot. The later bind still
-// needs its own checks on both sides of the backend call.
-struct HandoffKeys<'a, B: Backend, C: Clock> {
-    driver: &'a RefCell<Driver<B, C>>,
-    keys: &'a dyn KeyPort,
-}
-
-impl<B: Backend, C: Clock> KeyPort for HandoffKeys<'_, B, C> {
-    fn unlock(&self, _: NonZeroU64, _: NonZeroU64) -> Result<NonZeroU64, Error> {
-        // The handoff requires an exact attempt.
-        Err(Error::KeyUnavailable)
-    }
-
-    fn unlock_for_attempt(&self, candidate: Context) -> Result<NonZeroU64, Error> {
-        // Device shutdown during initial admission can consume the budget.
-        self.driver.borrow_mut().placement(candidate)?;
-        let key = self.keys.unlock_for_attempt(candidate)?;
-        self.driver.borrow_mut().placement(candidate)?;
-        Ok(key)
     }
 }
 
@@ -450,12 +438,7 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         clock: K,
     ) -> Result<Control<&'a RefCell<Self>, A, K>, Error> {
         let channel = driver.borrow_mut().placement(candidate)?;
-        let keys = HandoffKeys { driver, keys };
-        let control = Control::ready(candidate, channel, &keys, driver, audio, clock)?;
-        driver
-            .borrow_mut()
-            .bind(candidate, control.snapshot().context)?;
-        Ok(control)
+        Control::ready(candidate, channel, keys, driver, audio, clock)
     }
 
     /// Keep the original owner across reconnects, including failed attempts.
@@ -469,19 +452,7 @@ impl<B: Backend, C: Clock> Driver<B, C> {
             return Err(Error::Stale);
         }
         let channel = driver.borrow_mut().placement(candidate)?;
-        control.reconnect(candidate, channel, &HandoffKeys { driver, keys })?;
-        let issued = control.snapshot().context;
-        let mut port = driver.borrow_mut();
-        if let Err(error) = port.bind(candidate, issued) {
-            // Control has already advanced to this epoch. Report the lost link
-            // after releasing the borrow so it can disconnect and retry.
-            port.owner = Some(issued);
-            let sequence = port.sequence.saturating_add(1);
-            drop(port);
-            control.update(issued, sequence, Update::Lost)?;
-            return Err(error);
-        }
-        Ok(())
+        control.reconnect(candidate, channel, keys)
     }
 
     fn placement(&mut self, candidate: Context) -> Result<ChannelId, Error> {
@@ -499,9 +470,11 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         Ok(channel)
     }
 
-    fn bind(&mut self, candidate: Context, issued: Context) -> Result<(), Error> {
-        // Recheck after synchronous key and device work, before touching the handle.
-        self.placement(candidate)?;
+    fn bind(&mut self, admission: Admission) -> Result<(), Error> {
+        // Recheck ownership, placement and budget after synchronous key work.
+        let issued = admission.issued;
+        let candidate = Context::new(issued.server, issued.identity, issued.epoch);
+        self.check_attempt(admission.previous, candidate, admission.channel)?;
         let State::AwaitingControl(channel, mut connection) = self.take_state() else {
             unreachable!()
         };
@@ -658,10 +631,8 @@ impl<B: Backend, C: Clock> Driver<B, C> {
             (state, _) => Ok((state, None)),
         }
     }
-}
 
-impl<B: Backend, C: Clock> Transport for Driver<B, C> {
-    fn enqueue(&mut self, command: Command) -> Result<(), Error> {
+    fn enqueue_write(&mut self, command: Command) -> Result<(), Error> {
         if command.schema != SCHEMA {
             return Err(Error::Schema);
         }
@@ -677,12 +648,23 @@ impl<B: Backend, C: Clock> Transport for Driver<B, C> {
         if command.id.get() <= writes.last_id {
             return Err(Error::Duplicate);
         }
-        let slot = match command.intent {
-            Intent::Move(_) => &mut writes.movement,
-            Intent::Send { .. } => &mut writes.message,
+        let kind = match command.intent {
+            Intent::Move(_) => Kind::Move,
+            Intent::Send { .. } => Kind::Message,
+            Intent::NegotiateTransfer { channel, .. } => {
+                if channel != writes.channel {
+                    return Err(Error::WrongTarget);
+                }
+                if writes.awaiting_placement.is_some() {
+                    return Err(Error::NotReady);
+                }
+                Kind::Transfer
+            }
             _ => return Err(Error::Unsupported),
         };
-        if slot.is_some() {
+        if writes.pending.len() >= RECEIPT_CAPACITY
+            || (kind != Kind::Transfer && writes.pending.iter().any(|p| p.kind == kind))
+        {
             return Err(Error::Busy);
         }
         let operation = match self.backend.send(connection, command) {
@@ -692,16 +674,49 @@ impl<B: Backend, C: Clock> Transport for Driver<B, C> {
             }
             result => result?,
         };
-        *slot = Some(Pending {
+        writes.pending.push(Pending {
             id: command.id,
+            kind,
             responded: false,
             _operation: operation,
         });
-        if let Intent::Move(_) = command.intent {
+        if kind == Kind::Move {
             writes.awaiting_placement = Some(command.id);
         }
         writes.last_id = command.id.get();
         Ok(())
+    }
+}
+
+impl<B: Backend, C: Clock> Transport for Driver<B, C> {
+    fn check_attempt(
+        &mut self,
+        previous: Option<Context>,
+        candidate: Context,
+        channel: ChannelId,
+    ) -> Result<(), Error> {
+        if previous.is_some() && previous != self.owner {
+            return Err(Error::Stale);
+        }
+        if self.placement(candidate)? != channel {
+            return Err(Error::WrongTarget);
+        }
+        Ok(())
+    }
+
+    fn bind_scope(&mut self, admission: Admission) -> Result<(), Error> {
+        self.bind(admission)
+    }
+
+    fn enqueue(&mut self, command: Command) -> Result<(), Error> {
+        if matches!(command.intent, Intent::NegotiateTransfer { .. }) {
+            return Err(Error::Unsupported);
+        }
+        self.enqueue_write(command)
+    }
+
+    fn enqueue_transfer(&mut self, approved: ApprovedTransfer) -> Result<(), Error> {
+        self.enqueue_write(approved.command())
     }
 
     fn complete(&mut self, context: Context, id: RequestId) {
@@ -756,8 +771,23 @@ impl<B: Backend, C: Clock> Drop for Driver<B, C> {
 
 // Control owns the port while the serialized owner continues polling between calls.
 impl<B: Backend, C: Clock> Transport for &RefCell<Driver<B, C>> {
+    fn check_attempt(
+        &mut self,
+        previous: Option<Context>,
+        candidate: Context,
+        channel: ChannelId,
+    ) -> Result<(), Error> {
+        self.borrow_mut()
+            .check_attempt(previous, candidate, channel)
+    }
+    fn bind_scope(&mut self, admission: Admission) -> Result<(), Error> {
+        self.borrow_mut().bind_scope(admission)
+    }
     fn enqueue(&mut self, command: Command) -> Result<(), Error> {
         self.borrow_mut().enqueue(command)
+    }
+    fn enqueue_transfer(&mut self, approved: ApprovedTransfer) -> Result<(), Error> {
+        self.borrow_mut().enqueue_transfer(approved)
     }
     fn complete(&mut self, context: Context, id: RequestId) {
         self.borrow_mut().complete(context, id);
