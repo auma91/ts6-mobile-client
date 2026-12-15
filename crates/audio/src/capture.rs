@@ -147,7 +147,9 @@ impl CaptureCallback {
     /// monotonic clock, in milliseconds. Return complete frames published.
     pub fn capture(&mut self, mut pcm: &[i16], first_sample_ms: u64) -> usize {
         if let Some(gate) = &mut self.activation {
-            if !pcm.is_empty() && !gate.begin_slice(first_sample_ms, self.pending_samples) {
+            if !pcm.is_empty()
+                && !gate.begin_slice(first_sample_ms, self.pending_samples, pcm.len())
+            {
                 self.ring.close();
                 return 0;
             }

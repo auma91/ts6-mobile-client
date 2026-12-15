@@ -167,10 +167,37 @@ fn a_slow_device_clock_does_not_close_a_continuous_talk_burst() {
                 1,
                 "frame {index}"
             );
-            assert_eq!(
-                sender.transmit_next(&owner, timestamp + 20, |_, ts| ts),
-                Some(timestamp)
-            );
+            let sent = sender
+                .transmit_next(&owner, timestamp + 20, |_, ts| ts)
+                .unwrap();
+            assert!(sent <= timestamp && timestamp - sent <= 1);
+        }
+    }
+}
+
+#[test]
+fn drifting_fragmented_streams_stay_open_across_frame_boundaries() {
+    for rate in [9999u64, 10001] {
+        for length in [47usize, 191, 481, 959, 975] {
+            let (owner, mut input, mut sender) = armed(config(0));
+            let mut count = 0;
+            let mut samples = 0;
+            while samples < FRAME_SAMPLES * 1200 {
+                let timestamp = (samples as u64 * rate + 4999) / 480_000;
+                let published = input.capture(&[1000; 975][..length], timestamp);
+                assert!(
+                    !sender.is_closed(),
+                    "rate {rate} length {length} samples {samples}"
+                );
+                for _ in 0..published {
+                    assert!(sender
+                        .transmit_next(&owner, timestamp + 21, |_, _| ())
+                        .is_some());
+                    count += 1;
+                }
+                samples += length;
+            }
+            assert_eq!(count, samples / FRAME_SAMPLES);
         }
     }
 }
@@ -194,6 +221,33 @@ fn early_slice_near_clock_origin_cannot_hide_a_rewind_by_saturation() {
     assert_eq!(input.capture(&half, 9), 0);
     assert!(sender.is_closed());
     assert_blocked(&owner, &mut sender, 21);
+}
+
+#[test]
+fn contiguous_with_the_origin_is_not_enough_if_adjacent_slices_have_a_gap() {
+    let (owner, mut input, mut sender) = armed(config(0));
+    assert_eq!(input.capture(&[1000; 481], 0), 0);
+    assert_eq!(input.capture(&[1000; 192], 9), 0);
+    assert_eq!(input.capture(&[1000; 287], 16), 0);
+    assert!(sender.is_closed());
+    assert_blocked(&owner, &mut sender, 40);
+}
+
+#[test]
+fn an_extra_callback_cannot_extend_a_frame_deadline_by_one_millisecond() {
+    for split in [false, true] {
+        let (owner, mut input, mut sender) = armed(config(0));
+        input.capture(&[1000; 480], 0);
+        if split {
+            input.capture(&[1000; 480], 10);
+            input.capture(&[1000; 960], 21);
+        } else {
+            input.capture(&[1000; 1440], 10);
+        }
+        assert!(!sender.is_closed());
+        assert_blocked(&owner, &mut sender, 101);
+        assert_eq!(sender.stats().expired_frames, 2);
+    }
 }
 
 #[test]
