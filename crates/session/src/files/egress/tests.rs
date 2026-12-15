@@ -23,10 +23,15 @@ fn endpoint(n: u8) -> SocketAddr {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
+    Register,
+    RegisteredInspect,
+    Submit,
+    Cancel,
     Inspect,
     Dial,
     Poll,
     Write,
+    AfterWrite,
     Open,
     Read,
     Stage,
@@ -39,6 +44,9 @@ struct Record {
     now: u64,
     denied: bool,
     revision: u64,
+    deny_on: Option<Step>,
+    revise_on: Option<Step>,
+    sends: usize,
     registrations: Vec<(ReceiptId, Proof)>,
     negotiations: Vec<Negotiation>,
     tokens: Vec<(Proof, Token)>,
@@ -64,6 +72,12 @@ struct Record {
 
 impl Record {
     fn advance(&mut self, step: Step, file: Id) {
+        if self.deny_on == Some(step) {
+            self.denied = true;
+        }
+        if self.revise_on == Some(step) {
+            self.revision += 1;
+        }
         if let Some((at, target, deadline)) = self.expire {
             if at == step && target == file {
                 self.now = deadline;
@@ -93,6 +107,8 @@ impl Lab {
 
     fn submit(&self, command: Command, negotiation: Negotiation) -> Result<(), control::Error> {
         let mut log = self.record();
+        log.sends += 1;
+        log.advance(Step::Submit, command.id);
         assert!(log.registrations.iter().any(|(id, proof)| {
             id.context == command.context
                 && id.request == command.id
@@ -144,7 +160,9 @@ impl Transport for Lab {
     }
 
     fn complete(&mut self, _: Context, _: RequestId) {}
-    fn cancel(&mut self, _: Context, _: RequestId) {}
+    fn cancel(&mut self, _: Context, request: RequestId) {
+        self.record().advance(Step::Cancel, request);
+    }
     fn disconnect(&mut self, _: Context) {}
 }
 
@@ -158,6 +176,13 @@ impl FileIo for Lab {
     fn inspect(&self, target: Target) -> Result<Access, IoError> {
         let mut log = self.record();
         log.advance(Step::Inspect, target.selection.file);
+        if log
+            .registrations
+            .iter()
+            .any(|(id, _)| id.request == target.selection.file)
+        {
+            log.advance(Step::RegisteredInspect, target.selection.file);
+        }
         let permission = if log.denied {
             Capability::Denied(DenialReason::PermissionMissing, Evidence::Synthetic)
         } else {
@@ -213,6 +238,7 @@ impl Port for Lab {
     fn register(&mut self, id: ReceiptId, proof: Proof) -> Result<(), IoError> {
         let mut log = self.record();
         log.registrations.push((id, proof));
+        log.advance(Step::Register, id.request);
         if log.fail_register {
             return Err(IoError);
         }
@@ -272,14 +298,18 @@ impl Connection for Socket {
 
     fn write_token(&mut self, permit: WriteToken<'_>) -> Result<(), IoError> {
         let mut log = self.lab.record();
-        log.advance(Step::Write, self.route.file);
-        log.writes.push(self.route.id);
         assert!(permit.proof() == &self.proof && permit.route() == self.route);
         let slot = log
             .tokens
             .iter()
             .position(|(p, t)| p == permit.proof() && t == permit.token())
             .unwrap();
+        log.advance(Step::Write, self.route.file);
+        if log.now >= permit.deadline_ms() {
+            return Err(IoError);
+        }
+        log.writes.push(self.route.id);
+        log.advance(Step::AfterWrite, self.route.file);
         log.tokens.swap_remove(slot);
         if log.fail_write {
             Err(IoError)
@@ -348,6 +378,221 @@ fn approved(files: &mut Client) -> Route {
     ack(files, route, 1);
     files.approve_endpoint(route).unwrap();
     route
+}
+
+#[test]
+fn registration_changes_reject_the_offer_before_any_send_and_release_both_handles() {
+    for denied in [true, false] {
+        let (mut files, lab) = client();
+        let selection = Selection {
+            file: id(1),
+            local: id(101),
+            direction: Direction::Upload,
+        };
+        let offer = files.offer(selection).unwrap();
+        let expected = if denied {
+            lab.record().deny_on = Some(Step::Register);
+            control::Error::Denied
+        } else {
+            lab.record().revise_on = Some(Step::Register);
+            control::Error::Stale
+        };
+        assert_eq!(files.approve(offer, id(1)), Err(expected.into()));
+        assert_eq!(lab.record().sends, 0);
+        assert!(lab.record().registrations.is_empty());
+        assert!(files.progress().is_none());
+        assert!(files.control().snapshot().view.transfer.is_none());
+        lab.no_attempts();
+
+        lab.record().deny_on = None;
+        lab.record().revise_on = None;
+        lab.record().denied = false;
+        let fresh = files.offer(selection).unwrap();
+        files.approve(fresh, id(1)).unwrap();
+        assert_eq!(lab.record().sends, 1);
+    }
+}
+
+#[test]
+fn a_timeout_due_during_final_inspection_can_invalidate_the_offer_before_send() {
+    let (mut files, lab) = client();
+    let first = admit(&mut files, 1, Direction::Download);
+    let offer = files
+        .offer(Selection {
+            direction: Direction::Upload,
+            file: id(2),
+            local: id(102),
+        })
+        .unwrap();
+    lab.record().expire = Some((Step::RegisteredInspect, id(2), control::ACK_TIMEOUT_MS));
+    lab.record().revise_on = Some(Step::Cancel);
+    assert_eq!(
+        files.approve(offer, id(2)),
+        Err(control::Error::Stale.into())
+    );
+    assert_eq!(
+        files.control().transfer_outcome(first.id),
+        Some(Outcome::Uncertain)
+    );
+    assert_eq!(lab.record().revision, 1);
+    assert_eq!(lab.record().sends, 1);
+    assert!(lab.record().registrations.is_empty());
+    assert!(files.active_progress().next().is_none());
+    lab.no_attempts();
+}
+
+#[test]
+fn submit_changes_retire_the_new_negotiation_before_returning_its_receipt() {
+    for denied in [true, false] {
+        let (mut files, lab) = client();
+        let expected = if denied {
+            lab.record().deny_on = Some(Step::Submit);
+            control::Error::Denied
+        } else {
+            lab.record().revise_on = Some(Step::Submit);
+            control::Error::Stale
+        };
+        let route = admit(&mut files, 1, Direction::Upload);
+        assert_eq!(lab.record().sends, 1);
+        assert_eq!(
+            files.progress().unwrap().status,
+            Status::Failed(expected.into())
+        );
+        assert_eq!(
+            files.control().transfer_outcome(route.id),
+            Some(Outcome::Aborted)
+        );
+        assert!(files.active_progress().next().is_none());
+        assert!(lab.record().registrations.is_empty());
+        assert!(lab.record().negotiations.is_empty());
+        lab.no_attempts();
+    }
+}
+
+#[test]
+fn consent_and_connection_waits_do_not_spend_the_data_idle_budget() {
+    let (mut files, lab) = client();
+    let route = Route {
+        deadline_ms: 500,
+        ..admit(&mut files, 1, Direction::Download)
+    };
+    ack(&mut files, route, 1);
+    assert_eq!(
+        files.progress().unwrap().status,
+        Status::AwaitingEndpointApproval
+    );
+    lab.record().now = 100;
+    files.tick();
+    assert!(files.connect_transfer(route.id).is_err());
+    lab.no_attempts();
+    files.approve_endpoint(route).unwrap();
+    assert_eq!(files.progress().unwrap().status, Status::EndpointApproved);
+    assert!(files.approve_endpoint(route).is_err());
+    assert!(files.pump(route.id, 0).is_err());
+    lab.record().now = 200;
+    files.connect_transfer(route.id).unwrap();
+    lab.record().pending = true;
+    lab.record().now = 300;
+    assert!(files.poll_transfer(route.id).is_pending());
+    assert_eq!(files.progress().unwrap().status, Status::Connecting);
+    assert!(files.pump(route.id, 0).is_err());
+    assert!(lab.record().writes.is_empty());
+    lab.record().pending = false;
+    assert_eq!(files.poll_transfer(route.id), Poll::Ready(Ok(())));
+    assert_eq!(files.progress().unwrap().status, Status::Transferring);
+    lab.record().now = 399;
+    files.tick();
+    assert_eq!(files.progress().unwrap().status, Status::Transferring);
+    lab.record().now = 400;
+    files.tick();
+    assert_eq!(
+        files.progress().unwrap().status,
+        Status::Failed(Error::IdleTimeout)
+    );
+    assert_eq!(lab.record().drops, [route.id]);
+}
+
+#[test]
+fn cancellation_or_absolute_expiry_while_deciding_revokes_approval() {
+    for cancel in [true, false] {
+        let (mut files, lab) = client();
+        let route = Route {
+            deadline_ms: 200,
+            ..admit(&mut files, 1, Direction::Upload)
+        };
+        ack(&mut files, route, 1);
+        lab.record().now = 199;
+        files.tick();
+        let expected = if cancel {
+            files.cancel(route.id, id(2)).unwrap();
+            Status::Canceled
+        } else {
+            lab.record().now = 200;
+            files.tick();
+            Status::Failed(control::Error::Stale.into())
+        };
+        assert_eq!(files.progress().unwrap().status, expected);
+        assert!(files.approve_endpoint(route).is_err());
+        assert!(files.connect_transfer(route.id).is_err());
+        assert!(lab.record().tokens.is_empty());
+        assert!(lab.record().registrations.is_empty());
+        lab.no_attempts();
+    }
+}
+
+#[test]
+fn timely_token_handoff_starts_a_fresh_data_budget_with_the_same_absolute_limit() {
+    for (absolute, boundary, error) in [
+        (300, 199, Error::IdleTimeout),
+        (150, 150, control::Error::Stale.into()),
+    ] {
+        let (mut files, lab) = client();
+        let route = Route {
+            deadline_ms: absolute,
+            ..admit(&mut files, 1, Direction::Download)
+        };
+        ack(&mut files, route, 1);
+        files.approve_endpoint(route).unwrap();
+        files.connect_transfer(route.id).unwrap();
+        lab.record().expire = Some((Step::Write, route.file, 99));
+        assert_eq!(files.poll_transfer(route.id), Poll::Ready(Ok(())));
+        assert_eq!(lab.record().writes, [route.id]);
+        lab.record().now = boundary - 1;
+        files.tick();
+        assert_eq!(files.progress().unwrap().status, Status::Transferring);
+        lab.record().now = boundary;
+        files.pump(route.id, 0).unwrap();
+        assert_eq!(files.progress().unwrap().status, Status::Failed(error));
+        assert!(lab.record().reads.is_empty());
+        assert_eq!(lab.record().drops, [route.id]);
+    }
+}
+
+#[test]
+fn token_write_rechecks_the_earlier_deadline_inside_the_callback() {
+    for (absolute, boundary, error) in [
+        (200, 100, Error::IdleTimeout),
+        (50, 50, control::Error::Stale.into()),
+    ] {
+        let (mut files, lab) = client();
+        let route = Route {
+            deadline_ms: absolute,
+            ..admit(&mut files, 1, Direction::Upload)
+        };
+        ack(&mut files, route, 1);
+        files.approve_endpoint(route).unwrap();
+        files.connect_transfer(route.id).unwrap();
+        lab.record().expire = Some((Step::Write, route.file, boundary));
+        assert!(matches!(files.poll_transfer(route.id), Poll::Ready(Err(_))));
+        assert!(lab.record().writes.is_empty());
+        assert_eq!(files.progress().unwrap().status, Status::Failed(error));
+        assert!(matches!(files.poll_transfer(route.id), Poll::Ready(Err(_))));
+        assert!(files.pump(route.id, 0).is_err());
+        let log = lab.record();
+        assert_eq!(log.drops, [route.id]);
+        assert!(log.registrations.is_empty() && log.tokens.is_empty());
+        assert!(log.writes.is_empty() && log.staged.is_empty());
+    }
 }
 
 #[test]
@@ -850,6 +1095,7 @@ fn no_callback_retains_an_expired_socket_or_renews_an_expired_idle_budget() {
         Step::Dial,
         Step::Poll,
         Step::Write,
+        Step::AfterWrite,
         Step::Open,
         Step::Stage,
         Step::Publish,
@@ -864,7 +1110,7 @@ fn no_callback_retains_an_expired_socket_or_renews_an_expired_idle_budget() {
         } else {
             dial.unwrap();
             let poll = files.poll_transfer(route.id);
-            if matches!(step, Step::Poll | Step::Write) {
+            if matches!(step, Step::Poll | Step::Write | Step::AfterWrite) {
                 assert!(matches!(poll, Poll::Ready(Err(_))));
             } else {
                 assert_eq!(poll, Poll::Ready(Ok(())));
@@ -877,6 +1123,12 @@ fn no_callback_retains_an_expired_socket_or_renews_an_expired_idle_budget() {
         let log = lab.record();
         assert_eq!(log.drops, [route.id]);
         assert!(log.registrations.is_empty() && log.tokens.is_empty());
+        if step == Step::Write {
+            assert!(log.writes.is_empty());
+        }
+        if step == Step::AfterWrite {
+            assert_eq!(log.writes, [route.id]);
+        }
         if step == Step::Publish {
             assert_eq!(files.progress().unwrap().status, Status::Uncertain);
         } else {
