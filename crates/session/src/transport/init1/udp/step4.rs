@@ -6,7 +6,8 @@ use std::task::Poll;
 
 mod command;
 pub use command::{
-    InitialCommandDeframer, UdpCommandHandoff, UdpCommandReceive, UdpProof, UdpProofHandoff,
+    ConnectedUdp, InitialCommandDeframer, UdpCommandHandoff, UdpCommandReceive, UdpProof,
+    UdpProofHandoff, UdpSetupClock,
 };
 
 /// Owns the original socket while solving and sending step 4.

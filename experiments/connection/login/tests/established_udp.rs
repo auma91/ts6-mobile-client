@@ -1,4 +1,4 @@
-//! Coordinator only. All endpoints and all wire material are synthetic.
+//! Only the ignored tests open loopback sockets, on the coordinator.
 
 use super::*;
 use crate::login::udp::UdpPort;
@@ -7,6 +7,34 @@ use std::{
     thread,
     time::Instant,
 };
+
+#[test]
+fn proof_approval_rechecks_live_scope_and_vetoes_foreign_writes() {
+    use crate::login::udp::Checks;
+    check(|setup, auth| {
+        let binding = binding();
+        let state = Cell::new(Some(current(binding, auth)));
+        let checks = || {
+            let sample: Box<dyn FnMut() -> Option<Current>> = Box::new(|| state.get());
+            Checks::new(Guard::new(&setup, auth, binding, END, sample).unwrap())
+        };
+        let mut other = binding.peer;
+        other.set_port(1234);
+        let mut wrong_peer = checks();
+        assert!(wrong_peer.approval(END, Some((&[1], other)))().is_err());
+        let mut expired = checks();
+        assert!(expired.approval(Duration::from_millis(1), None)().is_err());
+        let mut revoked = checks();
+        let mut turn = revoked.approval(END, Some((&[1], binding.peer)));
+        assert!(turn().is_ok());
+        check(|_, foreign| {
+            state.set(Some(current(binding, foreign)));
+            assert!(turn().is_err());
+        });
+        state.set(Some(current(binding, auth)));
+        assert!(turn().is_err());
+    });
+}
 
 fn pair() -> (UdpSocket, UdpSocket, Binding) {
     let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -92,7 +120,7 @@ fn encrypted_login_receipt_and_original_channel_ingress() {
                     (original == bytes).then_some(ingress)
                 });
             let session = Session {
-                transport: Established::new(frames(), binding, END, port).unwrap(),
+                transport: Established::new(frames(0), binding, END, port).unwrap(),
                 setup,
                 binding,
                 deadline: END,
@@ -224,7 +252,7 @@ fn withdrawal_scope_and_clock_changes_block_even_a_previously_checked_write() {
             let local = socket.local_addr().unwrap();
             let mut port =
                 UdpPort::new(socket, local, &setup, auth, binding, END, || live.get()).unwrap();
-            let mut framing = frames();
+            let mut framing = frames(1);
             let sealed = framing.seal_command(b"test").unwrap();
             assert!(port.sample().is_some());
             let mut changed = original;
@@ -333,7 +361,7 @@ fn expiry_during_final_authority_sample_prevents_the_write() {
         .with_channel(&published, |_| None);
         assert!(port.route().is_some());
         armed.set(true);
-        let mut framing = frames();
+        let mut framing = frames(1);
         let sealed = framing.seal_command(b"test").unwrap();
         assert!(port
             .send_to(sealed[0].as_bytes(), binding.peer, END)
@@ -555,7 +583,7 @@ fn channel_edge(fault: &str) {
                 control.snapshot().context,
                 id(3),
                 payloads,
-                frames(),
+                frames(1),
                 END,
                 Edge {
                     udp,

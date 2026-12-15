@@ -43,7 +43,7 @@ impl DisposableClientEk {
     }
 
     // Match Init1 response.rs omega exactly, before command escaping.
-    fn public_identity(&self) -> Result<Vec<u8>, Error> {
+    pub(super) fn public_identity(&self) -> Result<Vec<u8>, Error> {
         let point = self.key.verifying_key().to_encoded_point(false);
         let mut der = Vec::with_capacity(79);
         der.extend([0x30, 0, 3, 2, 7, 0, 2, 1, 32]);

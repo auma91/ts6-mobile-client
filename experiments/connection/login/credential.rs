@@ -2,7 +2,7 @@
 
 use super::{Current, Error, Login, Session};
 use sha1::{Digest, Sha1};
-use std::cell::OnceCell;
+use std::{cell::OnceCell, io::Read};
 use ts6_command_frames::established::Port;
 use ts6_session::transport::{
     client_init::{self, ClientInput, SetupBinding, TransformedServerPassword},
@@ -22,6 +22,48 @@ pub struct ClientFields<'a> {
     pub metadata: &'a str,
     pub key_offset: u64,
     pub phonetic_nickname: &'a str,
+}
+
+/// Build the foreground password callback for [Login::start_with_server_password].
+/// Supply the exact byte length of one complete, already available private
+/// in-memory record. The caller owns the deadline, must ensure every read is
+/// nonblocking, and must provide a reader whose EOF ends this record. The caller
+/// is also responsible for clearing the source's own storage.
+/// The callback requires EOF at the declared boundary and fails closed on any
+/// read error or malformed input. It reads only when the login invokes it.
+pub fn private_password_provider(
+    mut record: impl Read,
+    byte_len: usize,
+) -> impl FnOnce(&Authentication) -> Option<Zeroizing<String>> {
+    move |_| {
+        if !(1..=MAX_PASSWORD_BYTES).contains(&byte_len) {
+            return None;
+        }
+
+        // Reserve one extra byte to distinguish EOF from an oversized record.
+        let mut scratch = Zeroizing::new([0; MAX_PASSWORD_BYTES + 1]);
+        let mut filled = 0;
+        loop {
+            let count = record.read(&mut scratch[filled..=byte_len]).ok()?;
+            if count == 0 {
+                break;
+            }
+            if count > byte_len - filled {
+                return None;
+            }
+            filled += count;
+        }
+        if filled != byte_len {
+            return None;
+        }
+
+        let bytes = &scratch[..filled];
+        if bytes.iter().any(|&byte| matches!(byte, 0 | b'\r' | b'\n')) {
+            return None;
+        }
+        let password = std::str::from_utf8(bytes).ok()?;
+        Some(Zeroizing::new(password.to_owned()))
+    }
 }
 
 impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
@@ -316,10 +358,40 @@ mod tests {
         driver.authenticate(context(), &Keys(peer)).unwrap();
     }
 
+    struct Record<'a> {
+        bytes: &'a [u8],
+        reads: &'a Cell<usize>,
+        end_error: Option<io::ErrorKind>,
+    }
+
+    impl Read for Record<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            self.reads.set(self.reads.get() + 1);
+            match (self.bytes.is_empty(), self.end_error) {
+                (true, Some(error)) => Err(error.into()),
+                _ => {
+                    let count = out.len().min(1);
+                    self.bytes.read(&mut out[..count])
+                }
+            }
+        }
+    }
+
     #[test]
     fn sends_padded_base64_of_exact_utf8_in_clientinit() {
         authenticated(|setup, auth| {
             let port = MemoryPort::default();
+            let reads = Cell::new(0);
+            // Decomposed accent, a four-byte code point and surrounding spaces.
+            let bytes = "  Te\u{301}st \u{1f511}22  ".as_bytes();
+            let provide = private_password_provider(
+                Record {
+                    bytes,
+                    reads: &reads,
+                    end_error: None,
+                },
+                bytes.len(),
+            );
             let mut login = port
                 .start(
                     setup,
@@ -328,11 +400,11 @@ mod tests {
                     |scoped| {
                         assert_eq!(scoped.token(), auth.token());
                         assert_eq!(scoped.handle(), id(9));
-                        // Decomposed accent, a four-byte code point and surrounding spaces.
-                        Some(Zeroizing::new("  Te\u{301}st \u{1f511}22  ".into()))
+                        provide(scoped)
                     },
                 )
                 .unwrap();
+            assert_eq!(reads.get(), bytes.len() + 1);
             login.step(id(1)).unwrap();
 
             let packet = port.packet.take().unwrap();
@@ -358,10 +430,20 @@ mod tests {
     }
 
     #[test]
-    fn policy_denial_and_withdrawal_never_request_the_password() {
+    fn policy_denial_and_withdrawal_never_read_the_record() {
         for withdraw in [false, true] {
             authenticated(|setup, auth| {
                 let port = MemoryPort::default();
+                let reads = Cell::new(0);
+                let bytes = b"synthetic";
+                let provide = private_password_provider(
+                    Record {
+                        bytes,
+                        reads: &reads,
+                        end_error: None,
+                    },
+                    bytes.len(),
+                );
                 let result = port.start(
                     setup,
                     auth,
@@ -371,7 +453,7 @@ mod tests {
                         }
                         withdraw
                     },
-                    |_| panic!("password requested without current approval"),
+                    provide,
                 );
                 let expected = if withdraw {
                     Error::Cancelled
@@ -379,6 +461,98 @@ mod tests {
                     Error::Encode(client_init::Error::Unauthorized)
                 };
                 assert_eq!(result.err(), Some(expected));
+                assert_eq!(reads.get(), 0);
+                assert!(port.packet.take().is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn accepts_both_record_size_boundaries() {
+        let max = [b'x'; MAX_PASSWORD_BYTES];
+        for bytes in [b" ".as_slice(), max.as_slice()] {
+            authenticated(|setup, auth| {
+                let port = MemoryPort::default();
+                let mut login = port
+                    .start(
+                        setup,
+                        auth,
+                        || true,
+                        private_password_provider(bytes, bytes.len()),
+                    )
+                    .unwrap();
+                login.step(id(1)).unwrap();
+                assert!(port.packet.take().is_some());
+            });
+        }
+    }
+
+    #[test]
+    fn invalid_records_fail_closed() {
+        let oversized = [b'x'; MAX_PASSWORD_BYTES + 1];
+        for (bytes, byte_len) in [
+            (b"".as_slice(), 0),
+            (b"", 1),
+            (b"x", 2),
+            (b"xy", 1),
+            (b"x\0y", 3),
+            (b"x\ry", 3),
+            (b"x\ny", 3),
+            (b"x\xffy", 3),
+            (&oversized, MAX_PASSWORD_BYTES),
+            (&oversized, MAX_PASSWORD_BYTES + 1),
+        ] {
+            authenticated(|setup, auth| {
+                let port = MemoryPort::default();
+                let reads = Cell::new(0);
+                let provide = private_password_provider(
+                    Record {
+                        bytes,
+                        reads: &reads,
+                        end_error: None,
+                    },
+                    byte_len,
+                );
+                let result = port.start(setup, auth, || true, provide);
+                assert_eq!(
+                    result.err(),
+                    Some(Error::Encode(client_init::Error::InputUnavailable))
+                );
+                assert!(port.packet.take().is_none());
+                if (1..=MAX_PASSWORD_BYTES).contains(&byte_len) {
+                    assert_eq!(reads.get(), bytes.len().min(byte_len) + 1);
+                } else {
+                    assert_eq!(reads.get(), 0);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn read_errors_fail_closed_even_after_valid_bytes() {
+        let bytes = b"synthetic";
+        for (byte_len, error) in [
+            (bytes.len() + 1, io::ErrorKind::UnexpectedEof),
+            (bytes.len(), io::ErrorKind::WouldBlock),
+            (bytes.len(), io::ErrorKind::Interrupted),
+        ] {
+            authenticated(|setup, auth| {
+                let port = MemoryPort::default();
+                let reads = Cell::new(0);
+                let provide = private_password_provider(
+                    Record {
+                        bytes,
+                        reads: &reads,
+                        end_error: Some(error),
+                    },
+                    byte_len,
+                );
+                let result = port.start(setup, auth, || true, provide);
+                assert_eq!(
+                    result.err(),
+                    Some(Error::Encode(client_init::Error::InputUnavailable))
+                );
+                assert_eq!(reads.get(), bytes.len() + 1);
                 assert!(port.packet.take().is_none());
             });
         }

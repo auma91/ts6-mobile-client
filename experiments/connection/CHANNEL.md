@@ -2,11 +2,34 @@
 
 Use [channel](channel.rs) on one serialized owner. Start [login](login.rs)
 only after independent peer verification, key confirmation and identity
-exchange on the approved connection. The opening probe supplies none of them.
+exchange on the approved connection. The opening by itself supplies none
+of them. A separately approved disposable exchange can test possession
+of the session key. It cannot authorize login.
+
+## Carrying the original proof socket into login
+
+Use [Pending::from_receipt](login/start.rs) for the direct path. Keep its
+two outputs together on the same Driver connection. Obtain independent
+peer evidence before reporting verification. Use the original
+`UdpSetupClock` for both acquisition and the Driver, then call
+`UdpProofHandoff::take_verified_peer` on that Driver. Its one-use setup
+token binds to the held socket. A different clock origin, deadline,
+context, endpoint, or token ends the transition. Only after authentication
+may the backend consume that same handoff in `Pending::start`. This queues
+clientinit on the verified transport. It cannot initiate another socket.
+
+An authenticated initserver assigns the nonzero slot to future headers.
+Previously sealed ACKs and pending retries keep their exact original bytes.
+The TS6 self check follows the [public identity UID calculation](https://github.com/HoneyBBQ/teamspeak-js/blob/bbf22d8bc5323c33399cc71fb2e076588b757323/src/client/crypto/identity.ts)
+using SHA-256 of the disposable public identity string. Check the
+[display sample](login/progress.rs) before consuming the settled login.
+It requires matching welcome provenance and a closed mic. Unavailable
+observations are distinct from seeing no other regular occupants.
+Neither case grants a complete roster or permission to send messages.
 
 ## Connected UDP lab for #10 and #12
 
-[`login::udp::UdpPort`](login/udp.rs) takes exclusive ownership of the
+[`login::udp::UdpPort::new`](login/udp.rs) takes exclusive ownership of the
 already-connected UDP socket from that setup. Supply the original local
 address, Driver-issued `SetupBinding` and `Authentication`, transport
 `Binding`, absolute deadline and a live `Current` sampler. Both endpoints
