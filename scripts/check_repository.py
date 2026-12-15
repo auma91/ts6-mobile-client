@@ -236,6 +236,75 @@ sys.exit(17 if command == os.environ['TS6_TEST_FAIL'] else 0)
             disabled.rename(path)
 
 
+def check_portable_bootstrap():
+    document = (ROOT / "docs/macos-setup.md").read_text(encoding="utf-8")
+    bootstrap = document.split("```sh\n", 1)[1].split("\n```", 1)[0]
+    driver = """\
+export TS6_TEST_FAIL="$1" TS6_TEST_CODEX_VERSION="$2" TS6_TEST_BUN_VERSION="$3"
+original_path="$PWD/global shims"
+export PATH="$original_path"
+""" + bootstrap + r"""
+status=$?
+expected_path="$original_path"
+if [ "$status" -eq 0 ]; then
+    expected_path="$PWD/.tools/pstack/node_modules/.bin:$original_path"
+fi
+if [ "$PATH" != "$expected_path" ]; then
+    printf '%s\n' 'Bootstrap set an unexpected PATH' >&2
+    exit 99
+fi
+exit "$status"
+"""
+    with TemporaryDirectory(dir=ROOT) as directory:
+        fixture = Path(directory)
+        global_bin = fixture / "global shims"
+        runtime_bin = fixture / ".tools/pstack/node_modules/.bin"
+        global_bin.mkdir()
+        runtime_bin.mkdir(parents=True)
+        (fixture / "bootstrap.sh").write_bytes(driver.encode("utf-8"))
+        shims = {
+            global_bin / "npm": ("npm", '[ "$*" = "install --prefix .tools/pstack --no-save --package-lock=false '
+                                 '@openai/codex@0.177.4 bun@1.4.5" ] || exit 2'),
+            global_bin / "python3": ("python3", '[ "$*" = "scripts/check_repository.py" ] || exit 2'),
+            global_bin / "codex": ("codex-global", "exit 2"),
+            global_bin / "bun": ("bun-global", "exit 2"),
+            runtime_bin / "codex": ("codex-local", 'printf "%s\\n" "$TS6_TEST_CODEX_VERSION"'),
+            runtime_bin / "bun": ("bun-local", 'printf "%s\\n" "$TS6_TEST_BUN_VERSION"'),
+        }
+        for path, (name, body) in shims.items():
+            script = f"#!/bin/sh\nprintf '%s\\n' '{name}' >> trace\n{body}\n[ \"$TS6_TEST_FAIL\" != '{name}' ]\n"
+            path.write_bytes(script.encode("ascii"))
+            path.chmod(0o755)
+
+        trace = fixture / "trace"
+        steps = ["npm", "codex-local", "bun-local", "python3"]
+
+        def run_case(name, count, error="", *, fail="", codex="codex-cli 0.177.4", bun="1.4.5"):
+            trace.write_text("", encoding="ascii")
+            result = subprocess.run(
+                ["sh", "bootstrap.sh", fail, codex, bun], cwd=fixture,
+                capture_output=True, text=True, timeout=10,
+            )
+            calls = trace.read_text(encoding="ascii").splitlines()
+            check(calls == steps[:count], f"{name} ran {calls}, expected {steps[:count]}")
+            check(result.returncode == bool(error) and error in result.stderr,
+                  f"{name} exited {result.returncode}: {result.stderr.strip() or result.stdout.strip()}")
+
+        run_case("portable stale shims after failed install", 1, "npm install", fail="npm")
+        run_case("portable wrong Codex version", 2, "Codex 0.177.4", codex="codex-cli 0.177.40")
+        run_case("portable wrong Bun version", 3, "Bun 1.4.5", bun="1.4.50")
+        run_case("portable Codex version command failure", 2, "Codex 0.177.4", fail="codex-local")
+        run_case("portable Bun version command failure", 3, "Bun 1.4.5", fail="bun-local")
+        run_case("portable repository verification failure", 4, "scripts/check_repository.py", fail="python3")
+        run_case("portable happy path", 4)
+        for tool, count, error in (("codex", 1, "Codex 0.177.4"), ("bun", 2, "Bun 1.4.5")):
+            shim = runtime_bin / tool
+            disabled = shim.with_suffix(".disabled")
+            shim.rename(disabled)
+            run_case(f"portable missing {tool}", count, error)
+            disabled.rename(shim)
+
+
 def check_launcher_preflight():
     expected = ROOT / ".codex/hooks.json"
     hook = {
@@ -414,6 +483,8 @@ if __name__ == "__main__":
     check_hook(check_routing())
     check_launcher_path()
     check_windows_bootstrap()
+    if os.name == "posix":
+        check_portable_bootstrap()
     check_launcher_preflight()
     check_preflight_timeout()
     check_linked_launcher()
