@@ -27,6 +27,16 @@ pub enum Error {
     Limit,
 }
 
+/// Fresh sample of the active connection. Return no sample on cancellation,
+/// loss of trust, or any uncertainty about the current setup.
+#[derive(Clone, Copy)]
+pub struct LiveSetup {
+    pub context: Context,
+    pub token: SetupToken,
+    pub fingerprint: PeerFingerprint,
+    pub endpoint: SocketAddr,
+}
+
 /// One serialization attempt for the setup that supplied this evidence.
 /// The backend holds it only until encoding or cancellation.
 pub struct SetupBinding {
@@ -114,8 +124,8 @@ pub struct ClientInput<'a> {
 /// The backend keeps capture closed for the muted join.
 ///
 /// Pair the binding with a fresh read of the authenticated transport's
-/// destination. Return None on cancellation or uncertainty. Never replay the
-/// original destination. Keep the same serialized owner through consumption.
+/// live setup. Return None on cancellation or uncertainty. Never replay a
+/// cached sample. Keep the same serialized owner through consumption.
 ///
 /// Input is requested only after the setup, platform and policy checks pass.
 /// Each call consumes the binding, including on error.
@@ -123,7 +133,7 @@ pub struct ClientInput<'a> {
 /// its input out of logs, diagnostics and persistent state.
 pub fn encode<'a>(
     authentication: &Authentication,
-    (binding, mut current_endpoint): (SetupBinding, impl FnMut() -> Option<SocketAddr>),
+    (binding, mut current): (SetupBinding, impl FnMut() -> Option<LiveSetup>),
     build: &ClientBuild<'_>,
     hardware_id: &str,
     authorize: impl FnOnce(&SetupBinding, &ClientBuild<'_>, &str) -> bool,
@@ -140,20 +150,25 @@ pub fn encode<'a>(
     if hardware_id.is_empty() {
         return Err(Error::InvalidInput);
     }
-    let mut check_route = || {
-        if current_endpoint() == Some(binding.endpoint) {
+    let mut check_setup = || {
+        let live = current().ok_or(Error::StaleSetup)?;
+        if live.context == binding.context
+            && live.token == binding.token
+            && live.fingerprint == binding.fingerprint
+            && live.endpoint == binding.endpoint
+        {
             Ok(())
         } else {
             Err(Error::StaleSetup)
         }
     };
-    check_route()?;
+    check_setup()?;
     if !authorize(&binding, build, hardware_id) {
         return Err(Error::Unauthorized);
     }
-    check_route()?;
+    check_setup()?;
     let input = provide(authentication);
-    check_route()?;
+    check_setup()?;
     let input = input?;
     validate_text(input.nickname, MAX_FIELD)?;
     validate_text(input.default_channel, MAX_FIELD)?;
@@ -221,7 +236,7 @@ pub fn encode<'a>(
             }
         }
     }
-    check_route()?;
+    check_setup()?;
     consume(&command);
     Ok(())
 }
