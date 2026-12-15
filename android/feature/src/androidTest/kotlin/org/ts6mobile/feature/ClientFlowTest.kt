@@ -185,6 +185,8 @@ class ClientFlowTest {
         val send = compose.onNodeWithContentDescription("Send demo message").assertIsDisplayed().assertHeightIsAtLeast(48.dp)
         val source = compose.onNodeWithText("Entire screen", useUnmergedTree = true).assertIsDisplayed()
         assertEquals(source.getUnclippedBoundsInRoot(), source.getBoundsInRoot())
+        val audio = compose.onNodeWithText("Audio off", useUnmergedTree = true).assertIsDisplayed()
+        assertEquals(audio.getUnclippedBoundsInRoot(), audio.getBoundsInRoot())
         val pane = compose.onNode(hasTestTag("chat-viewport")).getBoundsInRoot()
         val fieldBounds = field.getBoundsInRoot()
         assertEquals(field.getUnclippedBoundsInRoot(), fieldBounds)
