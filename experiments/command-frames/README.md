@@ -39,7 +39,10 @@ release client identity or authorize an application response. Keep it out of log
   Raw pipes, controls and extra whitespace are rejected. After the opening
   name, a continuation starting with a possible command name
   (`[a-z][a-z0-9_]*` followed by a space) is ambiguous and rejected, even if
-  the name spans packets. This can reject a legitimate field suffix. Missing
+  the name spans packets. The exception is a suffix that completes exactly
+  72 unpadded Base64 characters of the mandatory 54-byte beta, counting an
+  escaped slash once. Its prefix alone cannot be a complete expansion.
+  Variable-length fields can still lose a legitimate suffix. Missing
   boundaries that produce indistinguishable field data cannot be detected.
   Pass `as_bytes()` unchanged to the separate [expansion handoff](../../docs/init-expansion.md)
   for scope, deadline, field, escape and decoding checks before peer proof.
