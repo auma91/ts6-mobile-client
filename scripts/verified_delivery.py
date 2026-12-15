@@ -132,6 +132,11 @@ def check_record(record, number, head, base):
     return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
 
 
+def check_base(base):
+    require(api("git/ref/heads/master")["object"]["sha"] == base,
+            "master changed. Refresh the branch and repeat review.")
+
+
 def verify(number, head, base):
     pr = pull(number)
     check_pr(pr, head, base)
@@ -142,10 +147,14 @@ def verify(number, head, base):
     tree = api(f"git/trees/{head}")
     require(not tree["truncated"], "Incomplete root tree")
     required = {"repository-setup"}
-    if any(item["path"] == "Cargo.toml" for item in tree["tree"]):
-        required.add("session-contract")
+    paths = {item["path"] for item in tree["tree"]}
+    for path, job in (("Cargo.toml", "session-contract"), ("qa", "synthetic-profiles"),
+                      ("android", "android-preview")):
+        if path in paths:
+            required.add(job)
     check_runs(api(f"commits/{head}/check-runs?per_page=100"),
                api(f"commits/{head}/status?per_page=100"), head, required)
+    check_base(base)
     return pr
 
 
@@ -167,18 +176,31 @@ def deliver(number, head, base, record=None, land=False):
         require(not changed["isDraft"] and changed["headRefOid"] == head, "PR changed on promotion")
     pr = verify(number, head, base)
     require(not pr["isDraft"], "PR returned to draft")
-    # No private identity, raw reviewer message or local path may leave the machine.
-    api(f"statuses/{head}", "POST", state="success", context=CONTEXT,
-        description=f"PR #{number} | 2 independent reviews passed | base {base[:10]} | record {digest[:16]}",
-        target_url=f"https://github.com/{REPO}/pull/{number}")
-    current = pull(number)
-    check_pr(current, head, base)
-    require(not current["isDraft"], "PR returned to draft")
-    result = api(f"pulls/{number}/merge", "PUT", sha=head, merge_method="merge")
-    require(result["merged"] is True and OID.fullmatch(result["sha"]), "Merge unconfirmed")
-    merged = api(f"pulls/{number}")
-    require(merged["merged"] is True and merged["head"]["sha"] == head
-            and merged["merge_commit_sha"] == result["sha"], "Check merge result before board updates")
+    # GitHub attaches a status to the head alone. Withdraw it on any
+    # inconclusive result, including a lost response to the status POST.
+    status_path = f"statuses/{head}"
+    url = f"https://github.com/{REPO}/pull/{number}"
+    try:
+        api(status_path, "POST", state="success", context=CONTEXT,
+            description=f"PR #{number} | 2 independent reviews passed | base {base[:10]} | record {digest[:16]}",
+            target_url=url)
+        current = pull(number)
+        check_pr(current, head, base)
+        require(not current["isDraft"], "PR returned to draft")
+        # GitHub's strict up-to-date rule must remain active during this race.
+        check_base(base)
+        result = api(f"pulls/{number}/merge", "PUT", sha=head, merge_method="merge")
+        require(result["merged"] is True and OID.fullmatch(result["sha"]), "Merge unconfirmed")
+        merged = api(f"pulls/{number}")
+        require(merged["merged"] is True and merged["head"]["sha"] == head
+                and merged["merge_commit_sha"] == result["sha"], "Check merge result before board updates")
+    except (Exception, KeyboardInterrupt):
+        try:
+            api(status_path, "POST", state="failure", context=CONTEXT,
+                description=f"PR #{number} | merge unconfirmed, inspect GitHub before retry", target_url=url)
+        except Exception as exc:
+            raise Hold("Could not confirm review withdrawal. Inspect the PR and status before retry.") from exc
+        raise
     print(f"Merged #{number} at {result['sha']}. Verify master CI and issue acceptance before marking Done.")
 
 
