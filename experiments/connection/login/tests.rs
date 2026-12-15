@@ -671,6 +671,63 @@ fn through_tree(
 }
 
 #[test]
+fn blocked_departure_cannot_be_overtaken_by_a_member_boundary_or_transfer() {
+    for action in ["finish", "drain", "retag"] {
+        check(|setup, auth| {
+            let wire = Wire::default();
+            let mut login = wire.login(setup, auth);
+            through_tree(&wire, &mut login, &mut VecDeque::new());
+            wire.block_write.set(Some(wire.writes.borrow().len() + 1));
+            wire.command(5, b"notifyclientleftview clid=8 reasonid=8");
+            assert!(matches!(login.step(id(6)), Ok(Step::BlockedUntil(_))));
+            assert!(login.input_pending());
+            assert_eq!(
+                login.complete_member_view(auth.token(), id(7)).err(),
+                Some(Error::Members(members::Error::Incomplete))
+            );
+            if action == "finish" {
+                assert_eq!(login.finish().err(), Some(Error::InputPending));
+            } else if action == "retag" {
+                assert_eq!(login.step(id(8)).err(), Some(Error::Sequence));
+            } else {
+                let mut live = wire.live.get().unwrap();
+                live.now += Duration::from_millis(250);
+                wire.live.set(Some(live));
+                assert!(matches!(login.step(id(6)), Ok(Step::Collecting)));
+                assert!(!login.input_pending());
+                assert_eq!(login.finish().unwrap().last_sequence, 6);
+            }
+        });
+    }
+}
+
+#[test]
+fn unrelated_text_is_routed_with_original_context_and_tree_survives() {
+    check(|setup, auth| {
+        let wire = Wire::default();
+        let mut login = wire.login(setup, auth);
+        through_tree(&wire, &mut login, &mut VecDeque::new());
+        let text = b"notifytextmessage targetmode=2 invokerid=8 msg=hi";
+        wire.command(5, text);
+        let Step::Text {
+            token,
+            context: source,
+            sequence,
+            command,
+        } = login.step(id(6)).unwrap()
+        else {
+            panic!("missing text handoff")
+        };
+        assert!(token == auth.token());
+        assert_eq!(source, context());
+        assert_eq!(sequence, id(6));
+        assert_eq!(command.as_bytes(), text);
+        assert!(login.complete_member_view(token, id(7)).is_ok());
+        assert_eq!(login.finish().unwrap().last_sequence, 7);
+    });
+}
+
+#[test]
 fn post_tree_remote_changes_revoke_only_membership() {
     for change in [
         &b"notifyclientleftview clid=8 reasonid=8"[..],
