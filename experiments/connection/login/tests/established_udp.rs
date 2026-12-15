@@ -87,13 +87,10 @@ fn encrypted_login_receipt_and_original_channel_ingress() {
             let sample = || wire.live.get();
             let port = UdpPort::new(socket, local, &setup, auth, binding, END, sample)
                 .unwrap()
-                .with_channel(
-                    || wire.route.get(),
-                    |bytes| {
-                        let (original, ingress) = evidence.take()?;
-                        (original == bytes).then_some(ingress)
-                    },
-                );
+                .with_channel(&wire.route, |bytes| {
+                    let (original, ingress) = evidence.take()?;
+                    (original == bytes).then_some(ingress)
+                });
             let session = Session {
                 transport: Established::new(frames(), binding, END, port).unwrap(),
                 setup,
@@ -293,7 +290,7 @@ fn refuses_foreign_destinations_and_truncated_input() {
 
 #[test]
 #[ignore = "coordinator only: opens IPv4 loopback sockets"]
-fn expiry_during_route_check_prevents_the_write() {
+fn expiry_during_final_authority_sample_prevents_the_write() {
     use ts6_session::{
         control::Control,
         ports::mock::{FakeClock, MockAudio, MockKey, MockTransport},
@@ -320,22 +317,18 @@ fn expiry_during_route_check_prevents_the_write() {
         let local = socket.local_addr().unwrap();
         let live = Cell::new(current(binding, auth));
         let armed = Cell::new(false);
+        let published = Cell::new(Some(route));
         let mut port = UdpPort::new(socket, local, &setup, auth, binding, END, || {
+            if armed.get() {
+                live.set(Current {
+                    now: END,
+                    ..live.get()
+                });
+            }
             Some(live.get())
         })
         .unwrap()
-        .with_channel(
-            || {
-                if armed.get() {
-                    live.set(Current {
-                        now: END,
-                        ..live.get()
-                    });
-                }
-                Some(route)
-            },
-            |_| None,
-        );
+        .with_channel(&published, |_| None);
         assert!(port.route().is_some());
         armed.set(true);
         let mut framing = frames();
@@ -344,5 +337,258 @@ fn expiry_during_route_check_prevents_the_write() {
         assert_eq!(live.get().now, END);
         quiet(&server);
         assert!(port.sample().is_none());
+    });
+}
+
+// Arm faults only after Checked has delegated the operation. No reliance on
+// the number of registration, framing or scheduling samples before that point.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Idle,
+    Read,
+    Command,
+    Ack,
+}
+
+struct Edge<'a> {
+    udp: UdpPort<'a>,
+    operation: &'a Cell<Operation>,
+}
+
+impl Port for Edge<'_> {
+    fn sample(&mut self) -> Option<(Binding, Duration)> {
+        self.udp.sample()
+    }
+
+    fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        self.operation.set(Operation::Read);
+        let result = self.udp.recv_from(buf);
+        self.operation.set(Operation::Idle);
+        result
+    }
+
+    fn send_to(&mut self, bytes: &[u8], peer: SocketAddr) -> io::Result<usize> {
+        self.operation.set(if channel::is_command(bytes)? {
+            Operation::Command
+        } else {
+            Operation::Ack
+        });
+        let result = self.udp.send_to(bytes, peer);
+        self.operation.set(Operation::Idle);
+        result
+    }
+}
+
+impl ChannelPort for Edge<'_> {
+    fn install_guard(&mut self, guard: channel::ChannelGuard) {
+        self.udp.install_guard(guard);
+    }
+    fn route(&mut self) -> Option<Route> {
+        self.udp.route()
+    }
+    fn ingress(&mut self) -> Option<Ingress> {
+        self.udp.ingress()
+    }
+}
+
+struct Submit<F>(F);
+
+impl<F: FnMut(Command) -> Result<(), ControlError>> ts6_session::ports::Transport for Submit<F> {
+    fn enqueue(&mut self, command: Command) -> Result<(), ControlError> {
+        (self.0)(command)
+    }
+    fn complete(&mut self, _: Context, _: NonZeroU64) {}
+    fn cancel(&mut self, _: Context, _: NonZeroU64) {}
+    fn disconnect(&mut self, _: Context) {}
+}
+
+#[test]
+#[ignore = "coordinator only: opens IPv4 loopback sockets"]
+fn final_chat_write_rechecks_request_and_permission() {
+    for fault in [
+        "cancel before write",
+        "withdraw route",
+        "drop in current",
+        "lose permission",
+    ] {
+        channel_edge(fault);
+    }
+}
+
+#[test]
+#[ignore = "coordinator only: opens IPv4 loopback sockets"]
+fn closing_cutoff_blocks_quit_and_ack_but_permission_loss_allows_both() {
+    for fault in ["late quit", "late ack", "listen only"] {
+        channel_edge(fault);
+    }
+}
+
+#[test]
+#[ignore = "coordinator only: opens IPv4 loopback sockets"]
+fn quit_denial_survives_session_expiry_only_with_live_authority() {
+    for fault in [
+        "expire on read",
+        "expire after ack",
+        "cancel after ack",
+        "rebind after ack",
+    ] {
+        channel_edge(fault);
+    }
+}
+
+fn channel_edge(fault: &str) {
+    use ts6_session::{control::Control, ports::mock::MockKey};
+    use Operation::*;
+
+    let (socket, server, binding) = pair();
+    let local = socket.local_addr().unwrap();
+    with_verified_peer(binding.peer, |setup, auth| {
+        let live = Cell::new(Some(current(binding, auth)));
+        let operation = Cell::new(Idle);
+        let request = Cell::new(None);
+        let route = Cell::new(None);
+        let samples = Cell::new(0);
+        let (listener, reply, original, set_time);
+        let slot = RefCell::new(None::<Channel<Edge<'_>>>);
+        let sink = Submit(|command| {
+            let sent = slot
+                .borrow_mut()
+                .as_mut()
+                .unwrap()
+                .send(command, route.get())?;
+            request.set(Some(sent));
+            Ok(())
+        });
+        let keys = MockKey {
+            server: id(1),
+            identity: id(2),
+            locked: false,
+        };
+        let mut control = Control::ready(context(), id(4), &keys, sink, Fixed, Fixed).unwrap();
+        let payloads = Payloads::default();
+        let mut chat = Chat::new(&control, payloads.clone());
+        listener = Route::capture(auth.token(), &mut chat, &control).unwrap();
+        let scope = chat.sync(&control).unwrap();
+        chat.replace_membership(
+            &control,
+            scope,
+            id(1),
+            Membership {
+                local: id(7),
+                peers: &[],
+                send_server: Capability::Unknown,
+                send_channel: Capability::Available(Evidence::Synthetic),
+            },
+        )
+        .unwrap();
+        let sender = Route::capture(auth.token(), &mut chat, &control).unwrap();
+        assert!(listener != sender && listener.same_placement(sender));
+        route.set(Some(sender));
+        reply = if matches!(fault, "late ack" | "listen only") {
+            packet(31, 0x22, b"error id=0 msg=ok return_code=1")
+        } else {
+            packet(31, 0x22, b"error id=2568 msg=denied return_code=1")
+        };
+        original = Cell::new(Some(Ingress {
+            route: sender,
+            sequence: id(4),
+            chat_sequence: id(2),
+            stamp: None,
+        }));
+        set_time = |now| {
+            live.set(Some(Current {
+                now,
+                ..live.get().unwrap()
+            }))
+        };
+        let udp = UdpPort::new(socket, local, &setup, auth, binding, END, || {
+            // One current sample immediately before each syscall and one after.
+            // The published route is read only after the sampler has returned.
+            if matches!(operation.get(), Command | Ack) {
+                samples.set(samples.get() + 1);
+            }
+            match (operation.get(), samples.get(), fault) {
+                (Command, 1, "cancel before write") => live.set(None),
+                (Command, 1, "withdraw route") => route.set(None),
+                (Command, 1, "drop in current") => drop(request.take()),
+                (Command, 1, "lose permission") => route.set(Some(listener)),
+                (Command, 1, "late quit") | (Ack, 1, "late ack") => {
+                    set_time(Duration::from_millis(10))
+                }
+                (Read | Command | Ack, _, "listen only") => route.set(Some(listener)),
+                (Ack, 2, "expire after ack") => set_time(END),
+                (Ack, 2, "cancel after ack") => live.set(None),
+                (Ack, 2, "rebind after ack") => {
+                    let mut changed = live.get().unwrap();
+                    changed.binding.session += 1;
+                    changed.now = END;
+                    live.set(Some(changed));
+                }
+                _ => {}
+            }
+            live.get()
+        })
+        .unwrap()
+        .with_channel(&route, |bytes| {
+            assert!(bytes == reply);
+            if fault == "expire on read" {
+                set_time(END);
+            }
+            original.take()
+        });
+        let channel = Registration::new(auth, binding)
+            .unwrap()
+            .open(
+                control.snapshot().context,
+                id(3),
+                payloads,
+                frames(),
+                END,
+                Edge {
+                    udp,
+                    operation: &operation,
+                },
+            )
+            .unwrap();
+        if matches!(
+            fault,
+            "cancel before write" | "withdraw route" | "drop in current" | "lose permission"
+        ) {
+            slot.replace(Some(channel));
+            let draft = chat
+                .draft(&control, scope, Target::Channel(id(4)), "pending")
+                .unwrap();
+            chat.send(&mut control, draft, id(1)).unwrap();
+            assert!(slot.take().unwrap().step().is_err());
+            assert_eq!(request.take().is_some(), fault != "drop in current");
+            quiet(&server);
+            return;
+        }
+        let closing = channel.begin_quit(Fixed, 10);
+        if fault == "late quit" {
+            assert_eq!(closing.err(), Some(Failure::Timeout));
+            quiet(&server);
+            return;
+        }
+        let mut closing = closing.unwrap();
+        assert_eq!(read(&server)[12], 0x22);
+        samples.set(0);
+        assert_eq!(server.send(&reply).unwrap(), reply.len());
+        let result = wait(|| match closing.poll_quit() {
+            Poll::Ready(result) => Some(result),
+            Poll::Pending => None,
+        });
+        let expected = match fault {
+            "listen only" => Ok(()),
+            "late ack" => Err(Failure::Timeout),
+            "cancel after ack" | "rebind after ack" => Err(Failure::Lost),
+            _ => Err(Failure::Protocol),
+        };
+        assert_eq!(result, expected, "{fault}");
+        if matches!(fault, "late ack" | "expire on read") {
+            quiet(&server);
+        } else {
+            assert_eq!(read(&server)[12], 6);
+        }
     });
 }

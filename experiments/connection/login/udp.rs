@@ -1,8 +1,9 @@
 //! Connected loopback transport for an independently authenticated setup.
 
 use super::{established, Authentication, Binding, Current, Error, Guard, Port, SetupBinding};
-use crate::channel::{ChannelPort, Ingress, Route};
+use crate::channel::{is_command, ChannelGuard, ChannelPort, Ingress, Route};
 use std::{
+    cell::Cell,
     io::{self, ErrorKind},
     net::{SocketAddr, UdpSocket},
     time::Duration,
@@ -16,7 +17,7 @@ type Lookup<'a> = dyn FnMut(&[u8]) -> Option<Ingress> + 'a;
 type Sample<'a> = Box<dyn FnMut() -> Option<Current> + 'a>;
 
 struct Evidence<'a> {
-    route: Box<dyn FnMut() -> Option<Route> + 'a>,
+    route: &'a Cell<Option<Route>>,
     lookup: Box<Lookup<'a>>,
     checked: Option<Route>,
 }
@@ -28,6 +29,7 @@ pub struct UdpPort<'a> {
     local: SocketAddr,
     guard: Option<Guard<Sample<'a>>>,
     channel: Option<Evidence<'a>>,
+    owner: Option<ChannelGuard>,
     ingress: Option<Ingress>,
 }
 
@@ -64,20 +66,23 @@ impl<'a> UdpPort<'a> {
             local,
             guard: Some(guard),
             channel: None,
+            owner: None,
             ingress: None,
         })
     }
 
+    /// Publish the route on this serialized owner. Reading it must not run
+    /// another callback after the final clock and authorization sample.
     /// Install before login. Registration's first route check activates lookup.
     /// Consume independent, original evidence for this exact datagram once.
     /// Never derive it from the current placement or from packet order alone.
     pub fn with_channel(
         mut self,
-        route: impl FnMut() -> Option<Route> + 'a,
+        route: &'a Cell<Option<Route>>,
         lookup: impl FnMut(&[u8]) -> Option<Ingress> + 'a,
     ) -> Self {
         self.channel = Some(Evidence {
-            route: Box::new(route),
+            route,
             lookup: Box::new(lookup),
             checked: None,
         });
@@ -93,16 +98,25 @@ impl<'a> UdpPort<'a> {
             return Err(ErrorKind::PermissionDenied.into());
         }
         let (binding, _) = self.sample().ok_or(ErrorKind::PermissionDenied)?;
-        if let Some(channel) = self.channel.as_mut().filter(|c| c.checked.is_some()) {
-            // Recheck the route that Checked used, including send permission.
-            // The route callback must not extend the authorization window.
-            if (channel.route)() != channel.checked {
-                self.guard = None;
-                return Err(ErrorKind::PermissionDenied.into());
-            }
-            self.sample().ok_or(ErrorKind::PermissionDenied)?;
-        }
         Ok(binding.peer)
+    }
+
+    fn before_io(&mut self) -> io::Result<(SocketAddr, Duration)> {
+        let peer = self.check_io()?;
+        // A wrapper that fails to forward registration must not silently
+        // fall back to the pre-channel write policy.
+        if self.channel.as_ref().is_some_and(|c| c.checked.is_some()) && self.owner.is_none() {
+            self.guard = None;
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let guard = self.guard.as_ref().ok_or(ErrorKind::PermissionDenied)?;
+        let closing = self.owner.as_ref().and_then(ChannelGuard::quit_deadline);
+        if guard.expected.now >= guard.deadline
+            || closing.is_some_and(|deadline| guard.expected.now >= deadline)
+        {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        Ok((peer, guard.expected.now))
     }
 }
 
@@ -110,14 +124,37 @@ impl Port for UdpPort<'_> {
     fn sample(&mut self) -> Option<(Binding, Duration)> {
         self.ingress = None;
         let mut guard = self.guard.take()?;
-        guard.check().ok()?;
+        // A closing turn can still authenticate a denial on the last read.
+        // Report its actual time to Established, even after a completed ACK.
+        // before_io independently prevents any new operation at the cutoff.
+        if self
+            .owner
+            .as_ref()
+            .and_then(ChannelGuard::quit_deadline)
+            .is_some()
+        {
+            guard.refresh().ok()?;
+        } else {
+            guard.check().ok()?;
+        }
+        // No callback after the authority sample. A transition to receive-only
+        // retains placement for reads, receipts and graceful disconnect.
+        if let Some(channel) = self.channel.as_mut() {
+            if let Some(previous) = channel.checked {
+                let route = channel.route.get()?;
+                if !previous.same_placement(route) {
+                    return None;
+                }
+                channel.checked = Some(route);
+            }
+        }
         let live = guard.expected;
         self.guard = Some(guard);
         Some((live.binding, live.now))
     }
 
     fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let peer = self.check_io()?;
+        let (peer, _) = self.before_io()?;
         let mut packet = [0; LIMIT + 1];
         let received = self.socket.recv_from(&mut packet);
         self.check_io()?;
@@ -139,8 +176,15 @@ impl Port for UdpPort<'_> {
         if !peer.ip().is_loopback() || peer.port() == 0 || bytes.len() > LIMIT || bytes.is_empty() {
             return Err(ErrorKind::InvalidInput.into());
         }
-        if peer != self.check_io()? {
+        let (approved, now) = self.before_io()?;
+        if peer != approved {
             return Err(ErrorKind::PermissionDenied.into());
+        }
+        if let Some(owner) = &self.owner {
+            let command = is_command(bytes)?;
+            let channel = self.channel.as_mut().ok_or(ErrorKind::PermissionDenied)?;
+            let checked = channel.checked.ok_or(ErrorKind::PermissionDenied)?;
+            owner.check(checked, now, command)?;
         }
         let sent = self.socket.send(bytes);
         self.check_io()?;
@@ -149,11 +193,15 @@ impl Port for UdpPort<'_> {
 }
 
 impl ChannelPort for UdpPort<'_> {
+    fn install_guard(&mut self, guard: ChannelGuard) {
+        self.owner = Some(guard);
+    }
+
     fn route(&mut self) -> Option<Route> {
         self.sample()?;
         let channel = self.channel.as_mut()?;
         let token = self.guard.as_ref()?.expected.token;
-        let route = (channel.route)().filter(|route| route.belongs_to(token));
+        let route = channel.route.get().filter(|route| route.belongs_to(token));
         if route.is_none() {
             self.guard = None;
         }

@@ -125,6 +125,7 @@ struct Wire {
     live: Cell<Option<Current>>,
     route: Cell<Option<Route>>,
     withdraw_route: Cell<bool>,
+    cancel_on_route: Cell<usize>,
     sequence: Cell<Option<NonZeroU64>>,
     reads: RefCell<VecDeque<Vec<u8>>>,
     writes: RefCell<Vec<Vec<u8>>>,
@@ -134,6 +135,13 @@ struct Wire {
 
 impl ChannelPort for &Wire {
     fn route(&mut self) -> Option<Route> {
+        let remaining = self.cancel_on_route.get();
+        if remaining != 0 {
+            self.cancel_on_route.set(remaining - 1);
+            if remaining == 1 {
+                self.live.set(None);
+            }
+        }
         if self.withdraw_route.get() {
             self.route.take()
         } else {
@@ -1023,6 +1031,7 @@ fn handoff_rejects_stale_evidence_and_unsettled_login_without_io() {
         ("candidate", Stale),
         ("route", Cancelled),
         ("withdraw", Cancelled),
+        ("cancel at handoff", Cancelled),
         ("clock", ClockReversed),
         ("deadline", Expired),
         ("outstanding", Unsettled),
@@ -1168,6 +1177,9 @@ fn handoff(case: &str, rejection: Option<established::Error>, change: Option<&[u
         "candidate" => issued = context(),
         "route" => wire.route.set(None),
         "withdraw" => wire.withdraw_route.set(true),
+        // Registration accepts the first route. The final sample still
+        // returns the old route but cancels the connection before returning.
+        "cancel at handoff" => wire.cancel_on_route.set(2),
         _ => {}
     }
     wire.live.set(Some(live));
