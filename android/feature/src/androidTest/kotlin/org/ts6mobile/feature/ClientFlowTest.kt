@@ -427,10 +427,13 @@ class ClientFlowTest {
         search.assertIsFocused().performTextInput("Camp")
         search.performKeyInput { pressKey(Key.Escape) }
         search.assertDoesNotExist()
-        input.assertTextContains("Saturday")
-        input.performClick()
-        compose.runOnIdle { assertTrue(mode.requestInputMode(InputMode.Keyboard)) }
-        input.performKeyInput { pressKey(Key.Tab) }
+        // Keep the full sequence keyboard-only, including a second search.
+        input.assertIsFocused().assertTextContains("Saturday").performKeyInput {
+            withKeyDown(Key.CtrlLeft) { pressKey(Key.F) }
+        }
+        search.assertIsFocused().assertTextContains("").performKeyInput { pressKey(Key.Escape) }
+        search.assertDoesNotExist()
+        input.assertIsFocused().assertTextContains("Saturday").performKeyInput { pressKey(Key.Tab) }
         send.assertIsFocused().performKeyInput { pressKey(Key.Enter) }
         compose.runOnIdle {
             val sent = requireNotNull(adapter.state).sent

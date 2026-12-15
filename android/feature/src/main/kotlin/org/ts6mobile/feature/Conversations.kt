@@ -448,6 +448,8 @@ internal fun Chat(
     var followSend by remember(viewState) { mutableStateOf(false) }
     var focusSearch by remember(viewState) { mutableStateOf(false) }
     val searchFocus = remember(viewState) { FocusRequester() }
+    val draftFocus = remember(viewState) { FocusRequester() }
+    var restoreDraftFocus by remember(viewState) { mutableStateOf(false) }
     val list = remember(viewState) {
         LazyListState(viewState.firstVisibleItemIndex, viewState.firstVisibleItemScrollOffset)
     }
@@ -484,6 +486,13 @@ internal fun Chat(
             focusSearch = false
         }
     }
+    // On short screens the draft is absent during search. Wait for it to return.
+    LaunchedEffect(searchOpen, restoreDraftFocus) {
+        if (restoreDraftFocus && !searchOpen) {
+            draftFocus.requestFocus()
+            restoreDraftFocus = false
+        }
+    }
     LaunchedEffect(viewState, messages.size) {
         if (followSend && matching.isNotEmpty()) {
             followSend = false
@@ -501,7 +510,7 @@ internal fun Chat(
                     true
                 }
                 event.key == Key.Escape && searchOpen -> {
-                    focus.clearFocus()
+                    restoreDraftFocus = true
                     toggleSearch()
                     true
                 }
@@ -595,7 +604,7 @@ internal fun Chat(
                 key(roomAccess) {
                     OutlinedTextField(
                         value = draft, onValueChange = edit, shape = corners,
-                        modifier = Modifier.weight(1f).testTag(ComposerTag).onPreviewKeyEvent { event ->
+                        modifier = Modifier.weight(1f).focusRequester(draftFocus).testTag(ComposerTag).onPreviewKeyEvent { event ->
                             // Multiline text fields otherwise insert a tab into the draft.
                             if (event.type == KeyEventType.KeyDown && event.key == Key.Tab &&
                                 !event.isAltPressed && !event.isCtrlPressed && !event.isMetaPressed
