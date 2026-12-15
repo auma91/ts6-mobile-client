@@ -1,5 +1,6 @@
+use super::step4::{Issued, Step4};
 use super::*;
-use crate::transport::init1::{MobileOs, RETRY_MS};
+use crate::transport::init1::{DisposableProvider, DisposablePublic, MobileOs, RETRY_MS};
 use crate::transport::resolver::{Answer, DnsError, Query};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -16,11 +17,13 @@ const DEADLINE: u64 = 5000;
 const NONCE: [u8; 4] = [1, 2, 3, 4];
 
 #[derive(Clone, Default)]
-struct Time(Rc<Cell<u64>>);
+struct Time(Rc<Cell<u64>>, Rc<Cell<u64>>);
 
 impl Clock for Time {
     fn now_ms(&self) -> u64 {
-        self.0.get()
+        let now = self.0.get();
+        self.0.set(now.saturating_add(self.1.get()));
+        now
     }
 }
 
@@ -49,6 +52,7 @@ struct Io {
     incoming: VecDeque<io::Result<(Vec<u8>, SocketAddr)>>,
     receives: usize,
     advance_time_on_receive: Option<(Time, u64)>,
+    advance_time_on_send: Option<(Time, u64)>,
     dropped: bool,
 }
 
@@ -58,6 +62,9 @@ impl Datagram for FakeSocket {
     fn send_to(&mut self, payload: &[u8], endpoint: SocketAddr) -> io::Result<usize> {
         let mut io = self.0.borrow_mut();
         io.sends.push((payload.to_vec(), endpoint));
+        if let Some((time, now)) = io.advance_time_on_send.take() {
+            time.0.set(now);
+        }
         io.send_outcomes.pop_front().unwrap_or(Ok(payload.len()))
     }
 
@@ -125,12 +132,24 @@ impl Fixture {
         }
     }
 
-    fn poll(&mut self) -> Poll<Result<(FakeSocket, Puzzle<Time>), Failure>> {
+    fn poll(&mut self) -> Poll<Result<PuzzleExchange<Time, FakeSocket>, Failure>> {
         Exchange::poll(&mut self.active, ATTEMPT, ENDPOINT)
     }
 
     fn queue(&self, packet: Vec<u8>, from: SocketAddr) {
         self.io.borrow_mut().incoming.push_back(Ok((packet, from)));
+    }
+
+    fn handoff(&mut self, packet: Vec<u8>) -> PuzzleExchange<Time, FakeSocket> {
+        assert!(self.poll().is_pending());
+        self.queue(cookie(), ENDPOINT);
+        assert!(self.poll().is_pending());
+        assert!(self.poll().is_pending());
+        self.queue(packet, ENDPOINT);
+        let Poll::Ready(Ok(exchange)) = self.poll() else {
+            panic!("expected puzzle handoff");
+        };
+        exchange
     }
 }
 
@@ -296,10 +315,10 @@ fn filters_packets_and_hands_off_the_same_socket_with_puzzle() {
     fixture.queue(oversized, ENDPOINT);
     assert!(fixture.poll().is_pending());
     fixture.queue(challenge(), ENDPOINT);
-    let Poll::Ready(Ok((socket, mut puzzle))) = fixture.poll() else {
+    let Poll::Ready(Ok(PuzzleExchange { bound, mut puzzle })) = fixture.poll() else {
         panic!("expected a complete challenge")
     };
-    assert!(Rc::ptr_eq(&socket.0, &fixture.io));
+    assert!(Rc::ptr_eq(&bound.socket.0, &fixture.io));
     assert!(!fixture.io.borrow().dropped);
     assert!(puzzle.poll(0).is_pending());
     assert!(matches!(puzzle.poll(1), Poll::Ready(Ok(_))));
@@ -317,7 +336,7 @@ fn filters_packets_and_hands_off_the_same_socket_with_puzzle() {
     );
     assert_eq!(io.sends[1].0[18..], cookie()[12..]);
     drop(io);
-    drop(socket);
+    drop(bound);
     assert!(fixture.io.borrow().dropped);
 }
 
@@ -526,11 +545,302 @@ fn puzzle_preserves_the_same_deadline_after_handoff() {
     fixture.time.0.set(DEADLINE - 1);
     assert!(fixture.poll().is_pending());
     fixture.queue(challenge(), ENDPOINT);
-    let Poll::Ready(Ok((socket, mut puzzle))) = fixture.poll() else {
+    let Poll::Ready(Ok(PuzzleExchange { bound, mut puzzle })) = fixture.poll() else {
         panic!("expected timely handoff")
     };
     fixture.time.0.set(DEADLINE);
     assert!(matches!(puzzle.poll(1), Poll::Ready(Err(Failure::Timeout))));
-    drop(socket);
+    drop(bound);
     assert!(fixture.io.borrow().dropped);
+}
+
+#[derive(Default)]
+struct PublicInputs {
+    calls: usize,
+    expire: Option<Time>,
+}
+
+impl DisposableProvider for PublicInputs {
+    fn fresh(&mut self) -> Option<DisposablePublic> {
+        self.calls += 1;
+        if let Some(time) = &self.expire {
+            time.0.set(DEADLINE);
+        }
+        Some(DisposablePublic::new([1; 32], [2; 32], [3; 10]))
+    }
+}
+
+fn issue(fixture: &mut Fixture) -> Option<Issued<Time, FakeSocket>> {
+    let mut active = Some(Step4::new(fixture.handoff(challenge())));
+    let Poll::Ready(Ok(issued)) = Step4::poll(
+        &mut active,
+        ATTEMPT,
+        ENDPOINT,
+        1,
+        &mut PublicInputs::default(),
+    ) else {
+        panic!("expected step 4 on the original socket");
+    };
+    Some(issued)
+}
+
+#[test]
+fn step_four_uses_only_the_puzzle_owned_by_each_socket() {
+    let mut first = Fixture::new();
+    let mut second = Fixture::new();
+    let original = challenge();
+    let mut other = original.clone();
+    *other.last_mut().unwrap() ^= 1;
+    let mut first = (first.handoff(original.clone()), first.io);
+    let mut active = Some(Step4::new(second.handoff(other.clone())));
+    let Poll::Ready(Ok(_foreign_solution)) = first.0.puzzle.poll(1) else {
+        panic!("expected the no-send solution from the first exchange");
+    };
+
+    let mut provider = PublicInputs::default();
+    assert!(Step4::poll(&mut active, ATTEMPT, ENDPOINT, 0, &mut provider).is_pending());
+    assert_eq!(provider.calls, 0);
+    let Poll::Ready(Ok(issued)) = Step4::poll(&mut active, ATTEMPT, ENDPOINT, 1, &mut provider)
+    else {
+        panic!("expected step 4 from the second exchange");
+    };
+    assert_eq!(provider.calls, 1);
+    assert!(!second.io.borrow().dropped);
+    assert_eq!(first.1.borrow().sends.len(), 2);
+    let (bytes, destination) = second.io.borrow().sends[2].clone();
+    assert_eq!(destination, ENDPOINT);
+    assert_eq!(&bytes[..18], b"TS3INIT1\0\x65\0\0\x08\x06\x05\x04\x03\x04");
+    assert_eq!(&bytes[18..18 + CHALLENGE_LEN], &other[12..]);
+
+    // Completing the no-send API consumes its solution. Opting in afterward
+    // cannot reuse it or obtain another one from the original puzzle.
+    let mut active = Some(Step4::new(first.0));
+    assert!(matches!(
+        Step4::poll(&mut active, ATTEMPT, ENDPOINT, 1, &mut provider),
+        Poll::Ready(Err(Failure::InvalidState))
+    ));
+    assert_eq!(provider.calls, 1);
+    assert!(first.1.borrow().dropped);
+    drop(issued);
+    assert!(second.io.borrow().dropped);
+}
+
+#[test]
+fn first_step_four_drains_again_after_backpressure_or_interrupt() {
+    for error in [ErrorKind::WouldBlock, ErrorKind::Interrupted] {
+        let mut fixture = Fixture::new();
+        let mut active = Some(Step4::new(fixture.handoff(challenge())));
+        let mut provider = PublicInputs::default();
+        for _ in 0..MAX_RECEIVES_PER_POLL {
+            fixture.queue(challenge(), ENDPOINT);
+        }
+        let old_receives = fixture.io.borrow().receives;
+        assert!(Step4::poll(&mut active, ATTEMPT, ENDPOINT, 1, &mut provider).is_pending());
+        assert_eq!(
+            fixture.io.borrow().receives - old_receives,
+            MAX_RECEIVES_PER_POLL
+        );
+        assert_eq!(fixture.io.borrow().sends.len(), 2);
+
+        fixture
+            .io
+            .borrow_mut()
+            .send_outcomes
+            .push_back(Err(error.into()));
+        assert!(Step4::poll(&mut active, ATTEMPT, ENDPOINT, 0, &mut provider).is_pending());
+        for _ in 0..MAX_RECEIVES_PER_POLL - 1 {
+            fixture.queue(challenge(), ENDPOINT);
+        }
+        fixture
+            .io
+            .borrow_mut()
+            .incoming
+            .push_back(Err(ErrorKind::Interrupted.into()));
+        assert!(Step4::poll(&mut active, ATTEMPT, ENDPOINT, 0, &mut provider).is_pending());
+        assert_eq!(fixture.io.borrow().sends.len(), 3);
+        let Poll::Ready(Ok(issued)) = Step4::poll(&mut active, ATTEMPT, ENDPOINT, 0, &mut provider)
+        else {
+            panic!("expected first successful step 4");
+        };
+        assert_eq!(provider.calls, 1);
+        assert!(!Issued::poll_replay(&mut Some(issued), ATTEMPT, ENDPOINT).unwrap());
+        let io = fixture.io.borrow();
+        assert_eq!(io.sends.len(), 4);
+        assert_eq!(io.sends[2], io.sends[3]);
+    }
+}
+
+#[test]
+fn only_a_fresh_exact_duplicate_can_request_replay() {
+    let mut fixture = Fixture::new();
+    let mut issued = issue(&mut fixture);
+    fixture.time.0.set(RETRY_MS);
+    let mut altered = challenge();
+    *altered.last_mut().unwrap() ^= 1;
+    let mut oversized = challenge();
+    oversized.resize(65_507, 0);
+    fixture.queue(challenge(), WRONG_PORT);
+    fixture.queue(altered, ENDPOINT);
+    fixture.queue(oversized, ENDPOINT);
+    fixture.queue(b"initivexpand2 l=AA==".to_vec(), ENDPOINT);
+    for _ in 4..MAX_RECEIVES_PER_POLL {
+        fixture.queue(cookie(), ENDPOINT);
+    }
+    fixture.queue(challenge(), ENDPOINT);
+    assert!(!Issued::poll_replay(&mut issued, ATTEMPT, ENDPOINT).unwrap());
+    assert_eq!(fixture.io.borrow().sends.len(), 3);
+
+    fixture
+        .io
+        .borrow_mut()
+        .send_outcomes
+        .push_back(Err(ErrorKind::WouldBlock.into()));
+    assert!(!Issued::poll_replay(&mut issued, ATTEMPT, ENDPOINT).unwrap());
+    assert!(!Issued::poll_replay(&mut issued, ATTEMPT, ENDPOINT).unwrap());
+    assert_eq!(fixture.io.borrow().sends.len(), 4);
+
+    fixture.queue(challenge(), ENDPOINT);
+    fixture.queue(challenge(), ENDPOINT);
+    assert!(Issued::poll_replay(&mut issued, ATTEMPT, ENDPOINT).unwrap());
+    let io = fixture.io.borrow();
+    assert_eq!(io.incoming.len(), 1);
+    assert_eq!(io.sends.len(), 5);
+    assert_eq!(io.sends[2], io.sends[3]);
+    assert_eq!(io.sends[2], io.sends[4]);
+}
+
+#[test]
+fn step_four_and_replay_drop_the_socket_when_scope_changes() {
+    let stale = Attempt {
+        epoch: NonZeroU64::new(2).unwrap(),
+        ..ATTEMPT
+    };
+    for (attempt, endpoint, expected) in [
+        (stale, ENDPOINT, Failure::Stale),
+        (ATTEMPT, WRONG_PORT, Failure::Endpoint),
+    ] {
+        let mut fixture = Fixture::new();
+        let mut active = Some(Step4::new(fixture.handoff(challenge())));
+        let mut provider = PublicInputs::default();
+        assert!(matches!(
+            Step4::poll(&mut active, attempt, endpoint, 1, &mut provider),
+            Poll::Ready(Err(error)) if error == expected
+        ));
+        assert_eq!(provider.calls, 0);
+        assert!(fixture.io.borrow().dropped);
+
+        let mut fixture = Fixture::new();
+        let mut issued = issue(&mut fixture);
+        fixture.queue(challenge(), ENDPOINT);
+        let old_receives = fixture.io.borrow().receives;
+        assert_eq!(
+            Issued::poll_replay(&mut issued, attempt, endpoint),
+            Err(expected)
+        );
+        assert_eq!(
+            Issued::poll_replay(&mut issued, ATTEMPT, ENDPOINT),
+            Err(Failure::InvalidState)
+        );
+        let io = fixture.io.borrow();
+        assert_eq!(io.receives, old_receives);
+        assert_eq!(io.sends.len(), 3);
+        assert!(io.dropped);
+    }
+}
+
+#[test]
+fn expiry_during_provider_or_receive_prevents_the_first_send() {
+    for expire_in_provider in [false, true] {
+        let mut fixture = Fixture::new();
+        let mut active = Some(Step4::new(fixture.handoff(challenge())));
+        let mut provider = PublicInputs::default();
+        if expire_in_provider {
+            provider.expire = Some(fixture.time.clone());
+        } else {
+            fixture.io.borrow_mut().advance_time_on_receive =
+                Some((fixture.time.clone(), DEADLINE));
+        }
+        assert!(matches!(
+            Step4::poll(&mut active, ATTEMPT, ENDPOINT, 1, &mut provider),
+            Poll::Ready(Err(Failure::Timeout))
+        ));
+        let io = fixture.io.borrow();
+        assert!(io.dropped);
+        assert_eq!(io.sends.len(), 2);
+    }
+}
+
+#[test]
+fn deadline_and_io_failures_retire_step_four_state() {
+    for timeout in [false, true] {
+        let mut fixture = Fixture::new();
+        let mut active = Some(Step4::new(fixture.handoff(challenge())));
+        let expected = if timeout {
+            fixture.io.borrow_mut().advance_time_on_send = Some((fixture.time.clone(), DEADLINE));
+            Failure::Timeout
+        } else {
+            fixture.io.borrow_mut().send_outcomes.push_back(Ok(1));
+            Failure::Lost
+        };
+        assert!(matches!(
+            Step4::poll(&mut active, ATTEMPT, ENDPOINT, 1, &mut PublicInputs::default()),
+            Poll::Ready(Err(error)) if error == expected
+        ));
+        assert!(fixture.io.borrow().dropped);
+    }
+
+    let mut fixture = Fixture::new();
+    let mut issued = issue(&mut fixture);
+    fixture.queue(challenge(), ENDPOINT);
+    fixture.io.borrow_mut().advance_time_on_receive = Some((fixture.time.clone(), DEADLINE));
+    assert_eq!(
+        Issued::poll_replay(&mut issued, ATTEMPT, ENDPOINT),
+        Err(Failure::Timeout)
+    );
+    let io = fixture.io.borrow();
+    assert!(io.dropped);
+    assert_eq!(io.sends.len(), 3);
+}
+
+#[test]
+fn replay_expiring_while_matching_the_challenge_is_never_sent() {
+    let mut fixture = Fixture::new();
+    let mut issued = issue(&mut fixture);
+    fixture.queue(challenge(), ENDPOINT);
+    // Before receive, after receive and matching all precede the deadline.
+    // The final permission to send must be sampled again after matching.
+    fixture.time.0.set(DEADLINE - 3);
+    fixture.time.1.set(1);
+    assert_eq!(
+        Issued::poll_replay(&mut issued, ATTEMPT, ENDPOINT),
+        Err(Failure::Timeout)
+    );
+    let io = fixture.io.borrow();
+    assert!(io.dropped);
+    assert_eq!(io.sends.len(), 3);
+}
+
+#[test]
+fn unsent_step_four_expires_at_the_original_deadline() {
+    let mut fixture = Fixture::new();
+    let mut active = Some(Step4::new(fixture.handoff(challenge())));
+    let mut provider = PublicInputs::default();
+    fixture.time.0.set(DEADLINE - 1);
+    fixture
+        .io
+        .borrow_mut()
+        .send_outcomes
+        .push_back(Err(ErrorKind::WouldBlock.into()));
+    assert!(Step4::poll(&mut active, ATTEMPT, ENDPOINT, 1, &mut provider).is_pending());
+    fixture.queue(challenge(), ENDPOINT);
+    fixture.time.0.set(DEADLINE);
+    assert!(matches!(
+        Step4::poll(&mut active, ATTEMPT, ENDPOINT, 1, &mut provider),
+        Poll::Ready(Err(Failure::Timeout))
+    ));
+    assert_eq!(provider.calls, 1);
+    let io = fixture.io.borrow();
+    assert!(io.dropped);
+    assert_eq!(io.incoming.len(), 1);
+    assert_eq!(io.sends.len(), 3);
 }
