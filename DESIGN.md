@@ -30,6 +30,10 @@ A person browsing a busy server should be able to tell where they are, who can h
 4. **Present.** Share screen opens source, audience, quality (Auto first), optional supported device audio off by default and a privacy warning. Distinguish mic, app audio and camera. Confirm in the system picker. Cancel returns unchanged. Announce live only after media starts. Show a persistent source label, actual audience count only if known and one-tap **Stop sharing**. Revoke, leave, lock, connection loss or authority change stops capture and clears pending frames. Require new consent to resume. Unsupported paths explain why in room details. Never show a dead button or a fallback upload.
 5. **Minimize.** Downward swipe from the header or collapse button returns to the prior page without hanging up. Keep a call bar with server/channel, elapsed time, mic control, expand and leave. While sharing keep Stop visible above keyboard and sheets. Add an in-app movable preview for an active stage, snap away from the composer and navigation, allow Hide and Move through accessible actions. Hide never stops capture. Suppress recursive previews during full display capture. System picture-in-picture needs separate platform validation.
 
+### Call controls under load
+
+Review the same active call full screen, minimized above a draft with the keyboard open, and during a route change. Keep the room name, mic state and sharing indicator legible together. Reserve stable positions for Mute and Stop sharing. Collapse secondary actions first at large type. Speaking, unread badges and incoming files must never shift a safety control under a finger. Preserve draft, scroll position and focus on return. Check the [combined journey](docs/verification.md#mobile-comparison) on phone and tablet.
+
 ## Visual and interaction rules
 
 | Role | Dark reference | Use |
