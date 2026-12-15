@@ -10,8 +10,8 @@ use ts6_session::{
     control::{AudioCapture, Command, Error as ControlError},
     ports::{AudioSource, Clock, KeyPort},
     transport::{
-        init1::MobileOs, Attempt, AuthenticatedPeer, Backend, Driver, Event, Failure, FailureOrigin,
-        Incoming, KeyRequest, VerifiedPeer,
+        init1::MobileOs, Attempt, AuthenticatedPeer, Backend, Driver, Event, Failure,
+        FailureOrigin, Incoming, KeyRequest, VerifiedPeer,
     },
 };
 
@@ -29,13 +29,13 @@ fn frames() -> CommandsWithAcks {
 // Fixed server-side Command and ACK vectors for this synthetic generation.
 fn packet(id: u16, kind: u8, payload: &[u8]) -> Vec<u8> {
     let mut digest = match kind {
-        0x22 => [
-            80, 212, 238, 165, 4, 160, 16, 204, 96, 43, 14, 230, 154, 36, 165, 66, 139, 114,
-            187, 232, 101, 169, 46, 77, 252, 5, 205, 177, 98, 145, 41, 31,
+        0x22 | 0x32 => [
+            80, 212, 238, 165, 4, 160, 16, 204, 96, 43, 14, 230, 154, 36, 165, 66, 139, 114, 187,
+            232, 101, 169, 46, 77, 252, 5, 205, 177, 98, 145, 41, 31,
         ],
         6 => [
-            107, 204, 112, 195, 65, 108, 104, 106, 198, 198, 182, 58, 6, 210, 60, 97, 236, 72,
-            239, 49, 160, 30, 41, 66, 24, 219, 123, 146, 114, 6, 218, 67,
+            107, 204, 112, 195, 65, 108, 104, 106, 198, 198, 182, 58, 6, 210, 60, 97, 236, 72, 239,
+            49, 160, 30, 41, 66, 24, 219, 123, 146, 114, 6, 218, 67,
         ],
         _ => unreachable!(),
     };
@@ -122,7 +122,6 @@ impl Wire {
             token: auth.token(),
             fingerprint: PeerFingerprint::new([5; 32]),
             now: Duration::from_millis(1),
-            client_init_sent: false,
         }));
         Session {
             setup,
@@ -144,9 +143,7 @@ impl Wire {
             "test",
             || self.live.get(),
             |setup, build, hardware| {
-                setup.matches(auth.token())
-                    && build.version() == "Synthetic"
-                    && hardware == "test"
+                setup.matches(auth.token()) && build.version() == "Synthetic" && hardware == "test"
             },
             input,
         )
@@ -181,12 +178,6 @@ impl Port for &Wire {
     fn send_to(&mut self, bytes: &[u8], peer: SocketAddr) -> io::Result<usize> {
         assert_eq!(peer, binding().peer);
         self.writes.borrow_mut().push(bytes.to_vec());
-        // The short fixture fits one ordinary Command. ACKs never qualify.
-        if bytes[12] == 0x22 {
-            let mut live = self.live.get().unwrap();
-            live.client_init_sent = true;
-            self.live.set(Some(live));
-        }
         Ok(bytes.len())
     }
 }
@@ -242,7 +233,10 @@ impl<F: FnOnce(SetupBinding, &Authentication)> Backend for Lab<'_, F> {
         Ok(attempt)
     }
 
-    fn poll_resolution(&mut self, op: &mut Attempt) -> Poll<Result<(Attempt, SocketAddr), Failure>> {
+    fn poll_resolution(
+        &mut self,
+        op: &mut Attempt,
+    ) -> Poll<Result<(Attempt, SocketAddr), Failure>> {
         Poll::Ready(Ok((*op, binding().peer)))
     }
 
@@ -288,11 +282,7 @@ impl<F: FnOnce(SetupBinding, &Authentication)> Backend for Lab<'_, F> {
 }
 
 fn authenticated(
-    run: impl FnOnce(
-        SetupBinding,
-        &Authentication,
-        &mut VecDeque<Frame>,
-    ) -> Option<members::Completed>,
+    run: impl FnOnce(SetupBinding, &Authentication, &mut VecDeque<Frame>) -> Option<members::Completed>,
 ) {
     let setup = Cell::new(None);
     let queue = RefCell::new(VecDeque::new());
@@ -418,7 +408,9 @@ fn occupied_or_expired_transport_blocks_input_even_with_matching_caller_evidence
 
 #[test]
 fn resamples_after_policy_before_disclosure_and_after_input_before_submission() {
-    for case in ["deny", "pin", "route", "identity", "cancel", "expire", "late"] {
+    for case in [
+        "deny", "pin", "route", "identity", "cancel", "expire", "late",
+    ] {
         check(|setup, auth| {
             let wire = Wire::default();
             let session = wire.session(setup, auth);
@@ -496,14 +488,20 @@ fn withdrawn_or_expired_turns_retire_without_sending() {
 
 #[test]
 fn early_malformed_or_resequenced_commands_fail_closed() {
-    for case in ["early", "error", "malformed", "sequence"] {
+    for case in ["early", "prefix", "error", "malformed", "sequence"] {
         check(|setup, auth| {
             let wire = Wire::default();
             let mut login = wire.login(setup, auth);
-            if case != "early" {
+            if !matches!(case, "early" | "prefix") {
                 assert!(matches!(login.step(id(8)), Ok(Step::Progress)));
             }
             let expected = match case {
+                "prefix" => {
+                    wire.reads
+                        .borrow_mut()
+                        .push_back(packet(31, 0x32, b"initser"));
+                    Error::PrematureWelcome
+                }
                 "early" => {
                     wire.command(0, INIT);
                     Error::PrematureWelcome
