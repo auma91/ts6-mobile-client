@@ -391,7 +391,10 @@ class ClientFlowTest {
         compose.onNode(hasTestTag(InboxSearchTag) and hasSetTextAction()).performTextInput("Mir")
         compose.onNodeWithText("Jonah").assertDoesNotExist()
         compose.onNodeWithText("Mira").performClick()
-        compose.onNode(hasText("Mira") and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)).assertIsDisplayed()
+        // The search keyboard can still obscure the header while the window resizes.
+        val recipient = compose.onNode(hasText("Mira") and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading))
+        compose.waitUntil(timeoutMillis = 5_000) { recipient.isDisplayed() }
+        recipient.assertIsDisplayed()
         compose.onNode(composer).assertIsDisplayed().performTextInput("Meet near the lodge")
         compose.onNodeWithContentDescription("Send demo message").performClick()
         // IME resizing runs on the device clock, outside Compose's test clock.
