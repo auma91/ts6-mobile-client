@@ -11,13 +11,16 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertWidthIsAtLeast
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasSetTextAction
@@ -31,10 +34,12 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -96,7 +101,8 @@ class ClientFlowTest {
         val send = compose.onNodeWithContentDescription("Send demo message")
         val stop = compose.onNodeWithContentDescription("Stop sharing")
         val mic = compose.onNodeWithContentDescription("Mic off. Unmute demo microphone")
-        for (control in listOf(send, stop, mic)) {
+        val leave = compose.onNodeWithContentDescription("Leave demo voice")
+        for (control in listOf(send, stop, mic, leave)) {
             control.assertIsDisplayed().assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
             assertEquals(control.getUnclippedBoundsInRoot(), control.getBoundsInRoot())
         }
@@ -117,6 +123,74 @@ class ClientFlowTest {
         stop.performClick()
         stop.assertDoesNotExist()
         mic.assertIsDisplayed()
+    }
+
+    @Test
+    fun leavingFromTinyChannelChatEndsSharingAndMicAndKeepsTheUnsentDraft() {
+        val adapter = RecordingSession()
+        val viewport = mutableStateOf(640.dp)
+        val fontScale = mutableStateOf(1f)
+        compose.setContent {
+            Box(
+                Modifier.size(320.dp, viewport.value).testTag("chat-viewport")
+                    .consumeWindowInsets(WindowInsets.safeDrawing.union(WindowInsets.ime)),
+            ) {
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale.value)) {
+                    ClientApp(adapter)
+                }
+            }
+        }
+        openCampfire()
+        compose.onNodeWithText("Unmute").performClick()
+        compose.onNodeWithText("Allow demo microphone").performClick()
+        compose.onNodeWithText("Done").performScrollTo().performClick()
+        compose.onNodeWithText("Unmute").performClick()
+        compose.openShareOptions()
+        compose.onNodeWithText("One app").performScrollTo().performClick()
+        compose.onNodeWithText("Review demo consent").performScrollTo().performClick()
+        compose.onNodeWithText("Start demo share").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Open channel chat").performClick()
+
+        compose.runOnIdle {
+            fontScale.value = 2f
+            viewport.value = 128.dp
+        }
+        val leave = compose.onNodeWithContentDescription("Leave demo voice")
+        val stop = compose.onNodeWithContentDescription("Stop sharing")
+        val mic = compose.onNodeWithContentDescription("Mic on. Mute demo microphone")
+        val controlBounds = listOf(mic, stop, leave).map { control ->
+            control.assertIsDisplayed().assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
+            control.getBoundsInRoot().also { assertEquals(control.getUnclippedBoundsInRoot(), it) }
+        }.sortedBy { it.left }
+        controlBounds.zipWithNext().forEach { (left, right) -> assertTrue(left.right <= right.left) }
+        val field = compose.onNode(composer).assertIsDisplayed()
+        val send = compose.onNodeWithContentDescription("Send demo message").assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+        val source = compose.onNodeWithText("Entire screen", useUnmergedTree = true).assertIsDisplayed()
+        assertEquals(source.getUnclippedBoundsInRoot(), source.getBoundsInRoot())
+        val pane = compose.onNode(hasTestTag("chat-viewport")).getBoundsInRoot()
+        val fieldBounds = field.getBoundsInRoot()
+        assertEquals(field.getUnclippedBoundsInRoot(), fieldBounds)
+        assertTrue(fieldBounds.top >= controlBounds.maxOf { it.bottom })
+        assertTrue(fieldBounds.bottom <= pane.bottom)
+        assertTrue(send.getUnclippedBoundsInRoot().bottom <= pane.bottom)
+        field.performTextInput("Keep this draft")
+
+        leave.performTouchInput { click() }
+
+        stop.assertDoesNotExist()
+        mic.assertDoesNotExist()
+        leave.assertDoesNotExist()
+        compose.onNode(composer and hasText("Keep this draft")).assertIsDisplayed()
+        send.assertIsNotEnabled()
+        compose.runOnIdle {
+            val state = requireNotNull(adapter.state)
+            assertNull(state.call)
+            assertNull(state.consent)
+            assertTrue(state.sent.isEmpty())
+        }
+        compose.runOnIdle { viewport.value = 640.dp }
+        compose.onNodeWithText("Campfire").assertIsDisplayed()
+        compose.onNodeWithText(Outcome.RoomRequired.message).assertIsDisplayed()
     }
 
     @Test

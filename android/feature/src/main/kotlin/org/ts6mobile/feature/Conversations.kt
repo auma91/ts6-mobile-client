@@ -7,6 +7,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -55,6 +56,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
@@ -418,13 +420,16 @@ internal fun Chat(
     messages: List<Message>,
     online: Boolean,
     draft: String,
-    short: Boolean,
+    viewportHeight: Dp,
     roomAccess: Boolean,
     edit: (String) -> Unit,
     send: () -> Unit,
     back: () -> Unit,
 ) {
     val p = LocalPalette.current
+    val short = viewportHeight < 360.dp
+    // Keep navigation and the active field on one row when the IME leaves little height.
+    val inlineEditor = viewportHeight < 128.dp
     val searchOpen = viewState.searchOpen
     val query = viewState.query
     var followSend by remember(viewState) { mutableStateOf(false) }
@@ -446,6 +451,11 @@ internal fun Chat(
     val focus = LocalFocusManager.current
     val largeType = LocalDensity.current.fontScale >= 1.6f
     val canSend = online && roomAccess && draft.isNotBlank()
+    val accessNotice = when {
+        !online -> "Offline · Your draft stays here"
+        !roomAccess -> Outcome.RoomRequired.message
+        else -> null
+    }
     val canJumpToLatest = list.canScrollBackward && query.isBlank()
     val jumpToLatest: () -> Unit = { scope.launch { list.scrollToItem(0) } }
     val toggleSearch: () -> Unit = {
@@ -468,7 +478,7 @@ internal fun Chat(
         }
     }
     Column(Modifier.fillMaxSize()) {
-        if (short) {
+        if (short && !inlineEditor) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 GlyphButton(Glyph.Back, "Back", back)
                 Column(Modifier.weight(1f)) {
@@ -482,42 +492,50 @@ internal fun Chat(
                 if (canJumpToLatest) GlyphButton(Glyph.Down, "Jump to latest", jumpToLatest)
                 GlyphButton(searchGlyph, searchLabel, toggleSearch)
             }
-        } else PageTitle(
+        } else if (!short) PageTitle(
             thread.title, "${thread.scope} · Demo",
             leading = { GlyphButton(Glyph.Back, "Back", back) },
             trailing = { GlyphButton(searchGlyph, searchLabel, toggleSearch) },
         )
         if (searchOpen) {
-            Finder(
-                query, { viewState.query = it }, "Search messages",
-                Modifier.padding(horizontal = 16.dp).focusRequester(searchFocus).testTag(ChatSearchTag), short = short,
-            )
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = if (inlineEditor) 0.dp else 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (inlineEditor) GlyphButton(Glyph.Back, "Back", back)
+                Finder(
+                    query, { viewState.query = it }, "Search messages",
+                    Modifier.weight(1f).focusRequester(searchFocus).testTag(ChatSearchTag),
+                    short = short, showSearchIcon = !inlineEditor,
+                )
+                if (inlineEditor) GlyphButton(searchGlyph, searchLabel, toggleSearch)
+            }
         }
-        val showNotice = !online || !roomAccess
-        if (!short && showNotice) ChatAccessNotice(online)
-        Rule()
+        if (!short && accessNotice != null) ChatAccessNotice(accessNotice, online)
+        if (!inlineEditor) Rule()
         // Anchor at the newest message when the IME changes the viewport.
         // Stable IDs keep the reader on the same message after scrolling up.
-        LazyColumn(
-            Modifier.weight(1f).fillMaxWidth(),
-            state = list,
-            reverseLayout = true,
-            verticalArrangement = Arrangement.Top,
-        ) {
-            if (short && showNotice) item { ChatAccessNotice(online) }
-            if (matching.isEmpty()) {
-                item {
-                    EmptyState(
-                        if (query.isBlank()) "No messages yet" else "No messages found",
-                        if (query.isBlank()) "Try the composer with a sample message." else "Try a different search.",
-                    )
-                }
-            } else {
-                items(matching.asReversed(), key = { it.id }) { message ->
-                    MessageRow(message)
-                }
-                item {
-                    SectionLabel("TODAY", Modifier.padding(horizontal = 16.dp, vertical = 14.dp).semantics { heading() })
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+            // Reclaim the list when the viewport can show a readable portion of a message.
+            if (maxHeight >= 48.dp) {
+                LazyColumn(
+                    Modifier.fillMaxSize(), state = list, reverseLayout = true,
+                    verticalArrangement = Arrangement.Top,
+                ) {
+                    if (short && accessNotice != null) item { ChatAccessNotice(accessNotice, online) }
+                    if (matching.isEmpty()) {
+                        item {
+                            EmptyState(
+                                if (query.isBlank()) "No messages yet" else "No messages found",
+                                if (query.isBlank()) "Try the composer with a sample message." else "Try a different search.",
+                            )
+                        }
+                    } else {
+                        items(matching.asReversed(), key = { it.id }) { message -> MessageRow(message) }
+                        item {
+                            SectionLabel("TODAY", Modifier.padding(horizontal = 16.dp, vertical = 14.dp).semantics { heading() })
+                        }
+                    }
                 }
             }
         }
@@ -529,20 +547,31 @@ internal fun Chat(
         }
         // A short viewport has room for one editable field above the keyboard.
         if (!short || !searchOpen) {
-            Rule()
+            if (!inlineEditor) Rule()
             val fieldStyle = if (short) MaterialTheme.typography.bodyMedium.copy(lineHeight = TextUnit.Unspecified)
             else MaterialTheme.typography.bodyLarge
+            val composerPadding = if (inlineEditor) Modifier else {
+                Modifier.padding(horizontal = 12.dp, vertical = if (short) 2.dp else 8.dp)
+            }
             Row(
-                Modifier.fillMaxWidth().background(p.canvas)
-                    .padding(horizontal = 12.dp, vertical = if (short) 2.dp else 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.Bottom,
+                Modifier.fillMaxWidth().background(p.canvas).then(composerPadding),
+                horizontalArrangement = Arrangement.spacedBy(if (inlineEditor) 4.dp else 8.dp),
+                verticalAlignment = if (inlineEditor) Alignment.CenterVertically else Alignment.Bottom,
             ) {
+                if (inlineEditor) GlyphButton(Glyph.Back, "Back", back)
                 OutlinedTextField(
                     value = draft, onValueChange = edit, shape = corners,
-                    modifier = Modifier.weight(1f).testTag(ComposerTag).semantics { if (short) contentDescription = "Message" },
+                    modifier = Modifier.weight(1f).testTag(ComposerTag).semantics {
+                        if (inlineEditor) {
+                            contentDescription = "Message ${thread.title}"
+                            if (accessNotice != null) stateDescription = accessNotice
+                        } else if (short) contentDescription = "Message"
+                    },
                     label = if (short) null else { { Text(if (largeType) "Message" else "Message ${thread.title}") } },
-                    placeholder = if (short) { { Text("Message", style = fieldStyle) } } else null,
+                    placeholder = if (short) {
+                        { Text("Message", style = fieldStyle, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    } else null,
+                    singleLine = short,
                     maxLines = if (short) 1 else 4,
                     textStyle = fieldStyle,
                 )
@@ -553,19 +582,21 @@ internal fun Chat(
                         // Free enough height to read the receipt and message together.
                         if (largeType) focus.clearFocus()
                     },
-                    modifier = Modifier.padding(bottom = 2.dp), tint = p.onAccent, fill = if (canSend) p.accent else p.field,
+                    modifier = if (inlineEditor) Modifier else Modifier.padding(bottom = 2.dp),
+                    tint = p.onAccent, fill = if (canSend) p.accent else p.field,
                     enabled = canSend,
                 )
+                if (inlineEditor) GlyphButton(searchGlyph, searchLabel, toggleSearch)
             }
         }
     }
 }
 
 @Composable
-private fun ChatAccessNotice(online: Boolean) {
+private fun ChatAccessNotice(message: String, online: Boolean) {
     val p = LocalPalette.current
     Text(
-        if (online) Outcome.RoomRequired.message else "Offline · Your draft stays here",
+        message,
         color = if (online) p.secondary else p.danger,
         style = MaterialTheme.typography.bodyMedium,
         modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp).semantics { liveRegion = LiveRegionMode.Polite },

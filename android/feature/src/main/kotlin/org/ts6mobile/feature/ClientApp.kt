@@ -161,7 +161,7 @@ private fun PreviewState.Content() {
             }
         }
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) interruptTransmission()
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) interruptTransmission()
         }
         if (activity != null) {
             ContextCompat.registerReceiver(
@@ -253,6 +253,7 @@ private fun PreviewState.Content() {
                 val largeType = LocalDensity.current.fontScale >= 1.6f
                 val short = maxHeight < 360.dp
                 val compactCall = short || (page is Page.Chat && maxWidth < 440.dp && largeType)
+                val tightCall = page is Page.Chat && maxHeight < 200.dp
                 val split = maxWidth >= 760.dp && !largeType
                 val railVisible = page == Page.Inbox || page == Page.Tree || split
                 Column(Modifier.fillMaxSize()) {
@@ -260,6 +261,7 @@ private fun PreviewState.Content() {
                         CallStrip(
                             server = adapter.serverName, room = activeRoom, call = call, elapsed = elapsed,
                             expand = ::openStage, mic = ::toggleMic, stop = ::stopShare, leave = ::leave, compact = compactCall,
+                            tight = tightCall,
                         )
                     }
                     Row(Modifier.weight(1f)) {
@@ -311,7 +313,7 @@ private fun PreviewState.Content() {
                                         viewState = conversations.getValue(thread),
                                         messages = adapter.messages(session, thread),
                                         online = session.online, draft = drafts[thread].orEmpty(),
-                                        short = maxHeight < 360.dp,
+                                        viewportHeight = maxHeight,
                                         roomAccess = adapter.rooms.none { it.thread == thread && it.id != session.call?.room },
                                         edit = { drafts = drafts + (thread to it) },
                                         send = {

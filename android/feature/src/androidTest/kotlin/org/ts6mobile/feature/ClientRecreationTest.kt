@@ -1,5 +1,6 @@
 package org.ts6mobile.feature
 
+import android.os.PowerManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
@@ -34,9 +35,12 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -141,14 +145,7 @@ class ClientRecreationTest {
         val adapter = RecordingSession()
         val scenario = compose.activityRule.scenario
         scenario.onActivity { it.setContent { TestClient(adapter) } }
-        compose.onNodeWithContentDescription("Northstar server, demo online").performClick()
-        compose.onNodeWithText("Campfire").performClick()
-        compose.onNodeWithText("Join muted").performClick()
-        compose.onNodeWithText("Unmute").performClick()
-        compose.onNodeWithText("Allow demo microphone").performClick()
-        compose.onNodeWithText("Done").performScrollTo().performClick()
-        compose.onNodeWithText("Unmute").performClick()
-        compose.onNodeWithText("Demo mic is on").assertIsDisplayed()
+        joinCampfireWithMic()
 
         compose.openShareOptions()
         compose.onNodeWithText("Review demo consent").performScrollTo().performClick()
@@ -180,6 +177,73 @@ class ClientRecreationTest {
         waitForIme(visible = false)
         draft.assertIsDisplayed()
         compose.runOnIdle { assertEquals(Call(consent.room), requireNotNull(adapter.state).call) }
+    }
+
+    @Test
+    fun pausingWithTheDisplayOnRevokesConsentAndStopsTransmissionButKeepsTheDraft() {
+        val adapter = RecordingSession()
+        val scenario = compose.activityRule.scenario
+        scenario.onActivity { it.setContent { TestClient(adapter) } }
+        joinCampfireWithMic()
+
+        compose.openShareOptions()
+        compose.onNodeWithText("Review demo consent").performScrollTo().performClick()
+        val consent = compose.runOnIdle { requireNotNull(adapter.state?.consent) }
+
+        fun pauseWithDisplayOn() {
+            scenario.onActivity {
+                assertTrue(requireNotNull(it.getSystemService(PowerManager::class.java)).isInteractive)
+            }
+            scenario.moveToState(Lifecycle.State.STARTED)
+            assertEquals(Lifecycle.State.STARTED, scenario.state)
+            scenario.onActivity {
+                val state = requireNotNull(adapter.state)
+                assertEquals(Call(consent.room), state.call)
+                assertNull(state.consent)
+                assertNull(DemoSessionAdapter.submit(state, Intent.ConfirmShare(consent.id)).call?.share)
+            }
+        }
+
+        pauseWithDisplayOn()
+        scenario.moveToState(Lifecycle.State.RESUMED)
+        compose.onNodeWithText("Confirm demo share").assertDoesNotExist()
+        compose.onNodeWithText("Your mic is off").assertIsDisplayed()
+
+        compose.onNodeWithText("Unmute").performClick()
+        compose.openShareOptions()
+        compose.onNodeWithText("Review demo consent").performScrollTo().performClick()
+        compose.onNodeWithText("Start demo share").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Open channel chat").performClick()
+
+        val field = compose.onNode(composer)
+        field.performClick().performTextInput("Keep the lantern ready")
+        waitForIme(visible = true)
+        compose.onNodeWithContentDescription("Stop sharing").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Mic on. Mute demo microphone").assertIsDisplayed()
+        scenario.onActivity {
+            WindowCompat.getInsetsController(it.window, it.window.decorView).hide(WindowInsetsCompat.Type.ime())
+        }
+        waitForIme(visible = false)
+        compose.onNodeWithContentDescription("Stop sharing").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Mic on. Mute demo microphone").assertIsDisplayed()
+        field.assertTextContains("Keep the lantern ready")
+
+        pauseWithDisplayOn()
+        scenario.moveToState(Lifecycle.State.RESUMED)
+        compose.onNodeWithContentDescription("Stop sharing").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Mic off. Unmute demo microphone").assertIsDisplayed()
+        field.assertIsDisplayed().assertTextContains("Keep the lantern ready")
+    }
+
+    private fun joinCampfireWithMic() {
+        compose.onNodeWithContentDescription("Northstar server, demo online").performClick()
+        compose.onNodeWithText("Campfire").performClick()
+        compose.onNodeWithText("Join muted").performClick()
+        compose.onNodeWithText("Unmute").performClick()
+        compose.onNodeWithText("Allow demo microphone").performClick()
+        compose.onNodeWithText("Done").performScrollTo().performClick()
+        compose.onNodeWithText("Unmute").performClick()
+        compose.onNodeWithText("Demo mic is on").assertIsDisplayed()
     }
 
     @Composable

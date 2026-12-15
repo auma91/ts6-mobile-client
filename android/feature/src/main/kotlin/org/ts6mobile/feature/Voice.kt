@@ -55,11 +55,12 @@ internal fun CallStrip(
     stop: () -> Unit,
     leave: () -> Unit,
     compact: Boolean = false,
+    tight: Boolean = false,
 ) {
     val p = LocalPalette.current
     Column(Modifier.background(p.rail).fillMaxWidth().padding(horizontal = 8.dp)) {
         if (compact) {
-            CompactCallControls(room, call, expand, mic, stop, leave)
+            CompactCallControls(room, call, expand, mic, stop, leave, tight)
         } else {
             if (call.share != null) ShareStatus(call.share, stop, thumbnail = true)
             Row(
@@ -98,6 +99,7 @@ private fun CompactCallControls(
     mic: () -> Unit,
     stop: () -> Unit,
     leave: () -> Unit,
+    tight: Boolean,
 ) {
     val p = LocalPalette.current
     val share = call.share
@@ -122,24 +124,24 @@ private fun CompactCallControls(
             } else {
                 Text(share.source.label, color = p.live, style = statusStyle)
             }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(
-                    when {
-                        share == null -> "Demo voice"
-                        share.audio -> "Audio on"
-                        else -> "Audio off"
-                    },
-                    color = p.secondary, style = statusStyle,
-                )
-                Symbol(Glyph.Expand, Modifier.size(16.dp), tint = p.secondary)
+            if (!tight) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        when {
+                            share == null -> "Demo voice"
+                            share.audio -> "Audio on"
+                            else -> "Audio off"
+                        },
+                        color = p.secondary, style = statusStyle,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (share == null) Symbol(Glyph.Expand, Modifier.padding(start = 4.dp).size(16.dp), tint = p.secondary)
+                }
             }
         }
-        MicButton(call, mic, showState = true)
-        if (share == null) GlyphButton(Glyph.Leave, "Leave demo voice", leave, tint = p.danger)
-        else StopShareButton(stop, compact = true)
+        MicButton(call, mic, showState = !tight)
+        if (share != null) StopShareButton(stop, compact = true)
+        GlyphButton(Glyph.Leave, "Leave demo voice", leave, tint = p.danger)
     }
 }
 
@@ -203,6 +205,7 @@ private fun StopShareButton(stop: () -> Unit, compact: Boolean = false) {
         Text(
             "Stop", color = LocalPalette.current.danger,
             style = if (compact) MaterialTheme.typography.labelLarge else MaterialTheme.typography.titleMedium,
+            maxLines = 1,
         )
     }
 }

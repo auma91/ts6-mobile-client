@@ -82,6 +82,20 @@ class DemoSessionTest {
     }
 
     @Test
+    fun leavingRevokesPendingConsentBeforeRejoining() {
+        val joined = adapter.submit(adapter.initial().copy(micAllowed = true), Intent.Join(campfire))
+        val speaking = adapter.submit(joined, Intent.ToggleMic)
+        val requested = adapter.submit(speaking, Intent.RequestShare(ShareOptions()))
+        val consent = requireNotNull(requested.consent)
+
+        val left = adapter.submit(requested, Intent.Leave)
+        assertNull(left.call)
+        assertNull(left.consent)
+        val rejoined = adapter.submit(left, Intent.Join(campfire))
+        assertEquals(Call(campfire), adapter.submit(rejoined, Intent.ConfirmShare(consent.id)).call)
+    }
+
+    @Test
     fun sendsStayInTheirScopeAndOfflineSendNeverAppearsAccepted() {
         val initial = adapter.initial()
         val accepted = adapter.submit(initial, Intent.Send(DemoThreadIds.Mira, "Meet at dusk"))
