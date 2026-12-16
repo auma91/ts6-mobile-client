@@ -39,7 +39,8 @@ class Delivery(unittest.TestCase):
                        reviewRequests={"totalCount": 0},
                        reviewThreads=deepcopy(empty), latestReviews=deepcopy(empty))
         self.runs = [{"head_sha": HEAD, "name": name, "status": "completed", "conclusion": "success",
-                      "app": {"id": flow.ACTIONS}} for name in ("repository-setup", "session-contract")]
+                      "app": {"id": flow.ACTIONS}}
+                     for name in ("repository-setup", "session-contract", "repository-setup-windows")]
         self.root = ["Cargo.toml"]
         self.commits = [{"sha": HEAD, "parents": [{"sha": "5" * 40}, {"sha": BASE}]}]
         self.master = BASE
@@ -279,7 +280,7 @@ class Delivery(unittest.TestCase):
             status_rule = next(rule for rule in rules if rule["type"] == "required_status_checks")
             checks = status_rule["parameters"]["required_status_checks"]
             variant = {"context": flow.CONTEXT.upper()}
-            self.runs = self.runs[:2]
+            self.runs = self.runs[:3]
             self.pr["isDraft"] = True
             self.calls.clear()
             if defect == "strict rule":
@@ -366,6 +367,14 @@ class Delivery(unittest.TestCase):
         with patch.object(flow, "api", race), self.assertRaises(flow.Hold):
             flow.deliver(12, HEAD, BASE, self.record, True)
         self.assertEqual(self.calls, ["ready", "review", "hold"])
+
+    def test_windows_setup_is_required_without_product_paths(self):
+        self.root.clear()
+        self.runs = [run for run in self.runs if run["name"] != "repository-setup-windows"]
+        with patch.object(flow, "api", self.fake):
+            with self.assertRaisesRegex(flow.Hold, "Missing required Actions checks: repository-setup-windows"):
+                flow.deliver(12, HEAD, BASE, self.record, True)
+        self.assertFalse(self.calls)
 
     def test_all_present_products_need_their_jobs(self):
         for directory, job in (("qa", "synthetic-profiles"), ("android", "android-preview")):
@@ -733,7 +742,7 @@ class Delivery(unittest.TestCase):
             with patch.object(flow, "api", self.fake), self.assertRaises(flow.Hold):
                 flow.deliver(12, HEAD, BASE, self.record, True)
             self.assertFalse(self.calls)
-        self.runs.pop()
+        self.runs.pop(1)
         with patch.object(flow, "api", self.fake), self.assertRaises(flow.Hold):
             flow.deliver(12, HEAD, BASE, self.record, True)
         with self.assertRaises(flow.Hold):
