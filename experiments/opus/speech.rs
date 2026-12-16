@@ -5,6 +5,9 @@ use super::{
 };
 use std::{io::Read, process::Command};
 
+#[path = "speech_gates.rs"]
+mod gates;
+
 fn sources() -> [Vec<PcmFrame>; 2] {
     let shell = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
