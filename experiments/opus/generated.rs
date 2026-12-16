@@ -23,9 +23,10 @@ pub fn sources() -> Option<[Vec<PcmFrame>; 2]> {
         .ok()?;
     // Drain concurrently so the child never blocks on a full pipe.
     let pipe = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
         let mut out = Vec::new();
-        pipe.take(1_920_009).read_to_end(&mut out).map(|_| out)
+        let _ = send.send(pipe.take(1_920_009).read_to_end(&mut out).map(|_| out));
     });
     let limit = Instant::now() + Duration::from_secs(12);
     loop {
@@ -35,12 +36,18 @@ pub fn sources() -> Option<[Vec<PcmFrame>; 2]> {
             Ok(None) if Instant::now() < limit => std::thread::sleep(Duration::from_millis(10)),
             _ => {
                 let _ = child.kill();
-                let _ = child.wait();
+                // Cleanup must not extend the admission deadline.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
                 return None;
             }
         }
     }
-    let output = reader.join().ok()?.ok()?;
+    let output = receive
+        .recv_timeout(limit.checked_duration_since(Instant::now())?)
+        .ok()?
+        .ok()?;
     let mut bytes = output.as_slice();
     let mut sources = [Vec::new(), Vec::new()];
     for dest in &mut sources {
