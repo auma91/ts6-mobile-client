@@ -18,7 +18,7 @@ use ts6_session::transport::{
         udp::{UdpOpening, UdpSetupClock},
         ClientBuild,
     },
-    Attempt, Failure,
+    Attempt, Failure, SETUP_TIMEOUT_MS,
 };
 
 /// Keep this pair on the serialized owner outside the backend. The wire
@@ -64,21 +64,65 @@ impl<'a> Acquisition<'a> {
         approve: &dyn Fn(Attempt, SocketAddr) -> bool,
         active: &'a dyn Fn() -> Option<ActiveSetup>,
     ) -> Result<Self, Error> {
-        let profile = configured.profile;
+        Self::begin_with(
+            (configured.profile, Some(configured.build())),
+            answers,
+            (attempt, endpoint),
+            clock,
+            deadline_ms,
+            approve,
+            active,
+        )
+    }
+
+    /// The caller can only drive the disposable proof to completion or drop it.
+    pub(super) fn disposable(
+        profile: &'a Profile,
+        answers: &[u8],
+        attempt: Attempt,
+        approve: &'a dyn Fn(Attempt, SocketAddr) -> bool,
+        active: &'a dyn Fn() -> Option<ActiveSetup>,
+    ) -> Result<impl FnMut() -> Poll<Result<(), FlowError>> + 'a, Error> {
+        let mut opening = Self::begin_with(
+            (profile, None),
+            answers,
+            (attempt, profile.endpoint()),
+            UdpSetupClock::start(),
+            SETUP_TIMEOUT_MS,
+            approve,
+            active,
+        )?;
+        Ok(move || {
+            opening
+                .poll_with(|proof| proof.poll_disposable(approve))
+                .map_ok(|(_, ())| ())
+        })
+    }
+
+    fn begin_with(
+        (profile, build): (&'a Profile, Option<&'a ClientBuild<'a>>),
+        answers: &[u8],
+        (attempt, endpoint): (Attempt, SocketAddr),
+        clock: UdpSetupClock,
+        deadline_ms: u64,
+        approve: &dyn Fn(Attempt, SocketAddr) -> bool,
+        active: &'a dyn Fn() -> Option<ActiveSetup>,
+    ) -> Result<Self, Error> {
         if endpoint != profile.endpoint() || direct::select_answer(answers) != Some(endpoint) {
             return Err(Error::Transport(Failure::Endpoint));
         }
         let preview = Direct::preview_until(attempt, endpoint, clock.clone(), deadline_ms)
             .map_err(Error::Transport)?;
-        let build = configured.build();
-        let opening = preview.begin(direct::Config {
-            build: Some(build),
+        let authorization = direct::Config {
+            build,
             trust: Some(profile.trust()),
-            authorize_build: &|candidate| std::ptr::eq(candidate, build),
+            authorize_build: &|candidate| build.is_some_and(|b| std::ptr::eq(candidate, b)),
             approve,
             active,
             entropy: &os_nonce,
-        })?;
+        };
+        let clientek_revision = profile.clientek_revision();
+        let opening = preview.begin_with(authorization, clientek_revision)?;
 
         let bind = match endpoint {
             SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -91,8 +135,12 @@ impl<'a> Acquisition<'a> {
         socket.set_nonblocking(true).map_err(lost)?;
         live()?;
         socket.connect(endpoint).map_err(lost)?;
-        let opening = UdpOpening::adopt_connected(opening, attempt, endpoint, socket)
-            .map_err(Error::Transport)?;
+        let opening = if clientek_revision.is_some() {
+            UdpOpening::adopt_clientek_connected(opening, attempt, endpoint, socket)
+        } else {
+            UdpOpening::adopt_connected(opening, attempt, endpoint, socket)
+        }
+        .map_err(Error::Transport)?;
         let local = opening.local_addr().map_err(Error::Transport)?;
         live()?;
 
@@ -175,7 +223,6 @@ mod tests {
     use crate::tests::support::{omega, point, NOW, PIN_SEED};
     use sha2::{Digest, Sha256};
     use std::{cell::Cell, num::NonZeroU64};
-    use ts6_session::transport::SETUP_TIMEOUT_MS;
 
     const ATTEMPT: Attempt = Attempt {
         server: NonZeroU64::MIN,
@@ -197,6 +244,26 @@ mod tests {
         );
         let bytes = manifest.as_bytes();
         Profile::parse(bytes, &Sha256::digest(bytes).into()).unwrap()
+    }
+
+    #[test]
+    fn disposable_acquisition_rejects_a_signed_profile_before_approval() {
+        let profile = profile();
+        let active = || {
+            Some(ActiveSetup {
+                attempt: ATTEMPT,
+                endpoint: profile.endpoint(),
+                unix_seconds: NOW,
+            })
+        };
+        let result = Acquisition::disposable(
+            &profile,
+            ANSWERS,
+            ATTEMPT,
+            &|_, _| panic!("signed profile reached disposable approval"),
+            &active,
+        );
+        assert_eq!(result.err(), Some(Error::MissingBuild));
     }
 
     #[test]
