@@ -292,15 +292,41 @@ impl Drop for Expiry {
     }
 }
 
-/// One admission point for both SDK callbacks and permission withdrawal.
-/// The low bit is permanent revocation. Each callback adds two before it
-/// inspects either queue. No lock is held across a call into the SDK.
+/// One admission point for both SDK callbacks, late traffic, permission
+/// withdrawal and one reentry. The low three bits are sticky. The upper
+/// bits count callbacks inspecting a queue. Never lock across SDK calls.
 #[derive(Default)]
 pub struct PairGate(AtomicUsize);
 
 impl PairGate {
+    const REVOKED: usize = 1;
+    const REPLAY: usize = 2;
+    const REENTERED: usize = 4;
+    const CALLBACK: usize = 8;
+
     pub fn revoke(&self) {
-        self.0.fetch_or(1, Ordering::AcqRel);
+        self.0.fetch_or(Self::REVOKED, Ordering::AcqRel);
+    }
+
+    /// One update blocks both speech and reentry. A callback after
+    /// admission still invalidates the run, without initiating a retry.
+    pub fn report_replay(&self) {
+        self.0.fetch_or(Self::REPLAY, Ordering::AcqRel);
+    }
+
+    pub fn replayed(&self) -> bool {
+        self.0.load(Ordering::Acquire) & Self::REPLAY != 0
+    }
+
+    /// The first session must already be closed with departure confirmed.
+    /// The SDK can clear its old permissions on disconnect. Reentry has no
+    /// send rights and cannot reuse that session's grant.
+    pub fn begin_reentry(&self) -> bool {
+        self.0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state & !Self::REVOKED == 0).then_some(state | Self::REENTERED)
+            })
+            .is_ok()
     }
 
     /// A successful comparison orders this handoff before later callbacks.
@@ -314,7 +340,9 @@ impl PairGate {
     fn record(&self, observe: impl FnOnce() -> bool) {
         if self
             .0
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(2))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                n.checked_add(Self::CALLBACK)
+            })
             .is_err()
         {
             self.revoke();
@@ -323,7 +351,7 @@ impl PairGate {
         if !observe() {
             self.revoke();
         }
-        self.0.fetch_sub(2, Ordering::Release);
+        self.0.fetch_sub(Self::CALLBACK, Ordering::Release);
     }
 }
 
@@ -495,6 +523,35 @@ mod tests {
         state.committing.fetch_sub(1, Ordering::AcqRel);
         assert_eq!(state.poll(|_| Ok(())), Err(ObservationError::Dropped));
         assert!(state.active.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn late_traffic_and_one_reentry_share_the_admission_point() {
+        for reset in [false, true] {
+            let gate = PairGate::default();
+            if reset {
+                gate.revoke();
+            }
+            gate.report_replay();
+            assert!(!gate.admit());
+            assert!(!gate.begin_reentry());
+            assert!(gate.replayed());
+
+            let gate = PairGate::default();
+            if reset {
+                gate.revoke();
+            }
+            gate.record(|| {
+                assert!(!gate.begin_reentry());
+                true
+            });
+            assert!(gate.begin_reentry());
+            assert!(!gate.begin_reentry());
+            assert!(!gate.admit());
+            assert!(!gate.replayed());
+            gate.report_replay();
+            assert!(gate.replayed());
+        }
     }
 
     #[test]
