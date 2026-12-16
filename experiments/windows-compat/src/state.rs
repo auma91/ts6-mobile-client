@@ -53,6 +53,7 @@ struct Port<'a> {
     active: &'a Active<'a>,
     bound: Option<Context>,
     quit: &'a Cell<bool>,
+    outbox: &'a channel::Outbox,
 }
 impl Transport for Port<'_> {
     fn check_attempt(
@@ -80,8 +81,14 @@ impl Transport for Port<'_> {
         self.bound = Some(ctx);
         Ok(())
     }
-    fn enqueue(&mut self, _: Command) -> Result<(), Denied> {
-        Err(Denied::Unsupported)
+    fn enqueue(&mut self, cmd: Command) -> Result<(), Denied> {
+        if self.bound != Some(cmd.context)
+            || self.active.client.channel_id() != self.active.room.get()
+            || self.active.client.client_id() != self.active.own
+        {
+            return Err(Denied::Stale);
+        }
+        self.outbox.accept(cmd)
     }
     fn complete(&mut self, _: Context, _: Id) {}
     fn cancel(&mut self, _: Context, _: Id) {}
@@ -99,6 +106,7 @@ pub(super) async fn admit(
     clock: Elapsed,
     mute: &Mute,
     deadline: tokio::time::Instant,
+    plan: Option<channel::Plan>,
 ) -> Run {
     let rev = client.view_revision();
     let room = Id::new(client.channel_id()).ok_or("missing_room")?;
@@ -144,6 +152,7 @@ pub(super) async fn admit(
     let mut uids = BTreeMap::new();
     let mut local = None;
     let mut unavailable = 0usize;
+    let mut incomplete_room = false;
     for c in rows.into_iter().filter(|c| c.r#type == 0) {
         if c.id <= 0 || !slots.insert(c.id) {
             return Err("client_slot");
@@ -153,6 +162,7 @@ pub(super) async fn admit(
             None if c.id == own => self_uid.to_string(),
             None => {
                 unavailable += 1;
+                incomplete_room |= c.channel_id == room.get();
                 continue;
             }
         };
@@ -175,7 +185,9 @@ pub(super) async fn admit(
     }
     let local = local.ok_or("self_absent")?;
     let quit = Cell::new(false);
+    let outbox = channel::Outbox::default();
     let port = Port {
+        outbox: &outbox,
         active: &active,
         bound: None,
         quit: &quit,
@@ -202,6 +214,13 @@ pub(super) async fn admit(
         if tokio::time::Instant::now()>=deadline{return Err("deadline")}
         tokio::time::timeout_at(deadline,mute.observe(client,own,room)).await.map_err(|_|"deadline")??;
         if app.snapshot()!=snap||client.channel_id()!=room.get()||client.client_id()!=own{return Err("session_changed")}
+        if let Some(plan)=plan {
+            if !other||incomplete_room{return Err("peer_missing")}
+            let peer=*uids.get(plan.peer.as_str()).ok_or("peer_missing")?;
+            if membership.members.get(&peer).map(|m|m.channel)!=Some(room)||peer==local{return Err("peer_placement")}
+            let action=plan.exchange(client,&mut app,&uids,&outbox,deadline);
+            tokio::time::timeout_at(deadline,action).await.map_err(|_|"channel_deadline")??;
+        }
         Ok(())
     }.await;
     app.close();
