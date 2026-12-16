@@ -88,9 +88,18 @@ pub const MAX_LICENSE_BYTES: usize = 4096;
 /// opening. This proves neither the source of a pin nor current key possession.
 /// Agreement must still verify the reply against these same inputs.
 pub fn validate_trust_inputs(pin: &[u8], authorized_root: &[u8; 32]) -> Result<(), Error> {
-    parse_omega(pin).ok_or(Error::InvalidKey)?;
-    license::decode(authorized_root)?;
-    Ok(())
+    validate_server_pin(pin)?;
+    validate_authorized_root(authorized_root)
+}
+
+/// Validate the encoding and point of an independently configured TS3 pin.
+pub fn validate_server_pin(pin: &[u8]) -> Result<(), Error> {
+    parse_omega(pin).map(drop).ok_or(Error::InvalidKey)
+}
+
+/// Validate the encoding and point of an independently configured license root.
+pub fn validate_authorized_root(authorized_root: &[u8; 32]) -> Result<(), Error> {
+    license::decode(authorized_root).map(drop)
 }
 
 /// Structural diagnostic only. Check the encoded fields and time windows
