@@ -46,9 +46,20 @@ fn authorize(cancel: &PairGate, deadline: Instant) -> Run {
     Ok(())
 }
 
+fn after_mute(cancel: &PairGate, deadline: Instant, scope: Run) -> Run {
+    if Instant::now() >= deadline || !cancel.revoked_and_idle() {
+        return Err("speech_scope");
+    }
+    scope
+}
+
 impl Window<'_> {
     fn check(&self) -> Run {
         authorize(&self.cancel, self.deadline)?;
+        self.scope()
+    }
+
+    fn scope(&self) -> Run {
         if self.clients.map(|c| (c.session(), c.client_id())) != self.sessions {
             return Err("speech_scope");
         }
@@ -360,7 +371,7 @@ pub(crate) async fn run(
     right?;
     result?;
     sleep(Duration::from_millis(350)).await;
-    window.check()?;
+    after_mute(&window.cancel, window.deadline, window.scope())?;
     if watch.gate.replayed()
         || clients.iter().any(|c| {
             c.clients_in(room.get())
@@ -385,7 +396,13 @@ mod tests {
         let until = Instant::now() + Duration::from_secs(5);
         assert!(authorize(&cancel, until).is_ok());
         assert!(authorize(&cancel, Instant::now()).is_err());
-        cancel.clone().revoke();
+        assert!(after_mute(&cancel, until, Ok(())).is_err());
+        cancel.revoke();
+        assert!(after_mute(&cancel, until, Ok(())).is_ok());
+        assert!(after_mute(&cancel, Instant::now(), Ok(())).is_err());
+        assert!(after_mute(&cancel, until, Err("scope")).is_err());
         assert!(authorize(&cancel, until).is_err());
+        cancel.permissions_changed();
+        assert!(after_mute(&cancel, until, Ok(())).is_err());
     }
 }

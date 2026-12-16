@@ -69,6 +69,9 @@ fn compare_distinct_speech_after_opus() {
         assert!(matches_speech(&levels[side], &levels[peer], signal));
         assert!(!matches_speech(&levels[peer], &levels[side], signal));
         assert!(!matches_speech(&levels[side], &levels[peer], &[]));
+        let quiet: Vec<_> = signal.iter().map(|x| x / 65536.0).collect();
+        assert!(similarity(&levels[side], &quiet).0 >= 0.85);
+        assert!(!matches_speech(&levels[side], &levels[peer], &quiet));
         let mut delayed = vec![0.0; 5];
         delayed.extend(
             signal
