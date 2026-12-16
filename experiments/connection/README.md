@@ -146,6 +146,30 @@ separate. None launches this executable.
 cargo build --offline --locked -j2 --release --bin connect-live
 ```
 
+### Local challenge only
+
+With the owner's authorization for one configured server, the trusted
+local launcher can select `--local-challenge` alone. Set
+`TS6_LOCAL_BUILD_EPOCH` to the current Unix second **at build time** for
+this project's own wire revision. No stock descriptor is involved.
+Feed only the complete direct answer batch for that configured host and
+port over private redirected stdin, then EOF. Validate the exact rooted
+DNS owner and every answer as above. Never pass a name, password, profile
+or identity to this mode. It uses only the first destination.
+The launcher owns the child in the foreground. If authorization is withdrawn,
+terminate the child and discard its result.
+
+This opt-in sends at most one hello and one cookie echo in three seconds
+after input. Before each send it discards queued datagrams and stops if the
+bounded drain cannot observe an empty queue. It suppresses retry offers and
+continues to receive until a challenge or the original deadline. Exit 16
+indicates an unauthenticated challenge. Exit 13 indicates timeout. Exit 12
+indicates the exchange stopped, including when the drain reached its limit.
+The socket closes before solving, proof, login or credential access.
+Neither approval hash applies to this operation.
+
+### Diagnostic opening with a profile
+
 1. Independently verify permission, issuer authenticity and Windows version
    for the actual application. Obtain the canonical TS3 server public key
    and the authorized license root independently of the exchange. Use the
