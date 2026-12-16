@@ -1,4 +1,4 @@
-//! One bounded local opt-in. No profile, password, identity or step 4.
+//! One bounded local opt-in. No saved identity, proof, password or login.
 use std::{
     io::{self, ErrorKind, Read},
     net::{SocketAddr, UdpSocket},
@@ -11,7 +11,7 @@ use ts6_connection_probe::{
 };
 use ts6_session::{
     ports::Clock,
-    transport::{init1::ChallengeOnly, Attempt, Failure},
+    transport::{init1::LocalOpening, Attempt, Failure},
 };
 
 const WINDOW_MS: u64 = 3000;
@@ -25,7 +25,18 @@ impl Clock for Timer {
     }
 }
 
-pub(super) fn run(input: impl Read) -> u8 {
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Complete,
+    Timeout,
+    PacketLimit,
+}
+
+// Only fixed messages from bounded state transitions. No output while
+// holding a socket, even if the caller stops draining the stderr pipe.
+type Progress = Vec<&'static str>;
+
+pub(super) fn run(input: impl Read, disposable: bool) -> u8 {
     let mut batch = Vec::new();
     if input
         .take((MAX_REPLY + 1) as u64)
@@ -42,30 +53,59 @@ pub(super) fn run(input: impl Read) -> u8 {
         return 11;
     };
     let started = Instant::now();
-    let outcome = exchange(peer, revision);
-    eprintln!("Elapsed {} ms.", started.elapsed().as_millis());
+    let mut progress = Progress::new();
+    let outcome = exchange(peer, revision, disposable, &mut progress);
+    let elapsed = started.elapsed().as_millis();
+    for event in progress {
+        eprintln!("{event}");
+    }
+    eprintln!("Elapsed {elapsed} ms.");
     match outcome {
-        Some(true) => {
+        Some(Outcome::Complete) if disposable => {
+            eprintln!("Expansion parsed. Peer unverified. No login.");
+            17
+        }
+        Some(Outcome::Complete) => {
             eprintln!("Challenge received. Peer unverified. No login.");
             16
         }
-        Some(false) => {
-            eprintln!("Challenge timeout. No login.");
+        Some(Outcome::PacketLimit) => {
+            eprintln!("Expansion receive limit reached. No login.");
+            18
+        }
+        Some(Outcome::Timeout) => {
+            eprintln!("Opening timeout. No login.");
             13
         }
         None => {
-            eprintln!("Challenge stopped. No login.");
+            eprintln!("Opening stopped. No login.");
             12
         }
     }
 }
 
-fn exchange(peer: SocketAddr, revision: std::num::NonZeroU32) -> Option<bool> {
+fn exchange(
+    peer: SocketAddr,
+    revision: std::num::NonZeroU32,
+    disposable: bool,
+    progress: &mut Progress,
+) -> Option<Outcome> {
+    let clock = Timer(Instant::now());
+    exchange_until(peer, revision, disposable, progress, &clock)
+        .or_else(|| (clock.now_ms() >= WINDOW_MS).then_some(Outcome::Timeout))
+}
+
+fn exchange_until(
+    peer: SocketAddr,
+    revision: std::num::NonZeroU32,
+    disposable: bool,
+    progress: &mut Progress,
+    clock: &Timer,
+) -> Option<Outcome> {
     let attempt = Attempt {
         server: NonZeroU64::MIN,
         epoch: NonZeroU64::MIN,
     };
-    let clock = Timer(Instant::now());
     let preview = Direct::preview(attempt, peer, clock.clone(), WINDOW_MS).ok()?;
     let peer = preview.endpoint();
     // This project's own build timestamp. Never substitute another client's revision.
@@ -75,7 +115,7 @@ fn exchange(peer: SocketAddr, revision: std::num::NonZeroU32) -> Option<bool> {
         .as_secs()
         .try_into()
         .ok()?;
-    let probe = preview.challenge_only(revision, now, os_nonce()?).ok()?;
+    let mut probe = preview.local_opening(revision, now, os_nonce()?).ok()?;
     let socket = UdpSocket::bind(if peer.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -84,27 +124,46 @@ fn exchange(peer: SocketAddr, revision: std::num::NonZeroU32) -> Option<bool> {
     .ok()?;
     socket.set_nonblocking(true).ok()?;
     socket.connect(peer).ok()?;
-    exchange_datagrams(
-        &clock,
-        probe,
-        attempt,
-        peer,
+    let accepted = exchange_datagrams(
+        clock,
+        &mut probe,
+        (attempt, peer),
+        progress,
         |packet| socket.recv_from(packet),
         |data| {
-            if socket.peer_addr().ok()? != peer || socket.send(data).ok()? != data.len() {
+            if socket.peer_addr().ok()? != peer
+                || clock.now_ms() >= WINDOW_MS
+                || socket.send(data).ok()? != data.len()
+            {
                 return None;
             }
             Some(())
         },
         || std::thread::sleep(Duration::from_millis(1)),
-    )
+    )?;
+    if !accepted || !disposable {
+        return Some(if accepted {
+            Outcome::Complete
+        } else {
+            Outcome::Timeout
+        });
+    }
+    progress.push("Challenge accepted.");
+    expansion_result(expand(probe, attempt, peer, &socket, clock, progress))
+}
+
+fn expansion_result(result: Result<Outcome, Failure>) -> Option<Outcome> {
+    match result {
+        Err(Failure::Timeout) => Some(Outcome::Timeout),
+        other => other.ok(),
+    }
 }
 
 fn exchange_datagrams(
     clock: &impl Clock,
-    mut probe: ChallengeOnly<impl Clock>,
-    attempt: Attempt,
-    peer: SocketAddr,
+    probe: &mut LocalOpening<impl Clock>,
+    (attempt, peer): (Attempt, SocketAddr),
+    progress: &mut Progress,
     mut recv: impl FnMut(&mut [u8]) -> io::Result<(usize, SocketAddr)>,
     mut send: impl FnMut(&[u8]) -> Option<()>,
     mut idle: impl FnMut(),
@@ -136,21 +195,18 @@ fn exchange_datagrams(
                 }
                 send(data)?;
                 sent[step] = true;
-                eprintln!(
-                    "{}",
-                    if step == 0 {
-                        "Hello sent."
-                    } else {
-                        "Cookie echo sent."
-                    }
-                );
+                progress.push(if step == 0 {
+                    "Hello sent."
+                } else {
+                    "Cookie echo sent."
+                });
             }
         }
         match recv(&mut packet) {
             Ok((n, from)) => {
                 if !received {
                     received = true;
-                    eprintln!("{}", first_reply(&packet[..n]));
+                    progress.push(first_reply(&packet[..n]));
                 }
                 match probe.receive(attempt, from, &packet[..n]) {
                     Ok(true) => return Some(true),
@@ -164,7 +220,7 @@ fn exchange_datagrams(
         }
     }
     if !received {
-        eprintln!("No datagram received.");
+        progress.push("No datagram received.");
     }
     Some(false)
 }
@@ -244,9 +300,9 @@ mod queue_tests {
         let elapsed = Cell::new(0);
         let clock = TestClock(&elapsed);
         let nonce = [1, 2, 3, 4];
-        let probe = Direct::preview(attempt, peer, clock, WINDOW_MS)
+        let mut probe = Direct::preview(attempt, peer, clock, WINDOW_MS)
             .unwrap()
-            .challenge_only(NonZeroU32::MIN, 1, nonce)
+            .local_opening(NonZeroU32::MIN, 1, nonce)
             .unwrap();
         let mut cookie = [0; 32];
         cookie[..12].copy_from_slice(b"TS3INIT1\x00\x65\x08\x01");
@@ -259,9 +315,9 @@ mod queue_tests {
 
         let outcome = exchange_datagrams(
             &clock,
-            probe,
-            attempt,
-            peer,
+            &mut probe,
+            (attempt, peer),
+            &mut Progress::new(),
             |packet| {
                 let bytes = queue
                     .borrow_mut()
@@ -352,6 +408,217 @@ fn delayed_cookie_after_retry_still_completes_without_duplicates() {
             ErrorKind::WouldBlock
         );
     });
-    assert_eq!(exchange(endpoint, std::num::NonZeroU32::MIN), Some(true));
+    assert_eq!(
+        exchange(
+            endpoint,
+            std::num::NonZeroU32::MIN,
+            false,
+            &mut Progress::new()
+        ),
+        Some(Outcome::Complete)
+    );
+    worker.join().unwrap();
+}
+
+fn expand(
+    probe: ts6_session::transport::init1::LocalOpening<Timer>,
+    attempt: Attempt,
+    peer: SocketAddr,
+    socket: &UdpSocket,
+    clock: &Timer,
+    progress: &mut Progress,
+) -> Result<Outcome, Failure> {
+    let packet = &mut [0; 65536];
+    use std::task::Poll;
+    use ts6_command_frames::opening::{OpeningEvent, OpeningWithAcks};
+    let mut puzzle = probe.into_puzzle()?;
+    let solved = loop {
+        if clock.now_ms() >= WINDOW_MS {
+            return Ok(Outcome::Timeout);
+        }
+        if let Poll::Ready(result) = puzzle.poll(64) {
+            break result?;
+        }
+    };
+    let mut response = solved.into_response(attempt, peer, &mut ts6_peer_proof::OsDisposable)?;
+    let (to, bytes) = response.first(attempt, peer)?;
+    let send = |data: &[u8]| {
+        if socket.peer_addr().map_err(|_| Failure::Lost)? != peer {
+            return Err(Failure::Endpoint);
+        }
+        if clock.now_ms() >= WINDOW_MS {
+            return Err(Failure::Timeout);
+        }
+        if socket.send(data).map_err(|_| Failure::Lost)? != data.len() {
+            return Err(Failure::Lost);
+        }
+        Ok(())
+    };
+    if to != peer {
+        return Err(Failure::Endpoint);
+    }
+    drain_before_send(clock, || socket.recv_from(packet))?;
+    send(bytes)?;
+    progress.push("Disposable step 4 sent.");
+    // Public pre-key framing only. No key derivation or pin enrollment.
+    let mut receiver = OpeningWithAcks::new(0, 0, 0, *br"c:\windows\syste", *br"m\firewall32.cpl");
+    let mut packets = 0;
+    while clock.now_ms() < WINDOW_MS {
+        if packets == 34 {
+            return Ok(Outcome::PacketLimit);
+        }
+        let (n, from) = match socket.recv_from(packet) {
+            Ok(pair) => pair,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            Err(_) => return Err(Failure::Lost),
+        };
+        if clock.now_ms() >= WINDOW_MS {
+            break;
+        }
+        packets += 1;
+        // A pre-key ACK cannot establish peer identity or advance either
+        // sequence. Discard it as bounded noise without touching framing.
+        if from != peer
+            || n == 0
+            || n > 2048
+            || packet[..n].starts_with(b"TS3INIT1")
+            || ts6_connection_probe::pre_key_ack(&packet[..n])
+        {
+            continue;
+        }
+        let (event, ack) = receiver.receive(&packet[..n]).map_err(|_| {
+            progress.push("Opening frame rejected.");
+            Failure::Protocol
+        })?;
+        send(ack.as_bytes())?;
+        progress.push("Opening fragment acknowledged.");
+        if let OpeningEvent::Complete(command) = event {
+            let expansion = response
+                .into_expansion(attempt, from, command.as_bytes())
+                .inspect_err(|error| {
+                    if *error == Failure::Protocol {
+                        progress.push("Expansion fields rejected.");
+                    }
+                })?;
+            expansion.inputs(attempt, from)?;
+            return Ok(Outcome::Complete);
+        }
+    }
+    Ok(Outcome::Timeout)
+}
+
+#[cfg(test)]
+#[test]
+fn timeout_inside_a_disposable_operation_survives_the_cli_boundary() {
+    assert_eq!(
+        expansion_result(Err(Failure::Timeout)),
+        Some(Outcome::Timeout)
+    );
+    assert_eq!(expansion_result(Err(Failure::Protocol)), None);
+    assert_eq!(expansion_result(Err(Failure::Lost)), None);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "coordinator-only synthetic UDP loopback"]
+fn disposable_expansion_stops_after_two_acks() {
+    expansion_case(false, Outcome::Complete);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "coordinator-only synthetic UDP loopback"]
+fn early_ack_flood_exhausts_receive_budget_without_timeout() {
+    expansion_case(true, Outcome::PacketLimit);
+}
+
+#[cfg(test)]
+fn expansion_case(flood: bool, expected: Outcome) {
+    use aes::Aes128;
+    use eax::{
+        aead::{consts::U8, AeadInPlace, KeyInit},
+        Eax,
+    };
+    let server = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    let peer = server.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut buf = [0; 1024];
+        let (n, from) = server.recv_from(&mut buf).unwrap();
+        assert_eq!((n, buf[17]), (34, 0));
+        let mut cookie = [0; 32];
+        cookie[..12].copy_from_slice(b"TS3INIT1\x00\x65\x88\x01");
+        cookie[28..].copy_from_slice(&buf[22..26]);
+        cookie[28..].reverse();
+        server.send_to(&cookie, from).unwrap();
+        assert_eq!(server.recv_from(&mut buf).unwrap(), (38, from));
+        let mut work = [0; 244];
+        work[..12].copy_from_slice(b"TS3INIT1\x00\x65\x88\x03");
+        work[139] = 7;
+        server.send_to(&work, from).unwrap();
+        let (n, source) = server.recv_from(&mut buf).unwrap();
+        assert_eq!(source, from);
+        assert_eq!(buf[17], 4);
+        assert!(buf[314..n].starts_with(b"clientinitiv alpha="));
+        let mut early = [0; 13];
+        early[10] = 6;
+        if flood {
+            for _ in 0..34 {
+                server.send_to(&early, from).unwrap();
+            }
+            return;
+        }
+        server.send_to(&work, from).unwrap();
+        server.send_to(&early, from).unwrap();
+        let cipher = Eax::<Aes128, U8>::new_from_slice(br"c:\windows\syste").unwrap();
+        let data = format!(
+            "initivexpand2 l=AQ== optional beta={} proof=Aw== omega=Ag==",
+            "A".repeat(72)
+        );
+        for (id, part) in [&data.as_bytes()[..18], &data.as_bytes()[18..]]
+            .into_iter()
+            .enumerate()
+        {
+            let header = [0, id as u8, 0x12];
+            let mut body = part.to_vec();
+            let tag = cipher
+                .encrypt_in_place_detached(br"m\firewall32.cpl".into(), &header, &mut body)
+                .unwrap();
+            server
+                .send_to(&[tag.as_slice(), &header, &body].concat(), from)
+                .unwrap();
+            assert_eq!(server.recv_from(&mut buf).unwrap(), (15, from));
+            assert_eq!(&buf[8..13], &[0, id as u8, 0, 0, 6]);
+        }
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(
+            server.recv_from(&mut buf).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+    });
+    let mut progress = Progress::new();
+    assert_eq!(
+        exchange(peer, std::num::NonZeroU32::MIN, true, &mut progress),
+        Some(expected)
+    );
+    assert_eq!(
+        progress
+            .iter()
+            .filter(|event| **event == "Disposable step 4 sent.")
+            .count(),
+        1
+    );
+    assert_eq!(
+        progress
+            .iter()
+            .filter(|event| **event == "Opening fragment acknowledged.")
+            .count(),
+        if flood { 0 } else { 2 }
+    );
     worker.join().unwrap();
 }
