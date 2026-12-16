@@ -176,7 +176,10 @@ sending a fresh disposable public point and acknowledging validated
 opening fragments. The same foreground ownership, cancellation and
 three-second deadline apply. Exit 17 reports one parsed, untrusted
 expansion. No peer enrollment, client proof, saved identity, password or
-login follows. Pre-key ACKs are ignored and count against the input budget.
+login follows. Late Init1 packets and pre-key ACKs are ignored and count against the
+34-datagram expansion budget. Exit 18 means this budget ran out. Exit
+13 indicates deadline expiry. Progress is printed only after closing
+the socket, with elapsed time measured before reporting.
 
 ### Diagnostic opening with a profile
 
