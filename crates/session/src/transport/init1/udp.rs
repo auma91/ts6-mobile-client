@@ -13,7 +13,7 @@ use std::task::Poll;
 mod step4;
 pub use step4::{
     InitialCommandDeframer, UdpCommandHandoff, UdpCommandReceive, UdpIssuedResponse, UdpProof,
-    UdpProofHandoff, UdpStep4,
+    UdpProofHandoff, UdpSetupClock, UdpStep4,
 };
 
 const MAX_RECEIVES_PER_POLL: usize = 8;
