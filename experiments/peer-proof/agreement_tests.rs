@@ -334,3 +334,24 @@ fn reject_intermediate_and_final_cancellation() {
         reject(fixture.inputs(), Error::InvalidPoint);
     }
 }
+
+#[test]
+fn wire_compatibility_never_substitutes_for_a_pinned_signature() {
+    let mut f = Fixture::signed(chain());
+    let inspect = |f: &Fixture, now| inspect_untrusted_encoding(&f.wire, &f.proof, &f.license, now);
+    assert_eq!(inspect(&f, NOW), Ok(()));
+    assert_eq!(
+        inspect(&f, EPOCH + u64::from(END)),
+        Err(Error::InvalidWindow)
+    );
+    // A different well-formed signature still passes syntax only.
+    f.proof = Fixture::signed(vec![1]).proof;
+    assert_eq!(inspect(&f, NOW), Ok(()));
+    reject(f.inputs(), Error::InvalidSignature);
+    f.license.pop();
+    assert_eq!(inspect(&f, NOW), Err(Error::InvalidLicense));
+    f.proof.push(0);
+    assert_eq!(inspect(&f, NOW), Err(Error::InvalidSignature));
+    f.wire.clear();
+    assert_eq!(inspect(&f, NOW), Err(Error::InvalidKey));
+}
