@@ -106,7 +106,7 @@ pub(super) async fn admit(
     clock: Elapsed,
     mute: &Mute,
     deadline: tokio::time::Instant,
-    plan: Option<channel::Plan>,
+    plan: Option<channel::Plan<'_>>,
 ) -> Run {
     let rev = client.view_revision();
     let room = Id::new(client.channel_id()).ok_or("missing_room")?;
@@ -212,14 +212,25 @@ pub(super) async fn admit(
         if snap.view.microphone_open||snap.view.mic_allowed{return Err("capture_gate")}
         println!("project_tree=true project_roster=true self_placed=true local_mic_closed=true other_in_room={other} incomplete_uids={}",unavailable>0);
         if tokio::time::Instant::now()>=deadline{return Err("deadline")}
-        tokio::time::timeout_at(deadline,mute.observe(client,own,room)).await.map_err(|_|"deadline")??;
+        let paired = plan.as_ref().and_then(|p|p.lab.as_ref()).map(|leg|leg.pair);
+        if paired.is_some(){
+            // Mute was applied to both clients before binding the observer.
+            // Updating a second time here could invalidate its view revision.
+            if !client.self_client().is_some_and(|me|me.input_muted==Some(true)){return Err("mute_scope")}
+        }else{
+            tokio::time::timeout_at(deadline,mute.observe(client,own,room)).await.map_err(|_|"deadline")??;
+        }
         if app.snapshot()!=snap||client.channel_id()!=room.get()||client.client_id()!=own{return Err("session_changed")}
         if let Some(plan)=plan {
             if !other||incomplete_room{return Err("peer_missing")}
             let peer=*uids.get(plan.peer.as_str()).ok_or("peer_missing")?;
             if membership.members.get(&peer).map(|m|m.channel)!=Some(room)||peer==local{return Err("peer_placement")}
             let action=plan.exchange(client,&mut app,&uids,&outbox,deadline);
-            tokio::time::timeout_at(deadline,action).await.map_err(|_|"channel_deadline")??;
+            let checked=async {
+                if let Some(pair)=paired {pair.guard(action).await.map_err(|_|"lab_scope")?}
+                else {action.await}
+            };
+            tokio::time::timeout_at(deadline,checked).await.map_err(|_|"channel_deadline")??;
         }
         Ok(())
     }.await;
