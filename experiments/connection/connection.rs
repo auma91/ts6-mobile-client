@@ -44,6 +44,12 @@ pub struct AckConfig {
     pub client_id: u16,
 }
 
+/// Recognize an untrusted server ACK envelope for discard during pre-key Command receive.
+pub fn pre_key_ack(bytes: &[u8]) -> bool {
+    // Eight-byte tag, two-byte packet ID, type byte and two-byte payload.
+    bytes.len() == 13 && matches!(bytes[10], 0x06 | 0x86)
+}
+
 enum Deframer {
     Passive(OpeningReceiver),
     Acknowledging {
@@ -55,6 +61,18 @@ enum Deframer {
 
 impl InitialCommandDeframer for Deframer {
     fn receive(&mut self, datagram: &[u8]) -> Result<Option<Vec<u8>>, Failure> {
+        if matches!(
+            self,
+            Self::Acknowledging {
+                pending: Some(_),
+                ..
+            }
+        ) {
+            return Err(Failure::InvalidState);
+        }
+        if pre_key_ack(datagram) {
+            return Ok(None);
+        }
         // Even gaps and tag failures end this probe. Never restart or fall back.
         let event = match self {
             Self::Passive(receiver) => receiver.receive(datagram).map_err(|_| Failure::Protocol)?,
@@ -63,9 +81,6 @@ impl InitialCommandDeframer for Deframer {
                 pending,
                 completed,
             } => {
-                if pending.is_some() {
-                    return Err(Failure::InvalidState);
-                }
                 let (event, packet) = receiver.receive(datagram).map_err(|_| Failure::Protocol)?;
                 let ack = packet
                     .as_bytes()
