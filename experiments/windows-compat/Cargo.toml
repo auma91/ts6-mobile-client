@@ -1,0 +1,19 @@
+[workspace]
+[package]
+name = "windows-compat"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[dependencies]
+tsclient-rs = { version = "=0.4.0", default-features = false }
+ts6-connection-probe = { path = "../connection" }
+ts6-session = { path = "../../crates/session" }
+tokio = { version = "1", features = ["rt", "macros", "time", "net"] }
+async-trait = "0.1"
+getrandom = "=0.2.17"
+zeroize = "=1.9.2"
