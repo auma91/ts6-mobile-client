@@ -1,5 +1,5 @@
 //! Bounded worker-side codec for locally generated Opus fixtures.
-use super::{accepts, Application, Bitrate, Channels, Decoder, Encoder, PcmFrame, MAX_BYTES, RATE};
+use super::{accepts, Channels, Decoder, PcmFrame, RATE};
 use audiopus::{coder::GenericCtl, packet};
 use ts6_audio::{
     wire::{playout, OpusFrame},
@@ -7,21 +7,7 @@ use ts6_audio::{
 };
 use ts6_session::roster::MemberId;
 
-pub(super) struct LocalEncoder(Encoder);
-
-impl LocalEncoder {
-    pub(super) fn new() -> audiopus::Result<Self> {
-        let mut encoder = Encoder::new(RATE, Channels::Mono, Application::Voip)?;
-        encoder.set_bitrate(Bitrate::BitsPerSecond(32000))?;
-        Ok(Self(encoder))
-    }
-
-    pub(super) fn encode(&mut self, pcm: &PcmFrame, output: &mut [u8]) -> Option<usize> {
-        let output = output.get_mut(..MAX_BYTES)?;
-        let len = self.0.encode(pcm, output).ok()?;
-        accepts(output.get(..len)?).then_some(len)
-    }
-}
+pub(super) use ts6_codec_probe::LocalEncoder;
 
 struct Slot {
     owner: Option<MemberId>,
