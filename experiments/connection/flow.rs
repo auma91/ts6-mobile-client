@@ -27,14 +27,17 @@ use ts6_session::{
 /// be bounded and synchronous. Approve the exact preview, build, step 4,
 /// replays and ACKs together by returning a fresh nonce, or return None.
 /// Sample the live scope and Unix seconds each time. None withdraws consent.
-pub struct Config<'a> {
+pub struct Config<'a, B = &'a ClientBuild<'a>> {
     pub endpoint: SocketAddr,
-    pub build: &'a ClientBuild<'a>,
+    pub build: B,
     pub inputs: Inputs<'a>,
     pub acks: AckConfig,
     pub approve: &'a dyn Fn(Attempt, SocketAddr) -> Option<[u8; 4]>,
     pub active: &'a dyn Fn() -> Option<ActiveSetup>,
 }
+
+// Direct acquisition enters at Opening after consuming the preview.
+type RunningConfig<'a> = Config<'a, Option<&'a ClientBuild<'a>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -122,7 +125,7 @@ enum State<'a, C> {
 /// Dropping the current state releases its socket and disposable key together.
 /// No background worker, timer, external socket handle or implicit reconnect.
 pub struct Flow<'a, C> {
-    config: Config<'a>,
+    config: RunningConfig<'a>,
     attempt: Attempt,
     clock: C,
     deadline_ms: u64,
@@ -137,7 +140,14 @@ impl<'a, C: Clock + Clone + 'a> Flow<'a, C> {
             .now_ms()
             .saturating_add(timeout_ms.min(SETUP_TIMEOUT_MS));
         Self {
-            config,
+            config: Config {
+                endpoint: config.endpoint,
+                build: Some(config.build),
+                inputs: config.inputs,
+                acks: config.acks,
+                approve: config.approve,
+                active: config.active,
+            },
             attempt,
             clock,
             deadline_ms,
@@ -209,7 +219,7 @@ impl<'a, C: Clock + Clone + 'a> Flow<'a, C> {
 
     fn poll_with<T>(
         &mut self,
-        finish: impl FnOnce(Handoff<'a, C>, DisposableClientEk, &Config<'a>) -> Result<T, Cause>,
+        finish: impl FnOnce(Handoff<'a, C>, DisposableClientEk, &RunningConfig<'a>) -> Result<T, Cause>,
     ) -> Poll<Result<T, FlowError>> {
         let stage = self.stage();
         match self.state {
@@ -312,7 +322,8 @@ impl<'a, C: Clock + Clone + 'a> Flow<'a, C> {
                 let nonce =
                     (self.config.approve)(attempt, endpoint).ok_or(Cause::ApprovalDenied)?;
                 let now = u32::try_from(self.check_live()?).map_err(|_| Failure::InvalidState)?;
-                State::Bind(LoopbackAuthorization::for_build(self.config.build).begin(
+                let build = self.config.build.ok_or(Failure::InvalidState)?;
+                State::Bind(LoopbackAuthorization::for_build(build).begin(
                     &mut resolver,
                     attempt,
                     endpoint,

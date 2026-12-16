@@ -181,6 +181,22 @@ login follows. Late Init1 packets and pre-key ACKs are ignored and count against
 13 indicates deadline expiry. Progress is printed only after closing
 the socket, with elapsed time measured before reporting.
 
+### Disposable proof on Windows
+
+Use `--local-clientek` alone for one authorized proof on the configured
+route. Set `TS6_LOCAL_BUILD_EPOCH` at build time as for the local challenge.
+Pipe the complete direct answer batch followed by the ordered profile
+from [profile.rs](profile.rs). Omit the version and signature lines.
+If present, revision must match the compiled value. Supply the canonical
+server pin and authorized license root independently of the exchange.
+Never supply credentials. Keep the launcher in the foreground and
+terminate the child if the owner withdraws consent.
+
+Exit 9 means the profile was rejected before opening. Exit 13 means
+setup stopped. Exit 19 means the OS accepted the disposable proof and
+the socket closed. The client does not wait for an ACK or send clientinit.
+This result cannot establish fresh peer possession or authorize login.
+
 ### Offline local profile check
 
 Use only `--check-local-profile` with the same private pipe format as

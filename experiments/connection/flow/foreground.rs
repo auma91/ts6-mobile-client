@@ -1,6 +1,6 @@
 //! One approved Windows exchange, with a separate disposable proof opt-in.
 //! Only the foreground caller can authorize an attempt. Never reconnect here.
-use super::{Config, Flow, FlowError, Stage, State};
+use super::{acquire::Acquisition, Config, Flow, FlowError, Stage, State};
 
 #[cfg(all(test, windows))]
 mod tests;
@@ -12,7 +12,7 @@ use crate::{
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     task::Poll,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use ts6_peer_proof::ActiveSetup;
 use ts6_session::{
@@ -28,6 +28,12 @@ pub enum Stop {
     Setup(FlowError),
     PossessionUnconfirmed,
     SessionKeyConfirmed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClientEkStop {
+    Configuration(direct::Error),
+    Setup(FlowError),
 }
 
 #[derive(Clone, Copy)]
@@ -71,6 +77,36 @@ pub fn run_exchange(
     )
     .err()
     .unwrap_or(Stop::SessionKeyConfirmed)
+}
+
+/// Send one revision-only clientek and close the socket. The foreground
+/// owner approves the exact route, opening and proof and samples consent
+/// synchronously. Return false permanently on withdrawal.
+pub fn send_clientek(
+    profile: &Profile,
+    answers: &[u8],
+    attempt: Attempt,
+    approved: &dyn Fn(Attempt, SocketAddr) -> bool,
+) -> Result<(), ClientEkStop> {
+    let endpoint = profile.endpoint();
+    let active = || {
+        if !approved(attempt, endpoint) {
+            return None;
+        }
+        Some(ActiveSetup {
+            attempt,
+            endpoint,
+            unix_seconds: unix_now()?,
+        })
+    };
+    let mut poll = Acquisition::disposable(profile, answers, attempt, approved, &active)
+        .map_err(ClientEkStop::Configuration)?;
+    loop {
+        match poll() {
+            Poll::Pending => std::thread::sleep(Duration::from_millis(1)),
+            Poll::Ready(result) => return result.map_err(ClientEkStop::Setup),
+        }
+    }
 }
 
 fn unix_now() -> Option<u64> {
@@ -139,7 +175,7 @@ fn open(
     // Public pre-key framing only. Anyone can forge these frames.
     let config = Config {
         endpoint,
-        build: &build,
+        build: Some(&build),
         inputs: Inputs {
             first_id: 0,
             placeholder_key: *br"c:\windows\syste",
