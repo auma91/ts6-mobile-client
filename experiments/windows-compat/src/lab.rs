@@ -184,16 +184,12 @@ async fn settle(left: &Client, right: &Client, room: Id) -> Run {
 // including normal permission reset on disconnect, never clears it.
 #[derive(Clone, Default)]
 pub(crate) struct Watch {
-    pub(crate) traffic: Arc<AtomicBool>,
-    #[cfg(feature = "lab-speech")]
     pub(crate) gate: Arc<windows_compat::voice::PairGate>,
 }
 
 impl Watch {
     fn unexpected(&self) {
-        #[cfg(feature = "lab-speech")]
-        self.gate.revoke();
-        self.traffic.store(true, Ordering::Release);
+        self.gate.report_replay();
     }
 
     #[cfg(feature = "lab-speech")]
@@ -211,7 +207,7 @@ impl Watch {
     }
 
     fn ensure_quiet(&self) -> Run {
-        if self.traffic.load(Ordering::Acquire) {
+        if self.gate.replayed() {
             return Err("lab_replay");
         }
         Ok(())
@@ -344,23 +340,23 @@ struct Reentry {
     uid: Zeroizing<String>,
     prior: u64,
     peer: u64,
-    traffic: Arc<AtomicBool>,
+    watch: Watch,
 }
 
 impl Reentry {
-    // Only a boolean crosses the handler boundary. A quiet interval alone
+    // Only callback presence crosses the handler boundary. A quiet interval alone
     // says nothing about packet loss or audibility.
-    fn start(left: &Client, right: &Client, traffic: Arc<AtomicBool>) -> Self {
+    fn start(left: &Client, right: &Client, watch: Watch) -> Self {
         for client in [left, right] {
             // The original text observers continue to latch late callbacks.
-            let audio = traffic.clone();
-            client.on_voice_data(Arc::new(move |_| audio.store(true, Ordering::Release)));
+            let audio = watch.clone();
+            client.on_voice_data(Arc::new(move |_| audio.unexpected()));
         }
         Self {
             uid: Zeroizing::new(left.uid()),
             prior: left.session(),
             peer: right.session(),
-            traffic,
+            watch,
         }
     }
 
@@ -371,7 +367,7 @@ impl Reentry {
             && self.peer == peer
             && !uid.is_empty()
             && self.uid.as_str() == uid
-            && !self.traffic.load(Ordering::Acquire)
+            && !self.watch.gate.replayed()
     }
 
     async fn verify(
@@ -391,13 +387,16 @@ impl Reentry {
             || !observer
                 .self_client()
                 .is_some_and(|me| me.input_muted == Some(true))
-            || self.traffic.load(Ordering::Acquire)
+            || self.watch.gate.replayed()
         {
             return Err("lab_reentry_scope");
         }
         // One deliberate re-entry on the existing client and exact resolver.
         // No reconnect option, loop or retry after a failed admission.
         let (client, handle, mute) = left;
+        if Deadline::now() >= deadline || !self.watch.gate.begin_reentry() {
+            return Err("lab_reentry_scope");
+        }
         timeout_at(deadline, welcome(client))
             .await
             .map_err(|_| "lab_reentry_deadline")??;
@@ -501,8 +500,8 @@ pub(super) async fn run(mode: Mode) -> Run {
         watch.ensure_quiet()
     }
     .await;
-    let reentry = (mode.rejoin() && result.is_ok())
-        .then(|| Reentry::start(&left.0, &right.0, watch.traffic.clone()));
+    let reentry =
+        (mode.rejoin() && result.is_ok()).then(|| Reentry::start(&left.0, &right.0, watch.clone()));
     let (closed_left, observed) = leave(&mut left, &right, room, result.is_ok()).await;
     let mut final_closed = closed_left;
     let mut reentry_result = Ok(());
@@ -601,10 +600,11 @@ mod tests {
             uid: Zeroizing::new("left".into()),
             prior: 1,
             peer: 2,
-            traffic: watch.traffic.clone(),
+            watch: watch.clone(),
         };
         assert!(check.fresh(2, 2, "left"));
         copy.unexpected();
+        assert!(!check.watch.gate.begin_reentry());
         assert!(watch.ensure_quiet().is_err());
         assert!(!check.fresh(2, 2, "left"));
         #[cfg(feature = "lab-speech")]
@@ -664,7 +664,7 @@ mod tests {
             uid: Zeroizing::new("left".into()),
             prior: 2,
             peer: 1,
-            traffic: Arc::default(),
+            watch: Watch::default(),
         };
         assert!(check.fresh(3, 1, "left"));
         for (own, peer, uid) in [
@@ -675,7 +675,7 @@ mod tests {
         ] {
             assert!(!check.fresh(own, peer, uid));
         }
-        check.traffic.store(true, Ordering::Release);
+        check.watch.unexpected();
         assert!(!check.fresh(3, 1, "left"));
     }
     #[test]

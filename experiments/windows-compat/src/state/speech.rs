@@ -2,7 +2,7 @@
 //! This path never reads a device, changes the room, or decodes callback bytes.
 use super::*;
 use crate::lab::{Participant, Watch};
-use std::{num::NonZeroU16, sync::atomic::AtomicBool};
+use std::num::NonZeroU16;
 use tokio::time::{Instant as Deadline, sleep, timeout_at};
 use ts6_audio::{
     CaptureSource, capture_source,
@@ -254,12 +254,7 @@ impl<'a> Leg<'a> {
     }
 }
 
-async fn pump(
-    window: &Window<'_>,
-    handles: [Id; 2],
-    mut tracks: [Track; 2],
-    traffic: &Arc<AtomicBool>,
-) -> Run {
+async fn pump(window: &Window<'_>, handles: [Id; 2], mut tracks: [Track; 2]) -> Run {
     let revisions = window.prepare().await?;
     let [a, b] = window.clients;
     let views = [project(a, handles[0])?, project(b, handles[1])?];
@@ -308,8 +303,8 @@ async fn pump(
     // Start observing before either project capture closes. Do not leave
     // a blind interval between the drain, mute, and SDK updates.
     for c in window.clients {
-        let flag = traffic.clone();
-        c.on_voice_data(Arc::new(move |_| flag.store(true, Ordering::Release)));
+        let flag = window.cancel.clone();
+        c.on_voice_data(Arc::new(move |_| flag.report_replay()));
     }
     for leg in &mut legs {
         leg.mute()?;
@@ -347,12 +342,9 @@ pub(crate) async fn run(
         sessions: clients.map(|c| (c.session(), c.client_id())),
         cancel: watch.gate.clone(),
     };
-    let result = timeout_at(
-        deadline,
-        pump(&window, sides.map(|s| s.1), tracks, &watch.traffic),
-    )
-    .await
-    .unwrap_or(Err("speech_deadline"));
+    let result = timeout_at(deadline, pump(&window, sides.map(|s| s.1), tracks))
+        .await
+        .unwrap_or(Err("speech_deadline"));
     // The project controls have closed, including on cancellation. Restore both
     // SDK mutes even on partial preparation, then use the common disconnect.
     let restore = |i: usize| sides[i].2.observe(clients[i], window.sessions[i].1, room);
@@ -366,7 +358,7 @@ pub(crate) async fn run(
     result?;
     sleep(Duration::from_millis(350)).await;
     window.check()?;
-    if watch.traffic.load(Ordering::Acquire)
+    if watch.gate.replayed()
         || clients.iter().any(|c| {
             c.clients_in(room.get())
                 .iter()
