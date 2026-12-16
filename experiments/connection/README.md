@@ -168,6 +168,19 @@ indicates the exchange stopped, including when the drain reached its limit.
 The socket closes before solving, proof, login or credential access.
 Neither approval hash applies to this operation.
 
+### Disposable opening
+
+For the same one configured route and private input, use the single
+`--local-disposable` switch only to opt into solving the public challenge,
+sending a fresh disposable public point and acknowledging validated
+opening fragments. The same foreground ownership, cancellation and
+three-second deadline apply. Exit 17 reports one parsed, untrusted
+expansion. No peer enrollment, client proof, saved identity, password or
+login follows. Late Init1 packets and pre-key ACKs are ignored and count against the
+34-datagram expansion budget. Exit 18 means this budget ran out. Exit
+13 indicates deadline expiry. Progress is printed only after closing
+the socket, with elapsed time measured before reporting.
+
 ### Diagnostic opening with a profile
 
 1. Independently verify permission, issuer authenticity and Windows version
