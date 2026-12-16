@@ -45,7 +45,7 @@ impl<C: Clock> UdpCommandHandoff<C> {
     ) -> Result<UdpProof<C, A>, Failure> {
         let held = self.held.ok_or(Failure::InvalidState)?;
         let local = match held.bound.mode {
-            Mode::Connected => Some(held.bound.local_addr()?),
+            Mode::Connected | Mode::ClientEk => Some(held.bound.local_addr()?),
             Mode::Loopback => None,
         };
         Ok(UdpProof {
@@ -90,6 +90,16 @@ impl<C: Clock, A: FnMut() -> Option<(Attempt, SocketAddr)>> UdpProof<C, A> {
         approve: impl FnMut(Attempt, SocketAddr) -> bool,
     ) -> Poll<Result<UdpProofHandoff<C>, Failure>> {
         Proof::poll_sent(&mut self.active, approve).map_ok(|held| self.handoff(held))
+    }
+
+    /// Send on a revision-only opening with the same consent and activation
+    /// checks as [Self::poll_sent]. Close the socket on completion and leave
+    /// any server ACK unread. Ready is terminal.
+    pub fn poll_disposable(
+        &mut self,
+        approve: impl FnMut(Attempt, SocketAddr) -> bool,
+    ) -> Poll<Result<(), Failure>> {
+        Proof::poll_disposable(&mut self.active, approve)
     }
 
     fn handoff(&self, held: CommandSocket<C, UdpSocket>) -> UdpProofHandoff<C> {
@@ -137,6 +147,7 @@ struct Proof<C, S, A> {
 enum ProofMode {
     AwaitAck,
     Sent,
+    Disposable,
 }
 
 impl<C: Clock, S: Datagram, A: FnMut() -> Option<(Attempt, SocketAddr)>> Proof<C, S, A> {
@@ -176,11 +187,37 @@ impl<C: Clock, S: Datagram, A: FnMut() -> Option<(Attempt, SocketAddr)>> Proof<C
 
     fn poll_sent(
         active: &mut Option<Self>,
+        approve: impl FnMut(Attempt, SocketAddr) -> bool,
+    ) -> Poll<Result<CommandSocket<C, S>, Failure>> {
+        Self::poll_send(active, ProofMode::Sent, approve)
+    }
+
+    fn poll_disposable(
+        active: &mut Option<Self>,
+        approve: impl FnMut(Attempt, SocketAddr) -> bool,
+    ) -> Poll<Result<(), Failure>> {
+        Self::poll_send(active, ProofMode::Disposable, approve).map_ok(drop)
+    }
+
+    fn poll_send(
+        active: &mut Option<Self>,
+        mode: ProofMode,
         mut approve: impl FnMut(Attempt, SocketAddr) -> bool,
     ) -> Poll<Result<CommandSocket<C, S>, Failure>> {
-        let mut proof = Self::take_for(active, ProofMode::Sent)?;
+        let mut proof = Self::take_for(active, mode)?;
         proof.offer(&mut approve)?;
         if proof.unsent.is_none() {
+            if mode == ProofMode::Disposable {
+                // Keep the final consent sample inside the live license and
+                // route checks even when no session material is handed off.
+                proof.check_activation()?;
+                let bound = &proof.held.bound;
+                let approved = approve(bound.attempt, bound.endpoint);
+                proof.check_activation()?;
+                if !approved {
+                    return Poll::Ready(Err(Failure::Stale));
+                }
+            }
             return Poll::Ready(Ok(proof.held));
         }
         *active = Some(proof);
@@ -189,7 +226,9 @@ impl<C: Clock, S: Datagram, A: FnMut() -> Option<(Attempt, SocketAddr)>> Proof<C
 
     fn take_for(active: &mut Option<Self>, mode: ProofMode) -> Result<Self, Failure> {
         let mut proof = active.take().ok_or(Failure::InvalidState)?;
-        if proof.mode.is_some_and(|selected| selected != mode) {
+        if matches!(proof.held.bound.mode, Mode::ClientEk) != (mode == ProofMode::Disposable)
+            || proof.mode.is_some_and(|selected| selected != mode)
+        {
             return Err(Failure::InvalidState);
         }
         proof.mode = Some(mode);
@@ -216,6 +255,11 @@ impl<C: Clock, S: Datagram, A: FnMut() -> Option<(Attempt, SocketAddr)>> Proof<C
         if !approve(bound.attempt, bound.endpoint) {
             return Err(Failure::Stale);
         }
+        self.check_activation()
+    }
+
+    fn check_activation(&mut self) -> Result<(), Failure> {
+        let bound = &self.held.bound;
         let (attempt, endpoint) = (self.activation)().ok_or(Failure::Stale)?;
         check_scope(bound.attempt, bound.endpoint, attempt, endpoint)?;
         check_time(&self.held.clock, self.held.deadline_ms)?;
@@ -232,7 +276,7 @@ impl<C: Clock, S: Datagram, A: FnMut() -> Option<(Attempt, SocketAddr)>> Proof<C
         // Only WouldBlock permits another offer, even on an interrupted write.
         let sent = match bound.mode {
             Mode::Loopback => bound.socket.send_to(&packet, bound.endpoint),
-            Mode::Connected => bound.socket.send(&packet),
+            Mode::Connected | Mode::ClientEk => bound.socket.send(&packet),
         };
         self.check(approve)?;
         match sent {

@@ -124,7 +124,32 @@ impl<C: Clock> UdpOpening<C> {
     ) -> Result<Self, Failure> {
         Ok(Self {
             exchange: Some(Exchange::adopt_connected(
-                opening, attempt, endpoint, socket,
+                opening,
+                attempt,
+                endpoint,
+                socket,
+                Mode::Connected,
+            )?),
+        })
+    }
+
+    /// Adopt a fresh connected socket under the same route and ownership
+    /// requirements as [Self::adopt_connected], using an untouched Windows
+    /// revision-only opening from [Resolver::begin_clientek]. Complete its
+    /// proof with [UdpProof::poll_disposable] to send and close the socket.
+    pub fn adopt_clientek_connected(
+        opening: Opening<C>,
+        attempt: Attempt,
+        endpoint: SocketAddr,
+        socket: UdpSocket,
+    ) -> Result<Self, Failure> {
+        Ok(Self {
+            exchange: Some(Exchange::adopt_connected(
+                opening,
+                attempt,
+                endpoint,
+                socket,
+                Mode::ClientEk,
             )?),
         })
     }
@@ -180,6 +205,7 @@ fn check_scope(
 enum Mode {
     Loopback,
     Connected,
+    ClientEk,
 }
 
 // Production owns a real socket. Unit tests supply an in-memory port.
@@ -237,7 +263,7 @@ impl<S: Datagram> BoundSocket<S> {
     }
 
     fn check_peer(&self) -> Result<(), Failure> {
-        if matches!(self.mode, Mode::Connected)
+        if !matches!(self.mode, Mode::Loopback)
             && self.socket.peer_addr().map_err(|_| Failure::Endpoint)? != self.endpoint
         {
             return Err(Failure::Endpoint);
@@ -251,7 +277,7 @@ impl<S: Datagram> BoundSocket<S> {
         self.check_peer()?;
         let sent = match self.mode {
             Mode::Loopback => self.socket.send_to(payload, self.endpoint),
-            Mode::Connected => self.socket.send(payload),
+            Mode::Connected | Mode::ClientEk => self.socket.send(payload),
         };
         match sent {
             Ok(len) if len == payload.len() => Ok(true),
@@ -289,9 +315,19 @@ impl<C: Clock, S: Datagram> Exchange<C, S> {
         attempt: Attempt,
         endpoint: SocketAddr,
         socket: S,
+        mode: Mode,
     ) -> Result<Self, Failure> {
         check_scope(opening.attempt, opening.endpoint, attempt, endpoint)?;
-        if opening.state != State::Hello || opening.retry_at != 0 || opening.received.is_some() {
+        let build_required = match mode {
+            Mode::Connected => true,
+            Mode::ClientEk => false,
+            Mode::Loopback => return Err(Failure::InvalidState),
+        };
+        if opening.build_checked != build_required
+            || opening.state != State::Hello
+            || opening.retry_at != 0
+            || opening.received.is_some()
+        {
             return Err(Failure::InvalidState);
         }
         opening.now()?;
@@ -299,7 +335,7 @@ impl<C: Clock, S: Datagram> Exchange<C, S> {
         if endpoint.port() == 0 || !unscoped(endpoint) {
             return Err(Failure::Endpoint);
         }
-        let mut exchange = Self::new(opening, socket, Mode::Connected);
+        let mut exchange = Self::new(opening, socket, mode);
         let local = exchange.bound.local_addr()?;
         if local.is_ipv4() != endpoint.is_ipv4() || local.port() == 0 || !unscoped(local) {
             return Err(Failure::Endpoint);

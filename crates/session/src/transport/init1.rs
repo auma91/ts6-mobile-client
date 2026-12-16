@@ -144,11 +144,13 @@ enum State {
     Closed,
 }
 
-/// Create via [super::resolver::Resolver::begin_init1] with a fresh four-byte
-/// OS-random nonce and wall time in Unix seconds. Deadlines use monotonic time.
+/// Create via the resolver with a fresh four-byte OS-random nonce and wall
+/// time in Unix seconds. Deadlines use monotonic time.
 pub struct Opening<C> {
     clock: C,
     revision: NonZeroU32,
+    // Set only after creating the opening from a platform-matched ClientBuild.
+    build_checked: bool,
     attempt: Attempt,
     endpoint: SocketAddr,
     deadline_ms: u64,
@@ -173,7 +175,7 @@ impl<C: Clock> Opening<C> {
         if !build.matches_platform(endpoint) {
             return Err(Failure::InvalidState);
         }
-        Ok(Self::from_revision(
+        let mut opening = Self::from_revision(
             clock,
             attempt,
             endpoint,
@@ -181,10 +183,12 @@ impl<C: Clock> Opening<C> {
             build.revision,
             unix_seconds,
             nonce,
-        ))
+        );
+        opening.build_checked = true;
+        Ok(opening)
     }
 
-    fn from_revision(
+    pub(super) fn from_revision(
         clock: C,
         attempt: Attempt,
         endpoint: SocketAddr,
@@ -202,6 +206,7 @@ impl<C: Clock> Opening<C> {
         Self {
             clock,
             revision,
+            build_checked: false,
             attempt,
             endpoint,
             deadline_ms,
