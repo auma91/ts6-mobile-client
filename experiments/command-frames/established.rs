@@ -5,7 +5,7 @@ use super::{
     Datagram, FrameError, PacketKind, Plaintext, DATAGRAM_LIMIT, FRAGMENT_LIMIT, SERVER_HEADER_LEN,
     TAG_LEN,
 };
-use std::{io, net::SocketAddr, time::Duration};
+use std::{io, net::SocketAddr, num::NonZeroU16, time::Duration};
 use zeroize::Zeroizing;
 
 const INTERVAL: Duration = Duration::from_millis(250);
@@ -78,9 +78,16 @@ struct Active<P> {
     // Metadata only, in the same order as frames.pending().
     flight: Vec<Flight>,
     wrote_command: bool,
+    assignment: Assignment,
     reply: Option<Reply>,
     duplicates_left: usize,
     command_order_uncertain: bool,
+}
+
+enum Assignment {
+    Awaiting,
+    Response,
+    Confirmed,
 }
 
 struct Flight {
@@ -140,6 +147,7 @@ impl<P: Port> Established<P> {
             frames,
             flight: Vec::new(),
             wrote_command: false,
+            assignment: Assignment::Awaiting,
             reply: None,
             duplicates_left: 2 * FRAGMENT_LIMIT,
             command_order_uncertain: false,
@@ -204,6 +212,7 @@ impl<P: Port> Established<P> {
             frames: active.frames,
             flight: active.flight,
             wrote_command: active.wrote_command,
+            assignment: active.assignment,
             reply: active.reply,
             duplicates_left: active.duplicates_left,
             command_order_uncertain: active.command_order_uncertain,
@@ -232,7 +241,38 @@ impl<P: Port> Established<P> {
     /// first authenticated response fragment before a full initial write.
     /// This is local ordering evidence only, never proof of peer acceptance.
     pub fn step_request(&mut self, binding: Binding) -> Result<Step, Error> {
-        self.run(binding, |active| active.step(Turn::Request, |_| {}))
+        self.run(binding, |active| {
+            let step = active.step(Turn::Request, |_| {})?;
+            if active.wrote_command
+                && matches!(step, Step::Command(_))
+                && matches!(active.assignment, Assignment::Awaiting)
+            {
+                active.assignment = Assignment::Response;
+            }
+            Ok(step)
+        })
+    }
+
+    /// Confirm once, directly after the caller admits a step_request response.
+    /// The response ACK has already been written. The request may still await
+    /// receipts, but no new command may have been queued in the meantime.
+    pub fn confirm_client_id(
+        &mut self,
+        binding: Binding,
+        assigned: NonZeroU16,
+    ) -> Result<(), Error> {
+        self.run(binding, |active| {
+            if !matches!(active.assignment, Assignment::Response)
+                || active.flight.iter().any(|f| f.last_sent.is_none())
+            {
+                return Err(Error::Unsettled);
+            }
+            if !active.frames.confirm_client_id(assigned) {
+                return Err(Error::Stale);
+            }
+            active.assignment = Assignment::Confirmed;
+            Ok(())
+        })
     }
 
     /// Consume this owner after a host-requested quit. A fully written
@@ -340,6 +380,9 @@ impl<P: Port> Active<P> {
     }
 
     fn step(&mut self, turn: Turn, observe: impl FnOnce(&Plaintext)) -> Result<Step, Error> {
+        if matches!(self.assignment, Assignment::Response) {
+            self.assignment = Assignment::Awaiting;
+        }
         if self.reply.is_some() {
             return self.send_reply();
         }

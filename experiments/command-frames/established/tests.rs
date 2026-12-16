@@ -111,6 +111,99 @@ fn progress(owner: &mut Established<&RefCell<Wire>>) {
 }
 
 #[test]
+fn assignment_requires_a_delivered_response_and_live_binding() {
+    for case in [
+        "no response",
+        "prefix",
+        "blocked",
+        "stale",
+        "cancelled",
+        "conflict",
+    ] {
+        let wire = RefCell::new(Wire::default());
+        let mut driver = owner(&wire);
+        assert_eq!(
+            driver.submit(BINDING, b"clientinit"),
+            Ok(Submission::Queued)
+        );
+        progress(&mut driver);
+        if case != "no response" {
+            let kind = if case == "prefix" {
+                BOUNDARY
+            } else {
+                MODERN_COMMAND
+            };
+            wire.borrow_mut()
+                .push(&server(START, kind, b"initserver aclid=1"));
+            if case == "blocked" {
+                wire.borrow_mut().block();
+            }
+            let step = driver.step_request(BINDING).unwrap();
+            match case {
+                "prefix" => assert!(matches!(step, Step::Progress)),
+                "blocked" => assert!(matches!(step, Step::BlockedUntil(_))),
+                _ => assert!(matches!(step, Step::Command(_))),
+            }
+        }
+        let mut binding = BINDING;
+        let mut slot = NonZeroU16::MIN;
+        let expected = match case {
+            "stale" => {
+                binding.epoch += 1;
+                Error::Stale
+            }
+            "cancelled" => {
+                wire.borrow_mut().cancelled = true;
+                Error::Cancelled
+            }
+            "conflict" => {
+                slot = NonZeroU16::new(2).unwrap();
+                Error::Stale
+            }
+            _ => Error::Unsettled,
+        };
+        let writes = wire.borrow().writes.len();
+        assert_eq!(
+            driver.confirm_client_id(binding, slot),
+            Err(expected),
+            "{case}"
+        );
+        assert_eq!(driver.step(BINDING).err(), Some(Error::Closed));
+        assert_eq!(wire.borrow().writes.len(), writes);
+    }
+}
+
+#[test]
+fn assignment_survives_rollover_and_cannot_be_repeated_or_replaced() {
+    for second in [7, 8] {
+        let wire = RefCell::new(Wire::default());
+        let frames = CommandsWithAcks::new([42; 64].into(), 0, START, START, START, START);
+        let mut driver = Established::new(frames, BINDING, END, &wire).unwrap();
+        assert_eq!(
+            driver.submit(BINDING, b"clientinit"),
+            Ok(Submission::Queued)
+        );
+        progress(&mut driver);
+        wire.borrow_mut()
+            .push(&server(START, MODERN_COMMAND, b"initserver aclid=7"));
+        assert!(matches!(driver.step_request(BINDING), Ok(Step::Command(_))));
+        driver
+            .confirm_client_id(BINDING, NonZeroU16::new(7).unwrap())
+            .unwrap();
+        let next = START.successor().unwrap();
+        wire.borrow_mut()
+            .push(&server(next, MODERN_COMMAND, b"next"));
+        assert!(matches!(driver.step_request(BINDING), Ok(Step::Command(_))));
+        assert_eq!(&wire.borrow().writes[2][8..13], &[0, 0, 0, 7, 6]);
+        assert_eq!(
+            driver.confirm_client_id(BINDING, NonZeroU16::new(second).unwrap()),
+            Err(Error::Unsettled)
+        );
+        assert_eq!(driver.at_boundary(BINDING), Err(Error::Closed));
+    }
+}
+
+#[test]
 fn strict_phase_rejects_prefix_until_all_fragments_have_been_written() {
     let wire = RefCell::new(Wire::default());
     let mut driver = owner(&wire);

@@ -29,8 +29,8 @@ const START: Position = Position {
 };
 const END: Duration = Duration::from_secs(3);
 
-fn frames() -> CommandsWithAcks {
-    CommandsWithAcks::new([42; 64].into(), 1, START, START, START, START)
+fn frames(client_id: u16) -> CommandsWithAcks {
+    CommandsWithAcks::new([42; 64].into(), client_id, START, START, START, START)
 }
 
 // SHA-256([0x30, type nibble] || 7u32.to_be_bytes() || [42; 64]).
@@ -59,16 +59,20 @@ fn packet(id: u16, kind: u8, payload: &[u8]) -> Vec<u8> {
     [tag.as_slice(), &header, &body].concat()
 }
 
-fn client_command(bytes: &[u8], position: u16) -> Vec<u8> {
+fn client_packet(bytes: &[u8], position: u16, client_id: u16, kind: u8) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+
     // Same fixture in the client direction (0x31).
-    let mut digest = [
-        250, 214, 205, 180, 62, 84, 170, 36, 56, 122, 177, 29, 139, 48, 200, 145, 174, 157, 247,
-        196, 114, 103, 137, 192, 58, 132, 118, 203, 245, 224, 162, 214,
-    ];
+    let mut digest = Sha256::new()
+        .chain_update([0x31, kind & 0x0f])
+        .chain_update(START.generation.to_be_bytes())
+        .chain_update([42; 64])
+        .finalize();
     let (tag, packet) = bytes.split_at(8);
     let (header, ciphertext) = packet.split_at(5);
     let [hi, lo] = position.to_be_bytes();
-    assert_eq!(header, &[hi, lo, 0, 1, 0x22]);
+    let [client_hi, client_lo] = client_id.to_be_bytes();
+    assert_eq!(header, &[hi, lo, client_hi, client_lo, kind]);
     digest[0] ^= header[0];
     digest[1] ^= header[1];
     let cipher = Eax::<Aes128, U8>::new_from_slice(&digest[..16]).unwrap();
@@ -80,7 +84,7 @@ fn client_command(bytes: &[u8], position: u16) -> Vec<u8> {
 }
 
 fn assert_client_init(bytes: &[u8]) {
-    let body = client_command(bytes, START.packet_id);
+    let body = client_packet(bytes, START.packet_id, 0, 0x22);
     let command = std::str::from_utf8(&body).unwrap();
     assert!(command.starts_with(r"clientinit client_nickname=Synthetic\stest "));
     assert!(command.contains(" client_platform=Android "));
@@ -124,6 +128,7 @@ fn input(auth: &Authentication) -> Result<ClientInput<'static>, client_init::Err
 
 #[derive(Default)]
 struct Wire {
+    client_id: u16,
     live: Cell<Option<Current>>,
     route: Cell<Option<Route>>,
     withdraw_route: Cell<bool>,
@@ -181,7 +186,7 @@ impl Wire {
         }));
         Session {
             setup,
-            transport: Established::new(frames(), binding, END, self).unwrap(),
+            transport: Established::new(frames(self.client_id), binding, END, self).unwrap(),
             binding,
             deadline: END,
         }
@@ -745,6 +750,110 @@ const OTHER: &[u8] =
     b"notifycliententerview clid=8 ctid=4 client_nickname=Peer client_type=0 client_unique_identifier=peer";
 
 #[test]
+fn admission_changes_only_new_headers_while_both_retry_windows_are_live() {
+    check(|setup, auth| {
+        let wire = Wire::default();
+        let mut login = wire.login(setup, auth);
+        assert!(matches!(login.step(id(1)), Ok(Step::Progress)));
+        wire.block_write.set(Some(2));
+        let init = b"initserver clid=9 aclid=4660";
+        wire.command(0, init);
+        let Step::BlockedUntil(retry) = login.step(id(1)).unwrap() else {
+            panic!("admission must wait for the ACK write");
+        };
+        wire.live.set(Some(Current {
+            now: retry,
+            ..wire.live.get().unwrap()
+        }));
+        assert!(matches!(
+            login.step(id(1)),
+            Ok(Step::Frame(Frame {
+                incoming: Incoming::WelcomeAdmitted(_),
+                ..
+            }))
+        ));
+        wire.command(0, init);
+        assert!(matches!(login.step(id(2)), Ok(Step::Progress)));
+        assert!(matches!(login.step(id(2)), Ok(Step::Progress)));
+        wire.command(1, ROOM);
+        assert!(matches!(login.step(id(2)), Ok(Step::Collecting)));
+
+        let writes = wire.writes.borrow();
+        assert_eq!(writes.len(), 6);
+        assert_client_init(&writes[0]);
+        assert_eq!(client_packet(&writes[1], 31, 0, 6), [0, 31]);
+        assert_eq!(writes[2], writes[1]); // blocked ACK
+        assert_eq!(writes[3], writes[1]); // duplicate initserver
+        assert_eq!(writes[4], writes[0]); // overdue clientinit
+        assert_eq!(client_packet(&writes[5], 32, 0x1234, 6), [0, 32]);
+    });
+}
+
+#[test]
+fn preassigned_transport_must_match_and_new_initserver_commands_are_terminal() {
+    let conflict = b"initserver aclid=8".as_slice();
+    for (client_id, repeat) in [(0, INIT), (0, conflict), (7, INIT), (8, INIT)] {
+        check(|setup, auth| {
+            let wire = Wire {
+                client_id,
+                ..Wire::default()
+            };
+            let mut login = wire.login(setup, auth);
+            assert!(matches!(login.step(id(1)), Ok(Step::Progress)));
+            wire.command(0, INIT);
+            let admission = login.step(id(1));
+            assert_eq!(
+                client_packet(&wire.writes.borrow()[1], 31, client_id, 6),
+                [0, 31]
+            );
+            if client_id == 8 {
+                assert_eq!(
+                    admission.err(),
+                    Some(Error::Transport(established::Error::Stale))
+                );
+            } else {
+                assert!(matches!(admission, Ok(Step::Frame(_))));
+                wire.command(1, repeat);
+                assert_eq!(
+                    login.step(id(2)).err(),
+                    Some(Error::Welcome(welcome::Error::Unexpected))
+                );
+                assert_eq!(client_packet(&wire.writes.borrow()[2], 32, 7, 6), [0, 32]);
+            }
+            assert_eq!(login.step(id(3)).err(), Some(Error::Closed));
+        });
+    }
+}
+
+#[test]
+fn setup_loss_after_the_initserver_ack_suppresses_admission() {
+    check(|setup, auth| {
+        let wire = Wire::default();
+        let mut login = Login::start(
+            wire.session(setup, auth),
+            auth,
+            &build(),
+            "test",
+            || {
+                let mut current = wire.live.get()?;
+                if wire.writes.borrow().len() == 2 {
+                    current.fingerprint = PeerFingerprint::new([6; 32]);
+                }
+                Some(current)
+            },
+            |_, _, _| true,
+            input,
+        )
+        .unwrap();
+        assert!(matches!(login.step(id(1)), Ok(Step::Progress)));
+        wire.command(0, INIT);
+        assert_eq!(login.step(id(1)).err(), Some(Error::Stale));
+        assert_eq!(login.step(id(2)).err(), Some(Error::Closed));
+        assert_eq!(wire.writes.borrow().len(), 2);
+    });
+}
+
+#[test]
 fn encrypted_welcome_reaches_driver_and_preserves_transport_and_membership_origin() {
     for boundary in ["absent", "before", "after"] {
         let wire = Wire::default();
@@ -826,7 +935,10 @@ fn encrypted_welcome_reaches_driver_and_preserves_transport_and_membership_origi
             transport.step(binding()),
             Ok(established::Step::Progress)
         ));
-        assert_eq!(&wire.writes.borrow().last().unwrap()[8..10], &[0, 32]);
+        assert_eq!(
+            client_packet(wire.writes.borrow().last().unwrap(), 32, 7, 0x22),
+            b"next"
+        );
     }
 }
 
@@ -1234,7 +1346,7 @@ fn handoff(case: &str, rejection: Option<established::Error>, change: Option<&[u
     let mut channel = bridge.channel.take().unwrap();
     assert!(matches!(channel.step(), Ok(channel::Step::Progress)));
     assert_eq!(
-        client_command(&wire.writes.borrow()[setup_writes + 1], 32),
+        client_packet(&wire.writes.borrow()[setup_writes + 1], 32, 7, 0x22),
         b"sendtextmessage targetmode=2 msg=next return_code=2"
     );
     for (position, wake) in [(31, Duration::from_millis(251)), (33, END)] {
@@ -1250,7 +1362,7 @@ fn handoff(case: &str, rejection: Option<established::Error>, change: Option<&[u
     };
     assert_eq!(
         &wire.writes.borrow()[setup_writes + 2][8..13],
-        &[0, 31 + offset as u8, 0, 1, 6]
+        &[0, 31 + offset as u8, 0, 7, 6]
     );
     assert_eq!((frame.context, frame.sequence), (issued, sequence));
     queue.borrow_mut().push_back(frame);
@@ -1507,8 +1619,8 @@ fn host_quit_uses_next_command_once_even_with_pending_ack_or_blocked_write() {
             assert_eq!(login.step(id(2)).err(), Some(Error::Closed));
             let writes = wire.writes.borrow();
             assert_eq!(writes.len(), count + 2);
-            assert_eq!(writes[count][12], 6);
-            let quit = client_command(&writes[count + 1], START.packet_id + count as u16);
+            assert_eq!(client_packet(&writes[count], 31, 0, 6), [0, 31]);
+            let quit = client_packet(&writes[count + 1], START.packet_id + count as u16, 0, 0x22);
             assert_eq!(quit, b"clientdisconnect reasonid=8 reasonmsg=Shutdown");
         });
     }

@@ -327,8 +327,20 @@ impl<P: Port, A: FnMut() -> Option<Current>> Login<P, A> {
                     }
                     Err(error) => return Err(Error::Welcome(error)),
                 };
-                if matches!(decoded, welcome::Step::Complete(_)) {
-                    self.tree_complete = true;
+                match &decoded {
+                    welcome::Step::Admitted(_) => {
+                        self.guard.check()?;
+                        let assigned = active
+                            .welcome
+                            .assigned_client_id(active.token)
+                            .map_err(Error::Welcome)?;
+                        active
+                            .transport
+                            .confirm_client_id(active.binding, assigned)
+                            .map_err(Error::Transport)?;
+                    }
+                    welcome::Step::Complete(_) => self.tree_complete = true,
+                    welcome::Step::Collecting => {}
                 }
                 match decoded.incoming() {
                     None => Step::Collecting,
