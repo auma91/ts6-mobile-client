@@ -13,6 +13,7 @@ const APPROVED: [u8; 32] = [
     112, 125, 4, 59, 165, 27, 195, 46, 73, 151, 27, 172, 59, 76, 143, 98, 13, 51, 168, 171, 46, 70,
     94, 169, 61, 5, 252, 165, 205, 233, 214, 206,
 ];
+const DESTINATION: &str = "192.0.2.40:9987";
 
 fn manifest() -> String {
     format!(
@@ -45,6 +46,71 @@ fn windows_profile_preserves_approved_fields_and_checks_executable_target() {
     assert_eq!(profile.revision, 81);
     assert_eq!(profile.trust().pin, hex(PIN).unwrap());
     assert_eq!(profile.trust().authorized_root, &point(1));
+}
+
+#[test]
+fn local_config_requires_windows() {
+    let destination = DESTINATION.parse().unwrap();
+    let parsed = Profile::from_local_config(manifest().as_bytes(), destination);
+    if cfg!(target_os = "windows") {
+        let profile = parsed.unwrap();
+        assert_eq!(profile.endpoint(), destination);
+        assert_eq!(profile.identity_level(), 0);
+    } else {
+        assert_eq!(parsed.err(), Some(Error::Platform));
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn local_config_rejects_endpoint_substitution() {
+    let text = manifest();
+    let destination = DESTINATION.parse().unwrap();
+    for replacement in ["192.0.2.41:9987", "192.0.2.40:9988", "[2001:db8::1]:9987"] {
+        let changed = text.replace(DESTINATION, replacement);
+        assert_eq!(
+            Profile::from_local_config(changed.as_bytes(), destination).err(),
+            Some(Error::Endpoint)
+        );
+    }
+
+    let v2 = text
+        .replace("ts6-profile-v1", "ts6-profile-v2")
+        .replace(DESTINATION, "[2001:db8::1]:9987");
+    let v2 = format!("{v2}identity_level=8\n");
+    let destination = "[2001:db8::1]:9987".parse().unwrap();
+    let profile = Profile::from_local_config(v2.as_bytes(), destination).unwrap();
+    assert_eq!(profile.endpoint(), destination);
+    assert_eq!(profile.identity_level(), 8);
+    let scoped = "[2001:db8::1%2]:9987".parse().unwrap();
+    assert_eq!(
+        Profile::from_local_config(v2.as_bytes(), scoped).err(),
+        Some(Error::Endpoint)
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn local_config_requires_all_build_and_trust_fields() {
+    let text = manifest();
+    let destination = DESTINATION.parse().unwrap();
+    for key in [
+        "version=",
+        "revision=",
+        "signature=",
+        "pin=",
+        "authorized_root=",
+    ] {
+        let incomplete: String = text
+            .split_inclusive('\n')
+            .filter(|line| !line.starts_with(key))
+            .collect();
+        assert_eq!(
+            Profile::from_local_config(incomplete.as_bytes(), destination).err(),
+            Some(Error::Format),
+            "missing {key}"
+        );
+    }
 }
 
 #[test]
@@ -90,8 +156,15 @@ fn requires_both_windows_host_and_windows_manifest() {
     }
 }
 
-// Give malformed synthetic cases matching digests to exercise the inner guards.
 fn rejects(bytes: &[u8], expected: Error) {
+    #[cfg(target_os = "windows")]
+    assert_eq!(
+        Profile::from_local_config(bytes, DESTINATION.parse().unwrap())
+            .err()
+            .as_ref(),
+        Some(&expected)
+    );
+    // Give the synthetic case a matching receipt to exercise field validation.
     let digest = Sha256::digest(bytes).into();
     assert_eq!(
         Profile::parse_for_host(bytes, &digest, "windows").err(),
