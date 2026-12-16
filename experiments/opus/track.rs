@@ -1,0 +1,230 @@
+//! Compare received observations against a bounded ledger of locally encoded
+//! speech. Only the ledger's own bytes go to libopus, never callback buffers.
+use super::{
+    generated::{level, matches_speech, sources},
+    LocalEncoder, MAX_BYTES, RATE,
+};
+use audiopus::{coder::Decoder, packet::Packet, Channels};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+use ts6_audio::{PcmFrame, FRAME_SAMPLES};
+
+const MAX_DELAY: Duration = Duration::from_millis(250);
+const MAX_PENDING: usize = 16;
+
+struct Sent {
+    index: usize,
+    at: Instant,
+    bytes: Vec<u8>,
+}
+
+pub struct Track {
+    frames: Vec<PcmFrame>,
+    expected: Vec<f64>,
+    other: Vec<f64>,
+    next: usize,
+    observed: Vec<f64>,
+    count: usize,
+    delay: Duration,
+    previous: Option<u16>,
+    encoder: LocalEncoder,
+    decoder: Decoder,
+    pending: VecDeque<Sent>,
+    failed: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Report {
+    pub sent: usize,
+    pub matched: usize,
+    pub max_delay: Duration,
+}
+
+impl Track {
+    /// Only the two fixed phrases are available to the sender.
+    pub fn pair() -> Option<[Self; 2]> {
+        if audiopus::version() != "libopus 1.6.1" {
+            return None;
+        }
+        let [a, b] = sources()?;
+        let levels = |v: &[PcmFrame]| v.iter().map(level).collect::<Vec<_>>();
+        let (x, y) = (levels(&a), levels(&b));
+        if !matches_speech(&x, &y, &x) || !matches_speech(&y, &x, &y) {
+            return None;
+        }
+        Some([Self::new(a, x.clone(), y.clone())?, Self::new(b, y, x)?])
+    }
+    fn new(frames: Vec<PcmFrame>, expected: Vec<f64>, other: Vec<f64>) -> Option<Self> {
+        Some(Self {
+            observed: vec![0.0; frames.len()],
+            frames,
+            expected,
+            other,
+            next: 0,
+            count: 0,
+            delay: Duration::ZERO,
+            previous: None,
+            encoder: LocalEncoder::new().ok()?,
+            decoder: Decoder::new(RATE, Channels::Mono).ok()?,
+            pending: VecDeque::with_capacity(MAX_PENDING),
+            failed: false,
+        })
+    }
+
+    pub fn next_frame(&self) -> Option<&PcmFrame> {
+        self.frames.get(self.next)
+    }
+
+    /// Called inside the project's authorized capture handoff. Stop the run
+    /// if the SDK rejects the returned payload, without resubmission.
+    pub fn encode(&mut self, pcm: &PcmFrame, at: Instant) -> Option<Vec<u8>> {
+        if self.failed {
+            return None;
+        }
+        self.failed = true;
+        if self.next_frame()? != pcm || self.pending.len() >= MAX_PENDING {
+            return None;
+        }
+        let mut out = [0; MAX_BYTES];
+        let size = self.encoder.encode(pcm, &mut out)?;
+        let bytes = out[..size].to_vec();
+        self.pending.push_back(Sent {
+            index: self.next,
+            at,
+            bytes: bytes.clone(),
+        });
+        self.next += 1;
+        self.failed = false;
+        Some(bytes)
+    }
+
+    /// Fail closed on unsolicited, late, reordered or repeated observations.
+    /// A sequence is meaningful only within the original SDK session.
+    pub fn observe(&mut self, bytes: &[u8], sequence: u16, arrival: Instant) -> Option<()> {
+        if self.failed {
+            return None;
+        }
+        self.failed = true;
+        // Identical silence frames can straddle a loss. After the first
+        // observation the SDK sequence fixes the exact pending position.
+        let index = match self.previous {
+            Some(last) => usize::from(sequence.wrapping_sub(last).checked_sub(1)?),
+            None => self.pending.iter().position(|sent| sent.bytes == bytes)?,
+        };
+        if self.pending.get(index)?.bytes != bytes {
+            return None;
+        }
+        self.pending.drain(..index);
+        let sent = self.pending.pop_front()?;
+        let delay = arrival.checked_duration_since(sent.at)?;
+        if delay > MAX_DELAY {
+            return None;
+        }
+        let mut pcm = [0; FRAME_SAMPLES];
+        let packet = Packet::try_from(sent.bytes.as_slice()).ok()?;
+        if self
+            .decoder
+            .decode(Some(packet), pcm.as_mut_slice().try_into().ok()?, false)
+            .ok()?
+            != FRAME_SAMPLES
+        {
+            return None;
+        }
+        self.observed[sent.index] = level(&pcm);
+        self.previous = Some(sequence);
+        self.count += 1;
+        self.delay = self.delay.max(delay);
+        self.failed = false;
+        Some(())
+    }
+
+    /// Require the complete source, at least 95% of its frames and an
+    /// envelope that matches the other client's intended phrase.
+    pub fn finish(self) -> Option<Report> {
+        if self.failed
+            || self.next == 0
+            || self.next != self.frames.len()
+            || self.count * 100 < self.next * 95
+            || !matches_speech(&self.expected, &self.other, &self.observed)
+        {
+            return None;
+        }
+        Some(Report {
+            sent: self.next,
+            matched: self.count,
+            max_delay: self.delay,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> Track {
+        assert_eq!(audiopus::version(), "libopus 1.6.1");
+        Track::new(
+            vec![[1000; FRAME_SAMPLES]; 2],
+            vec![1000.0; 2],
+            vec![0.0; 2],
+        )
+        .unwrap()
+    }
+    #[test]
+    fn reject_foreign_or_repeated_frames_before_decoding() {
+        let now = Instant::now();
+        let mut track = fixture();
+        assert!(track.encode(&[0; FRAME_SAMPLES], now).is_none());
+        assert!(track.finish().is_none());
+        let mut track = fixture();
+        let packet = track.encode(&[1000; FRAME_SAMPLES], now).unwrap();
+        assert!(track.observe(&[0xff], 1, now).is_none());
+        assert!(track.observe(&packet, 1, now).is_none());
+        assert_eq!(track.count, 0);
+        let mut track = fixture();
+        let packet = track.encode(&[1000; FRAME_SAMPLES], now).unwrap();
+        track.observe(&packet, 7, now).unwrap();
+        let next = track.encode(&[1000; FRAME_SAMPLES], now).unwrap();
+        assert!(track.observe(&next, 7, now).is_none());
+        assert_eq!(track.count, 1);
+    }
+    #[test]
+    fn stale_or_unobserved_packets_cannot_pass() {
+        let now = Instant::now();
+        let mut track = fixture();
+        let packet = track.encode(&[1000; FRAME_SAMPLES], now).unwrap();
+        assert!(track
+            .observe(&packet, 1, now + MAX_DELAY + Duration::from_millis(1))
+            .is_none());
+        assert!(track.finish().is_none());
+        let mut missing = fixture();
+        while let Some(pcm) = missing.next_frame().copied() {
+            missing.encode(&pcm, now).unwrap();
+        }
+        assert!(missing.finish().is_none());
+    }
+
+    #[test]
+    #[ignore = "coordinator only, local Windows speech synthesis to memory"]
+    fn speech_pair_is_distinct_and_handles_bounded_loss() {
+        let tracks = Track::pair().unwrap();
+        for mut track in tracks {
+            let mut seq = u16::MAX;
+            let start = Instant::now();
+            while let Some(pcm) = track.next_frame().copied() {
+                let at = start + Duration::from_millis(track.next as u64 * 20);
+                let packet = track.encode(&pcm, at).unwrap();
+                if track.next % 40 != 11 {
+                    track
+                        .observe(&packet, seq, at + Duration::from_millis(50))
+                        .unwrap();
+                }
+                seq = seq.wrapping_add(1);
+            }
+            let report = track.finish().unwrap();
+            assert!(report.matched < report.sent);
+            assert_eq!(report.max_delay, Duration::from_millis(50));
+        }
+    }
+}
