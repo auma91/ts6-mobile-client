@@ -100,7 +100,9 @@ impl Track {
 
     /// Fail closed on unsolicited, late, reordered or repeated observations.
     /// A sequence is meaningful only within the original SDK session.
-    pub fn observe(&mut self, bytes: &[u8], sequence: u16, arrival: Instant) -> Option<()> {
+    /// Return only PCM decoded from our own verified ledger entry for the
+    /// memory-only playback check. Never pass a callback buffer to libopus.
+    pub fn observe(&mut self, bytes: &[u8], sequence: u16, arrival: Instant) -> Option<PcmFrame> {
         if self.failed {
             return None;
         }
@@ -132,7 +134,7 @@ impl Track {
         self.count += 1;
         self.delay = self.delay.max(delay);
         self.failed = false;
-        Some(())
+        Some(pcm)
     }
 
     /// Require the complete source, at least 95% of its frames and an
