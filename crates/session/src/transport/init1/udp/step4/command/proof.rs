@@ -5,6 +5,9 @@ use super::{
 use crate::transport::init1::udp::Mode;
 use std::io::ErrorKind;
 
+mod connected;
+pub use connected::UdpSetupClock;
+
 #[cfg(test)]
 mod tests;
 
@@ -21,6 +24,7 @@ type ProofOutput<C> = (UdpProofHandoff<C>, Ack);
 /// One disposable proof on the original setup socket. Drop to cancel.
 pub struct UdpProof<C, A> {
     active: Option<Proof<C, UdpSocket, A>>,
+    local: Option<SocketAddr>,
 }
 
 impl<C: Clock> UdpCommandHandoff<C> {
@@ -38,8 +42,13 @@ impl<C: Clock> UdpCommandHandoff<C> {
         activation: A,
     ) -> Result<UdpProof<C, A>, Failure> {
         let held = self.held.ok_or(Failure::InvalidState)?;
+        let local = match held.bound.mode {
+            Mode::Connected => Some(held.bound.local_addr()?),
+            Mode::Loopback => None,
+        };
         Ok(UdpProof {
             active: Some(Proof::new(held, clientek, activation)?),
+            local,
         })
     }
 }
@@ -58,17 +67,36 @@ impl<C: Clock, A: FnMut() -> Option<(Attempt, SocketAddr)>> UdpProof<C, A> {
         &mut self,
         approve: impl FnMut(Attempt, SocketAddr) -> bool,
     ) -> Poll<Result<ProofOutput<C>, Failure>> {
-        Proof::poll(&mut self.active, approve)
-            .map_ok(|(held, ack)| (UdpProofHandoff { held: Some(held) }, ack))
+        Proof::poll(&mut self.active, approve).map_ok(|(held, ack)| {
+            (
+                UdpProofHandoff {
+                    held: Some(held),
+                    local: self.local,
+                    origin: std::sync::Arc::new(()),
+                    verified: None,
+                },
+                ack,
+            )
+        })
     }
 }
 
 /// Holds the original socket after one ACK candidate. Grants no peer trust.
 pub struct UdpProofHandoff<C> {
     held: Option<CommandSocket<C, UdpSocket>>,
+    local: Option<SocketAddr>,
+    origin: std::sync::Arc<()>,
+    verified: Option<crate::transport::SetupToken>,
 }
 
 impl<C: Clock> UdpProofHandoff<C> {
+    /// A non-authorizing witness for state split off this particular handoff.
+    /// Compare with Weak::ptr_eq before reuniting it. A retained weak reference
+    /// prevents address reuse even if the first socket has already closed.
+    pub fn origin(&self) -> std::sync::Weak<()> {
+        std::sync::Arc::downgrade(&self.origin)
+    }
+
     /// Recheck the original scope, peer and deadline. An error closes the socket.
     pub fn check_live(&mut self, attempt: Attempt, endpoint: SocketAddr) -> Result<(), Failure> {
         CommandSocket::check_live(&mut self.held, attempt, endpoint)
@@ -186,4 +214,21 @@ impl<C: Clock, S: Datagram, A: FnMut() -> Option<(Attempt, SocketAddr)>> Proof<C
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_closed_handoff_cannot_be_replaced_with_identical_coordinates() {
+    let fresh = || UdpProofHandoff::<UdpSetupClock> {
+        held: None,
+        local: Some(([127, 0, 0, 1], 9987).into()),
+        origin: std::sync::Arc::new(()),
+        verified: None,
+    };
+    let first = fresh();
+    let origin = first.origin();
+    assert!(origin.ptr_eq(&first.origin()));
+    drop(first);
+    let replacement = fresh();
+    assert!(!origin.ptr_eq(&replacement.origin()));
 }

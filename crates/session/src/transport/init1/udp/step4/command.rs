@@ -14,7 +14,7 @@ const C2S_TYPE_OFFSET: usize = 12;
 const ACK_TYPE: u8 = 6;
 
 mod proof;
-pub use proof::{UdpProof, UdpProofHandoff};
+pub use proof::{UdpProof, UdpProofHandoff, UdpSetupClock};
 
 #[cfg(test)]
 mod tests;
