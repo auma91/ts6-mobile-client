@@ -542,7 +542,27 @@ fn expand(
                         progress.push("Expansion fields rejected.");
                     }
                 })?;
+            let inputs = expansion.inputs(attempt, from)?;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| Failure::Timeout)?
+                .as_secs();
+            use ts6_peer_proof::{inspect_untrusted_encoding, Error};
+            let diagnostic = match inspect_untrusted_encoding(
+                &inputs.omega,
+                &inputs.proof,
+                &inputs.license,
+                now,
+            ) {
+                Ok(()) => "Expansion encodings supported. No trust decision.",
+                Err(Error::InvalidKey) => "Unsupported server key encoding.",
+                Err(Error::InvalidSignature) => "Unsupported signature encoding.",
+                Err(Error::InvalidPoint) => "Unsupported license point.",
+                Err(Error::InvalidWindow) => "License window outside local clock.",
+                Err(_) => "Unsupported license encoding.",
+            };
             expansion.inputs(attempt, from)?;
+            progress.push(diagnostic);
             return Ok(Outcome::Complete);
         }
     }
@@ -664,6 +684,10 @@ fn expansion_case(flood: bool, expected: Outcome) {
             .filter(|event| **event == "Opening fragment acknowledged.")
             .count(),
         if flood { 0 } else { 2 }
+    );
+    assert_eq!(
+        progress.contains(&"Unsupported server key encoding."),
+        !flood
     );
     worker.join().unwrap();
 }
