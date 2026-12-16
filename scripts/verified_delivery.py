@@ -255,7 +255,7 @@ def verify(number, head, base, review_id=None, *, record=None):
     check_ancestry(base, head)
     tree = api(f"git/trees/{head}")
     require(not tree["truncated"], "Incomplete root tree")
-    required = {"repository-setup"}
+    required = {"repository-setup", "repository-setup-windows"}
     paths = {item["path"] for item in tree["tree"]}
     for path, job in (("Cargo.toml", "session-contract"), ("qa", "synthetic-profiles"),
                       ("android", "android-preview")):
