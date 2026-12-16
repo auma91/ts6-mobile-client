@@ -111,8 +111,20 @@ fn parse(command: &[u8], alpha: [u8; 10]) -> Option<UntrustedInputs> {
     let line = std::str::from_utf8(command).ok()?;
     let body = line.strip_prefix("initivexpand2 ")?;
     let mut fields = BTreeMap::new();
-    for field in body.split(' ') {
-        let (key, value) = field.split_once('=')?;
+    let mut tokens = body.split(' ').peekable();
+    let mut extension = false;
+    while let Some(field) = tokens.next() {
+        let (key, value) = match field.split_once('=') {
+            Some(pair) => pair,
+            None if !extension
+                && tokens.peek().is_some()
+                && !matches!(field, "l" | "omega" | "proof" | "beta" | "initivexpand2") =>
+            {
+                extension = true;
+                (field, "")
+            }
+            None => return None,
+        };
         let mut name = key.bytes();
         if fields.len() >= MAX_FIELDS
             || !name.next()?.is_ascii_lowercase()
