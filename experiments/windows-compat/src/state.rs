@@ -101,14 +101,18 @@ impl Transport for Port<'_> {
     }
 }
 
-pub(super) async fn admit(
-    client: &Client,
-    handle: Id,
-    clock: Elapsed,
-    mute: &Mute,
-    deadline: tokio::time::Instant,
-    plan: Option<channel::Plan<'_>>,
-) -> Run {
+struct Projection<'a> {
+    active: Active<'a>,
+    rooms: Vec<Room>,
+    names: BTreeMap<Id, DisplayName>,
+    members: Vec<Member>,
+    uids: BTreeMap<String, MemberId>,
+    local: MemberId,
+    unavailable: usize,
+    incomplete_room: bool,
+}
+
+fn project(client: &Client, handle: Id) -> Result<Projection<'_>, &'static str> {
     let rev = client.view_revision();
     let room = Id::new(client.channel_id()).ok_or("missing_room")?;
     let own = client.client_id();
@@ -186,6 +190,45 @@ pub(super) async fn admit(
         });
     }
     let local = local.ok_or("self_absent")?;
+    if !active.current() {
+        return Err("unstable_view");
+    }
+    Ok(Projection {
+        active,
+        rooms,
+        names,
+        members,
+        uids,
+        local,
+        unavailable,
+        incomplete_room,
+    })
+}
+
+#[cfg(feature = "lab-speech")]
+pub(crate) mod speech;
+
+pub(super) async fn admit(
+    client: &Client,
+    handle: Id,
+    clock: Elapsed,
+    mute: &Mute,
+    deadline: tokio::time::Instant,
+    plan: Option<channel::Plan<'_>>,
+) -> Run {
+    let Projection {
+        active,
+        rooms,
+        names,
+        members,
+        uids,
+        local,
+        unavailable,
+        incomplete_room,
+    } = project(client, handle)?;
+    let Active {
+        scope, room, own, ..
+    } = active;
     let quit = Cell::new(false);
     let outbox = channel::Outbox::default();
     let port = Port {
