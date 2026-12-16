@@ -69,7 +69,7 @@ impl Window<'_> {
     async fn prepare(&self) -> Checked<[u64; 2]> {
         for c in self.clients {
             let cancel = self.cancel.clone();
-            c.on_own_permissions_changed(Arc::new(move |_| cancel.revoke()));
+            c.on_own_permissions_changed(Arc::new(move |_| cancel.permissions_changed()));
         }
         self.check()?;
         for c in self.clients {
@@ -408,5 +408,7 @@ mod tests {
         assert!(after_mute(&cancel, Instant::now(), Ok(())).is_err());
         assert!(after_mute(&cancel, until, Err("scope")).is_err());
         assert!(authorize(&cancel, until).is_err());
+        cancel.permissions_changed();
+        assert!(after_mute(&cancel, until, Ok(())).is_err());
     }
 }
