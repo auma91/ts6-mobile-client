@@ -1,5 +1,5 @@
 use super::*;
-use std::net::SocketAddrV6;
+use std::{net::SocketAddrV6, num::NonZeroU32};
 
 const LOCAL: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000);
 
@@ -31,17 +31,45 @@ fn connected_io() -> Rc<RefCell<Io>> {
     }))
 }
 
+fn revision_opening(time: &Time) -> Opening<Time> {
+    let revision = NonZeroU32::new(81).unwrap();
+    if cfg!(windows) {
+        let mut resolver = resolver(time);
+        resolve(&mut resolver);
+        resolver
+            .begin_clientek(ATTEMPT.epoch, ENDPOINT, revision, 120, NONCE)
+            .unwrap()
+    } else {
+        Opening::from_revision(
+            time.clone(),
+            ATTEMPT,
+            ENDPOINT,
+            DEADLINE,
+            revision,
+            120,
+            NONCE,
+        )
+    }
+}
+
 impl Fixture {
     pub(in crate::transport::init1::udp) fn connected() -> Self {
         let time = Time::default();
+        let opening = opening(&time, ENDPOINT);
+        Self::adopt(time, opening, Mode::Connected)
+    }
+
+    pub(in crate::transport::init1::udp) fn clientek() -> Self {
+        let time = Time::default();
+        let opening = revision_opening(&time);
+        Self::adopt(time, opening, Mode::ClientEk)
+    }
+
+    fn adopt(time: Time, opening: Opening<Time>, mode: Mode) -> Self {
         let io = connected_io();
-        let exchange = Exchange::adopt_connected(
-            opening(&time, ENDPOINT),
-            ATTEMPT,
-            ENDPOINT,
-            FakeSocket(io.clone()),
-        )
-        .unwrap();
+        let exchange =
+            Exchange::adopt_connected(opening, ATTEMPT, ENDPOINT, FakeSocket(io.clone()), mode)
+                .unwrap();
         assert!(io.borrow().nonblocking);
         assert!(io.borrow().sends.is_empty());
         assert_eq!(io.borrow().receives, 0);
@@ -60,12 +88,37 @@ fn rejects(
     io: Rc<RefCell<Io>>,
     expected: Failure,
 ) {
-    let result = Exchange::adopt_connected(opening, attempt, endpoint, FakeSocket(io.clone()));
+    let result = Exchange::adopt_connected(
+        opening,
+        attempt,
+        endpoint,
+        FakeSocket(io.clone()),
+        Mode::Connected,
+    );
     assert_eq!(result.err(), Some(expected));
     let io = io.borrow();
     assert!(io.dropped);
     assert!(io.sends.is_empty());
     assert_eq!(io.receives, 0);
+}
+
+#[test]
+fn connected_adoption_rejects_mismatched_build_provenance_before_io() {
+    let time = Time::default();
+    for (opening, mode) in [
+        (revision_opening(&time), Mode::Connected),
+        (opening(&time, ENDPOINT), Mode::ClientEk),
+    ] {
+        let io = connected_io();
+        let result =
+            Exchange::adopt_connected(opening, ATTEMPT, ENDPOINT, FakeSocket(io.clone()), mode);
+        assert_eq!(result.err(), Some(Failure::InvalidState));
+        let io = io.borrow();
+        assert!(!io.nonblocking);
+        assert_eq!(io.receives, 0);
+        assert!(io.sends.is_empty());
+        assert!(io.dropped);
+    }
 }
 
 #[test]

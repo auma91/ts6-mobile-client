@@ -748,6 +748,34 @@ fn resolver_binds_server_epoch_and_handle_and_consumes_exact_preview_once() {
 }
 
 #[test]
+fn clientek_consumes_only_the_exact_preview_and_keeps_its_setup_cutoff() {
+    let (mut resolver, lab) = setup("192.0.2.7:9987");
+    let attempt = context(3).into();
+    let mut lookup = resolver.resolve(attempt, 15).unwrap();
+    assert_eq!(
+        resolver.poll_resolution(&mut lookup),
+        Poll::Ready(Ok((attempt, addr(9987))))
+    );
+    let revision = std::num::NonZeroU32::new(81).unwrap();
+    let mut begin = |epoch, peer| resolver.begin_clientek(epoch, peer, revision, 1, [7; 4]);
+    assert_eq!(begin(id(2), addr(9987)).err(), Some(Failure::Stale));
+    assert_eq!(begin(id(3), addr(9988)).err(), Some(Failure::Endpoint));
+    lab.time.set(14);
+    let opening = begin(id(3), addr(9987));
+    assert_eq!(begin(id(3), addr(9987)).err(), Some(Failure::Endpoint));
+    if !cfg!(windows) {
+        assert_eq!(opening.err(), Some(Failure::InvalidState));
+        return;
+    }
+    let mut opening = opening.unwrap();
+    let (peer, hello) = opening.outbound().unwrap().unwrap();
+    assert_eq!(peer, addr(9987));
+    assert_eq!(&hello[13..17], &revision.get().to_be_bytes());
+    lab.time.set(15);
+    assert_eq!(opening.outbound().err(), Some(Failure::Timeout));
+}
+
+#[test]
 fn inconsistent_driver_override_cannot_retarget_the_configured_endpoint() {
     let (resolver, lab) = setup("192.0.2.7:9991");
     let mut driver = Driver::new(Adapter(resolver, lab.clone()), lab.clone());
