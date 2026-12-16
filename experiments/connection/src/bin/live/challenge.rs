@@ -90,11 +90,22 @@ fn exchange(
     disposable: bool,
     progress: &mut Progress,
 ) -> Option<Outcome> {
+    let clock = Timer(Instant::now());
+    exchange_until(peer, revision, disposable, progress, &clock)
+        .or_else(|| (clock.now_ms() >= WINDOW_MS).then_some(Outcome::Timeout))
+}
+
+fn exchange_until(
+    peer: SocketAddr,
+    revision: std::num::NonZeroU32,
+    disposable: bool,
+    progress: &mut Progress,
+    clock: &Timer,
+) -> Option<Outcome> {
     let attempt = Attempt {
         server: NonZeroU64::MIN,
         epoch: NonZeroU64::MIN,
     };
-    let clock = Timer(Instant::now());
     let preview = Direct::preview(attempt, peer, clock.clone(), WINDOW_MS).ok()?;
     let peer = preview.endpoint();
     // This project's own build timestamp. Never substitute another client's revision.
@@ -114,7 +125,7 @@ fn exchange(
     socket.set_nonblocking(true).ok()?;
     socket.connect(peer).ok()?;
     let accepted = exchange_datagrams(
-        &clock,
+        clock,
         &mut probe,
         (attempt, peer),
         progress,
@@ -138,7 +149,14 @@ fn exchange(
         });
     }
     progress.push("Challenge accepted.");
-    expand(probe, attempt, peer, &socket, &clock, progress)
+    expansion_result(expand(probe, attempt, peer, &socket, clock, progress))
+}
+
+fn expansion_result(result: Result<Outcome, Failure>) -> Option<Outcome> {
+    match result {
+        Err(Failure::Timeout) => Some(Outcome::Timeout),
+        other => other.ok(),
+    }
 }
 
 fn exchange_datagrams(
@@ -409,33 +427,37 @@ fn expand(
     socket: &UdpSocket,
     clock: &Timer,
     progress: &mut Progress,
-) -> Option<Outcome> {
+) -> Result<Outcome, Failure> {
     let packet = &mut [0; 65536];
     use std::task::Poll;
     use ts6_command_frames::opening::{OpeningEvent, OpeningWithAcks};
-    let mut puzzle = probe.into_puzzle().ok()?;
+    let mut puzzle = probe.into_puzzle()?;
     let solved = loop {
         if clock.now_ms() >= WINDOW_MS {
-            return Some(Outcome::Timeout);
+            return Ok(Outcome::Timeout);
         }
         if let Poll::Ready(result) = puzzle.poll(64) {
-            break result.ok()?;
+            break result?;
         }
     };
-    let mut response = solved
-        .into_response(attempt, peer, &mut ts6_peer_proof::OsDisposable)
-        .ok()?;
-    let (to, bytes) = response.first(attempt, peer).ok()?;
+    let mut response = solved.into_response(attempt, peer, &mut ts6_peer_proof::OsDisposable)?;
+    let (to, bytes) = response.first(attempt, peer)?;
     let send = |data: &[u8]| {
-        (socket.peer_addr().ok()? == peer
-            && clock.now_ms() < WINDOW_MS
-            && socket.send(data).ok()? == data.len())
-        .then_some(())
+        if socket.peer_addr().map_err(|_| Failure::Lost)? != peer {
+            return Err(Failure::Endpoint);
+        }
+        if clock.now_ms() >= WINDOW_MS {
+            return Err(Failure::Timeout);
+        }
+        if socket.send(data).map_err(|_| Failure::Lost)? != data.len() {
+            return Err(Failure::Lost);
+        }
+        Ok(())
     };
     if to != peer {
-        return None;
+        return Err(Failure::Endpoint);
     }
-    drain_before_send(clock, || socket.recv_from(packet)).ok()?;
+    drain_before_send(clock, || socket.recv_from(packet))?;
     send(bytes)?;
     progress.push("Disposable step 4 sent.");
     // Public pre-key framing only. No key derivation or pin enrollment.
@@ -443,7 +465,7 @@ fn expand(
     let mut packets = 0;
     while clock.now_ms() < WINDOW_MS {
         if packets == 34 {
-            return Some(Outcome::PacketLimit);
+            return Ok(Outcome::PacketLimit);
         }
         let (n, from) = match socket.recv_from(packet) {
             Ok(pair) => pair,
@@ -451,7 +473,7 @@ fn expand(
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
             }
-            Err(_) => return None,
+            Err(_) => return Err(Failure::Lost),
         };
         if clock.now_ms() >= WINDOW_MS {
             break;
@@ -467,22 +489,36 @@ fn expand(
         {
             continue;
         }
-        let (event, ack) = receiver
-            .receive(&packet[..n])
-            .map_err(|_| progress.push("Opening frame rejected."))
-            .ok()?;
+        let (event, ack) = receiver.receive(&packet[..n]).map_err(|_| {
+            progress.push("Opening frame rejected.");
+            Failure::Protocol
+        })?;
         send(ack.as_bytes())?;
         progress.push("Opening fragment acknowledged.");
         if let OpeningEvent::Complete(command) = event {
             let expansion = response
                 .into_expansion(attempt, from, command.as_bytes())
-                .map_err(|_| progress.push("Expansion fields rejected."))
-                .ok()?;
-            expansion.inputs(attempt, from).ok()?;
-            return Some(Outcome::Complete);
+                .inspect_err(|error| {
+                    if *error == Failure::Protocol {
+                        progress.push("Expansion fields rejected.");
+                    }
+                })?;
+            expansion.inputs(attempt, from)?;
+            return Ok(Outcome::Complete);
         }
     }
-    Some(Outcome::Timeout)
+    Ok(Outcome::Timeout)
+}
+
+#[cfg(test)]
+#[test]
+fn timeout_inside_a_disposable_operation_survives_the_cli_boundary() {
+    assert_eq!(
+        expansion_result(Err(Failure::Timeout)),
+        Some(Outcome::Timeout)
+    );
+    assert_eq!(expansion_result(Err(Failure::Protocol)), None);
+    assert_eq!(expansion_result(Err(Failure::Lost)), None);
 }
 
 #[cfg(test)]
