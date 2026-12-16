@@ -343,6 +343,337 @@ fn completed_io_respects_the_original_setup_deadline() {
 }
 
 #[test]
+fn quit_observes_expiry_after_read_or_ack_but_never_authorizes_more_io() {
+    for ack in [false, true] {
+        for (closing, withdrawn) in [(false, false), (true, false), (true, true)] {
+            let mut fixture = Fixture::connected();
+            let (mut active, clock, live) = connected(&mut fixture);
+            if closing {
+                Link::sample_quit(&mut active, Duration::MAX, || Ok((live, clock.elapsed())))
+                    .unwrap();
+            }
+            let command = [1, 2, 3, 4, 5, 6, 7, 8, 0, 31, 0x22, 1];
+            fixture.queue(command.to_vec(), ENDPOINT);
+            // Advance the fake link's elapsed time at syscall return, without
+            // sleeping or changing the original deadline.
+            let expired = UdpSetupClock(Rc::new(Instant::now() - END));
+            let mut samples = 0;
+            let result = Link::checked(
+                &mut active,
+                Duration::MAX,
+                || {
+                    samples += 1;
+                    match samples {
+                        1 => Ok((live, clock.elapsed())),
+                        _ if withdrawn => Err(ErrorKind::PermissionDenied.into()),
+                        _ => Ok((live, expired.elapsed())),
+                    }
+                },
+                |link| {
+                    let result = if ack {
+                        link.send(&ACK)
+                    } else {
+                        link.receive().map(|(n, _)| n)
+                    };
+                    link.held.clock = expired.clone();
+                    result
+                },
+            );
+            assert_eq!(samples, 2);
+            if !closing || withdrawn {
+                let expected = if withdrawn {
+                    ErrorKind::PermissionDenied
+                } else {
+                    ErrorKind::TimedOut
+                };
+                assert_eq!(result.unwrap_err().kind(), expected);
+            } else {
+                assert_eq!(result.unwrap(), if ack { ACK.len() } else { command.len() });
+                let sample = || Ok((live, expired.elapsed()));
+                assert!(Link::sample_quit(&mut active, Duration::MAX, sample).unwrap() >= END);
+                let next: io::Result<()> =
+                    Link::checked(&mut active, Duration::MAX, sample, |_| {
+                        panic!("I/O after session expiry")
+                    });
+                assert_eq!(next.unwrap_err().kind(), ErrorKind::TimedOut);
+            }
+            assert!(active.is_none());
+            assert!(fixture.io.borrow().dropped);
+        }
+    }
+}
+
+fn terminal_sample(
+    active: &mut Option<Link<FakeSocket>>,
+    deadline: Duration,
+    clock: &UdpSetupClock,
+    live: LiveSetup,
+) -> Duration {
+    // Checked::sample reads the binding, rechecks the route, then reads the
+    // binding again. Cancellation at any point would mask the denial.
+    let mut calls = 0;
+    let mut sample = || {
+        calls += 1;
+        Ok((live, clock.elapsed()))
+    };
+    let start = clock.elapsed();
+    let before = Link::sample_quit(active, deadline, &mut sample).unwrap();
+    let route = Link::sample_quit(active, deadline, &mut sample).unwrap();
+    let now = Link::sample_quit(active, deadline, &mut sample).unwrap();
+    assert!(start <= before && before <= route && route <= now && now <= clock.elapsed());
+    assert_eq!(calls, 3);
+    assert!(active.is_none());
+    now
+}
+
+#[test]
+fn quit_expiry_at_ack_precheck_requires_fresh_authority_for_terminal_observation() {
+    for owner_timeout in [false, true] {
+        let mut fixture = Fixture::connected();
+        let (mut active, clock, live) = connected(&mut fixture);
+        let deadline = END / 2;
+        Link::sample_quit(&mut active, deadline, || Ok((live, clock.elapsed()))).unwrap();
+        let receives = fixture.io.borrow().receives;
+        // Cross the cutoff between framing's last sample and ACK approval.
+        let expired = UdpSetupClock(Rc::new(Instant::now() - deadline));
+        active.as_mut().unwrap().held.clock = expired.clone();
+        let result = Link::checked(
+            &mut active,
+            deadline,
+            || {
+                if owner_timeout {
+                    return Err(ErrorKind::TimedOut.into());
+                }
+                Ok((live, expired.elapsed()))
+            },
+            |link| link.send(&ACK),
+        );
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+        if owner_timeout {
+            assert!(active.is_none());
+            let retry = Link::sample_quit(&mut active, deadline, || {
+                panic!("retired link sampled authority")
+            });
+            assert_eq!(retry.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        } else {
+            assert!(terminal_sample(&mut active, deadline, &expired, live) >= deadline);
+        }
+        let io = fixture.io.borrow();
+        assert!(io.dropped);
+        assert_eq!((io.sends.len(), io.receives), (3, receives));
+    }
+}
+
+#[test]
+fn failed_send_at_quit_expiry_keeps_the_socket_error_and_prevents_more_io() {
+    for kind in [ErrorKind::WouldBlock, ErrorKind::BrokenPipe] {
+        let mut fixture = Fixture::connected();
+        let (mut active, clock, live) = connected(&mut fixture);
+        let deadline = END / 2;
+        Link::sample_quit(&mut active, deadline, || Ok((live, clock.elapsed()))).unwrap();
+        let receives = fixture.io.borrow().receives;
+        fixture
+            .io
+            .borrow_mut()
+            .send_outcomes
+            .push_back(Err(kind.into()));
+
+        let expired = UdpSetupClock(Rc::new(Instant::now() - deadline));
+        let mut samples = 0;
+        let result = Link::checked(
+            &mut active,
+            END,
+            || {
+                samples += 1;
+                let clock = if samples == 1 { &clock } else { &expired };
+                Ok((live, clock.elapsed()))
+            },
+            |link| {
+                let result = link.send(&ACK);
+                link.held.clock = expired.clone();
+                result
+            },
+        );
+        assert_eq!(samples, 2);
+        assert_eq!(result.unwrap_err().kind(), kind);
+
+        if kind == ErrorKind::WouldBlock {
+            let sample = || Ok((live, expired.elapsed()));
+            assert!(Link::sample_quit(&mut active, END, sample).unwrap() >= deadline);
+            let next = Link::checked(&mut active, END, sample, |link| link.send(&ACK));
+            assert_eq!(next.unwrap_err().kind(), ErrorKind::TimedOut);
+        } else {
+            assert!(terminal_sample(&mut active, deadline, &expired, live) >= deadline);
+        }
+        assert!(active.is_none());
+        let io = fixture.io.borrow();
+        assert!(io.dropped);
+        assert_eq!((io.sends.len(), io.receives), (4, receives));
+    }
+}
+
+#[test]
+fn terminal_check_rejects_changed_deadline_authority_path_or_more_io() {
+    enum Case {
+        Deadline,
+        Withdrawal,
+        Token,
+        Peer,
+        Future,
+        Send,
+        Receive,
+    }
+    for case in [
+        Case::Deadline,
+        Case::Withdrawal,
+        Case::Token,
+        Case::Peer,
+        Case::Future,
+        Case::Send,
+        Case::Receive,
+    ] {
+        let mut fixture = Fixture::connected();
+        let (mut active, clock, live) = connected(&mut fixture);
+        let deadline = END / 2;
+        Link::sample_quit(&mut active, deadline, || Ok((live, clock.elapsed()))).unwrap();
+        let receives = fixture.io.borrow().receives;
+        let expired = UdpSetupClock(Rc::new(Instant::now() - deadline));
+        active.as_mut().unwrap().held.clock = expired.clone();
+        let sample = || Ok((live, expired.elapsed()));
+        let first = Link::checked(&mut active, deadline, sample, |link| link.send(&ACK));
+        assert_eq!(first.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert!(Link::sample_quit(&mut active, deadline, sample).unwrap() >= deadline);
+        let no_io = || -> io::Result<Sample> { panic!("expired link requested packet approval") };
+        let error = match case {
+            Case::Send => {
+                Link::checked(&mut active, END, no_io, |link| link.send(&ACK)).unwrap_err()
+            }
+            Case::Receive => Link::checked(&mut active, END, no_io, Link::receive).unwrap_err(),
+            Case::Deadline => Link::sample_quit(&mut active, END, sample).unwrap_err(),
+            Case::Withdrawal => Link::sample_quit(&mut active, deadline, || {
+                Err(ErrorKind::PermissionDenied.into())
+            })
+            .unwrap_err(),
+            Case::Token => Link::sample_quit(&mut active, deadline, || {
+                Ok((
+                    LiveSetup {
+                        token: peer().token,
+                        ..live
+                    },
+                    expired.elapsed(),
+                ))
+            })
+            .unwrap_err(),
+            Case::Peer => Link::sample_quit(&mut active, deadline, || {
+                fixture.io.borrow_mut().peer = Some(WRONG_PORT);
+                sample()
+            })
+            .unwrap_err(),
+            Case::Future => {
+                Link::sample_quit(&mut active, deadline, || Ok((live, Duration::MAX))).unwrap_err()
+            }
+        };
+        let expected = if matches!(case, Case::Send | Case::Receive) {
+            ErrorKind::TimedOut
+        } else {
+            ErrorKind::PermissionDenied
+        };
+        assert_eq!(error.kind(), expected);
+        assert!(active.is_none());
+        let io = fixture.io.borrow();
+        assert!(io.dropped);
+        assert_eq!((io.sends.len(), io.receives), (3, receives));
+    }
+}
+
+#[test]
+fn hard_ack_failure_before_quit_expiry_allows_only_fresh_terminal_checks() {
+    enum Case {
+        Observe,
+        Withdraw,
+        Send,
+        Receive,
+        NotClosing,
+    }
+    for case in [
+        Case::Observe,
+        Case::Withdraw,
+        Case::Send,
+        Case::Receive,
+        Case::NotClosing,
+    ] {
+        let mut fixture = Fixture::connected();
+        let (mut active, clock, live) = connected(&mut fixture);
+        let sample = || Ok((live, clock.elapsed()));
+        let deadline = END / 2;
+        if !matches!(case, Case::NotClosing) {
+            Link::sample_quit(&mut active, deadline, sample).unwrap();
+        }
+        let receives = fixture.io.borrow().receives;
+        fixture
+            .io
+            .borrow_mut()
+            .send_outcomes
+            .push_back(Err(ErrorKind::BrokenPipe.into()));
+        let result = Link::checked(&mut active, deadline, sample, |link| link.send(&ACK));
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::BrokenPipe);
+        assert!(clock.elapsed() < deadline);
+
+        let no_io = || -> io::Result<Sample> { panic!("failed ACK requested packet approval") };
+        match case {
+            Case::Observe => {
+                assert!(terminal_sample(&mut active, deadline, &clock, live) < deadline);
+            }
+            Case::Withdraw => {
+                Link::sample_quit(&mut active, deadline, sample).unwrap();
+                let withdrawn = Link::sample_quit(&mut active, deadline, || {
+                    Err(ErrorKind::PermissionDenied.into())
+                });
+                assert_eq!(withdrawn.unwrap_err().kind(), ErrorKind::PermissionDenied);
+            }
+            Case::Send => {
+                let send = Link::checked(&mut active, END, no_io, |link| link.send(&ACK));
+                assert_eq!(send.unwrap_err().kind(), ErrorKind::PermissionDenied);
+            }
+            Case::Receive => {
+                let receive = Link::checked(&mut active, END, no_io, Link::receive);
+                assert_eq!(receive.unwrap_err().kind(), ErrorKind::PermissionDenied);
+            }
+            Case::NotClosing => {}
+        }
+        assert!(active.is_none());
+        let io = fixture.io.borrow();
+        assert!(io.dropped);
+        assert_eq!((io.sends.len(), io.receives), (4, receives));
+    }
+}
+
+#[test]
+fn shorter_operation_cutoff_cannot_supply_quit_expiry() {
+    let mut fixture = Fixture::connected();
+    let (mut active, clock, live) = connected(&mut fixture);
+    let sample = || Ok((live, clock.elapsed()));
+    Link::sample_quit(&mut active, END, sample).unwrap();
+    let result = Link::checked(&mut active, Duration::ZERO, sample, |link| link.send(&ACK));
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+    assert!(active.is_none());
+    assert!(fixture.io.borrow().dropped);
+}
+
+#[test]
+fn later_quit_samples_cannot_extend_the_io_cutoff() {
+    let mut fixture = Fixture::connected();
+    let (mut active, clock, live) = connected(&mut fixture);
+    let sample = || Ok((live, clock.elapsed()));
+    Link::sample_quit(&mut active, Duration::ZERO, sample).unwrap();
+    Link::sample_quit(&mut active, END, sample).unwrap();
+    let result = Link::checked(&mut active, END, sample, |link| link.send(&ACK));
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+    assert_eq!(fixture.io.borrow().sends.len(), 3);
+    assert!(fixture.io.borrow().dropped);
+}
+
+#[test]
 fn invalid_frames_and_revoked_reads_cannot_escape() {
     for (len, kind) in [(13, 0x22), (14, 6), (16, 6), (20, 8), (501, 0x32)] {
         let mut fixture = Fixture::connected();
