@@ -31,7 +31,8 @@ struct Active<'a> {
 }
 impl Active<'_> {
     fn current(&self) -> bool {
-        self.client.status() == ClientStatus::Connected
+        self.client.session() == self.scope.epoch.get()
+            && self.client.status() == ClientStatus::Connected
             && self.client.view_status() == ViewStatus::Live
             && self.client.client_id() == self.own
             && self.client.channel_id() == self.room.get()
@@ -111,7 +112,8 @@ pub(super) async fn admit(
     let rev = client.view_revision();
     let room = Id::new(client.channel_id()).ok_or("missing_room")?;
     let own = client.client_id();
-    let scope = Context::new(Id::MIN, handle, Id::MIN);
+    let epoch = Id::new(client.session()).ok_or("missing_session")?;
+    let scope = Context::new(Id::MIN, handle, epoch);
     let active = Active {
         client,
         scope,
