@@ -8,6 +8,11 @@ use eax::aead::AeadInPlace;
 use std::collections::VecDeque;
 use zeroize::Zeroizing;
 
+const FIRST_SERVER_ACK: Position = Position {
+    generation: 0,
+    packet_id: 0,
+};
+
 pub enum CommandEvent {
     Pending,
     Complete(Plaintext),
@@ -61,6 +66,25 @@ impl CommandsWithAcks {
         }
     }
 
+    /// Initialize framing after sending clientek using this attempt's fresh IV.
+    /// The caller must enforce peer pinning, scope and consent.
+    pub fn clientek_sent(
+        iv: Zeroizing<[u8; 64]>,
+        opening: super::opening::OpeningPositions,
+    ) -> Self {
+        Self::new(
+            iv,
+            0,
+            opening.inbound_command,
+            Position {
+                generation: 0,
+                packet_id: 2,
+            },
+            FIRST_SERVER_ACK,
+            opening.outbound_ack,
+        )
+    }
+
     /// Consume the first server ACK only under this attempt's fresh IV.
     /// Require an exact acknowledgement of the just-sent clientek (Command 1).
     /// Keep the resulting positions for clientinit. This checks the session
@@ -71,25 +95,11 @@ impl CommandsWithAcks {
         opening: super::opening::OpeningPositions,
         datagram: &[u8],
     ) -> Result<Self, FrameError> {
-        let first = Position {
-            generation: 0,
-            packet_id: 0,
-        };
-        let mut owner = Self::new(
-            iv,
-            0,
-            opening.inbound_command,
-            Position {
-                generation: 0,
-                packet_id: 2,
-            },
-            first,
-            opening.outbound_ack,
-        );
-        if owner.open_ack(first, datagram)? != 1 {
+        let mut owner = Self::clientek_sent(iv, opening);
+        if owner.open_ack(FIRST_SERVER_ACK, datagram)? != 1 {
             return Err(FrameError::UnexpectedPacketId);
         }
-        owner.inbound_ack = first.successor();
+        owner.inbound_ack = FIRST_SERVER_ACK.successor();
         Ok(owner)
     }
 
