@@ -36,6 +36,29 @@ fn proof_approval_rechecks_live_scope_and_vetoes_foreign_writes() {
     });
 }
 
+#[test]
+fn short_ack_yields_progress_then_the_next_command_authenticates() {
+    check(|setup, auth| {
+        let wire = Wire::default();
+        let mut transport = wire.session(setup, auth).transport;
+        let short = packet(31, 6, &[0]);
+        assert_eq!(short.len(), 12);
+        wire.reads.borrow_mut().push_back(short);
+        wire.command(0, INIT);
+        assert!(matches!(
+            transport.step(binding()),
+            Ok(established::Step::Progress)
+        ));
+        assert!(wire.writes.borrow().is_empty());
+        let Ok(established::Step::Command(body)) = transport.step(binding()) else {
+            panic!("expected authenticated command after malformed ACK");
+        };
+        assert_eq!(body.as_bytes(), INIT);
+        assert_eq!(wire.writes.borrow().len(), 1);
+        assert_eq!(client_packet(&wire.writes.borrow()[0], 31, 0, 6), [0, 31]);
+    });
+}
+
 fn pair() -> (UdpSocket, UdpSocket, Binding) {
     let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

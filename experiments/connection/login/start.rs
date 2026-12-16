@@ -22,6 +22,7 @@ use zeroize::Zeroizing;
 /// Keep in the same driver connection as the original handoff. Only the
 /// receipt can supply the framing state, identity offset and self matcher.
 pub struct Pending {
+    origin: std::sync::Weak<()>,
     attempt: Attempt,
     local: SocketAddr,
     binding: Binding,
@@ -67,9 +68,11 @@ impl Pending {
             return Err(Failure::Stale);
         }
         let (handoff, commands, offset, own) = receipt.into_parts(attempt, binding.peer)?;
+        let origin = handoff.origin();
         Ok((
             handoff,
             Self {
+                origin,
                 attempt,
                 local,
                 binding,
@@ -95,7 +98,7 @@ impl Pending {
         authorize: impl FnOnce(&SetupBinding, &ClientBuild<'_>, &str) -> bool,
         provide_password: impl FnOnce(&Authentication) -> Option<Zeroizing<String>>,
     ) -> Result<Started<'a>, Error> {
-        if self.attempt != auth.context().into() {
+        if !self.origin.ptr_eq(&handoff.origin()) || self.attempt != auth.context().into() {
             return Err(Error::Stale);
         }
         let current = shared_current(current);

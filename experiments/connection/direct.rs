@@ -90,10 +90,10 @@ pub fn parse_port(port: &str) -> Option<NonZeroU16> {
 }
 
 pub fn select_answer(bytes: &[u8]) -> Option<SocketAddr> {
-    let reply = std::str::from_utf8(bytes).ok()?;
-    if reply.len() > MAX_REPLY {
+    if bytes.len() > MAX_REPLY {
         return None;
     }
+    let reply = std::str::from_utf8(bytes).ok()?;
     let (port, records) = reply.strip_suffix("\n.\n")?.split_once('\n')?;
     let port = parse_port(port)?.get();
     let mut first = None;
@@ -135,6 +135,17 @@ impl<C: Clock + Clone> Direct<C> {
         let deadline_ms = clock
             .now_ms()
             .saturating_add(timeout_ms.min(SETUP_TIMEOUT_MS));
+        Self::preview_until(attempt, endpoint, clock, deadline_ms)
+    }
+
+    /// Use the driver's original absolute cutoff, including time already
+    /// spent on resolution and approval. Never rebase it on another sample.
+    pub(crate) fn preview_until(
+        attempt: Attempt,
+        endpoint: SocketAddr,
+        clock: C,
+        deadline_ms: u64,
+    ) -> Result<Self, Failure> {
         if endpoint.port() == 0
             || !valid_answer(endpoint.ip())
             || matches!(endpoint, SocketAddr::V6(v6)
@@ -148,7 +159,7 @@ impl<C: Clock + Clone> Direct<C> {
             &endpoint.to_string(),
             NoDns,
             clock.clone(),
-            timeout_ms,
+            SETUP_TIMEOUT_MS,
         )?;
         let mut lookup = resolver.resolve(attempt, deadline_ms)?;
         let Poll::Ready(preview) = resolver.poll_resolution(&mut lookup) else {
@@ -171,17 +182,13 @@ impl<C: Clock + Clone> Direct<C> {
     }
 
     fn live(&self, config: &Config<'_>) -> Result<u32, Error> {
-        let current = (config.active)().ok_or(Error::Cancelled)?;
-        if current.attempt != self.attempt {
-            return Err(Error::Transport(Failure::Stale));
-        }
-        if current.endpoint != self.endpoint {
-            return Err(Error::Transport(Failure::Endpoint));
-        }
-        if self.clock.now_ms() >= self.deadline_ms {
-            return Err(Error::Transport(Failure::Timeout));
-        }
-        u32::try_from(current.unix_seconds).map_err(|_| Error::InvalidTime)
+        check_live(
+            config.active,
+            self.attempt,
+            self.endpoint,
+            &self.clock,
+            self.deadline_ms,
+        )
     }
 
     /// Consume this preview even on denial. The caller must discard the
@@ -220,6 +227,26 @@ impl<C: Clock + Clone> Direct<C> {
             other => Error::Transport(other),
         })
     }
+}
+
+pub(crate) fn check_live(
+    active: &dyn Fn() -> Option<ActiveSetup>,
+    attempt: Attempt,
+    endpoint: SocketAddr,
+    clock: &impl Clock,
+    deadline_ms: u64,
+) -> Result<u32, Error> {
+    let current = active().ok_or(Error::Cancelled)?;
+    if current.attempt != attempt {
+        return Err(Error::Transport(Failure::Stale));
+    }
+    if current.endpoint != endpoint {
+        return Err(Error::Transport(Failure::Endpoint));
+    }
+    if clock.now_ms() >= deadline_ms {
+        return Err(Error::Transport(Failure::Timeout));
+    }
+    u32::try_from(current.unix_seconds).map_err(|_| Error::InvalidTime)
 }
 
 #[cfg(test)]

@@ -447,9 +447,15 @@ fn stage_binds_proof_and_ts6_self_to_the_original_candidate() {
     let time = Cell::new(0);
     let (mut response, key) = level_fixture(&time, 4);
     let (mut unrelated, _) = level_fixture(&time, 43);
-    for (issued, uid) in [(&mut response, ORIGINAL_UID), (&mut unrelated, UNRELATED_UID)] {
+    for (issued, uid) in [
+        (&mut response, ORIGINAL_UID),
+        (&mut unrelated, UNRELATED_UID),
+    ] {
         let omega = issue_fields(issued).1.replace("\\/", "/");
-        assert_eq!(escaped_base64(&Sha256::digest(omega)).replace("\\/", "/"), uid);
+        assert_eq!(
+            escaped_base64(&Sha256::digest(omega)).replace("\\/", "/"),
+            uid
+        );
     }
     let key = complete_level(&response, key, 8, 90);
     let agreed = candidate(response, &fixture, || Some(live()));
