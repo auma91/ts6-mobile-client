@@ -32,6 +32,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--cmake", default="cmake")
+    parser.add_argument("--paired-speech", action="store_true",
+                        help="Check generated Windows speech and build the SDK adapter offline")
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("Requires Windows with Visual Studio 2022 and x64 MSVC Rust")
@@ -57,6 +59,22 @@ def main():
                CARGO_BUILD_TARGET="x86_64-pc-windows-msvc", CARGO_BUILD_JOBS="2")
     flags = ("--offline", "--locked", "--release")
     run("cargo", "fmt", "--check", env=env)
+    if args.paired_speech:
+        run("cargo", "test", *flags, "--lib", "--", "--include-ignored", env=env)
+        run("cargo", "test", *flags, "--bin", "codec", "speech::", "--",
+            "--include-ignored", env=env)
+        run("cargo", "clippy", *flags, "--all-targets", "--", "-D", "warnings", env=env)
+        manifest = HERE.parent / "windows-compat" / "Cargo.toml"
+        lab = ("--offline", "--locked", "--manifest-path", manifest,
+               "--features", "lab-speech")
+        run("cargo", "fmt", "--manifest-path", manifest, "--check", env=env)
+        run("cargo", "test", *lab, "--all-targets", env=env)
+        run("cargo", "test", *lab, "--bin", "windows-compat",
+            "state::synthetic::tests::both_generated_tracks_cross_capture_and_stop_on_mute",
+            "--", "--ignored", "--exact", "--nocapture", env=env)
+        run("cargo", "clippy", *lab, "--all-targets", "--", "-D", "warnings", env=env)
+        run("cargo", "build", *lab, env=env)
+        return
     run("cargo", "test", *flags, env=env)
     run("cargo", "clippy", *flags, "--all-targets", "--", "-D", "warnings", env=env)
     run("cargo", "run", *flags, env=env)
