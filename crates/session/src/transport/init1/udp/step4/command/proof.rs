@@ -6,7 +6,7 @@ use crate::transport::init1::udp::Mode;
 use std::io::ErrorKind;
 
 mod connected;
-pub use connected::UdpSetupClock;
+pub use connected::{ConnectedUdp, UdpSetupClock};
 
 #[cfg(test)]
 mod tests;

@@ -2,11 +2,15 @@
 //! connection. A proof receipt cannot issue or select a driver token.
 use super::{
     check_scope, check_time, Clock, CommandSocket, Datagram, Failure, Mode, SocketAddr,
-    UdpProofHandoff,
+    UdpProofHandoff, UdpSocket,
 };
 use crate::control::Context;
-use crate::transport::{Backend, Driver, State, VerifiedPeer};
+use crate::transport::{
+    client_init::{LiveSetup, SetupBinding},
+    Authentication, Backend, Driver, SetupToken, State, VerifiedPeer,
+};
 use std::{
+    io::{self, ErrorKind},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -61,6 +65,26 @@ impl UdpProofHandoff<UdpSetupClock> {
         *slot = Some(handoff);
         Ok(peer)
     }
+
+    /// Call inside `Backend::authenticate` after the independent identity exchange
+    /// on this connection. Borrow the one-use binding for later login encoding.
+    /// Supply the original local address and deadline. Sample the authenticated
+    /// owner and its original clock during the callback. An error closes the socket.
+    pub fn into_connected(
+        self,
+        local: SocketAddr,
+        setup: &SetupBinding,
+        auth: &Authentication,
+        deadline: Duration,
+        current: impl FnOnce() -> Option<(LiveSetup, Duration)>,
+    ) -> Result<ConnectedUdp, Failure> {
+        if self.local != Some(local) {
+            return Err(Failure::Endpoint);
+        }
+        let held = self.held.ok_or(Failure::InvalidState)?;
+        let link = Link::new(held, local, self.verified, setup, auth, deadline, current)?;
+        Ok(ConnectedUdp(Some(link)))
+    }
 }
 
 fn check_path<S: Datagram>(
@@ -94,4 +118,101 @@ fn check_driver<S: Datagram>(
     }
     check_path(held, local.ok_or(Failure::Endpoint)?)?;
     check_time(clock, deadline)
+}
+
+/// Owns the original connected socket under the authenticated setup authority.
+/// A failed authority check closes it.
+pub struct ConnectedUdp(Option<Link<UdpSocket>>);
+
+type Sample = (LiveSetup, Duration);
+
+struct Link<S> {
+    held: CommandSocket<UdpSetupClock, S>,
+    local: SocketAddr,
+    expected: LiveSetup,
+}
+
+impl<S: Datagram> Link<S> {
+    fn new(
+        held: CommandSocket<UdpSetupClock, S>,
+        local: SocketAddr,
+        verified: Option<SetupToken>,
+        setup: &SetupBinding,
+        auth: &Authentication,
+        deadline: Duration,
+        current: impl FnOnce() -> Option<Sample>,
+    ) -> Result<Self, Failure> {
+        if verified != Some(auth.token())
+            || !setup.matches(auth.token())
+            || setup.context() != auth.context()
+            || !setup.matches_endpoint(held.bound.endpoint)
+            || held.bound.attempt != auth.context().into()
+            || deadline != Duration::from_millis(held.deadline_ms)
+        {
+            return Err(Failure::Stale);
+        }
+        let expected = LiveSetup {
+            context: auth.context(),
+            token: auth.token(),
+            fingerprint: setup.fingerprint(),
+            endpoint: held.bound.endpoint,
+        };
+        let link = Self {
+            held,
+            local,
+            expected,
+        };
+        let before = link.held.clock.elapsed();
+        let sample = current().ok_or(Failure::Stale)?;
+        link.validate(before, sample)?;
+        Ok(link)
+    }
+
+    fn validate(&self, before: Duration, (live, at): Sample) -> Result<(), Failure> {
+        let expected = self.expected;
+        if live.context != expected.context
+            || live.token != expected.token
+            || live.fingerprint != expected.fingerprint
+            || live.endpoint != expected.endpoint
+        {
+            return Err(Failure::Stale);
+        }
+        check_path(&self.held, self.local)?;
+        let now = self.held.clock.elapsed();
+        if at < before || at > now {
+            return Err(Failure::Stale);
+        }
+        if now >= Duration::from_millis(self.held.deadline_ms) {
+            return Err(Failure::Timeout);
+        }
+        Ok(())
+    }
+
+    fn check_live(
+        active: &mut Option<Self>,
+        current: impl FnOnce() -> io::Result<Sample>,
+    ) -> io::Result<()> {
+        let link = active.take().ok_or(ErrorKind::PermissionDenied)?;
+        let before = link.held.clock.elapsed();
+        link.validate(before, current()?).map_err(|failure| {
+            io::Error::from(match failure {
+                Failure::Timeout => ErrorKind::TimedOut,
+                _ => ErrorKind::PermissionDenied,
+            })
+        })?;
+        *active = Some(link);
+        Ok(())
+    }
+}
+
+impl ConnectedUdp {
+    /// Recheck live authority and the original path without sending or receiving.
+    /// Read the owner and its original clock during the callback. Return an error
+    /// on withdrawal or uncertainty. Any error retires this connection.
+    pub fn check_live(
+        &mut self,
+        current: impl FnOnce() -> io::Result<(LiveSetup, Duration)>,
+    ) -> io::Result<()> {
+        Link::check_live(&mut self.0, current)
+    }
 }
