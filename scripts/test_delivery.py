@@ -32,6 +32,7 @@ class Delivery(unittest.TestCase):
                                          model="gpt-6.2-sol", effort="high") for w in ("one", "two")])
         empty = {"pageInfo": {"hasNextPage": False}, "nodes": []}
         self.pr = dict(state="OPEN", id="node", isDraft=True, headRefOid=HEAD, baseRefOid=BASE,
+                       additions=40, changedFiles=2,
                        headRepository={"nameWithOwner": flow.REPO}, author={"login": flow.OWNER},
                        baseRefName="master", headRefName="codex/demo", mergeable="MERGEABLE",
                        mergeStateStatus="BLOCKED", reviewDecision=None, autoMergeRequest=None,
@@ -149,6 +150,64 @@ class Delivery(unittest.TestCase):
             ("GET", f"{repo}/rules/branches/master"), ("POST", "graphql"), ("GET", f"{repo}/git/ref/heads/master"),
             ("PUT", f"{repo}/pulls/12/merge"), ("GET", f"{repo}/{MERGE_COMMIT}"), ("GET", f"{repo}/pulls/12"),
         ])
+
+    def test_small_change_needs_no_extra_evidence(self):
+        self.pr.update(additions=500, changedFiles=12)
+        self.record["reviews"] = self.record["reviews"][:1]
+        with patch.object(flow, "api", self.fake):
+            flow.deliver(12, HEAD, BASE, self.record, True)
+        self.assertEqual(self.calls, ["ready", "review", "merge"])
+
+    def test_oversize_needs_reviewer_reason_before_promotion(self):
+        self.record["keep_together"] = "Writer-only rationale"
+        for additions, files in [(501, 1), (1, 13)]:
+            self.pr.update(additions=additions, changedFiles=files)
+            for reason in (None, "  ", True):
+                self.record["reviews"][0]["keep_together"] = reason
+                with self.subTest(lines=additions, files=files, reason=reason), patch.object(flow, "api", self.fake):
+                    with self.assertRaisesRegex(flow.Hold, "Split"):
+                        flow.deliver(12, HEAD, BASE, self.record, True)
+                    self.assertEqual(self.calls, [])
+
+    def test_coupled_change_uses_existing_independent_review(self):
+        self.pr.update(additions=840, changedFiles=14)
+        self.record["reviews"] = self.record["reviews"][:1]
+        review = self.record["reviews"][0]
+        review["keep_together"] = "Both ends of the format and the compatibility fixtures must change together."
+        with patch.object(flow, "api", self.fake):
+            review["guard_verified"] = False
+            with self.assertRaises(flow.Hold):
+                flow.deliver(12, HEAD, BASE, self.record, True)
+            self.assertEqual(self.calls, [])
+            review["guard_verified"] = True
+            flow.deliver(12, HEAD, BASE, self.record, True)
+        self.assertEqual(self.calls, ["ready", "review", "merge"])
+
+    def test_incomplete_size_cannot_promote(self):
+        for field, value in (("additions", None), ("changedFiles", True), ("additions", -1)):
+            with self.subTest(field=field), patch.object(flow, "api", self.fake):
+                self.pr.update(additions=1, changedFiles=1)
+                self.pr[field] = value
+                with self.assertRaisesRegex(flow.Hold, "size"):
+                    flow.deliver(12, HEAD, BASE, self.record, True)
+                self.assertEqual(self.calls, [])
+
+    def test_recheck_size_before_attesting_and_merging(self):
+        for stage, expected in [("ready", ["ready"]), ("review", ["ready", "review", "hold"])]:
+            for size in (None, 501):
+                self.pr.update(additions=40, isDraft=True)
+                self.calls.clear()
+                self.statuses.clear()
+
+                def changed(path, *args, **kwargs):
+                    if path == "rules/branches/master" and stage in self.calls:
+                        self.pr["additions"] = size
+                    return self.fake(path, *args, **kwargs)
+
+                with self.subTest(stage=stage, size=size), patch.object(flow, "api", changed):
+                    with self.assertRaisesRegex(flow.Hold, "size|Split"):
+                        flow.deliver(12, HEAD, BASE, self.record, True)
+                    self.assertEqual(self.calls, expected)
 
     def test_wrong_identity_never_mutates(self):
         self.login = "different-account"

@@ -21,7 +21,7 @@ OID = re.compile("[0-9a-f]{40}")
 QUERY = """query($n:Int!) {
   repository(owner:"auma91", name:"ts6-mobile-client") {
     pullRequest(number:$n) {
-      id state isDraft headRefOid baseRefOid baseRefName headRefName
+      id state isDraft headRefOid baseRefOid baseRefName headRefName additions changedFiles
       author {login} headRepository {nameWithOwner} mergeable mergeStateStatus reviewDecision
       autoMergeRequest {enabledAt}
       reviewThreads(first:100) {nodes {isResolved} pageInfo {hasNextPage}}
@@ -58,9 +58,10 @@ def pull(number):
     return api("graphql", "POST", query=QUERY, variables={"n": number})["data"]["repository"]["pullRequest"]
 
 
-def check_pr(pr, head, base):
+def check_pr(pr, head, base, record=None):
     require(pr["state"] == "OPEN" and pr["baseRefName"] == "master", "Expected open PR to master")
     require(pr["headRefOid"] == head and pr["baseRefOid"] == base, "Revision changed")
+    check_size(pr, record)
     require(pr["author"]["login"] == OWNER and pr["headRepository"]["nameWithOwner"] == REPO
             and pr["headRefName"].startswith("codex/"), "Only project-owned codex branches")
     require(pr["mergeable"] == "MERGEABLE" and not pr["autoMergeRequest"], "Conflict, unknown or already queued")
@@ -207,6 +208,17 @@ def check_record(record, number, head, base):
     return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
 
 
+def check_size(pr, record):
+    # GitHub counts the entire reviewed diff, including fixtures and tests.
+    lines, files = pr.get("additions"), pr.get("changedFiles")
+    require(type(lines) is int and lines >= 0 and type(files) is int and files >= 0,
+            "PR size unavailable")
+    if lines > 500 or files > 12:
+        require(record is not None and any(nonempty(r.get("keep_together")) for r in record["reviews"]),
+                f"Split this change (+{lines} lines, {files} files) or include the existing "
+                "independent reviewer's keep_together reason for this revision.")
+
+
 def check_base(base):
     require(api("git/ref/heads/master")["object"]["sha"] == base,
             "master changed. Refresh the branch and repeat review.")
@@ -239,7 +251,7 @@ def check_ancestry(base, head):
     require(linked and head in seen, "Missing reviewed endpoints in comparison")
 
 
-def verify(number, head, base, review_id=None):
+def verify(number, head, base, review_id=None, *, record=None):
     check_ancestry(base, head)
     tree = api(f"git/trees/{head}")
     require(not tree["truncated"], "Incomplete root tree")
@@ -253,7 +265,7 @@ def verify(number, head, base, review_id=None):
     current_review_id = check_statuses(head, review_id)
     check_rules(api("rules/branches/master"))
     pr = pull(number)
-    check_pr(pr, head, base)
+    check_pr(pr, head, base, record)
     check_base(base)
     return pr, current_review_id
 
@@ -279,7 +291,7 @@ def deliver(number, head, base, record=None, land=False):
     require(number > 0 and OID.fullmatch(head) and OID.fullmatch(base), "Use full head and master SHAs")
     require(not land or record is not None, "Cannot merge without independent review")
     digest = check_record(record, number, head, base) if record is not None else None
-    pr, _ = verify(number, head, base)
+    pr, _ = verify(number, head, base, record=record)
     if not land:
         print("Read-only checks passed.", "Review record validated." if digest else "Review record still required.")
         return
@@ -291,7 +303,7 @@ def deliver(number, head, base, record=None, land=False):
         ready = api("graphql", "POST", query=mutation, variables={"id": pr["id"]})
         changed = ready["data"]["markPullRequestReadyForReview"]["pullRequest"]
         require(changed["isDraft"] is False and changed["headRefOid"] == head, "PR changed on promotion")
-    pr, previous_review_id = verify(number, head, base)
+    pr, previous_review_id = verify(number, head, base, record=record)
     require(pr["isDraft"] is False, "PR returned to draft")
     # GitHub attaches a status to the head alone. Withdraw it on any
     # inconclusive result, including a lost response to the status POST.
@@ -310,7 +322,7 @@ def deliver(number, head, base, record=None, land=False):
             if attempt:
                 time.sleep(1)
             current = pull(number)
-            check_pr(current, head, base)
+            check_pr(current, head, base, record)
             require(current["isDraft"] is False, "PR returned to draft")
             merge_state = current.get("mergeStateStatus")
             if merge_state != "BLOCKED":
@@ -319,7 +331,7 @@ def deliver(number, head, base, record=None, land=False):
         # GitHub enforces strict up-to-date protection, but PUT pins only the
         # head. Master can still move after the final read. Confirm both actual
         # merge parents before reporting success. Withdrawal cannot undo a merge.
-        current, _ = verify(number, head, base, review_id=review_id)
+        current, _ = verify(number, head, base, review_id=review_id, record=record)
         require(current["isDraft"] is False, "PR returned to draft")
         require(current.get("mergeStateStatus") == "CLEAN", "GitHub did not report a clean merge state")
         result = api(f"pulls/{number}/merge", "PUT", sha=head, merge_method="merge")
