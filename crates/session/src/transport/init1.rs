@@ -302,11 +302,11 @@ impl<C: Clock> Opening<C> {
     }
 }
 
-/// Pre-identity reachability only. Uses the local project revision and the
-/// same Init1 codec. Never exposes a puzzle, socket or step-4 transition.
-pub struct ChallengeOnly<C>(Opening<C>);
+/// Local pre-login opening. A challenge alone grants no authority.
+/// A local caller must opt in separately to a disposable step 4.
+pub struct LocalOpening<C>(Opening<C>);
 
-impl<C: Clock> ChallengeOnly<C> {
+impl<C: Clock> LocalOpening<C> {
     pub fn new(
         clock: C,
         attempt: Attempt,
@@ -338,5 +338,12 @@ impl<C: Clock> ChallengeOnly<C> {
         packet: &[u8],
     ) -> Result<bool, Failure> {
         Ok(self.0.receive(attempt, source, packet)?.is_some())
+    }
+
+    /// Consume the original challenge without exposing mutable remote fields.
+    pub fn into_puzzle(self) -> Result<Puzzle<C>, Failure> {
+        let (challenge, _) = self.0.received.as_ref().ok_or(Failure::InvalidState)?;
+        let issued = Challenge { ..*challenge };
+        self.0.into_puzzle(issued)
     }
 }
