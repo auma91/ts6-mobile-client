@@ -1,4 +1,4 @@
-//! One approved disposable proof and its session-key receipt.
+//! One approved disposable proof with optional session-key confirmation.
 use super::{Cause, Config, Handoff, Scope};
 use std::{
     cell::{Cell, RefCell},
@@ -6,7 +6,7 @@ use std::{
     rc::Rc,
     task::Poll,
 };
-use ts6_command_frames::{acks::CommandsWithAcks, clientek, opening::OpeningPositions};
+use ts6_command_frames::{acks::CommandsWithAcks, clientek, opening::OpeningPositions, FrameError};
 use ts6_peer_proof::{CandidateSession, DisposableClientEk, Ts6Self};
 use ts6_session::{
     ports::Clock,
@@ -36,7 +36,11 @@ pub struct ProofWait<'a, C> {
 
 /// Evidence of the session-key ACK only. Never use this as a Driver
 /// verification or as authorization to release a credential.
-pub struct Receipt<C> {
+pub struct Receipt<C>(Sent<C>);
+
+/// The OS accepted clientek. This alone establishes no ACK, peer trust
+/// or permission to send clientinit.
+pub struct Sent<C> {
     socket: UdpProofHandoff<C>,
     scope: Scope,
     commands: CommandsWithAcks,
@@ -45,10 +49,24 @@ pub struct Receipt<C> {
 }
 
 impl<C: Clock> Receipt<C> {
+    pub(crate) fn into_sent(self) -> Sent<C> {
+        self.0
+    }
+
     /// Move the original socket, exact next positions and matching identity
     /// offset together. Revalidate the independent trust and current approval
     /// on the same owner before any subsequent action.
     pub fn into_parts(
+        self,
+        attempt: Attempt,
+        endpoint: SocketAddr,
+    ) -> Result<(UdpProofHandoff<C>, CommandsWithAcks, u64, Ts6Self), Failure> {
+        self.into_sent().into_parts(attempt, endpoint)
+    }
+}
+
+impl<C: Clock> Sent<C> {
+    pub(crate) fn into_parts(
         mut self,
         attempt: Attempt,
         endpoint: SocketAddr,
@@ -125,12 +143,46 @@ impl<'a, C: Clock> ProofWait<'a, C> {
     /// Any terminal result consumes the exchange. No retry on uncertain I/O.
     pub fn poll(
         &mut self,
-        mut approve: impl FnMut(Attempt, SocketAddr) -> bool,
+        approve: impl FnMut(Attempt, SocketAddr) -> bool,
     ) -> Poll<Result<Receipt<C>, Cause>> {
+        self.poll_with(
+            approve,
+            |proof, check| proof.poll(check),
+            |iv, positions, ack| CommandsWithAcks::after_clientek(iv, positions, &ack),
+        )
+        .map_ok(Receipt)
+    }
+
+    /// Choose from the first proof poll for peers waiting for clientinit.
+    /// Leave the first server ACK unread and its framing position unused.
+    pub(super) fn poll_sent(
+        &mut self,
+        approve: impl FnMut(Attempt, SocketAddr) -> bool,
+    ) -> Poll<Result<Sent<C>, Cause>> {
+        self.poll_with(
+            approve,
+            |proof, check| proof.poll_sent(check).map_ok(|socket| (socket, ())),
+            |iv, positions, ()| Ok(CommandsWithAcks::clientek_sent(iv, positions)),
+        )
+    }
+
+    fn poll_with<T>(
+        &mut self,
+        mut approve: impl FnMut(Attempt, SocketAddr) -> bool,
+        exchange: impl FnOnce(
+            &mut UdpProof<C, Activation<'a>>,
+            &mut dyn FnMut(Attempt, SocketAddr) -> bool,
+        ) -> Poll<Result<(UdpProofHandoff<C>, T), Failure>>,
+        frame: impl FnOnce(
+            Zeroizing<[u8; 64]>,
+            OpeningPositions,
+            T,
+        ) -> Result<CommandsWithAcks, FrameError>,
+    ) -> Poll<Result<Sent<C>, Cause>> {
         let mut active = self.active.take().ok_or(Failure::InvalidState)?;
         let Scope { attempt, endpoint } = active.scope;
         let mut denied = None;
-        let result = active.proof.poll(|id, peer| {
+        let result = exchange(&mut active.proof, &mut |id, peer| {
             if !approve(id, peer) {
                 denied = Some(Cause::ApprovalDenied);
                 return false;
@@ -143,7 +195,7 @@ impl<'a, C: Clock> ProofWait<'a, C> {
         if let Some(error) = denied {
             return Poll::Ready(Err(error));
         }
-        let (mut socket, ack) = match result {
+        let (mut socket, response) = match result {
             Poll::Pending => {
                 self.active = Some(active);
                 return Poll::Pending;
@@ -159,10 +211,10 @@ impl<'a, C: Clock> ProofWait<'a, C> {
             .into_inner();
         let mut approved = false;
         candidate.with_material(attempt, endpoint, |material| {
-            frames = Some(CommandsWithAcks::after_clientek(
+            frames = Some(frame(
                 Zeroizing::new(*material.session_iv()),
                 active.positions,
-                &ack,
+                response,
             ));
             approved = approve(attempt, endpoint);
         })?;
@@ -173,7 +225,7 @@ impl<'a, C: Clock> ProofWait<'a, C> {
         let commands = frames
             .ok_or(Failure::InvalidState)?
             .map_err(|_| Failure::Protocol)?;
-        Poll::Ready(Ok(Receipt {
+        Poll::Ready(Ok(Sent {
             socket,
             scope: active.scope,
             commands,

@@ -1,4 +1,5 @@
 //! Serialized opening through local proof inspection.
+pub mod acquire;
 pub mod foreground;
 pub mod proof;
 use crate::{AckConfig, Handoff, Inputs, Probe, Scope};
