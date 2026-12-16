@@ -2,7 +2,8 @@
 //! The only production caller supplies frames from the two fixed lab phrases.
 use super::*;
 use ts6_audio::{
-    CaptureCallback, CaptureGuard, CaptureRegistrations, CaptureSender, CaptureSource, PcmFrame,
+    CaptureCallback, CaptureGuard, CaptureRegistrations, CaptureSender, CaptureSource,
+    FRAME_SAMPLES, PcmFrame,
 };
 use ts6_session::control::{Intent, SCHEMA};
 
@@ -83,6 +84,118 @@ impl Capture {
     }
 }
 
+/// No device or network decoder. Only the local ledger's matched phrase
+/// can supply the receiver's in-memory callback.
+pub(super) struct Playback {
+    writer: ts6_audio::PlaybackWriter,
+    callback: ts6_audio::PlaybackCallback,
+    active: Option<Box<PcmFrame>>,
+}
+
+impl Playback {
+    pub(super) fn open(
+        app: &mut Control<impl Transport, CaptureSource, impl Clock>,
+    ) -> Result<Self, &'static str> {
+        let (writer, callback) = app
+            .start_playback(app.snapshot().cursor())
+            .map_err(|_| "speech_route")?;
+        let mut route = Self {
+            writer,
+            callback,
+            active: None,
+        };
+        // A stale frame might match the next positive control exactly.
+        route.expect_empty()?;
+        Ok(route)
+    }
+
+    pub(super) fn render(&mut self, pcm: &PcmFrame) -> Run {
+        let mut rendered = [0; FRAME_SAMPLES];
+        if !self.writer.queue(pcm)
+            || self.callback.render(&mut rendered) != FRAME_SAMPLES
+            || &rendered != pcm
+        {
+            return Err("speech_render");
+        }
+        if self.active.is_none()
+            && rendered
+                .as_chunks::<{ FRAME_SAMPLES / 2 }>()
+                .0
+                .iter()
+                .all(|half| half.iter().any(|sample| sample.unsigned_abs() > 1000))
+        {
+            self.active = Some(Box::new(rendered));
+        }
+        Ok(())
+    }
+
+    fn prime(&mut self, active: &PcmFrame) -> Run {
+        let mut prefix = [0; FRAME_SAMPLES / 2];
+        if !self.writer.queue(active)
+            || self.callback.render(&mut prefix) != prefix.len()
+            || prefix != active[..prefix.len()]
+            || !self.writer.queue(active)
+        {
+            return Err("speech_prime_output");
+        }
+        Ok(())
+    }
+
+    fn silence(&mut self, control: &PcmFrame) -> Run {
+        if self.writer.queue(control) {
+            return Err("speech_residual");
+        }
+        self.expect_empty()
+    }
+
+    fn expect_empty(&mut self) -> Run {
+        let mut output = [i16::MAX; FRAME_SAMPLES * 2];
+        if self.callback.render(&mut output) != 0 || output.iter().any(|&s| s != 0) {
+            return Err("speech_residual");
+        }
+        Ok(())
+    }
+
+    // Exercise both partial and queued audio. Keep the retired endpoint
+    // alive until the replacement route has rendered its positive control.
+    pub(super) fn deafen_and_close(
+        &mut self,
+        app: &mut Control<impl Transport, CaptureSource, impl Clock>,
+    ) -> Run {
+        let active = self.active.take().ok_or("speech_quiet_output")?;
+        if app.snapshot().view.microphone_open {
+            return Err("speech_not_muted");
+        }
+        self.prime(&active)?;
+        for (request, on) in [(3, true), (4, false)] {
+            app.submit(Command {
+                schema: SCHEMA,
+                context: app.snapshot().context,
+                id: Id::new(request).unwrap(),
+                intent: Intent::Deafen(on),
+            })
+            .map_err(|_| "speech_deafen")?;
+            let view = app.snapshot().view;
+            if view.deafened != on || view.microphone_open {
+                return Err("speech_deafen_state");
+            }
+            self.silence(&active)?;
+        }
+        let mut restored = Self::open(app)?;
+        restored.render(&active)?;
+        self.silence(&active)?;
+        restored.prime(&active)?;
+        if app.snapshot().view.microphone_open {
+            return Err("speech_capture_reopened");
+        }
+        app.close();
+        if app.snapshot().view.microphone_open || app.snapshot().view.phase != Phase::Closed {
+            return Err("speech_close");
+        }
+        restored.silence(&active)
+    }
+}
+
 #[cfg(test)]
 mod fixtures {
     include!("../../../../crates/audio/tests/common/mod.rs");
@@ -91,7 +204,30 @@ mod fixtures {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ts6_audio::FRAME_SAMPLES;
+    #[test]
+    fn queued_audio_cannot_pass_the_initial_silence_check() {
+        let (mut app, _) = fixtures::session();
+        let mut playback = Playback::open(&mut app).unwrap();
+        assert!(playback.writer.queue(&[2100; FRAME_SAMPLES]));
+        assert_eq!(playback.expect_empty(), Err("speech_residual"));
+    }
+
+    #[test]
+    fn deafen_clears_partial_and_pending_playback_before_reopening() {
+        let (mut app, _) = fixtures::session();
+        let mut playback = Playback::open(&mut app).unwrap();
+        let mut partial = [0; FRAME_SAMPLES];
+        partial[..FRAME_SAMPLES / 2].fill(2000);
+        playback.render(&partial).unwrap();
+        assert_eq!(
+            playback.deafen_and_close(&mut app),
+            Err("speech_quiet_output")
+        );
+        playback.render(&[2100; FRAME_SAMPLES]).unwrap();
+        playback.deafen_and_close(&mut app).unwrap();
+        assert_eq!(app.snapshot().view.phase, Phase::Closed);
+        assert!(playback.render(&[2100; FRAME_SAMPLES]).is_err());
+    }
     #[test]
     fn silence_cannot_supply_the_mute_control() {
         let (mut app, mut registrations) = fixtures::session();
@@ -114,6 +250,8 @@ mod tests {
             let (mut app, mut registrations) = fixtures::session();
             fixtures::press(&mut app, 1);
             let mut capture = Capture::open(&app, &mut registrations).unwrap();
+            let (mut receiver, _) = fixtures::session();
+            let mut playback = Playback::open(&mut receiver).unwrap();
             let start = Instant::now();
             let mut count = 0u16;
             while let Some(pcm) = track.next_frame().copied() {
@@ -123,8 +261,8 @@ mod tests {
                         assert!(!guard.is_closed());
                         let time = start + Duration::from_millis(at);
                         let encoded = track.encode(frame, time).unwrap();
-                        track.observe(&encoded, count, time).unwrap();
-                        Ok(())
+                        let decoded = track.observe(&encoded, count, time).unwrap();
+                        playback.render(&decoded)
                     })
                     .unwrap();
                 count += 1;
@@ -132,6 +270,7 @@ mod tests {
             capture
                 .mute(&mut app, u64::from(count) * ts6_audio::FRAME_MS)
                 .unwrap();
+            playback.deafen_and_close(&mut receiver).unwrap();
             let report = track.finish().unwrap();
             assert!(report.sent > 1);
             assert_eq!(report.matched, report.sent);

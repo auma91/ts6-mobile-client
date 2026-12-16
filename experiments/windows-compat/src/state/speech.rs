@@ -112,6 +112,7 @@ struct Leg<'a> {
     clock: Elapsed,
     roster: Roster,
     capture: synthetic::Capture,
+    playback: synthetic::Playback,
     receiver: VoiceBridge<'a>,
 }
 
@@ -171,6 +172,7 @@ impl<'a> Leg<'a> {
         })
         .map_err(|_| "speech_press")?;
         let capture = synthetic::Capture::open(&app, &mut registrations)?;
+        let playback = synthetic::Playback::open(&mut app)?;
         let mut roster = Roster::new(&app);
         let stamp = Stamp {
             cursor: app.snapshot().cursor(),
@@ -207,6 +209,7 @@ impl<'a> Leg<'a> {
             clock,
             roster,
             capture,
+            playback,
             receiver,
         })
     }
@@ -250,9 +253,10 @@ impl<'a> Leg<'a> {
             let Speech::Audio(audio) = packet.speech().map_err(|_| "speech_frame")? else {
                 return Err("speech_end");
             };
-            other
+            let decoded = other
                 .observe(audio.as_bytes(), packet.sequence, packet.received_at)
                 .ok_or("speech_match")?;
+            self.playback.render(&decoded)?;
         }
         Ok(())
     }
@@ -260,8 +264,7 @@ impl<'a> Leg<'a> {
     fn mute(&mut self) -> Run {
         self.receiver.revoke();
         self.capture.mute(&mut self.app, self.clock.now_ms())?;
-        self.app.close();
-        Ok(())
+        self.playback.deafen_and_close(&mut self.app)
     }
 }
 
@@ -379,7 +382,7 @@ pub(crate) async fn run(
         return Err("speech_after_mute");
     }
     println!(
-        "both_project_closed=true active_capture_blocked=true both_muted=true no_voice_callbacks_after_mute_ms=350"
+        "both_project_closed=true active_capture_blocked=true memory_playback_checked=true deafen_checked=true both_muted=true no_voice_callbacks_after_mute_ms=350"
     );
     Ok(())
 }
