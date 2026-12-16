@@ -8,7 +8,7 @@ use ts6_peer_proof::validate_trust_inputs;
 use ts6_session::transport::init1::{ClientBuild, ClientPlatform};
 use zeroize::Zeroizing;
 
-/// Bound the manifest before reading its payload. The digest is separate.
+/// Bound the manifest before reading its payload.
 pub const MAX_MANIFEST_BYTES: usize = 1024;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -57,13 +57,34 @@ impl Profile {
         Self::parse_for_host(bytes, approved_digest, std::env::consts::OS)
     }
 
-    fn parse_for_host(bytes: &[u8], approved_digest: &[u8; 32], host: &str) -> Result<Self, Error> {
-        if !(1..=MAX_MANIFEST_BYTES).contains(&bytes.len()) {
-            return Err(Error::Size);
+    /// Use only after the owner's explicit opt-in for one local operation.
+    /// Supply the independently nominated destination and a trusted private
+    /// launcher configuration in the format documented by [`Self::parse`].
+    /// The launcher must supply an authentic, prevalidated Windows build and
+    /// obtain the server pin and authorized license root independently of the
+    /// peer from trusted configuration.
+    ///
+    /// Success establishes only structural validity and an exact destination
+    /// match. The caller remains responsible for build authenticity, peer trust
+    /// and authority to connect.
+    pub fn from_local_config(bytes: &[u8], destination: SocketAddr) -> Result<Self, Error> {
+        check_size(bytes)?;
+        let profile = Self::parse_fields(bytes, std::env::consts::OS)?;
+        if profile.endpoint != destination {
+            return Err(Error::Endpoint);
         }
+        Ok(profile)
+    }
+
+    fn parse_for_host(bytes: &[u8], approved_digest: &[u8; 32], host: &str) -> Result<Self, Error> {
+        check_size(bytes)?;
         if &Sha256::digest(bytes)[..] != approved_digest {
             return Err(Error::Approval);
         }
+        Self::parse_fields(bytes, host)
+    }
+
+    fn parse_fields(bytes: &[u8], host: &str) -> Result<Self, Error> {
         if !bytes.is_ascii() {
             return Err(Error::Format);
         }
@@ -157,6 +178,13 @@ impl Profile {
             authorized_root: &self.authorized_root,
         }
     }
+}
+
+fn check_size(bytes: &[u8]) -> Result<(), Error> {
+    if !(1..=MAX_MANIFEST_BYTES).contains(&bytes.len()) {
+        return Err(Error::Size);
+    }
+    Ok(())
 }
 
 fn hex(value: &str) -> Result<Vec<u8>, Error> {
