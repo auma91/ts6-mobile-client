@@ -391,6 +391,49 @@ fn authenticated_command_failure_cannot_return_an_ack_or_revive_a_cache() {
 }
 
 #[test]
+fn clientek_sent_seals_command_two_before_the_first_server_ack() {
+    let opening = crate::opening::OpeningPositions {
+        inbound_command: position(3, 12),
+        outbound_ack: position(1, 4),
+    };
+    let mut owner = CommandsWithAcks::clientek_sent(iv(), opening);
+    let command = owner.seal_command(b"synthetic").unwrap();
+    assert_eq!(command.len(), 1);
+    assert_eq!(&command[0].as_bytes()[8..13], &[0, 2, 0, 0, 0x22]);
+
+    let first = server_ack(position(0, 0), 2);
+    let mut tampered = first.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        owner.receive_ack(&tampered),
+        Err(FrameError::AuthenticationFailed)
+    );
+    assert_eq!(owner.pending().len(), 1);
+    assert_eq!(owner.receive_ack(&first), Ok(AckEvent::Matched(2)));
+    owner.finish().unwrap();
+}
+
+#[test]
+fn clientek_sent_keeps_command_two_pending_after_a_late_command_one_ack() {
+    let opening = crate::opening::OpeningPositions {
+        inbound_command: START,
+        outbound_ack: START,
+    };
+    let mut owner = CommandsWithAcks::clientek_sent(iv(), opening);
+    let command = owner.seal_command(b"synthetic").unwrap()[0]
+        .as_bytes()
+        .to_vec();
+
+    let late = server_ack(position(0, 0), 1);
+    assert_eq!(owner.receive_ack(&late), Ok(AckEvent::Unmatched));
+    assert_eq!(owner.pending().len(), 1);
+    assert_eq!(owner.pending()[0].as_bytes(), command);
+    let next = server_ack(position(0, 1), 2);
+    assert_eq!(owner.receive_ack(&next), Ok(AckEvent::Matched(2)));
+    owner.finish().unwrap();
+}
+
+#[test]
 fn proof_receipt_preserves_all_four_sequences() {
     let opening = crate::opening::OpeningPositions {
         inbound_command: position(3, 12),
