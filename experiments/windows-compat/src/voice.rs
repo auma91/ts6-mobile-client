@@ -309,16 +309,18 @@ impl Drop for Expiry {
     }
 }
 
-/// One admission point for both SDK callbacks and permission withdrawal.
-/// Two low bits distinguish closure from permission loss. Each observer
-/// enters before inspecting either queue. No lock is held across a call into the SDK.
+/// One admission point for both SDK callbacks, late traffic, permission
+/// withdrawal and one reentry. The low four bits are sticky. The upper
+/// bits count callbacks inspecting a queue. Never lock across SDK calls.
 #[derive(Default)]
 pub struct PairGate(AtomicUsize);
 
 impl PairGate {
     const REVOKED: usize = 1;
     const WITHDRAWN: usize = 2;
-    const CALLBACK: usize = 4;
+    const REPLAY: usize = 4;
+    const REENTERED: usize = 8;
+    const CALLBACK: usize = 16;
 
     pub fn revoke(&self) {
         self.0.fetch_or(Self::REVOKED, Ordering::AcqRel);
@@ -332,6 +334,45 @@ impl PairGate {
     /// Only closure without permission changes or pending observations can pass.
     pub fn revoked_and_idle(&self) -> bool {
         self.0.load(Ordering::Acquire) == Self::REVOKED
+    }
+
+    /// One update blocks both speech and reentry. A callback after
+    /// admission still invalidates the run, without initiating a retry.
+    pub fn report_replay(&self) {
+        self.0.fetch_or(Self::REPLAY, Ordering::AcqRel);
+    }
+
+    pub fn replayed(&self) -> bool {
+        self.0.load(Ordering::Acquire) & Self::REPLAY != 0
+    }
+
+    pub fn quiet(&self) -> bool {
+        self.0.load(Ordering::Acquire) & !(Self::REVOKED | Self::WITHDRAWN | Self::REENTERED) == 0
+    }
+
+    // Enter before checking the sealed inbox. If it is closed, publish the
+    // replay before releasing this reservation against speech and reentry.
+    pub(crate) fn check_text<T>(&self, enter: impl FnOnce() -> Option<T>) -> Option<T> {
+        let mut active = None;
+        self.record(|| {
+            active = enter();
+            if active.is_none() {
+                self.report_replay();
+            }
+            true
+        });
+        active
+    }
+
+    /// The first session must already be closed with departure confirmed.
+    /// The SDK can clear its old permissions on disconnect. Reentry has no
+    /// send rights and cannot reuse that session's grant.
+    pub fn begin_reentry(&self) -> bool {
+        self.0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state & !(Self::REVOKED | Self::WITHDRAWN) == 0).then_some(state | Self::REENTERED)
+            })
+            .is_ok()
     }
 
     /// A successful comparison orders this handoff before later callbacks.
@@ -528,6 +569,61 @@ mod tests {
         state.committing.fetch_sub(1, Ordering::AcqRel);
         assert_eq!(state.poll(|_| Ok(())), Err(ObservationError::Dropped));
         assert!(state.active.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn late_text_blocks_handoff_before_the_replay_bit_is_set() {
+        let gate = PairGate::default();
+        assert_eq!(gate.check_text(|| Some(1)), Some(1));
+        assert!(gate.admit());
+        assert_eq!(
+            gate.check_text(|| {
+                assert!(!gate.quiet());
+                assert!(!gate.admit());
+                assert!(!gate.begin_reentry());
+                None::<()>
+            }),
+            None
+        );
+        assert!(gate.replayed());
+        assert!(!gate.quiet());
+        assert!(!gate.admit());
+        assert!(!gate.begin_reentry());
+    }
+
+    #[test]
+    fn late_traffic_and_one_reentry_share_the_admission_point() {
+        for (closed, reset) in [(false, false), (true, false), (false, true), (true, true)] {
+            let gate = PairGate::default();
+            if closed {
+                gate.revoke();
+            }
+            if reset {
+                gate.permissions_changed();
+            }
+            gate.report_replay();
+            assert!(!gate.admit());
+            assert!(!gate.begin_reentry());
+            assert!(gate.replayed());
+
+            let gate = PairGate::default();
+            if closed {
+                gate.revoke();
+            }
+            if reset {
+                gate.permissions_changed();
+            }
+            gate.record(|| {
+                assert!(!gate.begin_reentry());
+                true
+            });
+            assert!(gate.begin_reentry());
+            assert!(!gate.begin_reentry());
+            assert!(!gate.admit());
+            assert!(!gate.replayed());
+            gate.report_replay();
+            assert!(gate.replayed());
+        }
     }
 
     #[test]
