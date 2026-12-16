@@ -23,6 +23,7 @@ pub fn approve(clients: [&Client; 2], server: &str, room: NonZeroU64) -> Result<
     let slots = clients.map(Client::client_id);
     let uids = clients.map(|client| Zeroizing::new(client.uid()));
     let members = [(slots[0], uids[0].as_str()), (slots[1], uids[1].as_str())];
+    let mut first = None;
     for client in clients {
         let rows = client.clients_in(room.get());
         if !matches_roster(&rows, room.get(), members) {
@@ -30,37 +31,57 @@ pub fn approve(clients: [&Client; 2], server: &str, room: NonZeroU64) -> Result<
         }
         let current = client.server_info().ok_or("lab_voice_server")?;
         let channel = client.channel(room.get()).ok_or("lab_voice_channel")?;
-        if channel.id != room.get()
-            || !allows_speech(
-                current.get_raw("virtualserver_codec_encryption_mode"),
-                &channel,
-                &rows,
-            )
+        if channel.id != room.get() || current.unique_identifier != server {
+            return Err("lab_voice_destination");
+        }
+        let policy = Policy::read(
+            current.get_raw("virtualserver_codec_encryption_mode"),
+            &channel,
+            &rows,
+        )
+        .ok_or("lab_voice_policy")?;
+        if first
+            .replace(policy)
+            .is_some_and(|previous| previous != policy)
         {
-            return Err("lab_voice_policy");
+            return Err("lab_voice_disagreement");
         }
     }
     Ok(())
 }
 
-// This SDK emits plaintext voice only. Never request a channel policy change.
-// SDK 0.4.0 CodecEncryptionMode values are PerChannel=0 and ForcedOff=1.
-fn allows_speech(mode: Option<&str>, channel: &ChannelInfo, rows: &[ClientInfo]) -> bool {
-    let Some(needed) = channel.needed_talk_power else {
-        return false;
-    };
-    let plaintext = match mode {
-        Some("0") => channel.is_unencrypted == Some(true),
-        Some("1") => true,
-        _ => false,
-    };
-    plaintext
-        && channel.codec == Some(Codec::OpusVoice as i32)
-        && channel.is_forced_silence == Some(false)
-        && rows.len() == 2
-        && rows
-            .iter()
-            .all(|row| row.talk_power.is_some_and(|power| power >= needed))
+// Compare the actual observations. Two different room configurations can
+// independently authorize both speakers while a policy change propagates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Policy {
+    server_forced_off: bool,
+    channel_plaintext: Option<bool>,
+    needed: i32,
+    grants: [(i32, i32); 2],
+}
+
+impl Policy {
+    fn read(mode: Option<&str>, channel: &ChannelInfo, rows: &[ClientInfo]) -> Option<Self> {
+        // SDK 0.4.0 sends plaintext only. Never change the room settings.
+        let server_forced_off = match mode {
+            Some("0") if channel.is_unencrypted == Some(true) => false,
+            Some("1") => true,
+            _ => return None,
+        };
+        let needed = channel.needed_talk_power?;
+        let [a, b] = rows else { return None };
+        let mut grants = [(a.id, a.talk_power?), (b.id, b.talk_power?)];
+        grants.sort_unstable();
+        (channel.codec == Some(Codec::OpusVoice as i32)
+            && channel.is_forced_silence == Some(false)
+            && grants.iter().all(|&(_, power)| power >= needed))
+        .then_some(Self {
+            server_forced_off,
+            channel_plaintext: channel.is_unencrypted,
+            needed,
+            grants,
+        })
+    }
 }
 
 fn matches_roster(rows: &[ClientInfo], room: u64, members: [(i32, &str); 2]) -> bool {
@@ -95,6 +116,34 @@ mod tests {
             r#type: i32::from(ClientType::Voice),
             ..Default::default()
         }
+    }
+
+    fn allows_speech(mode: Option<&str>, channel: &ChannelInfo, rows: &[ClientInfo]) -> bool {
+        Policy::read(mode, channel, rows).is_some()
+    }
+
+    #[test]
+    fn independently_allowed_views_must_agree_on_policy_and_each_slot() {
+        let mut channel = ChannelInfo {
+            codec: Some(Codec::OpusVoice as i32),
+            is_unencrypted: Some(true),
+            is_forced_silence: Some(false),
+            needed_talk_power: Some(5),
+            ..Default::default()
+        };
+        let mut rows = PAIR.map(row);
+        rows[0].talk_power = Some(7);
+        rows[1].talk_power = Some(9);
+        let original = Policy::read(Some("0"), &channel, &rows).unwrap();
+        rows.reverse();
+        assert_eq!(original, Policy::read(Some("0"), &channel, &rows).unwrap());
+        assert_ne!(original, Policy::read(Some("1"), &channel, &rows).unwrap());
+        channel.needed_talk_power = Some(6);
+        assert_ne!(original, Policy::read(Some("0"), &channel, &rows).unwrap());
+        channel.needed_talk_power = Some(5);
+        rows[0].talk_power = Some(7);
+        rows[1].talk_power = Some(9);
+        assert_ne!(original, Policy::read(Some("0"), &channel, &rows).unwrap());
     }
 
     #[test]
