@@ -67,6 +67,55 @@ fn returns_original_socket_on_send_and_leaves_later_input_queued() {
 }
 
 #[test]
+fn revision_only_proof_cannot_yield_either_handoff() {
+    for await_ack in [false, true] {
+        let mut fixture = Fixture::clientek();
+        let mut active = start(&mut fixture);
+        let before = fixture.io.borrow().receives;
+        let reject = |_, _| panic!("unexpected approval");
+        let result = if await_ack {
+            Proof::poll(&mut active, reject).map_ok(drop)
+        } else {
+            Proof::poll_sent(&mut active, reject).map_ok(drop)
+        };
+        assert_eq!(result, Poll::Ready(Err(Failure::InvalidState)));
+        let io = fixture.io.borrow();
+        assert_eq!(io.receives, before);
+        assert_eq!(io.sends.len(), 3);
+        assert!(io.dropped);
+    }
+}
+
+#[test]
+fn revision_only_completion_closes_without_reading_an_ack_and_rechecks_consent() {
+    for consent in [false, true] {
+        let mut fixture = Fixture::clientek();
+        let mut active = start(&mut fixture);
+        let before = fixture.io.borrow().receives;
+        let mut approvals = 0;
+        let result = Proof::poll_disposable(&mut active, |attempt, endpoint| {
+            approvals += 1;
+            if approvals == 4 {
+                let mut ack = vec![0; 13];
+                ack[10] = ACK_TYPE;
+                fixture.queue(ack, ENDPOINT);
+            }
+            approve(attempt, endpoint) && (consent || approvals < 5)
+        });
+        assert_eq!(
+            result,
+            Poll::Ready(if consent { Ok(()) } else { Err(Failure::Stale) })
+        );
+        assert_eq!(approvals, 5);
+        let io = fixture.io.borrow();
+        assert_eq!(io.receives, before + 1);
+        assert_eq!(io.incoming.len(), 1);
+        assert_eq!(io.sends[3..], [(clientek(), ENDPOINT)]);
+        assert!(io.dropped);
+    }
+}
+
+#[test]
 fn blocked_offer_rechecks_the_queue_before_retrying_the_same_datagram() {
     let mut fixture = Fixture::connected();
     let mut active = start(&mut fixture);
@@ -145,7 +194,7 @@ fn cannot_switch_modes_while_waiting_for_an_ack_or_after_ack_failure() {
 
 #[test]
 fn blocked_proof_can_be_cancelled_and_cannot_switch_modes() {
-    for first in [ProofMode::AwaitAck, ProofMode::Sent] {
+    for await_ack in [false, true] {
         for cancel in [false, true] {
             let mut fixture = Fixture::connected();
             let mut active = start(&mut fixture);
@@ -154,9 +203,10 @@ fn blocked_proof_can_be_cancelled_and_cannot_switch_modes() {
                 .borrow_mut()
                 .send_outcomes
                 .push_back(Err(ErrorKind::WouldBlock.into()));
-            let pending = match first {
-                ProofMode::AwaitAck => Proof::poll(&mut active, approve).is_pending(),
-                ProofMode::Sent => Proof::poll_sent(&mut active, approve).is_pending(),
+            let pending = if await_ack {
+                Proof::poll(&mut active, approve).is_pending()
+            } else {
+                Proof::poll_sent(&mut active, approve).is_pending()
             };
             assert!(pending);
             let before = fixture.io.borrow().receives;
@@ -164,9 +214,10 @@ fn blocked_proof_can_be_cancelled_and_cannot_switch_modes() {
                 drop(active);
             } else {
                 let reject = |_, _| panic!("unexpected approval");
-                let switched = match first {
-                    ProofMode::AwaitAck => Proof::poll_sent(&mut active, reject).map_ok(|_| ()),
-                    ProofMode::Sent => Proof::poll(&mut active, reject).map_ok(|_| ()),
+                let switched = if await_ack {
+                    Proof::poll_sent(&mut active, reject).map_ok(drop)
+                } else {
+                    Proof::poll(&mut active, reject).map_ok(drop)
                 };
                 assert_eq!(switched, Poll::Ready(Err(Failure::InvalidState)));
             }
