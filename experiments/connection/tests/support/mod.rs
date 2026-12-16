@@ -6,6 +6,7 @@ use eax::{
     Eax,
 };
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+use std::ops::Range;
 use ts6_session::transport::init1::{ClientBuild, MobileOs};
 
 pub const KEY: [u8; 16] = [0x59; 16];
@@ -13,7 +14,8 @@ pub const NONCE: [u8; 16] = [0xb7; 16];
 pub const FIRST_ID: u16 = u16::MAX;
 pub const RANDOM: [u8; 4] = [7, 8, 9, 10];
 pub const DEADLINE: u64 = 5_000;
-pub const NOW: u64 = 0x50e2_2700 + 50;
+pub const LICENSE_EPOCH: u64 = 0x50e2_2700;
+pub const NOW: u64 = LICENSE_EPOCH + 50;
 pub const PIN_SEED: u8 = 41;
 
 pub fn build() -> ClientBuild<'static> {
@@ -96,13 +98,22 @@ pub fn frames() -> [Vec<u8>; 2] {
 }
 
 pub fn frames_with(first: u16, key: &[u8; 16], nonce: &[u8; 16]) -> [Vec<u8>; 2] {
+    frames_with_window(first, key, nonce, 10..100)
+}
+
+pub fn frames_with_window(
+    first: u16,
+    key: &[u8; 16],
+    nonce: &[u8; 16],
+    window: Range<u32>,
+) -> [Vec<u8>; 2] {
     let mut chain = vec![1];
     for (scalar, kind, payload) in [(13, 0, &b"abcdLab\0"[..]), (17, 32, &[])] {
         chain.push(0);
         chain.extend(point(scalar));
         chain.push(kind);
-        chain.extend(10u32.to_be_bytes());
-        chain.extend(100u32.to_be_bytes());
+        chain.extend(window.start.to_be_bytes());
+        chain.extend(window.end.to_be_bytes());
         chain.extend(payload);
     }
     let signature: Signature = signer(PIN_SEED).sign(&chain);
@@ -123,6 +134,17 @@ pub fn frames_with(first: u16, key: &[u8; 16], nonce: &[u8; 16]) -> [Vec<u8>; 2]
 }
 
 pub fn valid_ack(packet: &[u8], id: u16, command: u16) -> bool {
+    valid_ack_with(packet, id, command, 0x231, &KEY, &NONCE)
+}
+
+pub fn valid_ack_with(
+    packet: &[u8],
+    id: u16,
+    command: u16,
+    client: u16,
+    key: &[u8; 16],
+    nonce: &[u8; 16],
+) -> bool {
     if packet.len() != 15 {
         return false;
     }
@@ -130,9 +152,10 @@ pub fn valid_ack(packet: &[u8], id: u16, command: u16) -> bool {
     let (header, payload) = rest.split_at(5);
     let [hi, lo] = id.to_be_bytes();
     let mut decoded = payload.to_vec();
-    header == [hi, lo, 0x02, 0x31, 6]
-        && Eax::<Aes128, U8>::new((&KEY).into())
-            .decrypt_in_place_detached((&NONCE).into(), header, &mut decoded, tag.into())
+    let [client_hi, client_lo] = client.to_be_bytes();
+    header == [hi, lo, client_hi, client_lo, 6]
+        && Eax::<Aes128, U8>::new(key.into())
+            .decrypt_in_place_detached(nonce.into(), header, &mut decoded, tag.into())
             .is_ok()
         && decoded == command.to_be_bytes()
 }
