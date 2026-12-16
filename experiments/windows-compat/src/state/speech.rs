@@ -39,12 +39,17 @@ fn online(c: &Client) -> bool {
         })
 }
 
+fn authorize(cancel: &AbortSignal, deadline: Instant) -> Run {
+    if cancel.is_aborted() || Instant::now() >= deadline {
+        return Err("speech_scope");
+    }
+    Ok(())
+}
+
 impl Window<'_> {
     fn check(&self) -> Run {
-        if self.cancel.is_aborted()
-            || Instant::now() >= self.deadline
-            || self.clients.map(|c| (c.session(), c.client_id())) != self.sessions
-        {
+        authorize(&self.cancel, self.deadline)?;
+        if self.clients.map(|c| (c.session(), c.client_id())) != self.sessions {
             return Err("speech_scope");
         }
         lab_policy::approve(self.clients, self.server, self.room)
@@ -195,7 +200,14 @@ impl<'a> Leg<'a> {
         })
     }
 
-    fn send(&mut self, track: &mut Track, client: &Client, check: &impl Fn() -> Run) -> Run {
+    fn send(
+        &mut self,
+        track: &mut Track,
+        peer: &VoiceBridge<'_>,
+        window: &Window<'_>,
+        side: usize,
+        check: &impl Fn() -> Run,
+    ) -> Run {
         let Some(pcm) = track.next_frame() else {
             return Ok(());
         };
@@ -210,7 +222,13 @@ impl<'a> Leg<'a> {
                 if guard.is_closed() || self.clock.now_ms().saturating_sub(at) > 20 {
                     return Err("speech_stale");
                 }
-                client
+                self.receiver
+                    .check_observation()
+                    .map_err(|_| "speech_observer")?;
+                peer.check_observation().map_err(|_| "speech_observer")?;
+                // No more view reads, codec work or awaits before SDK enqueue.
+                authorize(&window.cancel, window.deadline)?;
+                window.clients[side]
                     .send_voice(bytes, Codec::OpusVoice as i32)
                     .map_err(describe)
             })
@@ -288,9 +306,9 @@ async fn pump(window: &Window<'_>, handles: [Id; 2], mut tracks: [Track; 2]) -> 
                 break;
             }
         } else {
-            for i in 0..2 {
-                legs[i].send(&mut tracks[i], window.clients[i], &check)?;
-            }
+            let [left, right] = &mut legs;
+            left.send(&mut tracks[0], &right.receiver, window, 0, &check)?;
+            right.send(&mut tracks[1], &left.receiver, window, 1, &check)?;
             if tracks.iter().all(|t| t.next_frame().is_none()) {
                 drain = Some(Instant::now() + Duration::from_millis(270));
             }
@@ -367,4 +385,18 @@ pub(crate) async fn run(
     }
     println!("both_project_closed=true both_muted=true no_voice_callbacks_after_mute_ms=350");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn revoke_or_expire_between_view_read_and_handoff() {
+        let cancel = AbortSignal::new();
+        let until = Instant::now() + Duration::from_secs(5);
+        assert!(authorize(&cancel, until).is_ok());
+        assert!(authorize(&cancel, Instant::now()).is_err());
+        cancel.clone().abort();
+        assert!(authorize(&cancel, until).is_err());
+    }
 }

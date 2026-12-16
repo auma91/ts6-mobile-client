@@ -353,6 +353,17 @@ impl<'client> VoiceBridge<'client> {
         self.state.invalidate();
     }
 
+    /// Non-consuming observation check for the paired sender. Keep both
+    /// callbacks live and reject any intervening loss at SDK handoff.
+    pub fn check_observation(&self) -> Result<(), ObservationError> {
+        self.state.poll(|active| {
+            if Instant::now() >= active.scope.deadline {
+                return Err(ObservationError::Invalidated);
+            }
+            Ok(())
+        })
+    }
+
     /// Compatibility poll. Use `try_recv_checked` to distinguish errors from no packet.
     pub fn try_recv(
         &self,
@@ -439,6 +450,17 @@ mod tests {
         });
         assert_eq!(result, Err(ObservationError::Dropped));
         state.committing.fetch_sub(1, Ordering::AcqRel);
+        assert_eq!(state.poll(|_| Ok(())), Err(ObservationError::Dropped));
+        assert!(state.active.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn loss_between_receive_and_handoff_is_terminal() {
+        let state = Observation::new(());
+        assert_eq!(state.poll(|_| Ok(None::<()>)), Ok(None));
+        let callback = state.try_observe().unwrap();
+        assert!(state.try_observe().is_none());
+        drop(callback);
         assert_eq!(state.poll(|_| Ok(())), Err(ObservationError::Dropped));
         assert!(state.active.lock().unwrap().is_none());
     }
