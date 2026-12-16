@@ -271,6 +271,22 @@ impl<'a> Pair<'a> {
             .ok_or(Stop::ScopeChanged)
     }
 
+    /// Check both clients before polling an SDK operation, including after
+    /// a throttle wait. Never allow a prior observer failure to authorize a send.
+    pub async fn guard<T>(&self, operation: impl Future<Output = T>) -> Result<T, Stop> {
+        tokio::pin!(operation);
+        std::future::poll_fn(|cx| {
+            self.check()?;
+            for receiver in &self.receivers {
+                let slot = receiver.inbox.lock().map_err(|_| Stop::Unavailable)?;
+                slot.as_ref().ok_or(Stop::Unavailable)?.seen?;
+            }
+            self.check()?;
+            operation.as_mut().poll(cx).map(Ok)
+        })
+        .await
+    }
+
     /// Keep both filters active through a bounded quiet window. Evidence covers
     /// callbacks observed before sealing. The SDK may deliver later callbacks.
     pub async fn finish(self) -> Result<Evidence, Stop> {
