@@ -181,6 +181,16 @@ login follows. Late Init1 packets and pre-key ACKs are ignored and count against
 13 indicates deadline expiry. Progress is printed only after closing
 the socket, with elapsed time measured before reporting.
 
+### Offline local profile check
+
+Use only `--check-local-profile` with the same private pipe format as
+the local exchange. It does no DNS or socket work and reads no approval
+receipts or passwords. Exit 0 confirms only that the structure and selected
+destination match. Exit 2 means invalid framing, 10 means invalid direct
+answers and 9 means profile rejection. For an ordered partial profile,
+the first missing build or trust field is identified by name. Output never
+includes the submitted values. Success confers no trust or authority.
+
 ### Local exchange with an independently verified profile
 
 Use the single `--local-exchange` switch only when the owner explicitly
