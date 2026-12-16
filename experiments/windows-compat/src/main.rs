@@ -67,6 +67,7 @@ fn describe(e: Error) -> &'static str {
         _ => "transport",
     }
 }
+mod channel;
 mod state;
 use std::io::IsTerminal;
 use std::sync::{
@@ -174,20 +175,21 @@ fn read(input: impl Read) -> Option<(SocketAddr, Zeroizing<String>)> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     std::panic::set_hook(Box::new(|_| eprintln!("internal failure")));
-    if !cfg!(windows)
-        || !std::env::args_os()
-            .skip(1)
-            .eq([std::ffi::OsString::from("--sdk-defaults-once")])
-        || io::stdin().is_terminal()
-        || io::stdout().is_terminal()
-    {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let chat = match args.as_slice() {
+        [flag] if flag == "--sdk-defaults-once" => false,
+        [flag] if flag == "--sdk-channel-once" => true,
+        _ => std::process::exit(2),
+    };
+    if !cfg!(windows) || io::stdin().is_terminal() || io::stdout().is_terminal() {
         std::process::exit(2)
     }
     let (send, recv) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        let _ = send.send(read(io::stdin().lock()));
+        let _ = send.send(channel::input(io::stdin().lock(), chat));
     });
-    let Ok(Ok(Some((peer, mut secret)))) = timeout(Duration::from_secs(3), recv).await else {
+    let Ok(Ok(Some(((peer, mut secret), plan)))) = timeout(Duration::from_secs(3), recv).await
+    else {
         std::process::exit(3)
     };
     let mut bytes = [0u8; 11];
@@ -215,7 +217,7 @@ async fn main() {
     let clock = Elapsed(Instant::now());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let result = match tokio::time::timeout_at(deadline, welcome(&mut client)).await {
-        Ok(Ok(())) => state::admit(&client, handle, clock, &mute, deadline).await,
+        Ok(Ok(())) => state::admit(&client, handle, clock, &mute, deadline, plan).await,
         Ok(Err(e)) => Err(e),
         Err(_) => Err("deadline"),
     };
