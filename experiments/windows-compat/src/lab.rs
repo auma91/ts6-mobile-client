@@ -9,7 +9,34 @@ use tokio::{
 use windows_compat::lab_text::{ConfirmedAudience, Member, Pair};
 
 type Id = NonZeroU64;
-type Participant = (Client, Id, Mute);
+pub(crate) type Participant = (Client, Id, Mute);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Chat,
+    Rejoin,
+    #[cfg(feature = "lab-speech")]
+    Speech,
+}
+impl Mode {
+    pub(super) fn from_flag(flag: &std::ffi::OsStr) -> Option<Self> {
+        match flag.to_str()? {
+            "--sdk-lab-chat-once" => Some(Self::Chat),
+            "--sdk-lab-rejoin-once" => Some(Self::Rejoin),
+            #[cfg(feature = "lab-speech")]
+            "--sdk-lab-voice-once" => Some(Self::Speech),
+            _ => None,
+        }
+    }
+    fn header(self) -> &'static str {
+        match self {
+            Self::Chat => "restricted-lab-v1",
+            Self::Rejoin => "restricted-lab-rejoin-v1",
+            #[cfg(feature = "lab-speech")]
+            Self::Speech => "restricted-lab-synthetic-plaintext-v1",
+        }
+    }
+}
+
 struct Request {
     server: Zeroizing<String>,
     room: Id,
@@ -20,19 +47,14 @@ struct Request {
 // Private pipe only. The operator confirms access restrictions independently.
 // The expected virtual server ID checks placement after the SDK handshake.
 // It cannot replace a shipping pre-credential pin.
-fn parse(input: impl Read, rejoin: bool) -> Option<Request> {
+fn parse(input: impl Read, mode: Mode) -> Option<Request> {
     let mut bytes = Zeroizing::new(String::with_capacity(2305));
     input.take(2305).read_to_string(&mut bytes).ok()?;
     if bytes.len() > 2304 {
         return None;
     }
     let mut fields = bytes.splitn(4, '\n');
-    let scope = if rejoin {
-        "restricted-lab-rejoin-v1"
-    } else {
-        "restricted-lab-v1"
-    };
-    if fields.next()? != scope {
+    if fields.next()? != mode.header() {
         return None;
     }
     let server = fields.next()?;
@@ -351,13 +373,19 @@ impl Reentry {
     }
 }
 
-pub(super) async fn run(rejoin: bool) -> Run {
+pub(super) async fn run(mode: Mode) -> Run {
     let (tx, rx) = oneshot::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(parse(io::stdin().lock(), rejoin));
+        let _ = tx.send(parse(io::stdin().lock(), mode));
     });
     let Ok(Ok(Some(request))) = timeout(Duration::from_secs(3), rx).await else {
         return Err("lab_input");
+    };
+    #[cfg(feature = "lab-speech")]
+    let tracks = if mode == Mode::Speech {
+        Some(ts6_codec_probe::track::Track::pair().ok_or("speech_source")?)
+    } else {
+        None
     };
     let make = || disposable(request.target, request.password.clone()).ok_or("lab_identity");
     let mut left = make()?;
@@ -380,10 +408,15 @@ pub(super) async fn run(rejoin: bool) -> Run {
     let server = request.server;
     drop(request.password);
     let result = match prepared {
+        #[cfg(feature = "lab-speech")]
+        Ok(()) if mode == Mode::Speech => {
+            state::speech::run([&left, &right], &server, room, deadline, tracks).await
+        }
         Ok(()) => exchange(&left, &right, room, deadline).await,
         Err(e) => Err(e),
     };
-    let reentry = (rejoin && result.is_ok()).then(|| Reentry::start(&left.0, &right.0));
+    let reentry =
+        (mode == Mode::Rejoin && result.is_ok()).then(|| Reentry::start(&left.0, &right.0));
     let (closed_left, observed) = leave(&mut left, &right, room, result.is_ok()).await;
     let mut final_closed = closed_left;
     let mut reentry_result = Ok(());
@@ -425,12 +458,34 @@ mod tests {
     use super::*;
     #[test]
     fn private_modes_do_not_overlap() {
+        let speech = b"restricted-lab-synthetic-plaintext-v1\nexample\n1\n192.0.2.2:9987\nexample";
+        for mode in [Mode::Chat, Mode::Rejoin] {
+            assert!(parse(&speech[..], mode).is_none());
+        }
+        let flag = std::ffi::OsStr::new("--sdk-lab-voice-once");
+        #[cfg(not(feature = "lab-speech"))]
+        assert!(Mode::from_flag(flag).is_none());
+        #[cfg(feature = "lab-speech")]
+        {
+            assert!(Mode::from_flag(flag) == Some(Mode::Speech));
+            assert!(parse(&speech[..], Mode::Speech).is_some());
+            for mode in [Mode::Chat, Mode::Rejoin] {
+                assert!(
+                    parse(
+                        format!("{}\nexample\n1\n192.0.2.2:9987\nexample", mode.header())
+                            .as_bytes(),
+                        Mode::Speech
+                    )
+                    .is_none()
+                );
+            }
+        }
         let scoped = b"restricted-lab-v1\nexample\n1\n192.0.2.2:9987\nexample";
-        assert!(parse(&scoped[..], false).is_some());
-        assert!(parse(&scoped[..], true).is_none());
+        assert!(parse(&scoped[..], Mode::Chat).is_some());
+        assert!(parse(&scoped[..], Mode::Rejoin).is_none());
         let extended = b"restricted-lab-rejoin-v1\nexample\n1\n192.0.2.2:9987\nexample";
-        assert!(parse(&extended[..], true).is_some());
-        assert!(parse(&extended[..], false).is_none());
+        assert!(parse(&extended[..], Mode::Rejoin).is_some());
+        assert!(parse(&extended[..], Mode::Chat).is_none());
         assert!(channel::input(&scoped[..], false).is_none());
         assert!(channel::input(&scoped[..], true).is_none());
         for prefix in [
@@ -439,7 +494,13 @@ mod tests {
             "restricted-lab-v1\n\n1\n",
             "restricted-lab-v1\nexample\n0\n",
         ] {
-            assert!(parse(format!("{prefix}192.0.2.2:9987\nexample").as_bytes(), false).is_none());
+            assert!(
+                parse(
+                    format!("{prefix}192.0.2.2:9987\nexample").as_bytes(),
+                    Mode::Chat
+                )
+                .is_none()
+            );
         }
     }
     #[test]
