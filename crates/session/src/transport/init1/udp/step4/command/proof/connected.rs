@@ -120,16 +120,22 @@ fn check_driver<S: Datagram>(
     check_time(clock, deadline)
 }
 
-/// Owns the original connected socket under the authenticated setup authority.
-/// A failed authority check closes it.
+/// Exclusive connected Command/ACK transport. No address selection, raw
+/// handle access or other packet types. A failed authority check retires it.
 pub struct ConnectedUdp(Option<Link<UdpSocket>>);
-
-type Sample = (LiveSetup, Duration);
 
 struct Link<S> {
     held: CommandSocket<UdpSetupClock, S>,
     local: SocketAddr,
     expected: LiveSetup,
+    quit_deadline: Option<Duration>,
+}
+
+type Sample = (LiveSetup, Duration);
+
+enum Check {
+    Live(Duration),
+    Observe,
 }
 
 impl<S: Datagram> Link<S> {
@@ -161,14 +167,20 @@ impl<S: Datagram> Link<S> {
             held,
             local,
             expected,
+            quit_deadline: None,
         };
         let before = link.held.clock.elapsed();
         let sample = current().ok_or(Failure::Stale)?;
-        link.validate(before, sample)?;
+        link.validate(before, sample, Check::Live(deadline))?;
         Ok(link)
     }
 
-    fn validate(&self, before: Duration, (live, at): Sample) -> Result<(), Failure> {
+    fn validate(
+        &self,
+        before: Duration,
+        (live, at): Sample,
+        check: Check,
+    ) -> Result<Duration, Failure> {
         let expected = self.expected;
         if live.context != expected.context
             || live.token != expected.token
@@ -182,10 +194,52 @@ impl<S: Datagram> Link<S> {
         if at < before || at > now {
             return Err(Failure::Stale);
         }
-        if now >= Duration::from_millis(self.held.deadline_ms) {
+        let deadline = Duration::from_millis(self.held.deadline_ms);
+        let cutoff = match (check, self.quit_deadline) {
+            (Check::Live(limit), quit) => limit.min(quit.unwrap_or(deadline)),
+            // Only the terminal drain can inspect an already completed operation
+            // at expiry. It still needs the original path and fresh authority.
+            (Check::Observe, Some(_)) => return Ok(now),
+            (Check::Observe, None) => deadline,
+        };
+        if now >= cutoff || now >= deadline {
             return Err(Failure::Timeout);
         }
-        Ok(())
+        Ok(now)
+    }
+
+    fn checked<R>(
+        active: &mut Option<Self>,
+        cutoff: Duration,
+        mut current: impl FnMut() -> io::Result<Sample>,
+        operation: impl FnOnce(&mut Self) -> io::Result<R>,
+    ) -> io::Result<R> {
+        let mut link = active.take().ok_or(ErrorKind::PermissionDenied)?;
+        link.check(&mut current, Check::Live(cutoff))?;
+        let result = operation(&mut link);
+        link.check(current, Check::Observe)?;
+        if result.is_ok()
+            || result
+                .as_ref()
+                .is_err_and(|e| matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted))
+        {
+            *active = Some(link);
+        }
+        result
+    }
+
+    fn check(
+        &self,
+        sample: impl FnOnce() -> io::Result<Sample>,
+        check: Check,
+    ) -> io::Result<Duration> {
+        let before = self.held.clock.elapsed();
+        self.validate(before, sample()?, check).map_err(|failure| {
+            io::Error::from(match failure {
+                Failure::Timeout => ErrorKind::TimedOut,
+                _ => ErrorKind::PermissionDenied,
+            })
+        })
     }
 
     fn check_live(
@@ -193,15 +247,46 @@ impl<S: Datagram> Link<S> {
         current: impl FnOnce() -> io::Result<Sample>,
     ) -> io::Result<()> {
         let link = active.take().ok_or(ErrorKind::PermissionDenied)?;
-        let before = link.held.clock.elapsed();
-        link.validate(before, current()?).map_err(|failure| {
-            io::Error::from(match failure {
-                Failure::Timeout => ErrorKind::TimedOut,
-                _ => ErrorKind::PermissionDenied,
-            })
-        })?;
+        link.check(current, Check::Live(Duration::MAX))?;
         *active = Some(link);
         Ok(())
+    }
+
+    fn sample_quit(
+        active: &mut Option<Self>,
+        deadline: Duration,
+        current: impl FnOnce() -> io::Result<Sample>,
+    ) -> io::Result<Duration> {
+        let mut link = active.take().ok_or(ErrorKind::PermissionDenied)?;
+        link.quit_deadline = Some(link.quit_deadline.unwrap_or(deadline).min(deadline));
+        let now = link.check(current, Check::Observe)?;
+        *active = Some(link);
+        Ok(now)
+    }
+
+    fn send(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match (bytes.get(12), bytes.len()) {
+            (Some(0x22 | 0x32), 14..=500) | (Some(6), 15) => {}
+            _ => return Err(ErrorKind::InvalidInput.into()),
+        }
+        let n = self.held.bound.socket.send(bytes)?;
+        if n != bytes.len() {
+            return Err(ErrorKind::WriteZero.into());
+        }
+        Ok(n)
+    }
+
+    fn receive(&mut self) -> io::Result<(usize, SocketAddr)> {
+        let bound = &mut self.held.bound;
+        let (n, source) = bound.socket.recv_from(&mut bound.buffer)?;
+        if source != bound.endpoint || !(12..=500).contains(&n) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        // Framing discards malformed ACKs without consuming a position.
+        match bound.buffer[10] {
+            0x22 | 0x32 | 6 => Ok((n, source)),
+            _ => Err(ErrorKind::InvalidData.into()),
+        }
     }
 }
 
@@ -214,5 +299,38 @@ impl ConnectedUdp {
         current: impl FnOnce() -> io::Result<(LiveSetup, Duration)>,
     ) -> io::Result<()> {
         Link::check_live(&mut self.0, current)
+    }
+
+    /// Enter or continue the terminal drain. Report the clock even at expiry
+    /// so framing can retain a denial. This can only shorten the I/O deadline.
+    pub fn sample_quit(
+        &mut self,
+        deadline: Duration,
+        current: impl FnOnce() -> io::Result<(LiveSetup, Duration)>,
+    ) -> io::Result<Duration> {
+        Link::sample_quit(&mut self.0, deadline, current)
+    }
+
+    /// Recheck the live authorized setup and time before and after the write.
+    /// The owner must perform all applicable channel checks in the first call.
+    pub fn send_frame(
+        &mut self,
+        bytes: &[u8],
+        cutoff: Duration,
+        current: impl FnMut() -> io::Result<(LiveSetup, Duration)>,
+    ) -> io::Result<usize> {
+        Link::checked(&mut self.0, cutoff, current, |link| link.send(bytes))
+    }
+
+    /// Return only a whole frame from the original peer after a second
+    /// synchronous approval. The framing owner still authenticates the bytes.
+    pub fn receive_frame(
+        &mut self,
+        cutoff: Duration,
+        current: impl FnMut() -> io::Result<(LiveSetup, Duration)>,
+    ) -> io::Result<(&[u8], SocketAddr)> {
+        let (len, source) = Link::checked(&mut self.0, cutoff, current, Link::receive)?;
+        let link = self.0.as_ref().ok_or(ErrorKind::PermissionDenied)?;
+        Ok((&link.held.bound.buffer[..len], source))
     }
 }
