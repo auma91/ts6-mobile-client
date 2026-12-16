@@ -56,6 +56,57 @@ fn preview(ms: &Cell<u64>) -> Direct<Time<'_>> {
 }
 
 #[test]
+fn absolute_cutoff_rejects_late_preview_and_expiry_during_approval() {
+    let ms = Cell::new(1_234);
+    let preview = |deadline| Direct::preview_until(ATTEMPT, remote(), Time(&ms), deadline);
+    for expired in [0, 1_233, 1_234] {
+        assert_eq!(preview(expired).err(), Some(Failure::Timeout));
+    }
+    let build = build();
+    let result = preview(1_235).unwrap().begin(Config {
+        approve: &|_, _| {
+            ms.set(1_235);
+            true
+        },
+        entropy: &|| panic!("expired during approval"),
+        ..config(&build)
+    });
+    assert_eq!(result.err(), Some(Error::Transport(Failure::Timeout)));
+}
+
+#[test]
+fn absolute_cutoff_survives_numeric_resolution_and_codec_handoff() {
+    use crate::tests::support::{build, challenge, cookie, RANDOM};
+
+    let ms = Cell::new(5_000);
+    let endpoint = ([127, 0, 0, 1], 43210).into();
+    let preview = Direct::preview_until(ATTEMPT, endpoint, Time(&ms), 5_010).unwrap();
+    let fixture = build();
+    ms.set(5_009);
+    let mut opening = preview
+        .begin(Config {
+            active: &|| {
+                Some(ActiveSetup {
+                    endpoint,
+                    ..sample()
+                })
+            },
+            approve: &|id, addr| (id, addr) == (ATTEMPT, endpoint),
+            entropy: &|| Some(RANDOM),
+            ..config(&fixture)
+        })
+        .unwrap();
+    opening.outbound().unwrap().unwrap();
+    opening.receive(ATTEMPT, endpoint, &cookie(RANDOM)).unwrap();
+    opening.outbound().unwrap().unwrap();
+    let received = opening
+        .receive(ATTEMPT, endpoint, &challenge())
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.deadline_ms, 5_010);
+}
+
+#[test]
 fn canonical_preview_preserves_explicit_port_and_rejects_unsafe_routes() {
     let ms = Cell::new(0);
     let check = |addr| Direct::preview(ATTEMPT, addr, Time(&ms), 10).map(|d| d.endpoint());
