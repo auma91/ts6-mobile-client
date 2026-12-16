@@ -183,10 +183,17 @@ the socket, with elapsed time measured before reporting.
 
 ### Local exchange with an independently verified profile
 
-For a disposable proof under the existing local authorization, a trusted
-foreground launcher can use only `--local-exchange`. Supply the same direct
-answer batch followed by the private profile below, over a single private
-pipe. The launcher must own both inputs. Verify the Windows descriptor,
+Use the single `--local-exchange` switch only when the owner explicitly
+authorizes the complete operation on the one verified destination,
+including sending one disposable client proof and receiving its reply.
+The trusted foreground launcher must check that scope before selecting
+this mode. Permission for a challenge or disposable opening alone ends
+before proof. If permission is absent or unclear, stop before launch.
+One grant covering this operation is sufficient. Do not retry or widen
+it to another address, login or credential disclosure.
+
+Supply the same direct answer batch followed by the private profile
+below over a single private pipe. The launcher must own both inputs. Verify the Windows descriptor,
 server public key and license root independently before launching, and
 terminate on withdrawal. Use only the authorized configured endpoint.
 A mismatch with the selected destination stops before socket creation.
