@@ -31,6 +31,25 @@ fn terminal(decoder: &mut Welcome, bytes: &[u8], expected: Error) {
 }
 
 #[test]
+fn assignment_is_local_to_the_live_decoder_and_setup() {
+    let mut decoder = Welcome::with_members(TOKEN);
+    assert_eq!(decoder.assigned_client_id(TOKEN), Err(Error::Unexpected));
+    assert!(matches!(
+        decoder.receive_ordered(
+            TOKEN,
+            std::num::NonZeroU64::MIN,
+            b"initserver clid=4 aclid=4660"
+        ),
+        Ok(Step::Admitted(_))
+    ));
+    assert_eq!(decoder.assigned_client_id(SetupToken(2)), Err(Error::Stale));
+    assert_eq!(admitted().assigned_client_id(TOKEN).unwrap().get(), 3);
+    assert_eq!(decoder.assigned_client_id(TOKEN).unwrap().get(), 0x1234);
+    terminal(&mut decoder, b"initserver aclid=4660", Error::Unexpected);
+    assert_eq!(decoder.assigned_client_id(TOKEN), Err(Error::Finished));
+}
+
+#[test]
 fn modal_quit_preempts_placement_and_does_not_echo_server_text() {
     let mut decoder = Welcome::new(TOKEN);
     terminal(
@@ -38,6 +57,7 @@ fn modal_quit_preempts_placement_and_does_not_echo_server_text() {
         b"initserver aclid=3 virtualserver_hostmessage=private virtualserver_hostmessage_mode=3",
         Error::HostRequestedQuit,
     );
+    assert_eq!(decoder.assigned_client_id(TOKEN), Err(Error::Finished));
 }
 
 #[test]
@@ -80,6 +100,7 @@ fn self_must_enter_once_before_moving() {
         panic!("missing view")
     };
     assert_eq!(view.names[&view.channel].as_str(), "Studio");
+    assert_eq!(decoder.assigned_client_id(TOKEN), Err(Error::Finished));
 }
 
 #[test]
