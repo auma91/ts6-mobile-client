@@ -16,7 +16,49 @@ pub(super) struct Capture {
 }
 
 impl Capture {
-    pub(super) fn open(
+    // The first press stays local. Challenge its stale endpoints after
+    // release and again after an independently registered second press.
+    pub(super) fn begin(
+        app: &mut Control<impl Transport, CaptureSource, impl Clock>,
+        registrations: &mut CaptureRegistrations,
+        active: &PcmFrame,
+        now: u64,
+    ) -> Result<Self, &'static str> {
+        let mut press = |state: &mut Control<_, CaptureSource, _>, request| {
+            let snapshot = state.snapshot();
+            state
+                .submit(Command {
+                    schema: SCHEMA,
+                    context: snapshot.context,
+                    id: Id::new(request).unwrap(),
+                    intent: Intent::Press(snapshot.view.capture_generation),
+                })
+                .map_err(|_| "speech_press")?;
+            Self::open(state, registrations)
+        };
+        let mut old = press(app, 1)?;
+        let local = |pcm: &PcmFrame, guard: &CaptureGuard, _at: u64| {
+            if pcm != active || guard.is_closed() {
+                return Err("speech_ptt_control");
+            }
+            Ok(())
+        };
+        old.frame(app, active, now, local)?;
+        old.stop(app, now, Intent::Release, 2)?;
+        let mut current = press(app, 3)?;
+        if current.input.registration() == old.input.registration()
+            || old.input.capture(active, now) != 0
+            || old.sender.transmit_next(app, now, |_, _| ()).is_some()
+        {
+            return Err("speech_ptt_stale");
+        }
+        current.frame(app, active, now, local)?;
+        // The terminal mute control must come from the actual phrase.
+        current.active = None;
+        Ok(current)
+    }
+
+    fn open(
         app: &Control<impl Transport, CaptureSource, impl Clock>,
         registrations: &mut CaptureRegistrations,
     ) -> Result<Self, &'static str> {
@@ -56,16 +98,26 @@ impl Capture {
         app: &mut Control<impl Transport, CaptureSource, impl Clock>,
         now: u64,
     ) -> Run {
+        self.stop(app, now, Intent::Mute, 4)
+    }
+
+    fn stop(
+        &mut self,
+        app: &mut Control<impl Transport, CaptureSource, impl Clock>,
+        now: u64,
+        intent: Intent,
+        request: u64,
+    ) -> Run {
         let active = self.active.take();
         let primed = active
             .as_deref()
             .is_some_and(|pcm| self.input.capture(pcm, now) == 1);
-        // Always apply mute, even if there is no valid control frame.
+        // Always stop capture, even if there is no valid control frame.
         app.submit(Command {
             schema: SCHEMA,
             context: app.snapshot().context,
-            id: Id::new(2).unwrap(),
-            intent: Intent::Mute,
+            id: Id::new(request).unwrap(),
+            intent,
         })
         .map_err(|_| "speech_mute")?;
         let active = active.ok_or("speech_silent_control")?;
@@ -160,7 +212,7 @@ impl Playback {
             return Err("speech_not_muted");
         }
         self.prime(&active)?;
-        for (request, on) in [(3, true), (4, false)] {
+        for (request, on) in [(5, true), (6, false)] {
             app.submit(Command {
                 schema: SCHEMA,
                 context: app.snapshot().context,
@@ -233,8 +285,13 @@ mod tests {
         use ts6_codec_probe::track::Track;
         for mut track in Track::pair().unwrap() {
             let (mut app, mut registrations) = fixtures::session();
-            fixtures::press(&mut app, 1);
-            let mut capture = Capture::open(&app, &mut registrations).unwrap();
+            let mut capture = Capture::begin(
+                &mut app,
+                &mut registrations,
+                track.active_control().unwrap(),
+                0,
+            )
+            .unwrap();
             let (mut receiver, _) = fixtures::session();
             let mut playback = Playback::open(&mut receiver).unwrap();
             let start = Instant::now();
@@ -261,6 +318,22 @@ mod tests {
             assert_eq!(report.matched, report.sent);
             println!("local_capture_frames={}", report.matched);
         }
+    }
+
+    #[test]
+    fn release_retires_the_first_registration_and_never_primes_the_live_phrase() {
+        let (mut app, mut registrations) = fixtures::session();
+        assert!(matches!(
+            Capture::begin(&mut app, &mut registrations, &[0; FRAME_SAMPLES], 0),
+            Err("speech_silent_control")
+        ));
+        assert!(!app.snapshot().view.microphone_open);
+        let (mut app, mut registrations) = fixtures::session();
+        let mut capture =
+            Capture::begin(&mut app, &mut registrations, &[2100; FRAME_SAMPLES], 0).unwrap();
+        assert!(app.snapshot().view.microphone_open);
+        assert_eq!(capture.mute(&mut app, 20), Err("speech_silent_control"));
+        assert!(!app.snapshot().view.microphone_open);
     }
 
     #[test]
