@@ -52,10 +52,10 @@ pub(super) fn run(input: impl Read, disposable: bool) -> u8 {
         eprintln!("Local build revision unavailable. No traffic.");
         return 11;
     };
-    let started = Instant::now();
+    let clock = Timer(Instant::now());
     let mut progress = Progress::new();
-    let outcome = exchange(peer, revision, disposable, &mut progress);
-    let elapsed = started.elapsed().as_millis();
+    let outcome = exchange(peer, revision, disposable, &mut progress, &clock);
+    let elapsed = clock.now_ms();
     for event in progress {
         eprintln!("{event}");
     }
@@ -89,10 +89,18 @@ fn exchange(
     revision: std::num::NonZeroU32,
     disposable: bool,
     progress: &mut Progress,
+    clock: &Timer,
 ) -> Option<Outcome> {
-    let clock = Timer(Instant::now());
-    exchange_until(peer, revision, disposable, progress, &clock)
-        .or_else(|| (clock.now_ms() >= WINDOW_MS).then_some(Outcome::Timeout))
+    let outcome = exchange_until(peer, revision, disposable, progress, clock);
+    finish_before_deadline(clock, outcome)
+}
+
+fn finish_before_deadline(clock: &impl Clock, outcome: Option<Outcome>) -> Option<Outcome> {
+    if clock.now_ms() >= WINDOW_MS {
+        Some(Outcome::Timeout)
+    } else {
+        outcome
+    }
 }
 
 fn exchange_until(
@@ -106,7 +114,7 @@ fn exchange_until(
         server: NonZeroU64::MIN,
         epoch: NonZeroU64::MIN,
     };
-    let preview = Direct::preview(attempt, peer, clock.clone(), WINDOW_MS).ok()?;
+    let preview = Direct::preview_until(attempt, peer, clock.clone(), WINDOW_MS).ok()?;
     let peer = preview.endpoint();
     // This project's own build timestamp. Never substitute another client's revision.
     let now = SystemTime::now()
@@ -291,6 +299,36 @@ mod queue_tests {
     }
 
     #[test]
+    fn delayed_preview_never_rebases_the_original_cutoff() {
+        let elapsed = Cell::new(500);
+        let clock = TestClock(&elapsed);
+        let peer = "192.0.2.40:9987".parse().unwrap();
+        let attempt = Attempt {
+            server: NonZeroU64::MIN,
+            epoch: NonZeroU64::MIN,
+        };
+        let preview = Direct::preview_until(attempt, peer, clock, WINDOW_MS).unwrap();
+        let mut opening = preview
+            .local_opening(NonZeroU32::MIN, 1, [1, 2, 3, 4])
+            .unwrap();
+        elapsed.set(WINDOW_MS - 1);
+        assert_eq!(
+            finish_before_deadline(&clock, Some(Outcome::Complete)),
+            Some(Outcome::Complete)
+        );
+        elapsed.set(WINDOW_MS);
+        assert!(matches!(opening.outbound(), Err(Failure::Timeout)));
+        assert_eq!(
+            finish_before_deadline(&clock, Some(Outcome::Complete)),
+            Some(Outcome::Timeout)
+        );
+        assert!(matches!(
+            Direct::preview_until(attempt, peer, clock, WINDOW_MS),
+            Err(Failure::Timeout)
+        ));
+    }
+
+    #[test]
     fn discards_prequeued_cookie_and_challenge_before_sending() {
         let peer = "192.0.2.40:9987".parse().unwrap();
         let attempt = Attempt {
@@ -413,7 +451,8 @@ fn delayed_cookie_after_retry_still_completes_without_duplicates() {
             endpoint,
             std::num::NonZeroU32::MIN,
             false,
-            &mut Progress::new()
+            &mut Progress::new(),
+            &Timer(Instant::now())
         ),
         Some(Outcome::Complete)
     );
@@ -603,7 +642,13 @@ fn expansion_case(flood: bool, expected: Outcome) {
     });
     let mut progress = Progress::new();
     assert_eq!(
-        exchange(peer, std::num::NonZeroU32::MIN, true, &mut progress),
+        exchange(
+            peer,
+            std::num::NonZeroU32::MIN,
+            true,
+            &mut progress,
+            &Timer(Instant::now())
+        ),
         Some(expected)
     );
     assert_eq!(

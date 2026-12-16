@@ -135,6 +135,18 @@ impl<C: Clock + Clone> Direct<C> {
         let deadline_ms = clock
             .now_ms()
             .saturating_add(timeout_ms.min(SETUP_TIMEOUT_MS));
+        Self::preview_until(attempt, endpoint, clock, deadline_ms)
+    }
+
+    /// Use the caller's original absolute cutoff, including time already
+    /// spent on resolution and approval. Never extend the setup window.
+    pub fn preview_until(
+        attempt: Attempt,
+        endpoint: SocketAddr,
+        clock: C,
+        deadline_ms: u64,
+    ) -> Result<Self, Failure> {
+        let deadline_ms = deadline_ms.min(clock.now_ms().saturating_add(SETUP_TIMEOUT_MS));
         if endpoint.port() == 0
             || !valid_answer(endpoint.ip())
             || matches!(endpoint, SocketAddr::V6(v6)
@@ -148,7 +160,7 @@ impl<C: Clock + Clone> Direct<C> {
             &endpoint.to_string(),
             NoDns,
             clock.clone(),
-            timeout_ms,
+            SETUP_TIMEOUT_MS,
         )?;
         let mut lookup = resolver.resolve(attempt, deadline_ms)?;
         let Poll::Ready(preview) = resolver.poll_resolution(&mut lookup) else {
