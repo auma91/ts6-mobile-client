@@ -255,13 +255,18 @@ impl<S: Datagram> Link<S> {
     fn receive(&mut self) -> io::Result<(usize, SocketAddr)> {
         let bound = &mut self.held.bound;
         let (n, source) = bound.socket.recv_from(&mut bound.buffer)?;
-        if source != bound.endpoint || !(11..=500).contains(&n) {
+        if source != bound.endpoint {
             return Err(ErrorKind::InvalidData.into());
         }
-        // Framing authenticates Commands, including empty ones, and checks ACK length.
-        match bound.buffer[10] {
-            0x22 | 0x32 | 6 => Ok((n, source)),
-            _ => Err(ErrorKind::InvalidData.into()),
+        if !(11..=500).contains(&n) {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        let kind = bound.buffer[10];
+        // Framing authenticates the Command flags and checks ACK length.
+        if kind & 0x0f == 2 || kind == 6 {
+            Ok((n, source))
+        } else {
+            Err(ErrorKind::Interrupted.into())
         }
     }
 }
@@ -290,6 +295,8 @@ impl ConnectedUdp {
 
     /// Return only a whole frame from the original peer after a second
     /// synchronous approval. The framing owner still authenticates the bytes.
+    /// A datagram with an out-of-range length or unrelated type consumes one
+    /// turn and returns `Interrupted` after the same checks.
     pub fn receive_frame(
         &mut self,
         cutoff: Duration,

@@ -366,6 +366,8 @@ fn invalid_frames_and_revoked_reads_cannot_escape() {
         (11, 0x22, true),
         (11, 0x32, true),
         (11, 7, false),
+        (11, 7, true),
+        (13, 0x46, false),
         (10, 6, false),
         (501, 6, false),
     ] {
@@ -376,6 +378,9 @@ fn invalid_frames_and_revoked_reads_cannot_escape() {
             frame[10] = kind;
         }
         fixture.queue(frame, ENDPOINT);
+        let next = [1, 2, 3, 4, 5, 6, 7, 8, 0, 31, 0x22, 1];
+        fixture.queue(next.to_vec(), ENDPOINT);
+        let receives = fixture.io.borrow().receives;
         let mut count = 0;
         let result = Link::checked(
             &mut active,
@@ -389,9 +394,25 @@ fn invalid_frames_and_revoked_reads_cannot_escape() {
             },
             Link::receive,
         );
-        assert!(result.is_err());
+        let expected = if revoked {
+            ErrorKind::PermissionDenied
+        } else {
+            ErrorKind::Interrupted
+        };
+        assert_eq!(result.unwrap_err().kind(), expected);
         assert_eq!(count, 2);
-        assert!(fixture.io.borrow().dropped);
+        assert_eq!(fixture.io.borrow().receives, receives + 1);
+        assert_eq!(active.is_none(), revoked);
+        assert_eq!(fixture.io.borrow().dropped, revoked);
+        if !revoked {
+            let received = Link::checked(
+                &mut active,
+                END,
+                || Ok((live, clock.elapsed())),
+                Link::receive,
+            );
+            assert_eq!(received.unwrap(), (next.len(), ENDPOINT));
+        }
     }
 }
 
@@ -447,15 +468,20 @@ fn only_connected_complete_frames_reach_the_authenticated_owner() {
         ErrorKind::WouldBlock
     );
     let frame = [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0x22, 1];
+    let mut changed_flags = frame;
+    changed_flags[10] = 0x62;
+    fixture.queue(changed_flags.to_vec(), ENDPOINT);
     fixture.queue(frame.to_vec(), ENDPOINT);
-    assert_eq!(
-        Link::checked(&mut active, END, sample, Link::receive).unwrap(),
-        (frame.len(), ENDPOINT)
-    );
-    assert_eq!(
-        &active.as_ref().unwrap().held.bound.buffer[..frame.len()],
-        &frame
-    );
+    for candidate in [changed_flags, frame] {
+        assert_eq!(
+            Link::checked(&mut active, END, sample, Link::receive).unwrap(),
+            (candidate.len(), ENDPOINT)
+        );
+        assert_eq!(
+            &active.as_ref().unwrap().held.bound.buffer[..candidate.len()],
+            &candidate
+        );
+    }
     fixture.queue(frame.to_vec(), WRONG_PORT);
     assert_eq!(
         Link::checked(&mut active, END, sample, Link::receive)
