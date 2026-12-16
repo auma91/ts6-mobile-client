@@ -13,7 +13,7 @@ An unissued or already retired response gives `InvalidState`. A changed server o
 
 ## Accepted syntax and local limits
 
-The input budget is 16 KiB including escapes, with at most 32 fields. Require UTF-8, the exact command name and one ASCII space before each `key=value` pair. Keys match `[a-z][a-z0-9_]*` and must be unique across all fields. Split on the first equals sign. Reject raw pipes, control characters, extra whitespace, bare flags and unknown or incomplete escapes. Allow `\/`, `\\`, `\s` and `\p` in values. Discard syntactically valid extensions, including empty extension values.
+The input budget is 16 KiB including escapes, with at most 32 fields. Require UTF-8, the exact command name and one ASCII space before each `key=value` pair. Keys match `[a-z][a-z0-9_]*` and must be unique across all fields. Split on the first equals sign. Reject raw pipes, control characters, extra whitespace and unknown or incomplete escapes. Allow one standalone extension name before a following field as an empty extension. Reject standalone required names, a repeated command name, duplicate keys and trailing flags. Allow `\/`, `\\`, `\s` and `\p` in values. Discard syntactically valid extensions, including empty extension values.
 
 Require the following fields once each in any order. They use standard Base64 with canonical padding and zero unused bits. A slash may be literal or escaped as `\/`. No other escape produces a Base64 character.
 

@@ -210,3 +210,26 @@ fn bound_command_fields_and_decoded_bytes_including_partial_quartets() {
         }
     }
 }
+
+#[test]
+fn interior_empty_extension_is_still_subject_to_name_and_duplicate_checks() {
+    let now = Rc::new(Cell::new(0));
+    let receive = |token: &str| {
+        let text = COMMAND.replace(" omega=", &format!(" {token} omega="));
+        issued(&now).into_expansion(attempt(), endpoint(), text.as_bytes())
+    };
+    assert!(receive("optional").is_ok());
+    for bad in [
+        "optional other",
+        "optional optional=1",
+        "optional=1 optional",
+        "a-b",
+        "proof",
+        "beta",
+        "omega",
+        "l",
+        "initivexpand2",
+    ] {
+        assert!(matches!(receive(bad), Err(Failure::Protocol)));
+    }
+}
