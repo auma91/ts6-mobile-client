@@ -91,32 +91,23 @@ fn encrypted_login_observes_self_mute_and_acknowledges_quit_without_roster() {
     assert!(wire.reads.borrow().is_empty());
 
     let writes = wire.writes.borrow();
-    let positions: Vec<_> = writes
-        .iter()
-        .map(|bytes| (u16::from_be_bytes([bytes[8], bytes[9]]), bytes[12]))
-        .collect();
-    assert_eq!(
-        positions,
-        [
-            (31, 0x22), // clientinit
-            (31, 6),
-            (32, 6),
-            (33, 6),
-            (34, 6),
-            (35, 6),
-            (32, 0x22), // clientupdate
-            (36, 6),    // self-mute notification
-            (33, 0x22), // clientdisconnect
-            (37, 6),    // quit result
-        ]
-    );
+    assert_eq!(writes.len(), 10);
     assert_client_init(&writes[0]);
+    // The initserver ACK was sealed before admission. Every later ACK,
+    // including the mute notification and quit response, uses the assigned slot.
+    for (position, index) in (31u16..).zip([1, 2, 3, 4, 5, 7, 9]) {
+        let client_id = if index == 1 { 0 } else { 7 };
+        assert_eq!(
+            client_packet(&writes[index], position, client_id, 6),
+            position.to_be_bytes()
+        );
+    }
     assert_eq!(
-        client_command(&writes[6], 32),
+        client_packet(&writes[6], 32, 7, 0x22),
         b"clientupdate client_input_muted=1 client_input_hardware=0 client_output_hardware=0"
     );
     assert_eq!(
-        client_command(&writes[8], 33),
+        client_packet(&writes[8], 33, 7, 0x22),
         b"clientdisconnect reasonid=8 reasonmsg=Shutdown return_code=2"
     );
 }

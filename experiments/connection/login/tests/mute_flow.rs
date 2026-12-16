@@ -85,7 +85,7 @@ fn post_welcome_update_keeps_encrypted_transport_and_requires_own_flag() {
         }
         assert!(matches!(update.step(id(6)), Ok(MuteStep::Progress)));
         assert_eq!(
-            client_command(&wire.writes.borrow()[before], 32),
+            client_packet(&wire.writes.borrow()[before], 32, 7, 0x22),
             b"clientupdate client_input_muted=1 client_input_hardware=0 client_output_hardware=0"
         );
         wire.reads.borrow_mut().push_back(packet(32, 6, &[0, 32]));
