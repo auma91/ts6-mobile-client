@@ -76,8 +76,37 @@ pub(super) fn derive(root: &[u8; 32], bytes: &[u8], now: u64) -> Result<LicenseK
     if bytes.len() > MAX_LICENSE_BYTES {
         return Err(Error::InvalidLicenseLength);
     }
-    let mut rest = bytes.strip_prefix(&[1]).ok_or(Error::InvalidLicense)?;
+    let rest = bytes.strip_prefix(&[1]).ok_or(Error::InvalidLicense)?;
     let mut point = decode(root)?;
+    let valid = visit_blocks(rest, now, |block_key, signed| {
+        let digest = Sha512::digest(signed);
+        let mut scalar = [0; 32];
+        scalar.copy_from_slice(&digest[..32]);
+        // Inputs are in the prime subgroup. Reject cancellation at every step.
+        point += block_key.mul_clamped(scalar);
+        if point.is_identity() {
+            return Err(Error::InvalidPoint);
+        }
+        Ok(())
+    })?;
+    Ok(LicenseKey { point, valid })
+}
+
+// No pin, root, agreement, or session material. Only test the supported
+// format and current time bounds of the untrusted blocks.
+pub(super) fn inspect_encoding(bytes: &[u8], now: u64) -> Result<(), Error> {
+    if bytes.len() > MAX_LICENSE_BYTES {
+        return Err(Error::InvalidLicenseLength);
+    }
+    let rest = bytes.strip_prefix(&[1]).ok_or(Error::InvalidLicense)?;
+    visit_blocks(rest, now, |_, _| Ok(())).map(drop)
+}
+
+fn visit_blocks(
+    mut rest: &[u8],
+    now: u64,
+    mut visit: impl FnMut(EdwardsPoint, &[u8]) -> Result<(), Error>,
+) -> Result<Range<u64>, Error> {
     let mut valid = EPOCH..u64::MAX;
     for _ in 0..MAX_BLOCKS {
         let block = rest;
@@ -100,16 +129,9 @@ pub(super) fn derive(root: &[u8; 32], bytes: &[u8], now: u64) -> Result<LicenseK
         }
 
         let block_key = decode(&key)?;
-        let digest = Sha512::digest(&block[1..block.len() - rest.len()]);
-        let mut scalar = [0; 32];
-        scalar.copy_from_slice(&digest[..32]);
-        // Inputs are in the prime subgroup. Reject cancellation at every step.
-        point += block_key.mul_clamped(scalar);
-        if point.is_identity() {
-            return Err(Error::InvalidPoint);
-        }
+        visit(block_key, &block[1..block.len() - rest.len()])?;
         if rest.is_empty() {
-            return Ok(LicenseKey { point, valid });
+            return Ok(valid);
         }
     }
     Err(Error::InvalidLicense)
