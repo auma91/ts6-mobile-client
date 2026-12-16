@@ -313,7 +313,8 @@ fn malformed_packets_do_not_advance_or_reschedule() {
             .is_none());
         for i in 0..12 {
             let mut bad = original.clone();
-            bad[i] ^= 0x80;
+            // 0x80 alone on Init1 is the valid unencrypted flag.
+            bad[i] ^= if i == 10 { 0x40 } else { 0x80 };
             assert!(exchange
                 .receive(attempt(), address(), &bad)
                 .unwrap()
@@ -381,4 +382,34 @@ fn excessive_work_retires_the_exchange_before_any_identity_step() {
         Err(Failure::Protocol)
     ));
     assert!(matches!(exchange.outbound(), Err(Failure::InvalidState)));
+}
+
+#[test]
+fn unencrypted_init1_still_requires_the_exact_cookie_and_challenge() {
+    let mut opening = begin(&Time::default());
+    opening.outbound().unwrap().unwrap();
+    let mut reply = cookie();
+    reply[10] = 0x88;
+    let mut bad_nonce = reply.clone();
+    bad_nonce[31] ^= 1;
+    let mut bad_flag = reply.clone();
+    bad_flag[10] |= 0x20;
+    for packet in [&bad_nonce[..], &bad_flag, &reply[..31]] {
+        assert!(opening
+            .receive(attempt(), address(), packet)
+            .unwrap()
+            .is_none());
+        assert!(opening.outbound().unwrap().is_none());
+    }
+    let other = SocketAddr::new(address().ip(), 9988);
+    assert!(opening.receive(attempt(), other, &reply).unwrap().is_none());
+    assert!(opening.outbound().unwrap().is_none());
+    opening.receive(attempt(), address(), &reply).unwrap();
+    assert_eq!(opening.outbound().unwrap().unwrap().1[17], 2);
+    let mut work = challenge();
+    work[10] = 0x88;
+    assert!(opening
+        .receive(attempt(), address(), &work)
+        .unwrap()
+        .is_some());
 }
