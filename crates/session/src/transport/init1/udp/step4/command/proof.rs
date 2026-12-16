@@ -9,6 +9,8 @@ mod connected;
 pub use connected::{ConnectedUdp, UdpSetupClock};
 
 #[cfg(test)]
+mod offer_tests;
+#[cfg(test)]
 mod tests;
 
 // Eight-byte tag, big-endian Command ID 1 and client ID 0, NewProtocol | Command.
@@ -58,6 +60,7 @@ impl<C: Clock, A: FnMut() -> Option<(Attempt, SocketAddr)>> UdpProof<C, A> {
     /// call to `approve`. Both callbacks must be bounded and synchronous.
     /// Only Pending permits another turn. A late withdrawal closes the
     /// socket but cannot undo a send already accepted by the OS.
+    /// Keep using the same poll method for the entire attempt.
     ///
     /// Any queued input before an offer or immediately after the first ACK
     /// fails closed. Queue order cannot prove freshness. Success yields the
@@ -67,21 +70,40 @@ impl<C: Clock, A: FnMut() -> Option<(Attempt, SocketAddr)>> UdpProof<C, A> {
         &mut self,
         approve: impl FnMut(Attempt, SocketAddr) -> bool,
     ) -> Poll<Result<ProofOutput<C>, Failure>> {
-        Proof::poll(&mut self.active, approve).map_ok(|(held, ack)| {
-            (
-                UdpProofHandoff {
-                    held: Some(held),
-                    local: self.local,
-                    origin: std::sync::Arc::new(()),
-                    verified: None,
-                },
-                ack,
-            )
-        })
+        Proof::poll(&mut self.active, approve).map_ok(|(held, ack)| (self.handoff(held), ack))
+    }
+
+    /// For peers that wait for login, return the original socket once the OS
+    /// accepts the complete disposable `clientek` and all post-send checks pass.
+    /// Check for queued input before each offer. Perform no receive after send.
+    ///
+    /// Use this method from the first poll. Switching methods during a pending
+    /// proof closes the socket and returns `InvalidState`. Supply fresh,
+    /// explicit consent on every approval call. Approval and activation
+    /// sampling must be bounded and synchronous. Only a would-block send
+    /// permits a retry with fresh consent.
+    /// Late withdrawal closes the socket even if the OS accepted the datagram.
+    ///
+    /// The handoff grants no peer trust or authority to use credentials or log in.
+    pub fn poll_sent(
+        &mut self,
+        approve: impl FnMut(Attempt, SocketAddr) -> bool,
+    ) -> Poll<Result<UdpProofHandoff<C>, Failure>> {
+        Proof::poll_sent(&mut self.active, approve).map_ok(|held| self.handoff(held))
+    }
+
+    fn handoff(&self, held: CommandSocket<C, UdpSocket>) -> UdpProofHandoff<C> {
+        UdpProofHandoff {
+            held: Some(held),
+            local: self.local,
+            origin: std::sync::Arc::new(()),
+            verified: None,
+        }
     }
 }
 
-/// Holds the original socket after one ACK candidate. Grants no peer trust.
+/// Holds the original socket after a disposable proof exchange. Grants no
+/// peer trust or authority to use credentials or log in.
 pub struct UdpProofHandoff<C> {
     held: Option<CommandSocket<C, UdpSocket>>,
     local: Option<SocketAddr>,
@@ -106,8 +128,15 @@ impl<C: Clock> UdpProofHandoff<C> {
 struct Proof<C, S, A> {
     held: CommandSocket<C, S>,
     activation: A,
+    mode: Option<ProofMode>,
     // None means the complete datagram was sent. Never offer it again.
     unsent: Option<Box<[u8]>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProofMode {
+    AwaitAck,
+    Sent,
 }
 
 impl<C: Clock, S: Datagram, A: FnMut() -> Option<(Attempt, SocketAddr)>> Proof<C, S, A> {
@@ -122,6 +151,7 @@ impl<C: Clock, S: Datagram, A: FnMut() -> Option<(Attempt, SocketAddr)>> Proof<C
         Ok(Self {
             held,
             activation,
+            mode: None,
             unsent: Some(packet.into_boxed_slice()),
         })
     }
@@ -130,14 +160,9 @@ impl<C: Clock, S: Datagram, A: FnMut() -> Option<(Attempt, SocketAddr)>> Proof<C
         active: &mut Option<Self>,
         mut approve: impl FnMut(Attempt, SocketAddr) -> bool,
     ) -> super::CommandPoll<C, S, Ack> {
-        let mut proof = active.take().ok_or(Failure::InvalidState)?;
+        let mut proof = Self::take_for(active, ProofMode::AwaitAck)?;
         if proof.unsent.is_some() {
-            // Even after WouldBlock, reject anything queued before the send.
-            // An empty queue cannot rule out a delayed or forged response.
-            if proof.receive(&mut approve)?.is_some() {
-                return Poll::Ready(Err(Failure::Protocol));
-            }
-            proof.send(&mut approve)?;
+            proof.offer(&mut approve)?;
         } else if let Some(ack) = proof.receive(&mut approve)? {
             // Do not choose between multiple queued candidates.
             if proof.receive(&mut approve)?.is_some() {
@@ -147,6 +172,40 @@ impl<C: Clock, S: Datagram, A: FnMut() -> Option<(Attempt, SocketAddr)>> Proof<C
         }
         *active = Some(proof);
         Poll::Pending
+    }
+
+    fn poll_sent(
+        active: &mut Option<Self>,
+        mut approve: impl FnMut(Attempt, SocketAddr) -> bool,
+    ) -> Poll<Result<CommandSocket<C, S>, Failure>> {
+        let mut proof = Self::take_for(active, ProofMode::Sent)?;
+        proof.offer(&mut approve)?;
+        if proof.unsent.is_none() {
+            return Poll::Ready(Ok(proof.held));
+        }
+        *active = Some(proof);
+        Poll::Pending
+    }
+
+    fn take_for(active: &mut Option<Self>, mode: ProofMode) -> Result<Self, Failure> {
+        let mut proof = active.take().ok_or(Failure::InvalidState)?;
+        if proof.mode.is_some_and(|selected| selected != mode) {
+            return Err(Failure::InvalidState);
+        }
+        proof.mode = Some(mode);
+        Ok(proof)
+    }
+
+    fn offer(
+        &mut self,
+        approve: &mut impl FnMut(Attempt, SocketAddr) -> bool,
+    ) -> Result<(), Failure> {
+        // Even after WouldBlock, reject anything queued before the send.
+        // An empty queue cannot rule out a delayed or forged response.
+        if self.receive(approve)?.is_some() {
+            return Err(Failure::Protocol);
+        }
+        self.send(approve)
     }
 
     fn check(
