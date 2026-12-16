@@ -59,8 +59,43 @@ fn exchange_digest(profile_digest: &[u8; 32]) -> [u8; 32] {
         .into()
 }
 
+fn read_batch(mut input: impl Read, bytes: &mut [u8; MAX_INPUT + 1]) -> Option<(&[u8], &[u8])> {
+    let mut used = 0;
+    loop {
+        match input.read(&mut bytes[used..]) {
+            Ok(0) => break,
+            Ok(n) if n <= MAX_INPUT - used => used += n,
+            _ => return None,
+        }
+    }
+    let bytes = &bytes[..used];
+    let end = bytes.windows(3).position(|w| w == b"\n.\n")?;
+    Some(bytes.split_at(end + 3))
+}
+
+// This mode has no operation callback, credential or path into live I/O.
+fn check_local(input: impl Read) -> u8 {
+    let mut bytes = Zeroizing::new([0; MAX_INPUT + 1]);
+    let Some((answers, manifest)) = read_batch(input, &mut bytes) else {
+        return 2;
+    };
+    let Some(destination) = ts6_connection_probe::direct::select_answer(answers) else {
+        return 10;
+    };
+    match Profile::preflight_local_config(manifest, destination) {
+        Ok(()) => {
+            eprintln!("Profile structure and destination match. No traffic or trust decision.");
+            0
+        }
+        Err(reason) => {
+            eprintln!("Local profile rejected ({reason:?}). No traffic.");
+            9
+        }
+    }
+}
+
 fn execute(
-    mut input: impl Read,
+    input: impl Read,
     mode: Mode,
     profile_approval: Option<&str>,
     exchange_approval: Option<&str>,
@@ -84,19 +119,9 @@ fn execute(
         Some(digest)
     };
     let mut bytes = Zeroizing::new([0; MAX_INPUT + 1]);
-    let mut used = 0;
-    loop {
-        match input.read(&mut bytes[used..]) {
-            Ok(0) => break,
-            Ok(n) if used + n <= MAX_INPUT => used += n,
-            _ => return 2,
-        }
-    }
-    let bytes = &bytes[..used];
-    let Some(end) = bytes.windows(3).position(|w| w == b"\n.\n") else {
+    let Some((answers, manifest)) = read_batch(input, &mut bytes) else {
         return 2;
     };
-    let (answers, manifest) = bytes.split_at(end + 3);
     let parsed = match approval {
         Some(digest) => Profile::parse(manifest, &digest),
         None => {
@@ -150,6 +175,15 @@ fn main() -> ExitCode {
     if !cfg!(windows) {
         return ExitCode::from(1);
     }
+    if std::env::args_os()
+        .skip(1)
+        .eq([OsString::from("--check-local-profile")])
+    {
+        if io::stdin().is_terminal() {
+            return ExitCode::from(1);
+        }
+        return ExitCode::from(check_local(io::stdin().lock()));
+    }
     let disposable = std::env::args_os()
         .skip(1)
         .eq([OsString::from("--local-disposable")]);
@@ -195,6 +229,28 @@ mod tests {
         "94a6affd8babf3acafd60c02f55bc8065a6767a867738b3720b850dddf265492";
     const HEX_TEXT_RECEIPT: &str =
         "fd5f46c07e21bf4fe984295fcd3ff92a54d24d142a53d52ed2468599a122257e";
+
+    #[test]
+    fn local_profile_check_cannot_select_a_live_operation() {
+        for switches in [
+            &["--check-local-profile"][..],
+            &["--local-exchange", "--check-local-profile"],
+            &["--check-local-profile", "--approved-exchange"],
+        ] {
+            assert_eq!(
+                invocation(switches.iter().copied().map(OsString::from)),
+                None
+            );
+        }
+        assert_eq!(check_local(io::repeat(b'x')), 2);
+        assert_eq!(check_local(&b"0\n1 192.0.2.1\n.\n"[..]), 10);
+        assert_eq!(
+            check_local(
+                &b"9987\n1 192.0.2.1\n.\nts6-profile-v1\nendpoint=192.0.2.1:9987\nos=Windows\n"[..]
+            ),
+            9
+        );
+    }
 
     #[test]
     fn local_exchange_still_rejects_missing_profile_and_invalid_route_before_io() {
