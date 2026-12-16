@@ -1,6 +1,9 @@
 //! Passive callback evidence for two disposable, already admitted SDK clients.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::{Duration, Instant};
 use ts6_session::chat::MAX_TEXT_BYTES;
 use tsclient_rs::{Client, ClientStatus, ClientType, Event, TextMessageTarget, ViewStatus};
@@ -103,6 +106,34 @@ impl Inbox {
     }
 }
 
+// One admission counter for both inboxes. Enter before waiting for either
+// lock. The only terminal transition seals both sides together when idle.
+#[derive(Default)]
+struct Callbacks(AtomicUsize);
+
+struct InFlight<'a>(&'a Callbacks);
+
+impl Callbacks {
+    fn enter(&self) -> Option<InFlight<'_>> {
+        self.0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .ok()?;
+        Some(InFlight(self))
+    }
+
+    fn seal_if_idle(&self) -> bool {
+        self.0
+            .compare_exchange(0, usize::MAX, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        (self.0).0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 struct Receiver<'a> {
     client: &'a Client,
     session: u64,
@@ -121,9 +152,12 @@ impl Receiver<'_> {
             && self.client.view_revision() == self.revision
     }
 
-    fn subscribe(&self) {
+    fn subscribe(&self, callbacks: Arc<Callbacks>) {
         let inbox = Arc::downgrade(&self.inbox);
         self.client.on_text_message(Arc::new(move |event| {
+            let Some(_active) = callbacks.enter() else {
+                return;
+            };
             let Some(inbox) = inbox.upgrade() else { return };
             let Ok(mut inbox) = inbox.lock() else { return };
             let Some(inbox) = inbox.as_mut() else { return };
@@ -144,6 +178,7 @@ impl Receiver<'_> {
 }
 
 pub struct Pair<'a> {
+    callbacks: Arc<Callbacks>,
     receivers: [Receiver<'a>; 2],
     channel: u64,
     deadline: Instant,
@@ -195,6 +230,7 @@ impl<'a> Pair<'a> {
             }
         });
         let pair = Self {
+            callbacks: Arc::default(),
             receivers,
             channel,
             deadline,
@@ -218,7 +254,7 @@ impl<'a> Pair<'a> {
         }
         pair.check()?;
         for receiver in &pair.receivers {
-            receiver.subscribe();
+            receiver.subscribe(pair.callbacks.clone());
         }
         pair.check()?;
         Ok(pair)
@@ -259,7 +295,10 @@ impl<'a> Pair<'a> {
                         Stop::Missing
                     });
                 }
-                if both_seen && now.duration_since(started.max(a.last).max(b.last)) >= QUIET {
+                if both_seen
+                    && now.duration_since(started.max(a.last).max(b.last)) >= QUIET
+                    && self.callbacks.seal_if_idle()
+                {
                     *left = None;
                     *right = None;
                     break;
@@ -275,6 +314,27 @@ impl<'a> Pair<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_duplicate_waiting_for_a_lock_prevents_sealing() {
+        let callbacks = Callbacks::default();
+        let channel = i32::from(TextMessageTarget::Channel);
+        let inbox = Mutex::new(inbox());
+        let mut reading = inbox.lock().unwrap();
+        reading.record(channel, 5, 2, "peer", "synthetic right");
+        let waiting = callbacks.enter().unwrap();
+        assert_eq!(reading.seen, Ok(true));
+        assert!(!callbacks.seal_if_idle());
+        drop(reading);
+        inbox
+            .lock()
+            .unwrap()
+            .record(channel, 5, 2, "peer", "synthetic right");
+        drop(waiting);
+        assert_eq!(inbox.lock().unwrap().seen, Err(Stop::Duplicate));
+        assert!(callbacks.seal_if_idle());
+        assert!(callbacks.enter().is_none());
+    }
 
     fn inbox() -> Inbox {
         let expected = |slot, uid: &str, text: &str| Expected {
