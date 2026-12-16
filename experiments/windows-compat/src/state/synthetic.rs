@@ -99,11 +99,14 @@ impl Playback {
         let (writer, callback) = app
             .start_playback(app.snapshot().cursor())
             .map_err(|_| "speech_route")?;
-        Ok(Self {
+        let mut route = Self {
             writer,
             callback,
             active: None,
-        })
+        };
+        // A stale frame might match the next positive control exactly.
+        route.expect_empty()?;
+        Ok(route)
     }
 
     pub(super) fn render(&mut self, pcm: &PcmFrame) -> Run {
@@ -139,11 +142,15 @@ impl Playback {
     }
 
     fn silence(&mut self, control: &PcmFrame) -> Run {
+        if self.writer.queue(control) {
+            return Err("speech_residual");
+        }
+        self.expect_empty()
+    }
+
+    fn expect_empty(&mut self) -> Run {
         let mut output = [i16::MAX; FRAME_SAMPLES * 2];
-        if self.writer.queue(control)
-            || self.callback.render(&mut output) != 0
-            || output.iter().any(|&s| s != 0)
-        {
+        if self.callback.render(&mut output) != 0 || output.iter().any(|&s| s != 0) {
             return Err("speech_residual");
         }
         Ok(())
@@ -197,6 +204,14 @@ mod fixtures {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn queued_audio_cannot_pass_the_initial_silence_check() {
+        let (mut app, _) = fixtures::session();
+        let mut playback = Playback::open(&mut app).unwrap();
+        assert!(playback.writer.queue(&[2100; FRAME_SAMPLES]));
+        assert_eq!(playback.expect_empty(), Err("speech_residual"));
+    }
+
     #[test]
     fn deafen_clears_partial_and_pending_playback_before_reopening() {
         let (mut app, _) = fixtures::session();
