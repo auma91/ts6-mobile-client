@@ -211,8 +211,8 @@ async fn main() {
         std::process::exit(2)
     }
     let chat = match args.as_slice() {
-        [flag] if flag == "--sdk-lab-chat-once" || flag == "--sdk-lab-rejoin-once" => {
-            if let Err(stage) = lab::run(flag == "--sdk-lab-rejoin-once").await {
+        [flag] if let Some(mode) = lab::Mode::from_flag(flag) => {
+            if let Err(stage) = lab::run(mode).await {
                 println!("stop={stage}");
                 std::process::exit(6);
             }
