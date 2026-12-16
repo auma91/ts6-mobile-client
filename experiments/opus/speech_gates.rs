@@ -48,7 +48,7 @@ impl Stream {
         assert!(self.writer.queue(frame));
     }
 
-    fn assert_playback_stopped(&mut self) {
+    fn assert_empty_playback(&mut self) {
         let mut tail = [i16::MAX; FRAME_SAMPLES * 2];
         assert_eq!(self.output.render(&mut tail), 0);
         assert!(tail.iter().all(|&sample| sample == 0));
@@ -87,8 +87,8 @@ impl Stream {
                 self.encoder.encode(pcm, &mut packet).unwrap()
             });
         assert_eq!(length.is_some(), send, "unexpected capture gate result");
+        let mut decoded = [0; FRAME_SAMPLES];
         if let Some(len) = length {
-            let mut decoded = [0; FRAME_SAMPLES];
             assert!(decode_frame(
                 &mut self.decoder,
                 &packet[..len],
@@ -103,7 +103,9 @@ impl Stream {
             self.output.render(&mut rendered),
             if active { FRAME_SAMPLES } else { 0 }
         );
-        if !active {
+        if active {
+            assert!(rendered == decoded, "unexpected samples on active route");
+        } else {
             assert!(rendered.iter().all(|&x| x == 0));
         }
         level(&rendered)
@@ -131,7 +133,7 @@ fn exercise(left: &[PcmFrame], right: &[PcmFrame], action: Intent) {
             }
             submit(&mut a, 2, action);
             if deafen {
-                inbound.assert_playback_stopped();
+                inbound.assert_empty_playback();
             }
             assert!(!a.snapshot().view.microphone_open);
             assert!(outbound
@@ -145,6 +147,7 @@ fn exercise(left: &[PcmFrame], right: &[PcmFrame], action: Intent) {
                 assert!(!inbound.writer.queue(&right[0]));
                 inbound.decoder = Decoder::new(RATE, Channels::Mono).unwrap();
                 (inbound.writer, inbound.output) = a.start_playback(a.snapshot().cursor()).unwrap();
+                inbound.assert_empty_playback();
             }
             assert!(!a.snapshot().view.microphone_open);
             press(&mut a, 4);
@@ -154,6 +157,7 @@ fn exercise(left: &[PcmFrame], right: &[PcmFrame], action: Intent) {
                 .transmit_next(&a, now, |_, _| panic!("reused capture"))
                 .is_none());
             outbound = Stream::new(ar.take().unwrap(), &mut b);
+            outbound.assert_empty_playback();
         }
         let open = !(10..20).contains(&tick);
         received[tick] = outbound.tick(&a, &left[tick % 10], now, open, true);
@@ -169,9 +173,9 @@ fn exercise(left: &[PcmFrame], right: &[PcmFrame], action: Intent) {
     inbound.prime_partial_playback(right);
     outbound.prime_partial_playback(left);
     a.close();
-    inbound.assert_playback_stopped();
+    inbound.assert_empty_playback();
     b.close();
-    outbound.assert_playback_stopped();
+    outbound.assert_empty_playback();
     assert!(outbound.tx.is_closed() && inbound.tx.is_closed());
     assert!(!outbound.writer.queue(&left[0]) && !inbound.writer.queue(&right[0]));
 }
