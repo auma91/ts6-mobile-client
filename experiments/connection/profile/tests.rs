@@ -111,13 +111,10 @@ fn local_preflight_reports_first_missing_required_field() {
             .collect();
         assert_eq!(
             Profile::preflight_local_config(incomplete.as_bytes(), destination),
-            Err(Error::Missing(field))
+            Err(Error::Missing(field)),
+            "missing {key}"
         );
-        let digest = Sha256::digest(incomplete.as_bytes()).into();
-        assert_eq!(
-            Profile::parse(incomplete.as_bytes(), &digest).err(),
-            Some(Error::Format)
-        );
+        rejects(incomplete.as_bytes(), Error::Format);
     }
 
     let v2 = text.replace("ts6-profile-v1", "ts6-profile-v2");
@@ -164,6 +161,54 @@ fn local_preflight_rejects_malformed_incomplete_config() {
         Profile::preflight_local_config(incomplete.as_bytes(), "192.0.2.41:9987".parse().unwrap()),
         Err(Error::Endpoint)
     );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn local_preflight_validates_present_fields_in_partial_profiles() {
+    let destination = DESTINATION.parse().unwrap();
+    let text = manifest();
+    let root = format!("58{}", "66".repeat(31));
+    let missing_root = text.replace(&format!("authorized_root={root}\n"), "");
+    let missing_pin = text.replace(&format!("pin={PIN}\n"), "");
+    let missing_version = text.replace("version=Synthetic probe\n", "");
+    let missing_revision = text.replace("revision=81\n", "");
+    // Canonical DER integers for (0, 0), which is not on P-256.
+    let off_curve_pin = "300d03020700020120020100020100";
+
+    for (invalid, expected) in [
+        (missing_root.replace(PIN, ""), Error::Trust),
+        (missing_root.replace(PIN, "3g"), Error::Format),
+        (missing_root.replace(PIN, "30"), Error::Trust),
+        (missing_root.replace(PIN, off_curve_pin), Error::Trust),
+        (missing_pin.replace(&root, &"ff".repeat(32)), Error::Trust),
+        (
+            missing_version.replace("revision=81", "revision=0"),
+            Error::Build,
+        ),
+        (
+            missing_version.replace(&"2a".repeat(64), &"00".repeat(64)),
+            Error::Build,
+        ),
+        (
+            missing_revision.replace("Synthetic probe", ""),
+            Error::Build,
+        ),
+        (
+            missing_revision.replace("Synthetic probe", "a\tb"),
+            Error::Build,
+        ),
+        (
+            missing_revision.replace("Synthetic probe", &"v".repeat(257)),
+            Error::Build,
+        ),
+    ] {
+        assert_eq!(
+            Profile::preflight_local_config(invalid.as_bytes(), destination),
+            Err(expected)
+        );
+        rejects(invalid.as_bytes(), Error::Format);
+    }
 }
 
 #[test]

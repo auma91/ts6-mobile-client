@@ -4,7 +4,7 @@
 use crate::direct::{self, Trust};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
-use ts6_peer_proof::validate_trust_inputs;
+use ts6_peer_proof::{validate_authorized_root, validate_server_pin};
 use ts6_session::transport::init1::{ClientBuild, ClientPlatform};
 use zeroize::Zeroizing;
 
@@ -76,21 +76,23 @@ impl Profile {
     /// peer from trusted configuration.
     ///
     /// Success establishes only structural validity and an exact destination
-    /// match. An omitted required line in an ordered config returns
-    /// [`Error::Missing`]. The caller remains responsible for build
-    /// authenticity, peer trust and authority to connect.
+    /// match. The caller remains responsible for build authenticity, peer trust
+    /// and authority to connect.
     pub fn from_local_config(bytes: &[u8], destination: SocketAddr) -> Result<Self, Error> {
         check_size(bytes)?;
-        Self::parse_fields(bytes, std::env::consts::OS, Some(destination))
+        let profile = Self::parse_fields(bytes, std::env::consts::OS, None)?;
+        if profile.endpoint != destination {
+            return Err(Error::Endpoint);
+        }
+        Ok(profile)
     }
 
-    /// Check the trusted local configuration under the same rules as
-    /// [`Self::from_local_config`], returning only success or a redacted error.
-    /// Omissions are reported in manifest order after checking the layout,
-    /// destination, and available field encodings. A complete config must pass
-    /// both build and trust validation to succeed.
+    /// Check the trusted local configuration and return a redacted error on
+    /// failure. After validating the layout, destination and every present field,
+    /// report the first omitted build or trust field as [`Error::Missing`].
     pub fn preflight_local_config(bytes: &[u8], destination: SocketAddr) -> Result<(), Error> {
-        Self::from_local_config(bytes, destination).map(drop)
+        check_size(bytes)?;
+        Self::parse_fields(bytes, std::env::consts::OS, Some(destination)).map(drop)
     }
 
     fn parse_for_host(bytes: &[u8], approved_digest: &[u8; 32], host: &str) -> Result<Self, Error> {
@@ -104,7 +106,7 @@ impl Profile {
     fn parse_fields(
         bytes: &[u8],
         host: &str,
-        destination: Option<SocketAddr>,
+        preflight_destination: Option<SocketAddr>,
     ) -> Result<Self, Error> {
         if !bytes.is_ascii() {
             return Err(Error::Format);
@@ -151,7 +153,7 @@ impl Profile {
         let missing = required
             .iter()
             .find_map(|&(name, value)| value.is_none().then_some(name));
-        if destination.is_none() && missing.is_some() {
+        if preflight_destination.is_none() && missing.is_some() {
             return Err(Error::Format);
         }
 
@@ -179,11 +181,22 @@ impl Profile {
             .transpose()?;
         if let (Some(version), Some(revision), Some(signature)) = (version, revision, &signature) {
             windows_build(version, signature, revision)?;
+        } else if version.is_some_and(|value| {
+            value.is_empty() || value.len() > 256 || value.chars().any(char::is_control)
+        }) || revision == Some(0)
+            || signature
+                .as_ref()
+                .is_some_and(|bytes| bytes.iter().all(|&byte| byte == 0))
+        {
+            return Err(Error::Build);
         }
-        if let (Some(pin), Some(root)) = (&pin, &authorized_root) {
-            validate_trust_inputs(pin, root).map_err(|_| Error::Trust)?;
+        if let Some(pin) = &pin {
+            validate_server_pin(pin).map_err(|_| Error::Trust)?;
         }
-        if destination.is_some_and(|destination| destination != endpoint) {
+        if let Some(root) = &authorized_root {
+            validate_authorized_root(root).map_err(|_| Error::Trust)?;
+        }
+        if preflight_destination.is_some_and(|destination| destination != endpoint) {
             return Err(Error::Endpoint);
         }
         let (Some(version), Some(revision), Some(signature), Some(pin), Some(authorized_root)) =
