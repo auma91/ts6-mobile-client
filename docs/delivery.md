@@ -13,8 +13,9 @@ The owner authorized automatic integration of routine, reviewed project work. Th
 
 ## Size and sequence
 
-- Give one owner the runnable Rust session. Connect the actual components from server entry to a single observable result, including cancellation and failure reporting. Exercise it through the last safe step while external inputs are missing. Preserve earlier working paths.
-- Prepare voice and chat in parallel against the same session. Keep a behavior, its fix and focused regressions together. Split work when ownership, dependencies or acceptance differ. Prefer a working client flow to another isolated simulation of the same behavior.
+- Give one owner the runnable Rust session. Prepare voice and chat in parallel. Try the first uncertain step on the real path as soon as it is safe. Distinguish local refusal, no reply and a remote error.
+- Reuse existing controls and consent within scope. Reviewers should challenge each new prerequisite or abstraction. Identify the requirement, observed failure or risk it addresses and how to verify it. Remove redundant steps. Preserve destination checks, peer verification, credential protection and cancellation.
+- Keep one observable behavior and its focused regression together. Split unrelated outcomes before review. Above **500 added lines or 12 changed files** across the whole PR, split it or have the same independent reviewer explain why a split would be unsafe or leave a broken intermediate state. Never trim tests to meet the target.
 - Run focused checks while editing. Run full applicable checks on the combined candidate and required PR and master checks. Reuse evidence only where the verified delivery rules allow. Do not serialize unrelated work behind an Android preview build.
 - Record the last working step, next blocker, owner of any missing external input and one reproducible next test on the existing issue. Keep live evidence distinct from offline results.
 
@@ -36,6 +37,7 @@ Prepare a local JSON object under the primary checkout's ignored `.audit` direct
 | `acceptance`, `verification`, `privacy` | Concrete results against acceptance criteria, applicable checks and data-handling review |
 | `approved`, `blockers` | Coordinator verdict as a boolean, plus a list of remaining findings or decisions. Only true and an empty list pass |
 | `reviews` | One independent report with `worker` (unique session identity), `head`, `base`, `model` (`gpt-6.2-sol`), `effort` (`high`), `guard_verified` (true), `result` (`PASS`), `findings` (empty list) and `report` (specific evidence). Existing pairs are accepted if both reviewers and reports are distinct and both pass. |
+| `reviews[].keep_together` | Only above the [size thresholds](#size-and-sequence), include the reviewer's reason in that same report. The trusted helper checks GitHub totals before promotion. Size requires no extra reviewer or owner sign-off. |
 
 The coordinator verifies provenance against the actual worker events. The helper validates every supplied report and posts the review count and digest from the owner account. Keep reports private. Do not let PR authors supply their own attestation. Never run this helper with credentials from an untrusted branch or a PR-triggered workflow.
 

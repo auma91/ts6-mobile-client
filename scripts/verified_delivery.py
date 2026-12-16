@@ -21,7 +21,7 @@ OID = re.compile("[0-9a-f]{40}")
 QUERY = """query($n:Int!) {
   repository(owner:"auma91", name:"ts6-mobile-client") {
     pullRequest(number:$n) {
-      id state isDraft headRefOid baseRefOid baseRefName headRefName
+      id state isDraft headRefOid baseRefOid baseRefName headRefName additions changedFiles
       author {login} headRepository {nameWithOwner} mergeable mergeStateStatus reviewDecision
       autoMergeRequest {enabledAt}
       reviewThreads(first:100) {nodes {isResolved} pageInfo {hasNextPage}}
@@ -207,6 +207,17 @@ def check_record(record, number, head, base):
     return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
 
 
+def check_size(pr, record):
+    # GitHub counts the entire reviewed diff, including fixtures and tests.
+    lines, files = pr.get("additions"), pr.get("changedFiles")
+    require(type(lines) is int and lines >= 0 and type(files) is int and files >= 0,
+            "PR size unavailable")
+    if lines > 500 or files > 12:
+        require(record is not None and any(nonempty(r.get("keep_together")) for r in record["reviews"]),
+                f"Split this change (+{lines} lines, {files} files) or include the existing "
+                "independent reviewer's keep_together reason for this revision.")
+
+
 def check_base(base):
     require(api("git/ref/heads/master")["object"]["sha"] == base,
             "master changed. Refresh the branch and repeat review.")
@@ -280,6 +291,7 @@ def deliver(number, head, base, record=None, land=False):
     require(not land or record is not None, "Cannot merge without independent review")
     digest = check_record(record, number, head, base) if record is not None else None
     pr, _ = verify(number, head, base)
+    check_size(pr, record)
     if not land:
         print("Read-only checks passed.", "Review record validated." if digest else "Review record still required.")
         return
