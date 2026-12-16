@@ -3,7 +3,7 @@
 
 use crate::direct::{self, Trust};
 use sha2::{Digest, Sha256};
-use std::net::SocketAddr;
+use std::{net::SocketAddr, num::NonZeroU32};
 use ts6_peer_proof::{validate_authorized_root, validate_server_pin};
 use ts6_session::transport::init1::{ClientBuild, ClientPlatform};
 use zeroize::Zeroizing;
@@ -35,12 +35,17 @@ pub enum RequiredField {
 
 pub struct Profile {
     endpoint: SocketAddr,
-    version: String,
+    identification: Option<(String, [u8; 64])>,
     revision: u32,
     identity_level: u8,
-    signature: [u8; 64],
     pin: Vec<u8>,
     authorized_root: [u8; 32],
+}
+
+enum ParseMode<'a> {
+    Signed,
+    Preflight(SocketAddr),
+    ClientEk(SocketAddr, Option<&'a str>),
 }
 
 impl Profile {
@@ -80,11 +85,24 @@ impl Profile {
     /// and authority to connect.
     pub fn from_local_config(bytes: &[u8], destination: SocketAddr) -> Result<Self, Error> {
         check_size(bytes)?;
-        let profile = Self::parse_fields(bytes, std::env::consts::OS, None)?;
+        let profile = Self::parse_fields(bytes, std::env::consts::OS, ParseMode::Signed)?;
         if profile.endpoint != destination {
             return Err(Error::Endpoint);
         }
         Ok(profile)
+    }
+
+    /// Use only for one explicitly approved disposable proof. The launcher
+    /// supplies the exact destination, independently obtained pin and root.
+    /// Omit version and signature. An optional revision line must match the
+    /// project's compiled revision.
+    pub fn from_local_clientek(bytes: &[u8], destination: SocketAddr) -> Result<Self, Error> {
+        check_size(bytes)?;
+        Self::parse_fields(
+            bytes,
+            std::env::consts::OS,
+            ParseMode::ClientEk(destination, option_env!("TS6_LOCAL_BUILD_EPOCH")),
+        )
     }
 
     /// Check the trusted local configuration and return a redacted error on
@@ -92,7 +110,12 @@ impl Profile {
     /// report the first omitted build or trust field as [`Error::Missing`].
     pub fn preflight_local_config(bytes: &[u8], destination: SocketAddr) -> Result<(), Error> {
         check_size(bytes)?;
-        Self::parse_fields(bytes, std::env::consts::OS, Some(destination)).map(drop)
+        Self::parse_fields(
+            bytes,
+            std::env::consts::OS,
+            ParseMode::Preflight(destination),
+        )
+        .map(drop)
     }
 
     fn parse_for_host(bytes: &[u8], approved_digest: &[u8; 32], host: &str) -> Result<Self, Error> {
@@ -100,14 +123,10 @@ impl Profile {
         if &Sha256::digest(bytes)[..] != approved_digest {
             return Err(Error::Approval);
         }
-        Self::parse_fields(bytes, host, None)
+        Self::parse_fields(bytes, host, ParseMode::Signed)
     }
 
-    fn parse_fields(
-        bytes: &[u8],
-        host: &str,
-        preflight_destination: Option<SocketAddr>,
-    ) -> Result<Self, Error> {
+    fn parse_fields(bytes: &[u8], host: &str, mode: ParseMode<'_>) -> Result<Self, Error> {
         if !bytes.is_ascii() {
             return Err(Error::Format);
         }
@@ -153,7 +172,7 @@ impl Profile {
         let missing = required
             .iter()
             .find_map(|&(name, value)| value.is_none().then_some(name));
-        if preflight_destination.is_none() && missing.is_some() {
+        if matches!(mode, ParseMode::Signed) && missing.is_some() {
             return Err(Error::Format);
         }
 
@@ -196,20 +215,45 @@ impl Profile {
         if let Some(root) = &authorized_root {
             validate_authorized_root(root).map_err(|_| Error::Trust)?;
         }
-        if preflight_destination.is_some_and(|destination| destination != endpoint) {
+        let destination = match mode {
+            ParseMode::Signed => None,
+            ParseMode::Preflight(destination) | ParseMode::ClientEk(destination, _) => {
+                Some(destination)
+            }
+        };
+        if destination.is_some_and(|destination| destination != endpoint) {
             return Err(Error::Endpoint);
         }
-        let (Some(version), Some(revision), Some(signature), Some(pin), Some(authorized_root)) =
-            (version, revision, signature, pin, authorized_root)
-        else {
-            return Err(missing.map_or(Error::Format, Error::Missing));
-        };
+        let (revision, identification, pin, authorized_root) =
+            if let ParseMode::ClientEk(_, compiled_revision) = mode {
+                if version.is_some() || signature.is_some() {
+                    return Err(Error::Build);
+                }
+                let compiled = parse_revision(
+                    compiled_revision.ok_or(Error::Missing(RequiredField::Revision))?,
+                )?;
+                if compiled == 0 || revision.is_some_and(|value| value != compiled) {
+                    return Err(Error::Build);
+                }
+                (
+                    compiled,
+                    None,
+                    pin.ok_or(Error::Missing(RequiredField::Pin))?,
+                    authorized_root.ok_or(Error::Missing(RequiredField::AuthorizedRoot))?,
+                )
+            } else {
+                let (Some(version), Some(revision), Some(signature), Some(pin), Some(root)) =
+                    (version, revision, signature, pin, authorized_root)
+                else {
+                    return Err(missing.map_or(Error::Format, Error::Missing));
+                };
+                (revision, Some((version.to_owned(), signature)), pin, root)
+            };
         Ok(Self {
             endpoint,
-            version: version.to_owned(),
+            identification,
             revision,
             identity_level,
-            signature,
             pin,
             authorized_root,
         })
@@ -224,7 +268,15 @@ impl Profile {
     }
 
     pub fn build(&self) -> Result<ClientBuild<'_>, Error> {
-        windows_build(&self.version, &self.signature, self.revision)
+        let (version, signature) = self.identification.as_ref().ok_or(Error::Build)?;
+        windows_build(version, signature, self.revision)
+    }
+
+    pub(crate) fn clientek_revision(&self) -> Option<NonZeroU32> {
+        if self.identification.is_some() {
+            return None;
+        }
+        NonZeroU32::new(self.revision)
     }
 
     pub fn trust(&self) -> Trust<'_> {
