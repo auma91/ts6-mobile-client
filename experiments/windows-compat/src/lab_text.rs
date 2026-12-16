@@ -1,5 +1,6 @@
 //! Passive callback evidence for two disposable, already admitted SDK clients.
 
+use crate::voice::PairGate;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -121,13 +122,6 @@ impl Callbacks {
         Some(InFlight(self))
     }
 
-    fn admit_or_report(&self, late: &dyn Fn()) -> Option<InFlight<'_>> {
-        self.enter().or_else(|| {
-            late();
-            None
-        })
-    }
-
     fn seal_if_idle(&self) -> bool {
         self.0
             .compare_exchange(0, usize::MAX, Ordering::AcqRel, Ordering::Acquire)
@@ -169,10 +163,10 @@ impl Receiver<'_> {
             && self.client.view_revision() == self.revision
     }
 
-    fn subscribe(&self, callbacks: Arc<Callbacks>, late: Arc<dyn Fn() + Send + Sync>) {
+    fn subscribe(&self, callbacks: Arc<Callbacks>, gate: Arc<PairGate>) {
         let inbox = Arc::downgrade(&self.inbox);
         self.client.on_text_message(Arc::new(move |event| {
-            let Some(_active) = callbacks.admit_or_report(late.as_ref()) else {
+            let Some(_active) = gate.check_text(|| callbacks.enter()) else {
                 return;
             };
             let Some(inbox) = inbox.upgrade() else { return };
@@ -224,17 +218,17 @@ impl<'a> Pair<'a> {
         audience: &ConfirmedAudience<'_>,
         deadline: Instant,
     ) -> Result<Self, Stop> {
-        Self::bind_monitored(clients, audience, deadline, Arc::new(|| {}))
+        Self::bind_monitored(clients, audience, deadline, Arc::default())
     }
 
     /// Keep detecting callbacks after the successful drain, even if already
-    /// scheduled when the original receiver pair is dropped. The hook must
-    /// be nonblocking and must not retain messages or SDK clients.
+    /// scheduled when the original receiver pair is dropped. Use the same gate
+    /// for subsequent speech and reentry.
     pub fn bind_monitored(
         clients: [&'a Client; 2],
         audience: &ConfirmedAudience<'_>,
         deadline: Instant,
-        late: Arc<dyn Fn() + Send + Sync>,
+        gate: Arc<PairGate>,
     ) -> Result<Self, Stop> {
         let channel = audience.channel;
         let [left, right] = &audience.members;
@@ -299,7 +293,7 @@ impl<'a> Pair<'a> {
         }
         pair.check()?;
         for receiver in &pair.receivers {
-            receiver.subscribe(pair.callbacks.clone(), late.clone());
+            receiver.subscribe(pair.callbacks.clone(), gate.clone());
         }
         pair.check()?;
         Ok(pair)
@@ -435,9 +429,10 @@ mod tests {
         drop(waiting);
         assert_eq!(inbox.lock().unwrap().seen, Err(Stop::Duplicate));
         assert!(callbacks.seal_if_idle());
-        let late = std::cell::Cell::new(false);
-        assert!(callbacks.admit_or_report(&|| late.set(true)).is_none());
-        assert!(late.get());
+        let gate = PairGate::default();
+        assert!(gate.check_text(|| callbacks.enter()).is_none());
+        assert!(gate.replayed());
+        assert!(!gate.begin_reentry());
     }
 
     fn inbox() -> Inbox {

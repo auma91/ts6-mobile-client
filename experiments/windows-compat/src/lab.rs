@@ -207,7 +207,7 @@ impl Watch {
     }
 
     fn ensure_quiet(&self) -> Run {
-        if self.gate.replayed() {
+        if !self.gate.quiet() {
             return Err("lab_replay");
         }
         Ok(())
@@ -237,14 +237,8 @@ async fn exchange(
             synthetic_text: &words[i],
         }),
     };
-    let late = watch.clone();
-    let pair = Pair::bind_monitored(
-        clients,
-        &audience,
-        deadline.into_std(),
-        Arc::new(move || late.unexpected()),
-    )
-    .map_err(|_| "lab_bind")?;
+    let pair = Pair::bind_monitored(clients, &audience, deadline.into_std(), watch.gate.clone())
+        .map_err(|_| "lab_bind")?;
     let [a, b] = barrier();
     let plan = |me: usize, ready| {
         channel::Plan::paired(
