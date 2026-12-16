@@ -3,7 +3,9 @@
 
 pub mod credential;
 pub mod mute;
+pub mod progress;
 pub mod udp;
+pub mod visible;
 
 use std::{cell::RefCell, num::NonZeroU64, time::Duration};
 use ts6_command_frames::established::{self, Binding, Established, Port, Submission};
