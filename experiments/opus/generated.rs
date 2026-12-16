@@ -100,6 +100,11 @@ pub fn similarity(reference: &[f64], received: &[f64]) -> (f64, usize) {
 }
 
 pub fn matches_speech(reference: &[f64], other: &[f64], received: &[f64]) -> bool {
+    // Correlation is invariant under scaling. Require at least three active
+    // 20 ms frames, using the same RMS threshold as the mute controls.
+    if received.iter().filter(|&&rms| rms >= 100.0).take(3).count() < 3 {
+        return false;
+    }
     let (score, _) = similarity(reference, received);
     score >= 0.85 && score >= similarity(other, received).0 + 0.10
 }
