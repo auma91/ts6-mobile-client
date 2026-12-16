@@ -413,6 +413,39 @@ impl<D: PlatformDns, C: Clock> Resolver<D, C> {
         Ok((preview, setup_deadline_ms))
     }
 
+    /// Windows disposable clientek only. The foreground application supplies
+    /// its own compiled revision after approving the exact numeric preview.
+    /// UDP adoption requires `UdpOpening::adopt_clientek_connected` and its
+    /// proof closes the socket on completion.
+    pub fn begin_clientek(
+        &mut self,
+        epoch: NonZeroU64,
+        endpoint: SocketAddr,
+        revision: std::num::NonZeroU32,
+        unix_seconds: u32,
+        nonce: [u8; 4],
+    ) -> Result<super::init1::Opening<C>, Failure>
+    where
+        C: Clone,
+    {
+        let (approved, deadline) = self.take_route(epoch, endpoint)?;
+        if !cfg!(windows) {
+            return Err(Failure::InvalidState);
+        }
+        Ok(super::init1::Opening::from_revision(
+            self.clock.clone(),
+            Attempt {
+                server: self.server,
+                epoch,
+            },
+            approved,
+            deadline,
+            revision,
+            unix_seconds,
+            nonce,
+        ))
+    }
+
     /// Begin an Init1 exchange inside Backend::acquire after driver approval.
     /// Consumes the same one-use preview as take_preview. The clock clone must
     /// share the monotonic time source used by the resolver and driver.
