@@ -170,18 +170,18 @@ impl<C: Clock + Clone> Direct<C> {
         self.endpoint
     }
 
-    /// Consume only the approved numeric preview. The returned codec can
-    /// never release step 4, any identity or application authentication.
-    pub fn challenge_only(
+    /// Consume only the approved numeric preview. No authority to
+    /// use a saved identity, issue a proof or submit a login.
+    pub fn local_opening(
         mut self,
         revision: std::num::NonZeroU32,
         unix_seconds: u32,
         nonce: [u8; 4],
-    ) -> Result<ts6_session::transport::init1::ChallengeOnly<C>, Failure> {
+    ) -> Result<ts6_session::transport::init1::LocalOpening<C>, Failure> {
         let peer = self
             .resolver
             .take_preview(self.attempt.epoch, self.endpoint)?;
-        Ok(ts6_session::transport::init1::ChallengeOnly::new(
+        Ok(ts6_session::transport::init1::LocalOpening::new(
             self.clock,
             self.attempt,
             peer,
