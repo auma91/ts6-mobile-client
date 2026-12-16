@@ -1,7 +1,7 @@
 //! Disposable, synthetic-only two-client voice. The SDK queues plaintext.
 //! This path never reads a device, changes the room, or decodes callback bytes.
 use super::*;
-use crate::lab::Participant;
+use crate::lab::{Participant, Watch};
 use std::{num::NonZeroU16, sync::atomic::AtomicBool};
 use tokio::time::{Instant as Deadline, sleep, timeout_at};
 use ts6_audio::{
@@ -56,10 +56,6 @@ impl Window<'_> {
     }
 
     async fn prepare(&self) -> Checked<[u64; 2]> {
-        for c in self.clients {
-            let cancel = self.cancel.clone();
-            c.on_own_permissions_changed(Arc::new(move |_| cancel.revoke()));
-        }
         self.check()?;
         for c in self.clients {
             // Announce the virtual source and memory sink only in this mode.
@@ -262,7 +258,7 @@ async fn pump(
     window: &Window<'_>,
     handles: [Id; 2],
     mut tracks: [Track; 2],
-    quiet: &Arc<AtomicBool>,
+    traffic: &Arc<AtomicBool>,
 ) -> Run {
     let revisions = window.prepare().await?;
     let [a, b] = window.clients;
@@ -312,8 +308,8 @@ async fn pump(
     // Start observing before either project capture closes. Do not leave
     // a blind interval between the drain, mute, and SDK updates.
     for c in window.clients {
-        let flag = quiet.clone();
-        c.on_voice_data(Arc::new(move |_| flag.store(false, Ordering::Release)));
+        let flag = traffic.clone();
+        c.on_voice_data(Arc::new(move |_| flag.store(true, Ordering::Release)));
     }
     for leg in &mut legs {
         leg.mute()?;
@@ -339,6 +335,7 @@ pub(crate) async fn run(
     room: Id,
     deadline: Deadline,
     tracks: Option<[Track; 2]>,
+    watch: &Watch,
 ) -> Run {
     let tracks = tracks.ok_or("speech_source")?;
     let clients = sides.map(|s| &s.0);
@@ -348,12 +345,14 @@ pub(crate) async fn run(
         server,
         deadline: deadline.into_std(),
         sessions: clients.map(|c| (c.session(), c.client_id())),
-        cancel: Arc::default(),
+        cancel: watch.gate.clone(),
     };
-    let quiet = Arc::new(AtomicBool::new(true));
-    let result = timeout_at(deadline, pump(&window, sides.map(|s| s.1), tracks, &quiet))
-        .await
-        .unwrap_or(Err("speech_deadline"));
+    let result = timeout_at(
+        deadline,
+        pump(&window, sides.map(|s| s.1), tracks, &watch.traffic),
+    )
+    .await
+    .unwrap_or(Err("speech_deadline"));
     // The project controls have closed, including on cancellation. Restore both
     // SDK mutes even on partial preparation, then use the common disconnect.
     let restore = |i: usize| sides[i].2.observe(clients[i], window.sessions[i].1, room);
@@ -367,7 +366,7 @@ pub(crate) async fn run(
     result?;
     sleep(Duration::from_millis(350)).await;
     window.check()?;
-    if !quiet.load(Ordering::Acquire)
+    if watch.traffic.load(Ordering::Acquire)
         || clients.iter().any(|c| {
             c.clients_in(room.get())
                 .iter()
