@@ -13,7 +13,7 @@ use ts6_session::control::{Capability, Evidence, Intent, Permissions, SCHEMA, Up
 use tsclient_rs::Codec;
 use windows_compat::{
     lab_policy,
-    voice::{SpeakerConsent, VoiceBridge},
+    voice::{PairGate, SpeakerConsent, VoiceBridge},
 };
 
 const TALK: &str = "i_client_talk_power";
@@ -25,7 +25,7 @@ struct Window<'a> {
     room: Id,
     server: &'a str,
     deadline: Instant,
-    cancel: AbortSignal,
+    cancel: Arc<PairGate>,
 }
 
 fn online(c: &Client) -> bool {
@@ -39,8 +39,8 @@ fn online(c: &Client) -> bool {
         })
 }
 
-fn authorize(cancel: &AbortSignal, deadline: Instant) -> Run {
-    if cancel.is_aborted() || Instant::now() >= deadline {
+fn authorize(cancel: &PairGate, deadline: Instant) -> Run {
+    if Instant::now() >= deadline || !cancel.admit() {
         return Err("speech_scope");
     }
     Ok(())
@@ -58,7 +58,7 @@ impl Window<'_> {
     async fn prepare(&self) -> Checked<[u64; 2]> {
         for c in self.clients {
             let cancel = self.cancel.clone();
-            c.on_own_permissions_changed(Arc::new(move |_| cancel.abort()));
+            c.on_own_permissions_changed(Arc::new(move |_| cancel.revoke()));
         }
         self.check()?;
         for c in self.clients {
@@ -120,7 +120,7 @@ impl<'a> Leg<'a> {
     fn open(
         view: &'a Projection<'a>,
         peer: &Client,
-        deadline: Instant,
+        window: &Window<'_>,
         quit: &'a Cell<bool>,
         outbox: &'a channel::Outbox,
     ) -> Checked<Self> {
@@ -186,10 +186,16 @@ impl<'a> Leg<'a> {
                 member: view.local,
             },
             identities: &view.uids,
-            deadline,
+            deadline: window.deadline,
         };
-        let receiver = VoiceBridge::start(active.client, &app, &mut roster, &consent)
-            .ok_or("speech_receiver")?;
+        let receiver = VoiceBridge::start_paired(
+            active.client,
+            &app,
+            &mut roster,
+            &consent,
+            window.cancel.clone(),
+        )
+        .ok_or("speech_receiver")?;
         Ok(Self {
             app,
             clock,
@@ -290,8 +296,8 @@ async fn pump(window: &Window<'_>, handles: [Id; 2], mut tracks: [Track; 2]) -> 
     let quit = [Cell::new(false), Cell::new(false)];
     let outbox = [channel::Outbox::default(), channel::Outbox::default()];
     let mut legs = [
-        Leg::open(&views[0], b, window.deadline, &quit[0], &outbox[0])?,
-        Leg::open(&views[1], a, window.deadline, &quit[1], &outbox[1])?,
+        Leg::open(&views[0], b, window, &quit[0], &outbox[0])?,
+        Leg::open(&views[1], a, window, &quit[1], &outbox[1])?,
     ];
     let tick = Duration::from_millis(20);
     let mut next = Instant::now();
@@ -351,7 +357,7 @@ pub(crate) async fn run(
         server,
         deadline: deadline.into_std(),
         sessions: clients.map(|c| (c.session(), c.client_id())),
-        cancel: AbortSignal::new(),
+        cancel: Arc::default(),
     };
     let result = timeout_at(deadline, pump(&window, sides.map(|s| s.1), tracks))
         .await
@@ -392,11 +398,11 @@ mod tests {
     use super::*;
     #[test]
     fn revoke_or_expire_between_view_read_and_handoff() {
-        let cancel = AbortSignal::new();
+        let cancel = Arc::new(PairGate::default());
         let until = Instant::now() + Duration::from_secs(5);
         assert!(authorize(&cancel, until).is_ok());
         assert!(authorize(&cancel, Instant::now()).is_err());
-        cancel.clone().abort();
+        cancel.clone().revoke();
         assert!(authorize(&cancel, until).is_err());
     }
 }
