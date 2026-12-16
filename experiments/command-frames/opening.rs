@@ -104,10 +104,20 @@ impl OpeningReceiver {
             return Err(OpeningError::UnexpectedPacketId);
         }
         let boundary = match header[2] {
-            MODERN_COMMAND => false,
-            BOUNDARY => true,
+            // TS6 can omit NewProtocol on the initial expansion. Preserve
+            // the exact header as AAD and reject a switch within a batch.
+            0x02 | MODERN_COMMAND => false,
+            0x12 | BOUNDARY => true,
             _ => return Err(self.fail(OpeningError::UnsupportedHeader)),
         };
+
+        if self
+            .accepted
+            .first()
+            .is_some_and(|first| (first.as_bytes()[TAG_LEN + 2] ^ header[2]) & 0x20 != 0)
+        {
+            return Err(self.fail(OpeningError::UnsupportedHeader));
+        }
 
         // The public key and nonce stay fixed. The ID participates only in AAD.
         let cipher = CommandCipher::new((&*self.key).into());
@@ -269,11 +279,27 @@ fn single_envelope(bytes: &[u8], preceding: &[Datagram], complete: bool) -> bool
     }
     // Only the last field can still be extended. Reject known malformed
     // prefixes before acknowledging a fragment, even with a valid public tag.
+    let mut extension = false;
     let mut fields = fields.split(|&b| b == b' ').peekable();
     while let Some(field) = fields.next() {
         let partial = !complete && fields.peek().is_none();
         let Some(eq) = field.iter().position(|&b| b == b'=') else {
-            return partial && (field.is_empty() || is_name(field));
+            if fields.peek().is_none() {
+                return partial && (field.is_empty() || is_name(field));
+            }
+            // A server may omit the equals sign on an empty extension.
+            // Keep the field in the envelope for duplicate/required checks.
+            if extension
+                || !is_name(field)
+                || matches!(
+                    field,
+                    b"l" | b"omega" | b"proof" | b"beta" | b"initivexpand2"
+                )
+            {
+                return false;
+            }
+            extension = true;
+            continue;
         };
         if !is_name(&field[..eq]) || !valid_value(&field[eq + 1..], partial) {
             return false;

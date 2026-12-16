@@ -32,9 +32,10 @@ release client identity or authorize an application response. Keep it out of log
 - Pass whole server datagrams to `receive` from the same live attempt and source.
   Each must be 12–500 bytes including the eight-byte tag, three-byte header
   (big-endian packet ID and flagged type, all three bytes as AAD) and 1–489
-  ciphertext bytes. Only modern Command (`0x20 | 2`) is supported. Use `0x22`
+  ciphertext bytes. For modern Command use `0x22`
   alone or `0x32` first, zero or more `0x22` interiors and `0x32` last.
-  Compression and all other flags or types are unsupported.
+  The base form uses `0x02` and `0x12` respectively. Keep one form for the whole
+  command. Compression and all other flags or types are unsupported.
 - IDs advance in order modulo 65,536. An unexpected ID or bad tag on an
   otherwise supported next packet leaves the prefix intact. There is no queue.
   `Pending` consumes a fragment. The receiver retains up to 34 exact datagrams
@@ -47,6 +48,8 @@ release client identity or authorize an application response. Keep it out of log
   malformed envelopes discard the assembly and permanently close the receiver.
 - Only `Complete(UntrustedCommand)` exposes bytes, once. The envelope requires
   one UTF-8 `initivexpand2` record with space-separated `key=value` fields.
+  One interior empty extension may omit its equals sign. The expansion parser
+  checks duplicates and requires all four security fields with their values.
   Raw pipes, controls and extra whitespace are rejected. After the opening
   name, a continuation starting with a possible command name
   (`[a-z][a-z0-9_]*` followed by a space) is ambiguous and rejected, even if

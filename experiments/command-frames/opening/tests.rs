@@ -176,9 +176,9 @@ fn altered_retries_cannot_replace_a_prefix_even_with_a_valid_tag() {
 }
 
 #[test]
-fn only_two_flag_bytes_are_supported_at_every_position() {
+fn only_pre_key_command_flags_are_supported_at_every_position() {
     for flag in 0..=u8::MAX {
-        if !matches!(flag, 0x22 | 0x32) {
+        if !matches!(flag, 0x02 | 0x12 | 0x22 | 0x32) {
             terminal(
                 receiver(0),
                 &packet(0, flag, COMMAND),
@@ -514,6 +514,42 @@ fn only_a_partial_value_may_split_a_utf8_scalar() {
         assert_eq!(
             rx.receive(&packet(7, 0x32, prefix)).err(),
             Some(OpeningError::InvalidEnvelope)
+        );
+    }
+}
+
+#[test]
+fn pre_key_base_commands_preserve_header_authentication_and_fragment_mode() {
+    delivered(&mut receiver(0), &packet(0, 2, COMMAND), COMMAND);
+    let mut rx = receiver(0);
+    pending(&mut rx, &packet(0, 0x12, b"init"));
+    delivered(&mut rx, &packet(1, 0x12, &COMMAND[4..]), COMMAND);
+    let mut rx = receiver(0);
+    pending(&mut rx, &packet(0, 0x12, b"init"));
+    terminal(
+        rx,
+        &packet(1, 0x32, &COMMAND[4..]),
+        OpeningError::UnsupportedHeader,
+    );
+    let mut changed = packet(0, 0x22, COMMAND);
+    changed[10] = 2;
+    let mut rx = receiver(0);
+    assert_eq!(rx.receive(&changed).err(), Some(OpeningError::InvalidTag));
+    delivered(&mut rx, &packet(0, 2, COMMAND), COMMAND);
+}
+
+#[test]
+fn a_single_interior_empty_extension_survives_reassembly() {
+    let input = b"initivexpand2 l=AQ== optional beta=x";
+    let mut rx = receiver(0);
+    pending(&mut rx, &packet(0, 0x12, &input[..18]));
+    delivered(&mut rx, &packet(1, 0x12, &input[18..]), input);
+    for bad in ["beta", "initivexpand2", "some other", "a|b"] {
+        let text = format!("initivexpand2 l=AQ== {bad} omega=x");
+        terminal(
+            receiver(0),
+            &packet(0, 2, text.as_bytes()),
+            OpeningError::InvalidEnvelope,
         );
     }
 }
