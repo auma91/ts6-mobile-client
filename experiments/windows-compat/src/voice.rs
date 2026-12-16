@@ -4,7 +4,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU16;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use ts6_audio::wire::{self, LocalSlot, OpusFrame, Room, Speech};
 use ts6_session::ChannelId;
@@ -64,13 +65,13 @@ struct Scope {
 
 impl Scope {
     fn is_current(self, client: &Client) -> bool {
-        Instant::now() < self.deadline
-            && client.status() == ClientStatus::Connected
+        client.status() == ClientStatus::Connected
             && client.session() == self.session
             && client.client_id() == i32::from(self.local_slot.get())
             && client.channel_id() == self.room.get()
             && client.view_status() == ViewStatus::Live
             && client.view_revision() == self.view_revision
+            && Instant::now() < self.deadline
     }
 }
 
@@ -138,25 +139,20 @@ impl Active {
         })
     }
 
-    fn enqueue(&mut self, voice: VoiceData) {
-        let Some(slot) = voice_slot(voice.client_id) else {
-            return;
-        };
-        if Instant::now() >= self.scope.deadline
-            || voice.session != self.scope.session
+    fn enqueue(&mut self, voice: VoiceData) -> Result<(), ObservationError> {
+        let slot = self.speaker.slot;
+        if voice.client_id != i32::from(slot.get()) {
+            return Ok(());
+        }
+        if voice.session != self.scope.session
             || voice.received_at <= self.started_at
             || !is_recent(voice.received_at)
-            || voice.whisper
             || voice.codec != Codec::OpusVoice as i32
             || voice.data.len() > wire::MAX_OPUS_BYTES
             || voice.data.len() > MAX_VOICE_FRAME_SIZE
-            || self.speaker.slot != slot
+            || self.pending.len() == QUEUE_CAPACITY
         {
-            return;
-        }
-
-        if self.pending.len() == QUEUE_CAPACITY {
-            drop(self.pending.pop_front());
+            return Err(ObservationError::Dropped);
         }
         self.pending.push_back(OpusPacket {
             slot,
@@ -164,11 +160,8 @@ impl Active {
             received_at: voice.received_at,
             bytes: Zeroizing::new(voice.data.to_vec()),
         });
+        Ok(())
     }
-}
-
-fn voice_slot(client_id: i32) -> Option<NonZeroU16> {
-    NonZeroU16::new(u16::try_from(client_id).ok()?)
 }
 
 fn matches_speaker(client: &Client, room: ChannelId, slot: NonZeroU16, uid: &str) -> bool {
@@ -187,6 +180,71 @@ fn is_recent(received_at: Instant) -> bool {
         .is_some_and(|age| age <= MAX_FRAME_AGE)
 }
 
+/// A checked poll could not establish a current SDK observation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObservationError {
+    /// The grant was revoked, expired, or no longer matches the current scope.
+    Invalidated,
+    /// The poll could not acquire the observer lock.
+    Contended,
+    /// The bridge detected a local discard or could not inspect a callback.
+    Dropped,
+}
+
+struct Observation<T> {
+    active: Mutex<Option<T>>,
+    dropped: AtomicBool,
+}
+
+impl<T> Observation<T> {
+    fn new(active: T) -> Self {
+        Self {
+            active: Mutex::new(Some(active)),
+            dropped: AtomicBool::new(false),
+        }
+    }
+
+    fn invalidate(&self) {
+        *self.active.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    fn try_observe(&self) -> Option<MutexGuard<'_, Option<T>>> {
+        let Ok(mut active) = self.active.try_lock() else {
+            self.dropped.store(true, Ordering::Release);
+            return None;
+        };
+        if self.dropped.load(Ordering::Acquire) {
+            *active = None;
+            return None;
+        }
+        Some(active)
+    }
+
+    fn poll<R>(
+        &self,
+        read: impl FnOnce(&mut T) -> Result<R, ObservationError>,
+    ) -> Result<R, ObservationError> {
+        let mut active = self
+            .active
+            .try_lock()
+            .map_err(|_| ObservationError::Contended)?;
+        let result = active
+            .as_mut()
+            .ok_or(ObservationError::Invalidated)
+            .and_then(read);
+        // A callback can miss the lock while the poll is checking scope.
+        let result = if self.dropped.load(Ordering::Acquire) {
+            Err(ObservationError::Dropped)
+        } else {
+            result
+        };
+        if result.is_err() {
+            *active = None;
+        }
+        result
+    }
+}
+
 // The SDK callback and the consumer may both go idle. Use one independent
 // deadline per bridge, including when its Tokio runtime is not being polled.
 struct Expiry {
@@ -195,7 +253,7 @@ struct Expiry {
 }
 
 impl Expiry {
-    fn start<T: Send + 'static>(state: &Arc<Mutex<Option<T>>>, deadline: Instant) -> Option<Self> {
+    fn start<T: Send + 'static>(state: &Arc<Observation<T>>, deadline: Instant) -> Option<Self> {
         let (wake, rx) = std::sync::mpsc::channel();
         let state = Arc::downgrade(state);
         let timer = std::thread::Builder::new()
@@ -203,7 +261,7 @@ impl Expiry {
             .spawn(move || {
                 let _ = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
                 if let Some(state) = state.upgrade() {
-                    *state.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                    state.invalidate();
                 }
             })
             .ok()?;
@@ -226,7 +284,7 @@ impl Drop for Expiry {
 /// The retained SDK callback holds only a weak reference to this grant.
 pub struct VoiceBridge<'client> {
     client: &'client Client,
-    state: Arc<Mutex<Option<Active>>>,
+    state: Arc<Observation<Active>>,
     _expiry: Expiry,
 }
 
@@ -239,17 +297,20 @@ impl<'client> VoiceBridge<'client> {
         grant: &SpeakerConsent<'_>,
     ) -> Option<Self> {
         let active = Active::new(client, control, roster, grant)?;
-        let state = Arc::new(Mutex::new(Some(active)));
+        let state = Arc::new(Observation::new(active));
         let expiry = Expiry::start(&state, grant.deadline)?;
         let weak_state = Arc::downgrade(&state);
         client.on_voice_data(Arc::new(move |event| {
             let Event::VoiceData(voice) = event else {
                 return;
             };
+            if voice.whisper {
+                return;
+            }
             let Some(state) = weak_state.upgrade() else {
                 return;
             };
-            let Ok(mut guard) = state.try_lock() else {
+            let Some(mut guard) = state.try_observe() else {
                 return;
             };
             if guard
@@ -259,8 +320,12 @@ impl<'client> VoiceBridge<'client> {
                 *guard = None;
                 return;
             }
-            if let Some(active) = guard.as_mut() {
-                active.enqueue(voice);
+            if guard
+                .as_mut()
+                .is_some_and(|active| active.enqueue(voice).is_err())
+            {
+                state.dropped.store(true, Ordering::Release);
+                *guard = None;
             }
         }));
         Some(Self {
@@ -273,48 +338,45 @@ impl<'client> VoiceBridge<'client> {
     /// Synchronously clear consent and buffered audio. Call before moving rooms,
     /// closing the connection or processing a withdrawal.
     pub fn revoke(&self) {
-        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.state.invalidate();
     }
 
-    /// Poll one SDK observation. Any observed SDK view change revokes the grant,
-    /// including unrelated roster updates. Authorization ends at delivery.
+    /// Compatibility poll. Use `try_recv_checked` to distinguish errors from no packet.
     pub fn try_recv(
         &self,
         control: &Control<impl Transport, impl AudioSource, impl Clock>,
         roster: &mut Roster,
     ) -> Option<OpusPacket> {
-        let mut state = self.state.try_lock().ok()?;
-        let active = state.as_mut()?;
-        if !active.scope.is_current(self.client)
-            || Room::current(control, roster, active.local)
-                .map(|r| r.scope())
-                .ok()
-                != Some(active.project)
-        {
-            *state = None;
-            return None;
-        }
+        self.try_recv_checked(control, roster).ok().flatten()
+    }
 
-        while let Some(packet) = active.pending.pop_front() {
-            if !is_recent(packet.received_at) {
-                continue;
-            }
+    /// Poll one SDK observation. `Ok(None)` means the checked queue was empty.
+    /// The poll cannot establish silence, network packet loss, or packet provenance.
+    /// An observed scope change or local drop ends the grant.
+    pub fn try_recv_checked(
+        &self,
+        control: &Control<impl Transport, impl AudioSource, impl Clock>,
+        roster: &mut Roster,
+    ) -> Result<Option<OpusPacket>, ObservationError> {
+        self.state.poll(|active| {
+            let scope = active.scope;
             let speaker = &active.speaker;
-            if !matches_speaker(
-                self.client,
-                active.scope.room,
-                packet.slot,
-                speaker.uid.as_str(),
-            ) || !active.scope.is_current(self.client)
+            if !scope.is_current(self.client)
+                || Room::current(control, roster, active.local)
+                    .map(|r| r.scope())
+                    .ok()
+                    != Some(active.project)
+                || !matches_speaker(self.client, scope.room, speaker.slot, speaker.uid.as_str())
+                || !scope.is_current(self.client)
             {
-                *state = None;
-                return None;
+                return Err(ObservationError::Invalidated);
             }
-            if is_recent(packet.received_at) {
-                return Some(packet);
+            let packet = active.pending.pop_front();
+            if packet.as_ref().is_some_and(|p| !is_recent(p.received_at)) {
+                return Err(ObservationError::Dropped);
             }
-        }
-        None
+            Ok(packet)
+        })
     }
 }
 
@@ -329,14 +391,38 @@ mod tests {
     #[test]
     fn idle_deadline_drops_queue_without_polling_or_another_callback() {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
-        let state = Arc::new(Mutex::new(Some(tx)));
+        let state = Arc::new(Observation::new(tx));
         let _expiry = Expiry::start(&state, Instant::now() + Duration::from_millis(10)).unwrap();
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(3)),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
         );
-        assert!(state.lock().unwrap().is_none());
+        assert_eq!(state.poll(|_| Ok(())), Err(ObservationError::Invalidated));
     }
+
+    #[test]
+    fn callback_contention_during_poll_invalidates_observation() {
+        let state = Observation::new(());
+        assert_eq!(state.poll(|_| Ok(None::<()>)), Ok(None));
+        assert_eq!(
+            state.poll(|_| {
+                assert_eq!(state.poll(|_| Ok(())), Err(ObservationError::Contended));
+                assert!(state.try_observe().is_none());
+                Ok(None::<()>)
+            }),
+            Err(ObservationError::Dropped)
+        );
+        assert_eq!(state.poll(|_| Ok(())), Err(ObservationError::Dropped));
+        assert!(state.active.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn revoked_observation_cannot_poll_as_empty() {
+        let state = Observation::new(());
+        state.invalidate();
+        assert_eq!(state.poll(|_| Ok(())), Err(ObservationError::Invalidated));
+    }
+
     #[test]
     fn preserve_end_and_limit_speech_before_decoder() {
         let mut packet = OpusPacket {
