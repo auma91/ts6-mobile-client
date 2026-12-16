@@ -12,6 +12,7 @@ const MAX_ROUNDS_PER_POLL: u32 = 64;
 pub struct Puzzle<C> {
     pending: Option<(C, Challenge)>,
     revision: NonZeroU32,
+    step3_flag: u8,
     remaining: u32,
     squares: Squares,
 }
@@ -21,6 +22,7 @@ pub struct SolvedChallenge<C> {
     pub(super) clock: C,
     pub(super) revision: NonZeroU32,
     pub(super) challenge: Challenge,
+    pub(super) step3_flag: u8,
     pub(super) answer: [u8; 64],
 }
 
@@ -35,7 +37,7 @@ impl<C: Clock> Opening<C> {
     /// Consume the exchange and its returned challenge, keeping the original
     /// clock. Recheck the public fields before accepting any work.
     pub fn into_puzzle(self, challenge: Challenge) -> Result<Puzzle<C>, Failure> {
-        let received = self.received.ok_or(Failure::InvalidState)?;
+        let (received, step3_flag) = self.received.ok_or(Failure::InvalidState)?;
         if challenge.attempt != self.attempt || challenge.deadline_ms != self.deadline_ms {
             return Err(Failure::Stale);
         }
@@ -50,6 +52,7 @@ impl<C: Clock> Opening<C> {
         }
         Ok(Puzzle {
             revision: self.revision,
+            step3_flag,
             remaining: challenge.level,
             squares: Squares::new(&challenge.x, &challenge.modulus),
             pending: Some((self.clock, received)),
@@ -80,6 +83,7 @@ impl<C: Clock> Puzzle<C> {
                 clock,
                 revision: self.revision,
                 challenge,
+                step3_flag: self.step3_flag,
                 answer: self.squares.answer(),
             }))
         } else {

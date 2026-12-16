@@ -43,6 +43,10 @@ fn solve(now: &Rc<Cell<u64>>) -> SolvedChallenge<Time> {
 }
 
 fn solve_with_clock<C: Clock>(clock: C) -> SolvedChallenge<C> {
+    solve_packet(clock, &challenge())
+}
+
+fn solve_packet<C: Clock>(clock: C, packet: &[u8]) -> SolvedChallenge<C> {
     let build =
         ClientBuild::loopback_fixture(MobileOs::Android, "Fixture", &[7; 64], 0x89ab_cdef).unwrap();
     let mut opening =
@@ -54,7 +58,7 @@ fn solve_with_clock<C: Clock>(clock: C) -> SolvedChallenge<C> {
     opening.receive(attempt(), endpoint(), &cookie).unwrap();
     opening.outbound().unwrap().unwrap();
     let accepted = opening
-        .receive(attempt(), endpoint(), &challenge())
+        .receive(attempt(), endpoint(), packet)
         .unwrap()
         .unwrap();
     let mut puzzle = opening.into_puzzle(accepted).unwrap();
@@ -235,6 +239,35 @@ fn only_the_exact_repeat_can_replay_the_one_cached_packet() {
         response.replay(attempt(), endpoint(), &original),
         Err(Failure::InvalidState)
     );
+}
+
+#[test]
+fn replay_requires_the_original_step_three_flag() {
+    for flag in [0x08, 0x88] {
+        let mut original = challenge();
+        original[10] = flag;
+        let mut flipped = original.clone();
+        flipped[10] ^= 0x80;
+
+        let now = Time(Rc::new(Cell::new(0)));
+        let mut provider = Fixture::default();
+        let mut response = solve_packet(now, &original)
+            .into_response(attempt(), endpoint(), &mut provider)
+            .unwrap();
+        let first = response.first(attempt(), endpoint()).unwrap().1.to_vec();
+        assert_eq!(&first[..13], b"TS3INIT1\x00\x65\x00\x00\x08");
+        assert_eq!(
+            response.replay(attempt(), endpoint(), &original).unwrap(),
+            Some((endpoint(), first.as_slice())),
+            "original step 3 flag {flag:#04x}"
+        );
+        assert_eq!(
+            response.replay(attempt(), endpoint(), &flipped).unwrap(),
+            None,
+            "flipped step 3 flag {flag:#04x}"
+        );
+        assert_eq!(provider.calls, 1);
+    }
 }
 
 #[test]

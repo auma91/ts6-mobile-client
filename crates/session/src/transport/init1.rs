@@ -24,6 +24,7 @@ mod tests;
 
 const CLIENT_HEADER: &[u8; 13] = b"TS3INIT1\x00\x65\x00\x00\x08";
 const SERVER_HEADER: &[u8; 11] = b"TS3INIT1\x00\x65\x08";
+const SERVER_HEADER_PREFIX: &[u8] = SERVER_HEADER.split_at(10).0;
 const CHALLENGE_LEN: usize = 64 + 64 + 4 + 100;
 const MAX_LEVEL: u32 = 4_000_000;
 const RETRY_MS: u64 = 1_000;
@@ -154,7 +155,7 @@ pub struct Opening<C> {
     retry_at: u64,
     state: State,
     // Bind the public, mutable return value to exactly what this socket received.
-    received: Option<Challenge>,
+    received: Option<(Challenge, u8)>,
     // Fixed-size storage for the two client datagrams. Never a user secret.
     bytes: [u8; 38],
 }
@@ -237,7 +238,10 @@ impl<C: Clock> Opening<C> {
         if attempt != self.attempt || source != self.endpoint {
             return Ok(None);
         }
-        let Some(body) = datagram.strip_prefix(SERVER_HEADER) else {
+        // Some servers explicitly mark pre-identity Init1 as unencrypted.
+        // Accept that one flag only. Neither form authenticates the server.
+        let Some([flag @ (0x08 | 0x88), body @ ..]) = datagram.strip_prefix(SERVER_HEADER_PREFIX)
+        else {
             return Ok(None);
         };
         match (self.state, body) {
@@ -270,7 +274,7 @@ impl<C: Clock> Opening<C> {
                     level,
                     opaque: opaque.try_into().map_err(|_| Failure::Protocol)?,
                 };
-                self.received = Some(Challenge { ..challenge });
+                self.received = Some((Challenge { ..challenge }, *flag));
                 Ok(Some(challenge))
             }
             _ => Ok(None),
