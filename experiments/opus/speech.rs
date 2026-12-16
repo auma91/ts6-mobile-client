@@ -3,83 +3,13 @@
 use super::{
     packet, room_codec::LocalEncoder, Channels, Decoder, PcmFrame, FRAME_SAMPLES, MAX_BYTES, RATE,
 };
-use std::{io::Read, process::Command};
+use ts6_codec_probe::generated::{level, matches_speech, similarity};
 
 #[path = "speech_gates.rs"]
 mod gates;
 
 fn sources() -> [Vec<PcmFrame>; 2] {
-    let shell = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let output = Command::new(shell)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            include_str!("speech.ps1"),
-        ])
-        .output()
-        .expect("start offline speech synthesizer");
-    assert!(
-        output.status.success() && output.stderr.is_empty(),
-        "offline speech generation failed"
-    );
-    let mut bytes = output.stdout.as_slice();
-    let sources = std::array::from_fn(|_| {
-        let mut size = [0; 4];
-        bytes.read_exact(&mut size).unwrap();
-        let n = u32::from_le_bytes(size) as usize;
-        assert!((48000..=960000).contains(&n) && n.is_multiple_of(2));
-        let (pcm, tail) = bytes.split_at(n);
-        bytes = tail;
-        pcm.chunks(FRAME_SAMPLES * 2)
-            .map(|frame| {
-                let mut samples = [0; FRAME_SAMPLES];
-                for (dst, pair) in samples.iter_mut().zip(frame.as_chunks::<2>().0) {
-                    *dst = i16::from_le_bytes(*pair);
-                }
-                samples
-            })
-            .collect()
-    });
-    assert!(bytes.is_empty());
-    sources
-}
-
-// Compare the 20 ms energy envelopes after bounded alignment. Score missing
-// or silent frames against the full reference so trimming cannot inflate a match.
-fn level(pcm: &PcmFrame) -> f64 {
-    let power = pcm.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / FRAME_SAMPLES as f64;
-    power.sqrt()
-}
-
-fn similarity(reference: &[f64], received: &[f64]) -> (f64, usize) {
-    let norm = |levels: &[f64]| levels.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let divisor = norm(reference) * norm(received);
-    if divisor == 0.0 {
-        return (0.0, 0);
-    }
-    (0..=10)
-        .map(|offset| {
-            let dot = reference
-                .iter()
-                .zip(received.iter().skip(offset))
-                .map(|(x, y)| x * y)
-                .sum::<f64>();
-            (dot / divisor, offset)
-        })
-        .max_by(|a, b| a.0.total_cmp(&b.0))
-        .unwrap()
-}
-
-fn matches_speech(reference: &[f64], other: &[f64], received: &[f64]) -> bool {
-    // Correlation is invariant under scaling. Require at least three active
-    // 20 ms frames, using the same RMS threshold as the mute controls.
-    if received.iter().filter(|&&rms| rms >= 100.0).take(3).count() < 3 {
-        return false;
-    }
-    let (score, _) = similarity(reference, received);
-    score >= 0.85 && score >= similarity(other, received).0 + 0.10
+    ts6_codec_probe::generated::sources().expect("offline speech generation failed")
 }
 
 // A silent output disconnected for the entire interval is not mute evidence.

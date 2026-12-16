@@ -3,26 +3,13 @@
 
 use audiopus::{
     coder::{Decoder, Encoder},
-    packet, Application, Bitrate, Channels, SampleRate,
+    packet, Application, Bitrate, Channels,
 };
 use std::time::{Duration, Instant};
 use ts6_audio::{playback, PcmFrame, FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE_HZ};
 
-const RATE: SampleRate = SampleRate::Hz48000;
-const MAX_BYTES: usize = 256; // Fixture envelope, not a wire limit.
+use ts6_codec_probe::{accepts, MAX_BYTES, RATE};
 const FRAMES: usize = 1000;
-
-fn accepts(data: &[u8]) -> bool {
-    if data.is_empty() || data.len() > MAX_BYTES {
-        return false;
-    }
-    let Ok(pkt) = packet::Packet::try_from(data) else {
-        return false;
-    };
-    packet::nb_channels(pkt) == Ok(Channels::Mono)
-        && packet::Packet::try_from(data).and_then(|frame| packet::nb_samples(frame, RATE))
-            == Ok(FRAME_SAMPLES)
-}
 
 fn signal(index: usize) -> PcmFrame {
     std::array::from_fn(|n| {
