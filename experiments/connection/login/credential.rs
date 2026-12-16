@@ -25,6 +25,8 @@ pub struct ClientFields<'a> {
 }
 
 /// Build the foreground password callback for [Login::start_with_server_password].
+/// Bind the record to the original setup selected by the credential owner.
+/// Never obtain the expected token from an arbitrary requesting login.
 /// Supply the exact byte length of one complete, already available private
 /// in-memory record. The caller owns the deadline, must ensure every read is
 /// nonblocking, and must provide a reader whose EOF ends this record. The caller
@@ -32,11 +34,12 @@ pub struct ClientFields<'a> {
 /// The callback requires EOF at the declared boundary and fails closed on any
 /// read error or malformed input. It reads only when the login invokes it.
 pub fn private_password_provider(
+    expected: ts6_session::transport::SetupToken,
     mut record: impl Read,
     byte_len: usize,
 ) -> impl FnOnce(&Authentication) -> Option<Zeroizing<String>> {
-    move |_| {
-        if !(1..=MAX_PASSWORD_BYTES).contains(&byte_len) {
+    move |request| {
+        if request.token() != expected || !(1..=MAX_PASSWORD_BYTES).contains(&byte_len) {
             return None;
         }
 
@@ -378,6 +381,33 @@ mod tests {
     }
 
     #[test]
+    fn record_from_another_verified_setup_is_never_read() {
+        authenticated(|_, original| {
+            let reads = Cell::new(0);
+            let provide = private_password_provider(
+                original.token(),
+                Record {
+                    bytes: b"synthetic",
+                    reads: &reads,
+                    end_error: None,
+                },
+                9,
+            );
+            authenticated(|setup, other| {
+                assert_ne!(original.token(), other.token());
+                let port = MemoryPort::default();
+                let result = port.start(setup, other, || true, provide);
+                assert_eq!(reads.get(), 0);
+                assert_eq!(
+                    result.err(),
+                    Some(Error::Encode(client_init::Error::InputUnavailable))
+                );
+                assert!(port.packet.take().is_none());
+            });
+        });
+    }
+
+    #[test]
     fn sends_padded_base64_of_exact_utf8_in_clientinit() {
         authenticated(|setup, auth| {
             let port = MemoryPort::default();
@@ -385,6 +415,7 @@ mod tests {
             // Decomposed accent, a four-byte code point and surrounding spaces.
             let bytes = "  Te\u{301}st \u{1f511}22  ".as_bytes();
             let provide = private_password_provider(
+                auth.token(),
                 Record {
                     bytes,
                     reads: &reads,
@@ -437,6 +468,7 @@ mod tests {
                 let reads = Cell::new(0);
                 let bytes = b"synthetic";
                 let provide = private_password_provider(
+                    auth.token(),
                     Record {
                         bytes,
                         reads: &reads,
@@ -478,7 +510,7 @@ mod tests {
                         setup,
                         auth,
                         || true,
-                        private_password_provider(bytes, bytes.len()),
+                        private_password_provider(auth.token(), bytes, bytes.len()),
                     )
                     .unwrap();
                 login.step(id(1)).unwrap();
@@ -506,6 +538,7 @@ mod tests {
                 let port = MemoryPort::default();
                 let reads = Cell::new(0);
                 let provide = private_password_provider(
+                    auth.token(),
                     Record {
                         bytes,
                         reads: &reads,
@@ -540,6 +573,7 @@ mod tests {
                 let port = MemoryPort::default();
                 let reads = Cell::new(0);
                 let provide = private_password_provider(
+                    auth.token(),
                     Record {
                         bytes,
                         reads: &reads,
