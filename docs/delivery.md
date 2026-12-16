@@ -37,7 +37,7 @@ Prepare a local JSON object under the primary checkout's ignored `.audit` direct
 | `acceptance`, `verification`, `privacy` | Concrete results against acceptance criteria, applicable checks and data-handling review |
 | `approved`, `blockers` | Coordinator verdict as a boolean, plus a list of remaining findings or decisions. Only true and an empty list pass |
 | `reviews` | One independent report with `worker` (unique session identity), `head`, `base`, `model` (`gpt-6.2-sol`), `effort` (`high`), `guard_verified` (true), `result` (`PASS`), `findings` (empty list) and `report` (specific evidence). Existing pairs are accepted if both reviewers and reports are distinct and both pass. |
-| `reviews[].keep_together` | Only above the [size thresholds](#size-and-sequence), include the reviewer's reason in that same report. The trusted helper checks GitHub totals before promotion. Size requires no extra reviewer or owner sign-off. |
+| `reviews[].keep_together` | Only above the [size thresholds](#size-and-sequence), include the reviewer's reason in that same report. The trusted helper checks GitHub totals at each verification through merge. Size requires no extra reviewer or owner sign-off. |
 
 The coordinator verifies provenance against the actual worker events. The helper validates every supplied report and posts the review count and digest from the owner account. Keep reports private. Do not let PR authors supply their own attestation. Never run this helper with credentials from an untrusted branch or a PR-triggered workflow.
 
