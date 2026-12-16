@@ -69,6 +69,9 @@ def main():
                "--features", "lab-speech")
         run("cargo", "fmt", "--manifest-path", manifest, "--check", env=env)
         run("cargo", "test", *lab, "--all-targets", env=env)
+        run("cargo", "test", *lab, "--bin", "windows-compat",
+            "state::synthetic::tests::both_generated_tracks_cross_capture_and_stop_on_mute",
+            "--", "--ignored", "--exact", "--nocapture", env=env)
         run("cargo", "clippy", *lab, "--all-targets", "--", "-D", "warnings", env=env)
         run("cargo", "build", *lab, env=env)
         return

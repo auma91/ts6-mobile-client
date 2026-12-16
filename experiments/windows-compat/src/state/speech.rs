@@ -5,7 +5,7 @@ use crate::lab::Participant;
 use std::{num::NonZeroU16, sync::atomic::AtomicBool};
 use tokio::time::{Instant as Deadline, sleep, timeout_at};
 use ts6_audio::{
-    CaptureCallback, CaptureSender, CaptureSource, capture_source,
+    CaptureSource, capture_source,
     wire::{LocalSlot, Speech},
 };
 use ts6_codec_probe::track::Track;
@@ -104,8 +104,7 @@ struct Leg<'a> {
     app: Control<Port<'a>, CaptureSource, Elapsed>,
     clock: Elapsed,
     roster: Roster,
-    capture: CaptureCallback,
-    sender: CaptureSender,
+    capture: synthetic::Capture,
     receiver: VoiceBridge<'a>,
 }
 
@@ -164,7 +163,7 @@ impl<'a> Leg<'a> {
             intent: Intent::Press(generation),
         })
         .map_err(|_| "speech_press")?;
-        let (capture, sender) = registrations.take().ok_or("speech_registration")?;
+        let capture = synthetic::Capture::open(&app, &mut registrations)?;
         let mut roster = Roster::new(&app);
         let stamp = Stamp {
             cursor: app.snapshot().cursor(),
@@ -201,7 +200,6 @@ impl<'a> Leg<'a> {
             clock,
             roster,
             capture,
-            sender,
             receiver,
         })
     }
@@ -214,15 +212,11 @@ impl<'a> Leg<'a> {
         side: usize,
         check: &impl Fn() -> Run,
     ) -> Run {
-        let Some(pcm) = track.next_frame() else {
+        let Some(pcm) = track.next_frame().copied() else {
             return Ok(());
         };
-        if self.capture.capture(pcm, self.clock.now_ms()) != 1 {
-            return Err("speech_capture");
-        }
-        let guard = self.sender.guard(&self.app).ok_or("speech_gate")?;
-        self.sender
-            .transmit_next(&self.app, self.clock.now_ms(), |pcm, at| {
+        self.capture
+            .frame(&self.app, &pcm, self.clock.now_ms(), |pcm, guard, at| {
                 let bytes = track.encode(pcm, Instant::now()).ok_or("speech_encode")?;
                 check()?;
                 if guard.is_closed() || self.clock.now_ms().saturating_sub(at) > 20 {
@@ -238,7 +232,6 @@ impl<'a> Leg<'a> {
                     .send_voice(bytes, Codec::OpusVoice as i32)
                     .map_err(describe)
             })
-            .ok_or("speech_stopped")?
     }
 
     fn receive(&mut self, other: &mut Track) -> Run {
@@ -259,26 +252,18 @@ impl<'a> Leg<'a> {
 
     fn mute(&mut self) -> Run {
         self.receiver.revoke();
-        self.app
-            .submit(Command {
-                schema: SCHEMA,
-                context: self.app.snapshot().context,
-                id: Id::new(2).unwrap(),
-                intent: Intent::Mute,
-            })
-            .map_err(|_| "speech_mute")?;
-        if self.app.snapshot().view.microphone_open
-            || !self.sender.is_closed()
-            || self.sender.guard(&self.app).is_some()
-        {
-            return Err("speech_gate");
-        }
+        self.capture.mute(&mut self.app, self.clock.now_ms())?;
         self.app.close();
         Ok(())
     }
 }
 
-async fn pump(window: &Window<'_>, handles: [Id; 2], mut tracks: [Track; 2]) -> Run {
+async fn pump(
+    window: &Window<'_>,
+    handles: [Id; 2],
+    mut tracks: [Track; 2],
+    quiet: &Arc<AtomicBool>,
+) -> Run {
     let revisions = window.prepare().await?;
     let [a, b] = window.clients;
     let views = [project(a, handles[0])?, project(b, handles[1])?];
@@ -324,6 +309,12 @@ async fn pump(window: &Window<'_>, handles: [Id; 2], mut tracks: [Track; 2]) -> 
         tokio::time::sleep_until(next.into()).await;
     }
     check()?;
+    // Start observing before either project capture closes. Do not leave
+    // a blind interval between the drain, mute, and SDK updates.
+    for c in window.clients {
+        let flag = quiet.clone();
+        c.on_voice_data(Arc::new(move |_| flag.store(false, Ordering::Release)));
+    }
     for leg in &mut legs {
         leg.mute()?;
     }
@@ -359,16 +350,12 @@ pub(crate) async fn run(
         sessions: clients.map(|c| (c.session(), c.client_id())),
         cancel: Arc::default(),
     };
-    let result = timeout_at(deadline, pump(&window, sides.map(|s| s.1), tracks))
+    let quiet = Arc::new(AtomicBool::new(true));
+    let result = timeout_at(deadline, pump(&window, sides.map(|s| s.1), tracks, &quiet))
         .await
         .unwrap_or(Err("speech_deadline"));
     // The project controls have closed, including on cancellation. Restore both
     // SDK mutes even on partial preparation, then use the common disconnect.
-    let quiet = Arc::new(AtomicBool::new(true));
-    for c in clients {
-        let flag = quiet.clone();
-        c.on_voice_data(Arc::new(move |_| flag.store(false, Ordering::Release)));
-    }
     let restore = |i: usize| sides[i].2.observe(clients[i], window.sessions[i].1, room);
     let (left, right) = timeout(Duration::from_secs(4), async {
         tokio::join!(restore(0), restore(1))
@@ -389,7 +376,9 @@ pub(crate) async fn run(
     {
         return Err("speech_after_mute");
     }
-    println!("both_project_closed=true both_muted=true no_voice_callbacks_after_mute_ms=350");
+    println!(
+        "both_project_closed=true active_capture_blocked=true both_muted=true no_voice_callbacks_after_mute_ms=350"
+    );
     Ok(())
 }
 

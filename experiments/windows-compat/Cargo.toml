@@ -22,3 +22,6 @@ async-trait = "0.1"
 getrandom = "=0.2.17"
 zeroize = "=1.9.2"
 ts6-audio = { path = "../../crates/audio" }
+
+[dev-dependencies]
+ts6-session = { path = "../../crates/session", features = ["fixtures"] }

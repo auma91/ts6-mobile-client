@@ -207,6 +207,8 @@ fn project(client: &Client, handle: Id) -> Result<Projection<'_>, &'static str> 
 
 #[cfg(feature = "lab-speech")]
 pub(crate) mod speech;
+#[cfg(any(test, feature = "lab-speech"))]
+mod synthetic;
 
 pub(super) async fn admit(
     client: &Client,
