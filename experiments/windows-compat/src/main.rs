@@ -68,6 +68,7 @@ fn describe(e: Error) -> &'static str {
     }
 }
 mod channel;
+mod lab;
 mod state;
 use std::io::IsTerminal;
 use std::sync::{
@@ -172,33 +173,13 @@ fn read(input: impl Read) -> Option<(SocketAddr, Zeroizing<String>)> {
     Some((destination(address)?, Zeroizing::new(secret.to_owned())))
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() {
-    std::panic::set_hook(Box::new(|_| eprintln!("internal failure")));
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    let chat = match args.as_slice() {
-        [flag] if flag == "--sdk-defaults-once" => false,
-        [flag] if flag == "--sdk-channel-once" => true,
-        _ => std::process::exit(2),
-    };
-    if !cfg!(windows) || io::stdin().is_terminal() || io::stdout().is_terminal() {
-        std::process::exit(2)
-    }
-    let (send, recv) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let _ = send.send(channel::input(io::stdin().lock(), chat));
-    });
-    let Ok(Ok(Some(((peer, mut secret), plan)))) = timeout(Duration::from_secs(3), recv).await
-    else {
-        std::process::exit(3)
-    };
+fn disposable(
+    peer: SocketAddr,
+    mut secret: Zeroizing<String>,
+) -> Option<(Client, NonZeroU64, Mute)> {
     let mut bytes = [0u8; 11];
-    if getrandom::getrandom(&mut bytes).is_err() {
-        std::process::exit(4)
-    }
-    let Some(handle) = NonZeroU64::new(u64::from_be_bytes(bytes[3..].try_into().unwrap())) else {
-        std::process::exit(4)
-    };
+    getrandom::getrandom(&mut bytes).ok()?;
+    let handle = NonZeroU64::new(u64::from_be_bytes(bytes[3..].try_into().ok()?))?;
     let nick = format!("Rust-Test-{:02x}{:02x}{:02x}", bytes[0], bytes[1], bytes[2]);
     // Explicit private compatibility mode. SDK identification and normal SDK
     // verification only. No persisted identity, capture, relay, files or retries.
@@ -208,9 +189,49 @@ async fn main() {
         server_password: Some(std::mem::take(&mut *secret)),
         ..Default::default()
     };
-    let mut client = Client::new(generate_identity(8), peer.to_string(), nick, opts);
+    let client = Client::new(generate_identity(8), peer.to_string(), nick, opts);
     let mute = Mute::default();
     mute.install(&client);
+
+    Some((client, handle, mute))
+}
+
+async fn close(client: &mut Client) -> bool {
+    matches!(
+        timeout(Duration::from_secs(3), client.disconnect()).await,
+        Ok(Ok(()))
+    ) && client.status() == ClientStatus::Disconnected
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    std::panic::set_hook(Box::new(|_| eprintln!("internal failure")));
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if !cfg!(windows) || io::stdin().is_terminal() || io::stdout().is_terminal() {
+        std::process::exit(2)
+    }
+    let chat = match args.as_slice() {
+        [flag] if flag == "--sdk-lab-chat-once" => {
+            if let Err(stage) = lab::run().await {
+                println!("stop={stage}");
+                std::process::exit(6);
+            }
+            return;
+        }
+        [flag] if flag == "--sdk-defaults-once" => false,
+        [flag] if flag == "--sdk-channel-once" => true,
+        _ => std::process::exit(2),
+    };
+    let (send, recv) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(channel::input(io::stdin().lock(), chat));
+    });
+    let Ok(Ok(Some(((peer, secret), plan)))) = timeout(Duration::from_secs(3), recv).await else {
+        std::process::exit(3)
+    };
+    let Some((mut client, handle, mute)) = disposable(peer, secret) else {
+        std::process::exit(4)
+    };
     println!(
         "compatibility=tsclient-rs-0.4.0 identity=disposable build=sdk_defaults independent_pin=false"
     );
@@ -224,10 +245,7 @@ async fn main() {
     if let Err(stage) = result {
         println!("stop={stage}")
     }
-    let closed = matches!(
-        timeout(Duration::from_secs(3), client.disconnect()).await,
-        Ok(Ok(()))
-    ) && client.status() == ClientStatus::Disconnected;
+    let closed = close(&mut client).await;
     drop(client);
     println!("local_closed={closed} remote_slot=unconfirmed");
     if result.is_err() || !closed {
