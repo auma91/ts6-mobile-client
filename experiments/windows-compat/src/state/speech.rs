@@ -9,7 +9,7 @@ use ts6_audio::{
     wire::{LocalSlot, Speech},
 };
 use ts6_codec_probe::track::Track;
-use ts6_session::control::{Capability, Evidence, Intent, Permissions, SCHEMA, Update};
+use ts6_session::control::{Capability, Evidence, Permissions, Update};
 use tsclient_rs::Codec;
 use windows_compat::{
     lab_policy,
@@ -126,6 +126,7 @@ fn slot(client: &Client) -> Checked<NonZeroU16> {
 impl<'a> Leg<'a> {
     fn open(
         view: &'a Projection<'a>,
+        track: &Track,
         peer: &Client,
         window: &Window<'_>,
         quit: &'a Cell<bool>,
@@ -163,15 +164,12 @@ impl<'a> Leg<'a> {
         // The only producer for this registration is a fixed Track.
         app.update(context, 3, Update::MicPermission(true))
             .map_err(|_| "speech_source")?;
-        let generation = app.snapshot().view.capture_generation;
-        app.submit(Command {
-            schema: SCHEMA,
-            context,
-            id: Id::MIN,
-            intent: Intent::Press(generation),
-        })
-        .map_err(|_| "speech_press")?;
-        let capture = synthetic::Capture::open(&app, &mut registrations)?;
+        let capture = synthetic::Capture::begin(
+            &mut app,
+            &mut registrations,
+            track.active_control().ok_or("speech_source")?,
+            clock.now_ms(),
+        )?;
         let playback = synthetic::Playback::open(&mut app)?;
         let mut roster = Roster::new(&app);
         let stamp = Stamp {
@@ -286,8 +284,8 @@ async fn pump(window: &Window<'_>, handles: [Id; 2], mut tracks: [Track; 2]) -> 
     let quit = [Cell::new(false), Cell::new(false)];
     let outbox = [channel::Outbox::default(), channel::Outbox::default()];
     let mut legs = [
-        Leg::open(&views[0], b, window, &quit[0], &outbox[0])?,
-        Leg::open(&views[1], a, window, &quit[1], &outbox[1])?,
+        Leg::open(&views[0], &tracks[0], b, window, &quit[0], &outbox[0])?,
+        Leg::open(&views[1], &tracks[1], a, window, &quit[1], &outbox[1])?,
     ];
     let tick = Duration::from_millis(20);
     let mut next = Instant::now();
@@ -382,7 +380,7 @@ pub(crate) async fn run(
         return Err("speech_after_mute");
     }
     println!(
-        "both_project_closed=true active_capture_blocked=true memory_playback_checked=true deafen_checked=true both_muted=true no_voice_callbacks_after_mute_ms=350"
+        "both_project_closed=true ptt_release_checked=true active_capture_blocked=true memory_playback_checked=true deafen_checked=true both_muted=true no_voice_callbacks_after_mute_ms=350"
     );
     Ok(())
 }

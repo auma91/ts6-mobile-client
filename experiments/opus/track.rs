@@ -71,6 +71,13 @@ impl Track {
         })
     }
 
+    /// Local active control for checking push-to-talk release. Does not
+    /// advance the phrase, encoder or sequence ledger.
+    pub fn active_control(&self) -> Option<&PcmFrame> {
+        self.frames
+            .get(self.expected.iter().position(|&rms| rms > 1000.0)?)
+    }
+
     pub fn next_frame(&self) -> Option<&PcmFrame> {
         self.frames.get(self.next)
     }
