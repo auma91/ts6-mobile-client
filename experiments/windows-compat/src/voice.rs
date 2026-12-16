@@ -292,6 +292,41 @@ impl Drop for Expiry {
     }
 }
 
+/// One admission point for both SDK callbacks and permission withdrawal.
+/// The low bit is permanent revocation. Each callback adds two before it
+/// inspects either queue. No lock is held across a call into the SDK.
+#[derive(Default)]
+pub struct PairGate(AtomicUsize);
+
+impl PairGate {
+    pub fn revoke(&self) {
+        self.0.fetch_or(1, Ordering::AcqRel);
+    }
+
+    /// A successful comparison orders this handoff before later callbacks.
+    /// The SDK cannot recall a frame once admitted.
+    pub fn admit(&self) -> bool {
+        self.0
+            .compare_exchange(0, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn record(&self, observe: impl FnOnce() -> bool) {
+        if self
+            .0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(2))
+            .is_err()
+        {
+            self.revoke();
+            return;
+        }
+        if !observe() {
+            self.revoke();
+        }
+        self.0.fetch_sub(2, Ordering::Release);
+    }
+}
+
 /// Register once per SDK client. Revoke explicitly on withdrawal or scope loss.
 /// The retained SDK callback holds only a weak reference to this grant.
 pub struct VoiceBridge<'client> {
@@ -308,6 +343,17 @@ impl<'client> VoiceBridge<'client> {
         roster: &mut Roster,
         grant: &SpeakerConsent<'_>,
     ) -> Option<Self> {
+        Self::start_paired(client, control, roster, grant, Arc::default())
+    }
+
+    /// Share the same gate between both peers and their permission callbacks.
+    pub fn start_paired(
+        client: &'client Client,
+        control: &Control<impl Transport, impl AudioSource, impl Clock>,
+        roster: &mut Roster,
+        grant: &SpeakerConsent<'_>,
+        gate: Arc<PairGate>,
+    ) -> Option<Self> {
         let active = Active::new(client, control, roster, grant)?;
         let state = Arc::new(Observation::new(active));
         let expiry = Expiry::start(&state, grant.deadline)?;
@@ -322,23 +368,20 @@ impl<'client> VoiceBridge<'client> {
             let Some(state) = weak_state.upgrade() else {
                 return;
             };
-            let Some(mut guard) = state.try_observe() else {
-                return;
-            };
-            if guard
-                .as_ref()
-                .is_some_and(|a| Instant::now() >= a.scope.deadline)
-            {
-                *guard = None;
-                return;
-            }
-            if guard
-                .as_mut()
-                .is_some_and(|active| active.enqueue(voice).is_err())
-            {
-                state.dropped.store(true, Ordering::Release);
-                *guard = None;
-            }
+            gate.record(|| {
+                let Some(mut guard) = state.try_observe() else {
+                    return false;
+                };
+                let Some(active) = guard.as_mut() else {
+                    return false;
+                };
+                if Instant::now() >= active.scope.deadline || active.enqueue(voice).is_err() {
+                    state.dropped.store(true, Ordering::Release);
+                    *guard = None;
+                    return false;
+                }
+                true
+            });
         }));
         Some(Self {
             client,
@@ -452,6 +495,28 @@ mod tests {
         state.committing.fetch_sub(1, Ordering::AcqRel);
         assert_eq!(state.poll(|_| Ok(())), Err(ObservationError::Dropped));
         assert!(state.active.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn first_observer_loss_during_second_check_blocks_the_pair() {
+        let gate = PairGate::default();
+        let first = Observation::new(());
+        let second = Observation::new(());
+        first.poll(|_| Ok(())).unwrap();
+        second
+            .poll(|_| {
+                let busy = first.try_observe().unwrap();
+                gate.record(|| {
+                    assert!(!gate.admit());
+                    first.try_observe().is_some()
+                });
+                drop(busy);
+                Ok(())
+            })
+            .unwrap();
+        assert!(!gate.admit());
+        gate.record(|| true);
+        assert!(!gate.admit());
     }
 
     #[test]
