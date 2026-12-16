@@ -178,6 +178,7 @@ impl Receiver<'_> {
 }
 
 pub struct Pair<'a> {
+    revoked: tsclient_rs::AbortSignal,
     callbacks: Arc<Callbacks>,
     receivers: [Receiver<'a>; 2],
     channel: u64,
@@ -244,6 +245,7 @@ impl<'a> Pair<'a> {
             }
         });
         let pair = Self {
+            revoked: tsclient_rs::AbortSignal::new(),
             callbacks: Arc::default(),
             receivers,
             channel,
@@ -274,7 +276,14 @@ impl<'a> Pair<'a> {
         Ok(pair)
     }
 
+    pub fn cancellation(&self) -> tsclient_rs::AbortSignal {
+        self.revoked.clone()
+    }
+
     fn check(&self) -> Result<(), Stop> {
+        if self.revoked.is_aborted() {
+            return Err(Stop::ScopeChanged);
+        }
         if Instant::now() >= self.deadline {
             return Err(Stop::Expired);
         }
