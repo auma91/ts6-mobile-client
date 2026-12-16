@@ -3,7 +3,7 @@
 
 use super::{
     Attempt, Clock, Failure, SocketAddr, SolvedChallenge, CHALLENGE_LEN, CLIENT_HEADER,
-    SERVER_HEADER,
+    SERVER_HEADER_PREFIX,
 };
 
 mod expansion;
@@ -55,6 +55,7 @@ pub struct Response<C> {
     endpoint: SocketAddr,
     deadline_ms: u64,
     state: State,
+    step3_flag: u8,
     public: DisposablePublic,
     packet: Vec<u8>,
 }
@@ -118,6 +119,7 @@ impl<C: Clock> SolvedChallenge<C> {
             endpoint: c.endpoint,
             deadline_ms: c.deadline_ms,
             state: State::Ready,
+            step3_flag: self.step3_flag,
             public,
             packet,
         })
@@ -172,12 +174,12 @@ impl<C: Clock> Response<C> {
         {
             return Ok(None);
         }
-        let Some([3, fields @ ..]) = datagram.strip_prefix(SERVER_HEADER) else {
+        let Some([flag, 3, fields @ ..]) = datagram.strip_prefix(SERVER_HEADER_PREFIX) else {
             return Ok(None);
         };
         // Step 4 echoes every step-3 field immediately after header, revision and step.
         let start = CLIENT_HEADER.len() + 4 + 1;
-        if fields != &self.packet[start..start + CHALLENGE_LEN] {
+        if *flag != self.step3_flag || fields != &self.packet[start..start + CHALLENGE_LEN] {
             return Ok(None);
         }
         Ok(Some((self.endpoint, &self.packet)))
