@@ -154,15 +154,12 @@ impl Plan {
                 uid: &self.peer,
             },
         };
-        let mut bridge = ChannelText::open(
-            client,
-            app,
-            &mut chat,
-            consent,
-            deadline,
-            AbortSignal::new(),
-        )
-        .map_err(|_| "chat_consent")?;
+        // Permission notifications do not necessarily change the view revision.
+        let cancel = AbortSignal::new();
+        let revoke = cancel.clone();
+        client.on_own_permissions_changed(Arc::new(move |_| revoke.abort()));
+        let mut bridge = ChannelText::open(client, app, &mut chat, consent, deadline, cancel)
+            .map_err(|_| "chat_consent")?;
         if revision != client.view_revision() {
             return Err("chat_changed");
         }
