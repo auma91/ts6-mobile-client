@@ -310,14 +310,28 @@ impl Drop for Expiry {
 }
 
 /// One admission point for both SDK callbacks and permission withdrawal.
-/// The low bit is permanent revocation. Each callback adds two before it
-/// inspects either queue. No lock is held across a call into the SDK.
+/// Two low bits distinguish closure from permission loss. Each observer
+/// enters before inspecting either queue. No lock is held across a call into the SDK.
 #[derive(Default)]
 pub struct PairGate(AtomicUsize);
 
 impl PairGate {
+    const REVOKED: usize = 1;
+    const WITHDRAWN: usize = 2;
+    const CALLBACK: usize = 4;
+
     pub fn revoke(&self) {
-        self.0.fetch_or(1, Ordering::AcqRel);
+        self.0.fetch_or(Self::REVOKED, Ordering::AcqRel);
+    }
+
+    /// Stop sends and record the cause at the same admission boundary.
+    pub fn permissions_changed(&self) {
+        self.0.fetch_or(Self::WITHDRAWN, Ordering::AcqRel);
+    }
+
+    /// Only closure without permission changes or pending observations can pass.
+    pub fn revoked_and_idle(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::REVOKED
     }
 
     /// A successful comparison orders this handoff before later callbacks.
@@ -331,7 +345,9 @@ impl PairGate {
     fn record(&self, observe: impl FnOnce() -> bool) {
         if self
             .0
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(2))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                n.checked_add(Self::CALLBACK)
+            })
             .is_err()
         {
             self.revoke();
@@ -340,7 +356,7 @@ impl PairGate {
         if !observe() {
             self.revoke();
         }
-        self.0.fetch_sub(2, Ordering::Release);
+        self.0.fetch_sub(Self::CALLBACK, Ordering::Release);
     }
 }
 
@@ -551,6 +567,28 @@ mod tests {
         assert!(!gate.admit());
         first.poll(|_| Ok(())).unwrap();
         assert!(!gate.admit());
+    }
+
+    #[test]
+    fn withdrawal_blocks_admission_and_survives_normal_teardown() {
+        let before = PairGate::default();
+        assert!(before.admit());
+        before.permissions_changed();
+        assert!(!before.admit());
+        before.revoke();
+        assert!(!before.revoked_and_idle());
+
+        let during = PairGate::default();
+        during.record(|| {
+            during.revoke();
+            assert!(!during.revoked_and_idle());
+            true
+        });
+        assert!(during.revoked_and_idle());
+        assert!(!during.admit());
+        during.permissions_changed();
+        assert!(!during.revoked_and_idle());
+        assert!(!during.admit());
     }
 
     #[test]
