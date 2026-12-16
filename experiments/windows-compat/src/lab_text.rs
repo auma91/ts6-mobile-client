@@ -133,6 +133,16 @@ impl Callbacks {
             .compare_exchange(0, usize::MAX, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
+
+    // Both inboxes are already locked. A callback can have entered before
+    // either lock was taken and still be waiting to record a duplicate.
+    // Order this synchronous poll against callback entry before handing off.
+    fn poll_if_idle<T>(&self, poll: impl FnOnce() -> T) -> Result<T, Stop> {
+        self.0
+            .compare_exchange(0, 0, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| Stop::Unavailable)?;
+        Ok(poll())
+    }
 }
 
 impl Drop for InFlight<'_> {
@@ -322,7 +332,8 @@ impl<'a> Pair<'a> {
             let [left, right] = &self.receivers;
             with_inboxes(&left.inbox, &right.inbox, || {
                 self.check()?;
-                operation.as_mut().poll(cx).map(Ok)
+                self.callbacks
+                    .poll_if_idle(|| operation.as_mut().poll(cx).map(Ok))?
             })?
         })
         .await
@@ -386,6 +397,24 @@ mod tests {
             with_inboxes(&left, &right, || panic!("unexpected handoff")),
             Err::<(), _>(Stop::UnexpectedCallback)
         );
+    }
+
+    #[test]
+    fn a_callback_waiting_to_record_blocks_handoff() {
+        let callbacks = Callbacks::default();
+        let left = Mutex::new(Some(inbox()));
+        let right = Mutex::new(Some(inbox()));
+        let waiting = callbacks.enter().unwrap();
+        let blocked = with_inboxes(&left, &right, || {
+            assert!(right.try_lock().is_err());
+            callbacks.poll_if_idle(|| panic!("resumed with callback outstanding"))
+        })
+        .unwrap();
+        assert_eq!(blocked, Err::<(), _>(Stop::Unavailable));
+        drop(waiting);
+        assert_eq!(callbacks.poll_if_idle(|| 1), Ok(1));
+        assert!(callbacks.seal_if_idle());
+        assert!(callbacks.poll_if_idle(|| ()).is_err());
     }
 
     #[test]
