@@ -1,0 +1,328 @@
+//! Passive callback evidence for two disposable, already admitted SDK clients.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use ts6_session::chat::MAX_TEXT_BYTES;
+use tsclient_rs::{Client, ClientStatus, ClientType, Event, TextMessageTarget, ViewStatus};
+use zeroize::Zeroizing;
+
+const MAX_UID_BYTES: usize = 128;
+const MAX_CALLBACKS: u8 = 32;
+const QUIET: Duration = Duration::from_millis(250);
+const MAX_DRAIN: Duration = Duration::from_secs(2);
+const CHECK_INTERVAL: Duration = Duration::from_millis(10);
+
+pub struct Member<'a> {
+    pub uid: &'a str,
+    pub slot: i32,
+    pub session: u64,
+    pub revision: u64,
+    pub synthetic_text: &'a str,
+}
+
+/// The caller independently confirms that channel text access is restricted to
+/// these two participants throughout the observation. Both SDK views must agree.
+pub struct ConfirmedAudience<'a> {
+    pub channel: u64,
+    pub members: [Member<'a>; 2],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    InvalidAudience,
+    ScopeChanged,
+    Expired,
+    UnexpectedCallback,
+    Duplicate,
+    Missing,
+    DrainLimit,
+    Unavailable,
+}
+
+/// One matching peer callback per receiver during the observed interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Evidence(());
+
+struct Expected {
+    slot: i32,
+    uid: Zeroizing<String>,
+    text: Zeroizing<String>,
+}
+
+impl From<&Member<'_>> for Expected {
+    fn from(member: &Member<'_>) -> Self {
+        Self {
+            slot: member.slot,
+            uid: Zeroizing::new(member.uid.to_owned()),
+            text: Zeroizing::new(member.synthetic_text.to_owned()),
+        }
+    }
+}
+
+struct Inbox {
+    channel: u64,
+    deadline: Instant,
+    local: Expected,
+    peer: Expected,
+    last: Instant,
+    count: u8,
+    seen: Result<bool, Stop>,
+}
+
+impl Inbox {
+    fn record(&mut self, mode: i32, target: u64, slot: i32, uid: &str, text: &str) {
+        let Ok(seen) = self.seen else { return };
+        self.last = Instant::now();
+        if self.last >= self.deadline {
+            self.seen = Err(Stop::Expired);
+            return;
+        }
+        if self.count == MAX_CALLBACKS {
+            self.seen = Err(Stop::DrainLimit);
+            return;
+        }
+        self.count += 1;
+        let matches = |expected: &Expected| {
+            slot == expected.slot && uid == expected.uid.as_str() && text == expected.text.as_str()
+        };
+        // The SDK can omit the target ID for current-channel text. The bound
+        // live view supplies that channel, with the revision checked at finish.
+        self.seen = if mode != i32::from(TextMessageTarget::Channel)
+            || (target != 0 && target != self.channel)
+        {
+            Err(Stop::UnexpectedCallback)
+        } else if matches(&self.local) {
+            Ok(seen)
+        } else if !matches(&self.peer) {
+            Err(Stop::UnexpectedCallback)
+        } else if seen {
+            Err(Stop::Duplicate)
+        } else {
+            Ok(true)
+        };
+    }
+}
+
+struct Receiver<'a> {
+    client: &'a Client,
+    session: u64,
+    revision: u64,
+    slot: i32,
+    inbox: Arc<Mutex<Option<Inbox>>>,
+}
+
+impl Receiver<'_> {
+    fn current(&self, channel: u64) -> bool {
+        self.client.status() == ClientStatus::Connected
+            && self.client.session() == self.session
+            && self.client.view_status() == ViewStatus::Live
+            && self.client.client_id() == self.slot
+            && self.client.channel_id() == channel
+            && self.client.view_revision() == self.revision
+    }
+
+    fn subscribe(&self) {
+        let inbox = Arc::downgrade(&self.inbox);
+        self.client.on_text_message(Arc::new(move |event| {
+            let Some(inbox) = inbox.upgrade() else { return };
+            let Ok(mut inbox) = inbox.lock() else { return };
+            let Some(inbox) = inbox.as_mut() else { return };
+            if let Event::TextMessage(message) = event {
+                let text = Zeroizing::new(message.message);
+                inbox.record(
+                    message.target_mode,
+                    message.target_id,
+                    message.invoker_id,
+                    &message.invoker_uid,
+                    text.as_str(),
+                );
+            } else if inbox.seen.is_ok() {
+                inbox.seen = Err(Stop::UnexpectedCallback);
+            }
+        }));
+    }
+}
+
+pub struct Pair<'a> {
+    receivers: [Receiver<'a>; 2],
+    channel: u64,
+    deadline: Instant,
+}
+
+impl<'a> Pair<'a> {
+    /// Bind each receiver once, before either synthetic message is sent. Use a
+    /// fresh SDK client for each receiver and drop the pair on consent loss.
+    pub fn bind(
+        clients: [&'a Client; 2],
+        audience: &ConfirmedAudience<'_>,
+        deadline: Instant,
+    ) -> Result<Self, Stop> {
+        let channel = audience.channel;
+        let [left, right] = &audience.members;
+        if channel == 0
+            || std::ptr::eq(clients[0], clients[1])
+            || left.uid == right.uid
+            || left.slot == right.slot
+            || left.synthetic_text == right.synthetic_text
+            || audience.members.iter().any(|m| {
+                m.slot <= 0
+                    || m.session == 0
+                    || m.uid.is_empty()
+                    || m.uid.len() > MAX_UID_BYTES
+                    || m.synthetic_text.is_empty()
+                    || m.synthetic_text.len() > MAX_TEXT_BYTES
+                    || m.synthetic_text.contains('\0')
+            })
+        {
+            return Err(Stop::InvalidAudience);
+        }
+        let receivers = std::array::from_fn(|index| {
+            let local = &audience.members[index];
+            Receiver {
+                client: clients[index],
+                session: local.session,
+                revision: local.revision,
+                slot: local.slot,
+                inbox: Arc::new(Mutex::new(Some(Inbox {
+                    channel,
+                    deadline,
+                    local: local.into(),
+                    peer: (&audience.members[1 - index]).into(),
+                    last: Instant::now(),
+                    count: 0,
+                    seen: Ok(false),
+                }))),
+            }
+        });
+        let pair = Self {
+            receivers,
+            channel,
+            deadline,
+        };
+        pair.check()?;
+        for (client, local) in clients.into_iter().zip(&audience.members) {
+            let rows = client.clients_in(channel);
+            if client.uid() != local.uid
+                || rows.len() != 2
+                || !audience.members.iter().all(|member| {
+                    rows.iter().any(|row| {
+                        row.id == member.slot
+                            && row.channel_id == channel
+                            && row.r#type == i32::from(ClientType::Voice)
+                            && row.uid.as_deref() == Some(member.uid)
+                    })
+                })
+            {
+                return Err(Stop::InvalidAudience);
+            }
+        }
+        pair.check()?;
+        for receiver in &pair.receivers {
+            receiver.subscribe();
+        }
+        pair.check()?;
+        Ok(pair)
+    }
+
+    fn check(&self) -> Result<(), Stop> {
+        if Instant::now() >= self.deadline {
+            return Err(Stop::Expired);
+        }
+        self.receivers
+            .iter()
+            .all(|r| r.current(self.channel))
+            .then_some(())
+            .ok_or(Stop::ScopeChanged)
+    }
+
+    /// Keep both filters active through a bounded quiet window. Evidence covers
+    /// callbacks observed before sealing. The SDK may deliver later callbacks.
+    pub async fn finish(self) -> Result<Evidence, Stop> {
+        let started = Instant::now();
+        let [left, right] = &self.receivers;
+        loop {
+            self.check()?;
+            {
+                let mut left = left.inbox.lock().map_err(|_| Stop::Unavailable)?;
+                let mut right = right.inbox.lock().map_err(|_| Stop::Unavailable)?;
+                let a = left.as_ref().ok_or(Stop::Unavailable)?;
+                let b = right.as_ref().ok_or(Stop::Unavailable)?;
+                let both_seen = (a.seen?, b.seen?) == (true, true);
+                let now = Instant::now();
+                if now >= self.deadline {
+                    return Err(Stop::Expired);
+                }
+                if now.duration_since(started) >= MAX_DRAIN {
+                    return Err(if both_seen {
+                        Stop::DrainLimit
+                    } else {
+                        Stop::Missing
+                    });
+                }
+                if both_seen && now.duration_since(started.max(a.last).max(b.last)) >= QUIET {
+                    *left = None;
+                    *right = None;
+                    break;
+                }
+            }
+            tokio::time::sleep(CHECK_INTERVAL).await;
+        }
+        self.check()?;
+        Ok(Evidence(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inbox() -> Inbox {
+        let expected = |slot, uid: &str, text: &str| Expected {
+            slot,
+            uid: Zeroizing::new(uid.to_owned()),
+            text: Zeroizing::new(text.to_owned()),
+        };
+        Inbox {
+            channel: 5,
+            deadline: Instant::now() + Duration::from_secs(5),
+            local: expected(1, "local", "synthetic left"),
+            peer: expected(2, "peer", "synthetic right"),
+            last: Instant::now(),
+            count: 0,
+            seen: Ok(false),
+        }
+    }
+
+    #[test]
+    fn only_exact_local_echo_is_ignored() {
+        let channel = i32::from(TextMessageTarget::Channel);
+        let mut observer = inbox();
+        observer.record(channel, 0, 1, "local", "synthetic left");
+        assert_eq!(observer.seen, Ok(false));
+        for (mode, room, slot, uid, text) in [
+            (channel, 6, 2, "peer", "synthetic right"),
+            (0, 5, 2, "peer", "synthetic right"),
+            (channel, 5, 3, "peer", "synthetic right"),
+            (channel, 5, 2, "other", "synthetic right"),
+            (channel, 5, 2, "peer", "synthetic left"),
+            (channel, 5, 1, "local", "synthetic right"),
+        ] {
+            let mut observer = inbox();
+            observer.record(mode, room, slot, uid, text);
+            observer.record(channel, 5, 2, "peer", "synthetic right");
+            assert_eq!(observer.seen, Err(Stop::UnexpectedCallback));
+        }
+    }
+
+    #[test]
+    fn duplicate_after_receipt_is_latched_through_drain() {
+        let channel = i32::from(TextMessageTarget::Channel);
+        let mut observer = inbox();
+        observer.record(channel, 5, 2, "peer", "synthetic right");
+        assert_eq!(observer.seen, Ok(true));
+        observer.record(channel, 5, 1, "local", "synthetic left");
+        observer.record(channel, 0, 2, "peer", "synthetic right");
+        observer.record(channel, 5, 1, "local", "synthetic left");
+        assert_eq!(observer.seen, Err(Stop::Duplicate));
+    }
+}
