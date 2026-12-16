@@ -31,6 +31,29 @@ struct Stream {
 }
 
 impl Stream {
+    fn prime_partial_playback(&mut self, frames: &[PcmFrame]) {
+        let frame = frames
+            .iter()
+            .find(|pcm| {
+                pcm[FRAME_SAMPLES / 2..]
+                    .iter()
+                    .any(|s| s.unsigned_abs() > 100)
+            })
+            .expect("active speech in the unrendered half");
+        assert!(self.writer.queue(frame));
+        let mut prefix = [0; FRAME_SAMPLES / 2];
+        assert_eq!(self.output.render(&mut prefix), prefix.len());
+        assert!(prefix == frame[..prefix.len()]);
+        // Exercise both the callback's remaining samples and the next queued frame.
+        assert!(self.writer.queue(frame));
+    }
+
+    fn assert_playback_stopped(&mut self) {
+        let mut tail = [i16::MAX; FRAME_SAMPLES * 2];
+        assert_eq!(self.output.render(&mut tail), 0);
+        assert!(tail.iter().all(|&sample| sample == 0));
+    }
+
     fn new(pair: (CaptureCallback, CaptureSender), receiver: &mut Session) -> Self {
         let (input, tx) = pair;
         let (writer, output) = receiver
@@ -104,9 +127,12 @@ fn exercise(left: &[PcmFrame], right: &[PcmFrame], action: Intent) {
             // after the corresponding gate closes.
             assert_eq!(outbound.input.capture(&left[0], now), 1);
             if deafen {
-                assert!(inbound.writer.queue(&right[0]));
+                inbound.prime_partial_playback(right);
             }
             submit(&mut a, 2, action);
+            if deafen {
+                inbound.assert_playback_stopped();
+            }
             assert!(!a.snapshot().view.microphone_open);
             assert!(outbound
                 .tx
@@ -140,8 +166,12 @@ fn exercise(left: &[PcmFrame], right: &[PcmFrame], action: Intent) {
     } else {
         assert!(heard[10..20].iter().filter(|&&v| v >= 100.0).count() >= 3);
     }
+    inbound.prime_partial_playback(right);
+    outbound.prime_partial_playback(left);
     a.close();
+    inbound.assert_playback_stopped();
     b.close();
+    outbound.assert_playback_stopped();
     assert!(outbound.tx.is_closed() && inbound.tx.is_closed());
     assert!(!outbound.writer.queue(&left[0]) && !inbound.writer.queue(&right[0]));
 }
