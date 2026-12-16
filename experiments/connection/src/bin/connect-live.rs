@@ -23,12 +23,14 @@ const MAX_INPUT: usize = MAX_REPLY + MAX_MANIFEST_BYTES;
 enum Mode {
     Opening,
     Exchange,
+    LocalExchange,
 }
 
 fn invocation(mut args: impl Iterator<Item = OsString>) -> Option<Mode> {
     let mode = match args.next()?.to_str()? {
         "--approved-opening" => Mode::Opening,
         "--approved-exchange" => Mode::Exchange,
+        "--local-exchange" => Mode::LocalExchange,
         _ => return None,
     };
     args.next().is_none().then_some(mode)
@@ -63,16 +65,24 @@ fn execute(
     profile_approval: Option<&str>,
     exchange_approval: Option<&str>,
 ) -> u8 {
-    let Some(digest) = profile_approval.and_then(receipt) else {
-        eprintln!("Independent Windows profile approval required. No opening sent.");
-        return 8;
+    // The trusted foreground launcher owns both the direct route and the
+    // verified private profile for this explicit operation, never a digest
+    // supplied by or derived from an untrusted input stream.
+    let approval = if mode == Mode::LocalExchange {
+        None
+    } else {
+        let Some(digest) = profile_approval.and_then(receipt) else {
+            eprintln!("Independent Windows profile approval required. No opening sent.");
+            return 8;
+        };
+        if mode == Mode::Exchange
+            && exchange_approval.and_then(receipt) != Some(exchange_digest(&digest))
+        {
+            eprintln!("Independent Windows exchange approval required. No opening sent.");
+            return 8;
+        }
+        Some(digest)
     };
-    if mode == Mode::Exchange
-        && exchange_approval.and_then(receipt) != Some(exchange_digest(&digest))
-    {
-        eprintln!("Independent Windows exchange approval required. No opening sent.");
-        return 8;
-    }
     let mut bytes = Zeroizing::new([0; MAX_INPUT + 1]);
     let mut used = 0;
     loop {
@@ -87,7 +97,16 @@ fn execute(
         return 2;
     };
     let (answers, manifest) = bytes.split_at(end + 3);
-    let profile = match Profile::parse(manifest, &digest) {
+    let parsed = match approval {
+        Some(digest) => Profile::parse(manifest, &digest),
+        None => {
+            let Some(destination) = ts6_connection_probe::direct::select_answer(answers) else {
+                return 10;
+            };
+            Profile::from_local_config(manifest, destination)
+        }
+    };
+    let profile = match parsed {
         Ok(profile) => profile,
         Err(reason) => {
             eprintln!("Windows profile rejected ({reason:?}). No opening sent.");
@@ -103,12 +122,14 @@ fn execute(
     let approved = |id, route| id == attempt && route == endpoint;
     let operation = match mode {
         Mode::Opening => "Opening",
-        Mode::Exchange => "Exchange",
+        Mode::Exchange | Mode::LocalExchange => "Exchange",
     };
     let mut progress = |stage| eprintln!("{operation} stage {stage:?}");
     let stop = match mode {
         Mode::Opening => run(&profile, answers, attempt, &approved, &mut progress),
-        Mode::Exchange => run_exchange(&profile, answers, attempt, &approved, &mut progress),
+        Mode::Exchange | Mode::LocalExchange => {
+            run_exchange(&profile, answers, attempt, &approved, &mut progress)
+        }
     };
     // Fixed enums only. No OS errors, route, profile, or remote-controlled text.
     eprintln!("{operation} stopped ({stop:?}). No authenticated login.");
@@ -148,9 +169,12 @@ fn main() -> ExitCode {
     if io::stdin().is_terminal() {
         return ExitCode::from(1);
     }
-    let profile_approval = std::env::var("TS6_APPROVED_PROFILE_SHA256").ok();
+    let profile_approval = match mode {
+        Mode::LocalExchange => None,
+        _ => std::env::var("TS6_APPROVED_PROFILE_SHA256").ok(),
+    };
     let exchange_approval = match mode {
-        Mode::Opening => None,
+        Mode::Opening | Mode::LocalExchange => None,
         Mode::Exchange => std::env::var("TS6_APPROVED_EXCHANGE_SHA256").ok(),
     };
     ExitCode::from(execute(
@@ -173,10 +197,24 @@ mod tests {
         "fd5f46c07e21bf4fe984295fcd3ff92a54d24d142a53d52ed2468599a122257e";
 
     #[test]
+    fn local_exchange_still_rejects_missing_profile_and_invalid_route_before_io() {
+        for (input, code) in [
+            (b"9987\n1 192.0.2.1\n.\n".as_slice(), 9),
+            (b"9987\n1 192.0.2.1\n.\nunsupported", 9),
+            (b"0\n1 192.0.2.1\n.\nunsupported", 10),
+            (b"9987\n1 192.0.2.1\n", 2),
+        ] {
+            assert_eq!(execute(input, Mode::LocalExchange, None, None), code);
+        }
+    }
+
+    #[test]
     fn accepts_only_one_exact_switch() {
         for (args, mode) in [
             (&["--approved-opening"][..], Some(Mode::Opening)),
             (&["--approved-exchange"][..], Some(Mode::Exchange)),
+            (&["--local-exchange"][..], Some(Mode::LocalExchange)),
+            (&["--local-exchange", "--approved-opening"][..], None),
             (&[][..], None),
             (&["--approved-exchange="][..], None),
             (&["--APPROVED-EXCHANGE"][..], None),
