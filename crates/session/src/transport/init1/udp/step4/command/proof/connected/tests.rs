@@ -427,7 +427,7 @@ fn terminal_sample(
 }
 
 #[test]
-fn quit_expiry_at_ack_precheck_still_allows_one_terminal_observation() {
+fn quit_expiry_at_ack_precheck_requires_fresh_authority_for_terminal_observation() {
     for owner_timeout in [false, true] {
         let mut fixture = Fixture::connected();
         let (mut active, clock, live) = connected(&mut fixture);
@@ -449,7 +449,15 @@ fn quit_expiry_at_ack_precheck_still_allows_one_terminal_observation() {
             |link| link.send(&ACK),
         );
         assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
-        assert!(terminal_sample(&mut active, deadline, &expired, live) >= deadline);
+        if owner_timeout {
+            assert!(active.is_none());
+            let retry = Link::sample_quit(&mut active, deadline, || {
+                panic!("retired link sampled authority")
+            });
+            assert_eq!(retry.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        } else {
+            assert!(terminal_sample(&mut active, deadline, &expired, live) >= deadline);
+        }
         let io = fixture.io.borrow();
         assert!(io.dropped);
         assert_eq!((io.sends.len(), io.receives), (3, receives));
