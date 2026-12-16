@@ -25,6 +25,17 @@ impl Clock for Timer {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Complete,
+    Timeout,
+    PacketLimit,
+}
+
+// Only fixed messages from bounded state transitions. No output while
+// holding a socket, even if the caller stops draining the stderr pipe.
+type Progress = Vec<&'static str>;
+
 pub(super) fn run(input: impl Read, disposable: bool) -> u8 {
     let mut batch = Vec::new();
     if input
@@ -42,18 +53,27 @@ pub(super) fn run(input: impl Read, disposable: bool) -> u8 {
         return 11;
     };
     let started = Instant::now();
-    let outcome = exchange(peer, revision, disposable);
-    eprintln!("Elapsed {} ms.", started.elapsed().as_millis());
+    let mut progress = Progress::new();
+    let outcome = exchange(peer, revision, disposable, &mut progress);
+    let elapsed = started.elapsed().as_millis();
+    for event in progress {
+        eprintln!("{event}");
+    }
+    eprintln!("Elapsed {elapsed} ms.");
     match outcome {
-        Some(true) if disposable => {
+        Some(Outcome::Complete) if disposable => {
             eprintln!("Expansion parsed. Peer unverified. No login.");
             17
         }
-        Some(true) => {
+        Some(Outcome::Complete) => {
             eprintln!("Challenge received. Peer unverified. No login.");
             16
         }
-        Some(false) => {
+        Some(Outcome::PacketLimit) => {
+            eprintln!("Expansion receive limit reached. No login.");
+            18
+        }
+        Some(Outcome::Timeout) => {
             eprintln!("Opening timeout. No login.");
             13
         }
@@ -64,7 +84,12 @@ pub(super) fn run(input: impl Read, disposable: bool) -> u8 {
     }
 }
 
-fn exchange(peer: SocketAddr, revision: std::num::NonZeroU32, disposable: bool) -> Option<bool> {
+fn exchange(
+    peer: SocketAddr,
+    revision: std::num::NonZeroU32,
+    disposable: bool,
+    progress: &mut Progress,
+) -> Option<Outcome> {
     let attempt = Attempt {
         server: NonZeroU64::MIN,
         epoch: NonZeroU64::MIN,
@@ -91,8 +116,8 @@ fn exchange(peer: SocketAddr, revision: std::num::NonZeroU32, disposable: bool) 
     let accepted = exchange_datagrams(
         &clock,
         &mut probe,
-        attempt,
-        peer,
+        (attempt, peer),
+        progress,
         |packet| socket.recv_from(packet),
         |data| {
             if socket.peer_addr().ok()? != peer
@@ -106,17 +131,21 @@ fn exchange(peer: SocketAddr, revision: std::num::NonZeroU32, disposable: bool) 
         || std::thread::sleep(Duration::from_millis(1)),
     )?;
     if !accepted || !disposable {
-        return Some(accepted);
+        return Some(if accepted {
+            Outcome::Complete
+        } else {
+            Outcome::Timeout
+        });
     }
-    eprintln!("Challenge accepted.");
-    expand(probe, attempt, peer, &socket, &clock, &mut [0; 65536])
+    progress.push("Challenge accepted.");
+    expand(probe, attempt, peer, &socket, &clock, progress)
 }
 
 fn exchange_datagrams(
     clock: &impl Clock,
     probe: &mut LocalOpening<impl Clock>,
-    attempt: Attempt,
-    peer: SocketAddr,
+    (attempt, peer): (Attempt, SocketAddr),
+    progress: &mut Progress,
     mut recv: impl FnMut(&mut [u8]) -> io::Result<(usize, SocketAddr)>,
     mut send: impl FnMut(&[u8]) -> Option<()>,
     mut idle: impl FnMut(),
@@ -148,21 +177,18 @@ fn exchange_datagrams(
                 }
                 send(data)?;
                 sent[step] = true;
-                eprintln!(
-                    "{}",
-                    if step == 0 {
-                        "Hello sent."
-                    } else {
-                        "Cookie echo sent."
-                    }
-                );
+                progress.push(if step == 0 {
+                    "Hello sent."
+                } else {
+                    "Cookie echo sent."
+                });
             }
         }
         match recv(&mut packet) {
             Ok((n, from)) => {
                 if !received {
                     received = true;
-                    eprintln!("{}", first_reply(&packet[..n]));
+                    progress.push(first_reply(&packet[..n]));
                 }
                 match probe.receive(attempt, from, &packet[..n]) {
                     Ok(true) => return Some(true),
@@ -176,7 +202,7 @@ fn exchange_datagrams(
         }
     }
     if !received {
-        eprintln!("No datagram received.");
+        progress.push("No datagram received.");
     }
     Some(false)
 }
@@ -272,8 +298,8 @@ mod queue_tests {
         let outcome = exchange_datagrams(
             &clock,
             &mut probe,
-            attempt,
-            peer,
+            (attempt, peer),
+            &mut Progress::new(),
             |packet| {
                 let bytes = queue
                     .borrow_mut()
@@ -365,8 +391,13 @@ fn delayed_cookie_after_retry_still_completes_without_duplicates() {
         );
     });
     assert_eq!(
-        exchange(endpoint, std::num::NonZeroU32::MIN, false),
-        Some(true)
+        exchange(
+            endpoint,
+            std::num::NonZeroU32::MIN,
+            false,
+            &mut Progress::new()
+        ),
+        Some(Outcome::Complete)
     );
     worker.join().unwrap();
 }
@@ -377,14 +408,15 @@ fn expand(
     peer: SocketAddr,
     socket: &UdpSocket,
     clock: &Timer,
-    packet: &mut [u8],
-) -> Option<bool> {
+    progress: &mut Progress,
+) -> Option<Outcome> {
+    let packet = &mut [0; 65536];
     use std::task::Poll;
     use ts6_command_frames::opening::{OpeningEvent, OpeningWithAcks};
     let mut puzzle = probe.into_puzzle().ok()?;
     let solved = loop {
         if clock.now_ms() >= WINDOW_MS {
-            return Some(false);
+            return Some(Outcome::Timeout);
         }
         if let Poll::Ready(result) = puzzle.poll(64) {
             break result.ok()?;
@@ -405,11 +437,14 @@ fn expand(
     }
     drain_before_send(clock, || socket.recv_from(packet)).ok()?;
     send(bytes)?;
-    eprintln!("Disposable step 4 sent.");
+    progress.push("Disposable step 4 sent.");
     // Public pre-key framing only. No key derivation or pin enrollment.
     let mut receiver = OpeningWithAcks::new(0, 0, 0, *br"c:\windows\syste", *br"m\firewall32.cpl");
     let mut packets = 0;
-    while clock.now_ms() < WINDOW_MS && packets < 34 {
+    while clock.now_ms() < WINDOW_MS {
+        if packets == 34 {
+            return Some(Outcome::PacketLimit);
+        }
         let (n, from) = match socket.recv_from(packet) {
             Ok(pair) => pair,
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -418,37 +453,54 @@ fn expand(
             }
             Err(_) => return None,
         };
-        if from != peer || clock.now_ms() >= WINDOW_MS {
-            return None;
+        if clock.now_ms() >= WINDOW_MS {
+            break;
         }
         packets += 1;
         // A pre-key ACK cannot establish peer identity or advance either
         // sequence. Discard it as bounded noise without touching framing.
-        if ts6_connection_probe::pre_key_ack(&packet[..n]) {
+        if from != peer
+            || n == 0
+            || n > 2048
+            || packet[..n].starts_with(b"TS3INIT1")
+            || ts6_connection_probe::pre_key_ack(&packet[..n])
+        {
             continue;
         }
         let (event, ack) = receiver
             .receive(&packet[..n])
-            .map_err(|e| eprintln!("Opening frame rejected ({e:?})."))
+            .map_err(|_| progress.push("Opening frame rejected."))
             .ok()?;
         send(ack.as_bytes())?;
-        eprintln!("Opening fragment acknowledged.");
+        progress.push("Opening fragment acknowledged.");
         if let OpeningEvent::Complete(command) = event {
             let expansion = response
                 .into_expansion(attempt, from, command.as_bytes())
-                .map_err(|_| eprintln!("Expansion fields rejected."))
+                .map_err(|_| progress.push("Expansion fields rejected."))
                 .ok()?;
             expansion.inputs(attempt, from).ok()?;
-            return Some(true);
+            return Some(Outcome::Complete);
         }
     }
-    Some(false)
+    Some(Outcome::Timeout)
 }
 
 #[cfg(test)]
 #[test]
 #[ignore = "coordinator-only synthetic UDP loopback"]
 fn disposable_expansion_stops_after_two_acks() {
+    expansion_case(false, Outcome::Complete);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "coordinator-only synthetic UDP loopback"]
+fn early_ack_flood_exhausts_receive_budget_without_timeout() {
+    expansion_case(true, Outcome::PacketLimit);
+}
+
+#[cfg(test)]
+fn expansion_case(flood: bool, expected: Outcome) {
     use aes::Aes128;
     use eax::{
         aead::{consts::U8, AeadInPlace, KeyInit},
@@ -479,6 +531,13 @@ fn disposable_expansion_stops_after_two_acks() {
         assert!(buf[314..n].starts_with(b"clientinitiv alpha="));
         let mut early = [0; 13];
         early[10] = 6;
+        if flood {
+            for _ in 0..34 {
+                server.send_to(&early, from).unwrap();
+            }
+            return;
+        }
+        server.send_to(&work, from).unwrap();
         server.send_to(&early, from).unwrap();
         let cipher = Eax::<Aes128, U8>::new_from_slice(br"c:\windows\syste").unwrap();
         let data = format!(
@@ -506,6 +565,24 @@ fn disposable_expansion_stops_after_two_acks() {
             ErrorKind::WouldBlock
         );
     });
-    assert_eq!(exchange(peer, std::num::NonZeroU32::MIN, true), Some(true));
+    let mut progress = Progress::new();
+    assert_eq!(
+        exchange(peer, std::num::NonZeroU32::MIN, true, &mut progress),
+        Some(expected)
+    );
+    assert_eq!(
+        progress
+            .iter()
+            .filter(|event| **event == "Disposable step 4 sent.")
+            .count(),
+        1
+    );
+    assert_eq!(
+        progress
+            .iter()
+            .filter(|event| **event == "Opening fragment acknowledged.")
+            .count(),
+        if flood { 0 } else { 2 }
+    );
     worker.join().unwrap();
 }
