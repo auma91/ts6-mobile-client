@@ -484,7 +484,7 @@ pub(super) async fn run(mode: Mode) -> Run {
             let clients = [&left.0, &right.0];
             for c in clients {
                 let cancel = watch.gate.clone();
-                c.on_own_permissions_changed(Arc::new(move |_| cancel.revoke()));
+                c.on_own_permissions_changed(Arc::new(move |_| cancel.permissions_changed()));
             }
             if mode == Mode::Conversation {
                 let stamp = || clients.map(|c| (c.session(), c.client_id(), c.view_revision()));
