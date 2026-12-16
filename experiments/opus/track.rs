@@ -28,7 +28,6 @@ pub struct Track {
     observed: Vec<f64>,
     count: usize,
     delay: Duration,
-    previous: Option<u16>,
     encoder: LocalEncoder,
     decoder: Decoder,
     pending: VecDeque<Sent>,
@@ -65,7 +64,6 @@ impl Track {
             next: 0,
             count: 0,
             delay: Duration::ZERO,
-            previous: None,
             encoder: LocalEncoder::new().ok()?,
             decoder: Decoder::new(RATE, Channels::Mono).ok()?,
             pending: VecDeque::with_capacity(MAX_PENDING),
@@ -107,12 +105,10 @@ impl Track {
             return None;
         }
         self.failed = true;
-        // Identical silence frames can straddle a loss. After the first
-        // observation the SDK sequence fixes the exact pending position.
-        let index = match self.previous {
-            Some(last) => usize::from(sequence.wrapping_sub(last).checked_sub(1)?),
-            None => self.pending.iter().position(|sent| sent.bytes == bytes)?,
-        };
+        // tsclient-rs 0.4.0 initializes the Voice counter to zero in a
+        // fresh session. We are its only sender and have at most 500
+        // frames. Reject remapping, including ambiguous initial silence.
+        let index = usize::from(sequence).checked_sub(self.pending.front()?.index)?;
         if self.pending.get(index)?.bytes != bytes {
             return None;
         }
@@ -133,7 +129,6 @@ impl Track {
             return None;
         }
         self.observed[sent.index] = level(&pcm);
-        self.previous = Some(sequence);
         self.count += 1;
         self.delay = self.delay.max(delay);
         self.failed = false;
@@ -180,22 +175,39 @@ mod tests {
         let mut track = fixture();
         let packet = track.encode(&[1000; FRAME_SAMPLES], now).unwrap();
         assert!(track.observe(&[0xff], 1, now).is_none());
-        assert!(track.observe(&packet, 1, now).is_none());
+        assert!(track.observe(&packet, 0, now).is_none());
         assert_eq!(track.count, 0);
         let mut track = fixture();
         let packet = track.encode(&[1000; FRAME_SAMPLES], now).unwrap();
-        track.observe(&packet, 7, now).unwrap();
+        track.observe(&packet, 0, now).unwrap();
         let next = track.encode(&[1000; FRAME_SAMPLES], now).unwrap();
-        assert!(track.observe(&next, 7, now).is_none());
+        assert!(track.observe(&next, 0, now).is_none());
         assert_eq!(track.count, 1);
     }
+    #[test]
+    fn initial_loss_does_not_shift_identical_frames() {
+        let now = Instant::now();
+        let mut track = fixture();
+        let packet = track.encode(&[1000; FRAME_SAMPLES], now).unwrap();
+        let later = now + Duration::from_millis(20);
+        track.pending.push_back(Sent {
+            index: 1,
+            at: later,
+            bytes: packet.clone(),
+        });
+        track.observe(&packet, 1, later).unwrap();
+        assert_eq!(track.delay, Duration::ZERO);
+        assert!(track.pending.is_empty());
+        assert_eq!(track.observed[0], 0.0);
+    }
+
     #[test]
     fn stale_or_unobserved_packets_cannot_pass() {
         let now = Instant::now();
         let mut track = fixture();
         let packet = track.encode(&[1000; FRAME_SAMPLES], now).unwrap();
         assert!(track
-            .observe(&packet, 1, now + MAX_DELAY + Duration::from_millis(1))
+            .observe(&packet, 0, now + MAX_DELAY + Duration::from_millis(1))
             .is_none());
         assert!(track.finish().is_none());
         let mut missing = fixture();
@@ -210,7 +222,7 @@ mod tests {
     fn speech_pair_is_distinct_and_handles_bounded_loss() {
         let tracks = Track::pair().unwrap();
         for mut track in tracks {
-            let mut seq = u16::MAX;
+            let mut seq = 0u16;
             let start = Instant::now();
             while let Some(pcm) = track.next_frame().copied() {
                 let at = start + Duration::from_millis(track.next as u64 * 20);
