@@ -128,7 +128,41 @@ impl Step<'_> {
     }
 }
 
-async fn connect(side: &mut Participant, request: &Request) -> Run {
+// The operator restricts access throughout the run. This additional live
+// check can reject a visible bystander before another login is attempted.
+fn sole_member(
+    rows: &[tsclient_rs::ClientInfo],
+    slot: i32,
+    uid: &str,
+    room: Id,
+    require_mute: bool,
+) -> bool {
+    let [me] = rows else { return false };
+    slot > 0
+        && !uid.is_empty()
+        && matches_occupant(me, slot, uid, room)
+        && (!require_mute || me.input_muted == Some(true))
+}
+
+fn alone(client: &Client, room: Id, server: &str, require_mute: bool) -> bool {
+    let revision = client.view_revision();
+    client.status() == ClientStatus::Connected
+        && client.view_status() == ViewStatus::Live
+        && client.channel_id() == room.get()
+        && client
+            .server_info()
+            .is_some_and(|s| s.unique_identifier == server)
+        && sole_member(
+            &client.clients_in(room.get()),
+            client.client_id(),
+            &Zeroizing::new(client.uid()),
+            room,
+            require_mute,
+        )
+        && client.view_revision() == revision
+}
+
+async fn connect(side: &mut Participant, request: &Request, first: bool) -> Run {
     let (client, _, mute) = side;
     welcome(client).await?;
     if client.channel_id() != request.room.get()
@@ -137,6 +171,9 @@ async fn connect(side: &mut Participant, request: &Request) -> Run {
             .is_some_and(|s| s.unique_identifier == request.server.as_str())
     {
         return Err("lab_destination");
+    }
+    if first && !alone(client, request.room, &request.server, false) {
+        return Err("lab_audience");
     }
     mute.observe(client, client.client_id(), request.room).await
 }
@@ -275,7 +312,7 @@ async fn exchange(
     Ok(())
 }
 
-fn departed(row: &tsclient_rs::ClientInfo, slot: i32, uid: &str, room: Id) -> bool {
+fn matches_occupant(row: &tsclient_rs::ClientInfo, slot: i32, uid: &str, room: Id) -> bool {
     row.id == slot
         && row.r#type == 0
         && row.uid.as_deref() == Some(uid)
@@ -294,7 +331,7 @@ fn observe_departure(left: &Client, right: &Client, room: Id) -> Arc<AtomicBool>
             && change
                 .previous
                 .as_ref()
-                .is_some_and(|row| departed(row, slot, &uid, room))
+                .is_some_and(|row| matches_occupant(row, slot, &uid, room))
         {
             seen.store(true, Ordering::Release);
         }
@@ -373,14 +410,8 @@ impl Reentry {
         deadline: Deadline,
     ) -> Run {
         let observer = &right.0;
-        if observer.status() != ClientStatus::Connected
-            || observer.view_status() != ViewStatus::Live
-            || observer.channel_id() != room.get()
-            || observer.session() != self.peer
-            || observer.clients_in(room.get()).len() != 1
-            || !observer
-                .self_client()
-                .is_some_and(|me| me.input_muted == Some(true))
+        if observer.session() != self.peer
+            || !alone(observer, room, server, true)
             || self.watch.gate.replayed()
         {
             return Err("lab_reentry_scope");
@@ -461,8 +492,12 @@ pub(super) async fn run(mode: Mode) -> Run {
     let deadline = Deadline::now() + Duration::from_secs(30);
     let room = request.room;
     let prepared = timeout_at(deadline, async {
-        connect(&mut left, &request).await?;
-        connect(&mut right, &request).await?;
+        connect(&mut left, &request, true).await?;
+        // The mute update awaited the SDK. Recheck before admitting a peer.
+        if !alone(&left.0, room, &request.server, true) {
+            return Err("lab_audience");
+        }
+        connect(&mut right, &request, false).await?;
         settle(&left.0, &right.0, room).await
     })
     .await
@@ -673,6 +708,32 @@ mod tests {
         assert!(!check.fresh(3, 1, "left"));
     }
     #[test]
+    fn second_login_requires_only_the_muted_test_member() {
+        let me = tsclient_rs::ClientInfo {
+            id: 7,
+            uid: Some("left".into()),
+            channel_id: 1,
+            input_muted: Some(true),
+            ..Default::default()
+        };
+        let mut other = me.clone();
+        other.id = 8;
+        other.uid = Some("other".into());
+        let ready = |rows: &[tsclient_rs::ClientInfo]| sole_member(rows, 7, "left", Id::MIN, true);
+        assert!(ready(std::slice::from_ref(&me)));
+        assert!(!ready(&[]));
+        assert!(!ready(std::slice::from_ref(&other)));
+        assert!(!ready(&[me.clone(), other]));
+        let mut waiting = me;
+        for mute in [None, Some(false)] {
+            waiting.input_muted = mute;
+            let rows = std::slice::from_ref(&waiting);
+            assert!(sole_member(rows, 7, "left", Id::MIN, false));
+            assert!(!ready(rows));
+        }
+    }
+
+    #[test]
     fn departure_requires_the_original_occupant_in_the_same_room() {
         let row = tsclient_rs::ClientInfo {
             id: 7,
@@ -680,10 +741,10 @@ mod tests {
             channel_id: 1,
             ..Default::default()
         };
-        assert!(departed(&row, 7, "left", Id::MIN));
-        assert!(!departed(&row, 7, "other", Id::MIN));
-        assert!(!departed(&row, 8, "left", Id::MIN));
-        assert!(!departed(&row, 7, "left", Id::new(2).unwrap()));
+        assert!(matches_occupant(&row, 7, "left", Id::MIN));
+        assert!(!matches_occupant(&row, 7, "other", Id::MIN));
+        assert!(!matches_occupant(&row, 8, "left", Id::MIN));
+        assert!(!matches_occupant(&row, 7, "left", Id::new(2).unwrap()));
     }
     #[tokio::test]
     async fn both_participants_must_be_ready() {
