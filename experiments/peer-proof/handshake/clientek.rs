@@ -7,7 +7,9 @@ use p256::ecdsa::{
     signature::{Signer, Verifier},
     Signature, SigningKey,
 };
+use p256::elliptic_curve::subtle::ConstantTimeEq;
 use p256::EncodedPoint;
+use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::task::Poll;
 use ts6_session::transport::init1::udp::{UdpIssuedResponse, UdpStep4};
@@ -22,6 +24,16 @@ use zeroize::Zeroizing;
 
 mod level;
 pub use level::IdentityLevelWork;
+
+/// Match the disposable self UID from one successfully staged TS6 exchange.
+pub struct Ts6Self(Zeroizing<Vec<u8>>);
+
+impl Ts6Self {
+    /// Require the exact standard padded Base64 UID.
+    pub fn matches(&self, uid: &str) -> bool {
+        self.0.as_slice().ct_eq(uid.as_bytes()).into()
+    }
+}
 
 /// Local counterpart to one step-4 response. Drop both on any setup failure
 /// or cancellation. No persisted identity, key export or arbitrary signing.
@@ -184,22 +196,28 @@ impl DisposableClientEk {
         self.inspect_with(candidate, |bytes| inspect(bytes, &public))
     }
 
-    /// Stage a disposable proof on the original setup owner. Only for bounded
-    /// local framing. The callback must have no external effects and must
-    /// never log or persist its input. It runs only after self-verification.
-    /// A final live check discards the result if the setup changed. Retain
-    /// the returned candidate, frame and identity offset together. This
-    /// grants neither transmission approval nor evidence of peer possession.
+    /// Stage a disposable proof for an explicit TS6 exchange on the original
+    /// setup owner. The bounded local framing callback must have no external
+    /// effects and must never log or persist its input. It runs only after
+    /// self-verification. A final live check discards the result if the setup
+    /// changed. Retain the candidate, frame, identity offset and self UID
+    /// matcher together for this exchange. This grants neither transmission
+    /// approval nor evidence of peer possession.
     pub fn stage_exchange<'a, T>(
         self,
         candidate: CandidateSession<'a>,
         frame: impl FnOnce(&[u8]) -> T,
-    ) -> Result<(CandidateSession<'a>, T, u64), Error> {
+    ) -> Result<(CandidateSession<'a>, T, u64, Ts6Self), Error> {
         let offset = self
             .identity_offset
             .ok_or(Error::Init1(Failure::InvalidState))?;
+        // HoneyBBQ bbf22d8's identity.ts uidFromPublicKey hashes the ASCII
+        // publicIdentity string with SHA-256 for TS6.
+        let digest = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(self.public_identity()?)));
+        let mut uid = Zeroizing::new(Vec::with_capacity(44));
+        base64(&mut uid, &digest[..], false);
         let (candidate, packet) = self.sign_checked(candidate, frame)?;
-        Ok((candidate, packet, offset))
+        Ok((candidate, packet, offset, Ts6Self(uid)))
     }
 
     fn inspect_with(
