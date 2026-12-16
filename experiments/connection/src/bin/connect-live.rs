@@ -11,7 +11,7 @@ use std::{
 };
 use ts6_connection_probe::{
     direct::MAX_REPLY,
-    flow::foreground::{run, run_exchange, Stop},
+    flow::foreground::{run, run_exchange, send_clientek, Stop},
     profile::{Profile, MAX_MANIFEST_BYTES},
 };
 use ts6_session::transport::Attempt;
@@ -24,6 +24,7 @@ enum Mode {
     Opening,
     Exchange,
     LocalExchange,
+    LocalClientEk,
 }
 
 fn invocation(mut args: impl Iterator<Item = OsString>) -> Option<Mode> {
@@ -31,6 +32,7 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Option<Mode> {
         "--approved-opening" => Mode::Opening,
         "--approved-exchange" => Mode::Exchange,
         "--local-exchange" => Mode::LocalExchange,
+        "--local-clientek" => Mode::LocalClientEk,
         _ => return None,
     };
     args.next().is_none().then_some(mode)
@@ -103,7 +105,7 @@ fn execute(
     // The trusted foreground launcher owns both the direct route and the
     // verified private profile for this explicit operation, never a digest
     // supplied by or derived from an untrusted input stream.
-    let approval = if mode == Mode::LocalExchange {
+    let approval = if matches!(mode, Mode::LocalExchange | Mode::LocalClientEk) {
         None
     } else {
         let Some(digest) = profile_approval.and_then(receipt) else {
@@ -128,7 +130,11 @@ fn execute(
             let Some(destination) = ts6_connection_probe::direct::select_answer(answers) else {
                 return 10;
             };
-            Profile::from_local_config(manifest, destination)
+            if mode == Mode::LocalClientEk {
+                Profile::from_local_clientek(manifest, destination)
+            } else {
+                Profile::from_local_config(manifest, destination)
+            }
         }
     };
     let profile = match parsed {
@@ -148,13 +154,24 @@ fn execute(
     let operation = match mode {
         Mode::Opening => "Opening",
         Mode::Exchange | Mode::LocalExchange => "Exchange",
+        Mode::LocalClientEk => {
+            return match send_clientek(&profile, answers, attempt, &approved) {
+                Ok(()) => {
+                    eprintln!("Disposable clientek sent. Fresh peer proof required. No login.");
+                    19
+                }
+                Err(reason) => {
+                    eprintln!("Disposable clientek stopped ({reason:?}). No login.");
+                    13
+                }
+            };
+        }
     };
     let mut progress = |stage| eprintln!("{operation} stage {stage:?}");
-    let stop = match mode {
-        Mode::Opening => run(&profile, answers, attempt, &approved, &mut progress),
-        Mode::Exchange | Mode::LocalExchange => {
-            run_exchange(&profile, answers, attempt, &approved, &mut progress)
-        }
+    let stop = if mode == Mode::Opening {
+        run(&profile, answers, attempt, &approved, &mut progress)
+    } else {
+        run_exchange(&profile, answers, attempt, &approved, &mut progress)
     };
     // Fixed enums only. No OS errors, route, profile, or remote-controlled text.
     eprintln!("{operation} stopped ({stop:?}). No authenticated login.");
@@ -204,11 +221,11 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
     let profile_approval = match mode {
-        Mode::LocalExchange => None,
+        Mode::LocalExchange | Mode::LocalClientEk => None,
         _ => std::env::var("TS6_APPROVED_PROFILE_SHA256").ok(),
     };
     let exchange_approval = match mode {
-        Mode::Opening | Mode::LocalExchange => None,
+        Mode::Opening | Mode::LocalExchange | Mode::LocalClientEk => None,
         Mode::Exchange => std::env::var("TS6_APPROVED_EXCHANGE_SHA256").ok(),
     };
     ExitCode::from(execute(
@@ -235,6 +252,7 @@ mod tests {
         for switches in [
             &["--check-local-profile"][..],
             &["--local-exchange", "--check-local-profile"],
+            &["--local-clientek", "--check-local-profile"],
             &["--check-local-profile", "--approved-exchange"],
         ] {
             assert_eq!(
@@ -261,6 +279,7 @@ mod tests {
             (b"9987\n1 192.0.2.1\n", 2),
         ] {
             assert_eq!(execute(input, Mode::LocalExchange, None, None), code);
+            assert_eq!(execute(input, Mode::LocalClientEk, None, None), code);
         }
     }
 
@@ -270,6 +289,10 @@ mod tests {
             (&["--approved-opening"][..], Some(Mode::Opening)),
             (&["--approved-exchange"][..], Some(Mode::Exchange)),
             (&["--local-exchange"][..], Some(Mode::LocalExchange)),
+            (&["--local-clientek"][..], Some(Mode::LocalClientEk)),
+            (&["--local-clientek", "--local-exchange"][..], None),
+            (&["--local-disposable", "--local-clientek"][..], None),
+            (&["--local-clientek", "--local-clientek"][..], None),
             (&["--local-exchange", "--approved-opening"][..], None),
             (&[][..], None),
             (&["--approved-exchange="][..], None),
