@@ -126,6 +126,18 @@ impl Playback {
         Ok(())
     }
 
+    fn prime(&mut self, active: &PcmFrame) -> Run {
+        let mut prefix = [0; FRAME_SAMPLES / 2];
+        if !self.writer.queue(active)
+            || self.callback.render(&mut prefix) != prefix.len()
+            || prefix != active[..prefix.len()]
+            || !self.writer.queue(active)
+        {
+            return Err("speech_prime_output");
+        }
+        Ok(())
+    }
+
     fn silence(&mut self, control: &PcmFrame) -> Run {
         let mut output = [i16::MAX; FRAME_SAMPLES * 2];
         if self.writer.queue(control)
@@ -147,14 +159,7 @@ impl Playback {
         if app.snapshot().view.microphone_open {
             return Err("speech_not_muted");
         }
-        let mut prefix = [0; FRAME_SAMPLES / 2];
-        if !self.writer.queue(&active)
-            || self.callback.render(&mut prefix) != prefix.len()
-            || prefix != active[..prefix.len()]
-            || !self.writer.queue(&active)
-        {
-            return Err("speech_pre_deafen");
-        }
+        self.prime(&active)?;
         for (request, on) in [(3, true), (4, false)] {
             app.submit(Command {
                 schema: SCHEMA,
@@ -172,10 +177,14 @@ impl Playback {
         let mut restored = Self::open(app)?;
         restored.render(&active)?;
         self.silence(&active)?;
-        if !restored.writer.queue(&active) {
-            return Err("speech_pre_close");
+        restored.prime(&active)?;
+        if app.snapshot().view.microphone_open {
+            return Err("speech_capture_reopened");
         }
         app.close();
+        if app.snapshot().view.microphone_open || app.snapshot().view.phase != Phase::Closed {
+            return Err("speech_close");
+        }
         restored.silence(&active)
     }
 }
