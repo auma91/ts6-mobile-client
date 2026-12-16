@@ -181,6 +181,22 @@ login follows. Late Init1 packets and pre-key ACKs are ignored and count against
 13 indicates deadline expiry. Progress is printed only after closing
 the socket, with elapsed time measured before reporting.
 
+### Local exchange with an independently verified profile
+
+For a disposable proof under the existing local authorization, a trusted
+foreground launcher can use only `--local-exchange`. Supply the same direct
+answer batch followed by the private profile below, over a single private
+pipe. The launcher must own both inputs. Verify the Windows descriptor,
+server public key and license root independently before launching, and
+terminate on withdrawal. Use only the authorized configured endpoint.
+A mismatch with the selected destination stops before socket creation.
+
+This switch replaces both receipt settings for this operation. It does
+not consult either variable or turn incoming bytes into trusted metadata.
+It runs the same bounded proof diagnostic as the receipt-based exchange,
+including its experimental ACK check. It never sends a password or login,
+or grants trust based on the received license or an ACK.
+
 ### Diagnostic opening with a profile
 
 1. Independently verify permission, issuer authenticity and Windows version
