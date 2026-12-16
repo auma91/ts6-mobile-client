@@ -192,14 +192,16 @@ pub enum ObservationError {
 }
 
 struct Observation<T> {
+    gate: Arc<PairGate>,
     active: Mutex<Option<T>>,
     committing: AtomicUsize,
     dropped: AtomicBool,
 }
 
 impl<T> Observation<T> {
-    fn new(active: T) -> Self {
+    fn new(active: T, gate: Arc<PairGate>) -> Self {
         Self {
+            gate,
             active: Mutex::new(Some(active)),
             committing: AtomicUsize::new(0),
             dropped: AtomicBool::new(false),
@@ -207,6 +209,7 @@ impl<T> Observation<T> {
     }
 
     fn invalidate(&self) {
+        self.gate.revoke();
         *self.active.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
@@ -227,6 +230,20 @@ impl<T> Observation<T> {
     }
 
     fn poll<R>(
+        &self,
+        read: impl FnOnce(&mut T) -> Result<R, ObservationError>,
+    ) -> Result<R, ObservationError> {
+        // Cover the read itself so a concurrent handoff cannot pass between
+        // detecting a stale packet and publishing the loss to the other peer.
+        let mut result = Err(ObservationError::Dropped);
+        self.gate.record(|| {
+            result = self.poll_inner(read);
+            result.is_ok()
+        });
+        result
+    }
+
+    fn poll_inner<R>(
         &self,
         read: impl FnOnce(&mut T) -> Result<R, ObservationError>,
     ) -> Result<R, ObservationError> {
@@ -355,7 +372,7 @@ impl<'client> VoiceBridge<'client> {
         gate: Arc<PairGate>,
     ) -> Option<Self> {
         let active = Active::new(client, control, roster, grant)?;
-        let state = Arc::new(Observation::new(active));
+        let state = Arc::new(Observation::new(active, gate));
         let expiry = Expiry::start(&state, grant.deadline)?;
         let weak_state = Arc::downgrade(&state);
         client.on_voice_data(Arc::new(move |event| {
@@ -368,7 +385,7 @@ impl<'client> VoiceBridge<'client> {
             let Some(state) = weak_state.upgrade() else {
                 return;
             };
-            gate.record(|| {
+            state.gate.record(|| {
                 let Some(mut guard) = state.try_observe() else {
                     return false;
                 };
@@ -457,7 +474,7 @@ mod tests {
     #[test]
     fn idle_deadline_drops_queue_without_polling_or_another_callback() {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
-        let state = Arc::new(Observation::new(tx));
+        let state = Arc::new(Observation::new(tx, Arc::default()));
         let _expiry = Expiry::start(&state, Instant::now() + Duration::from_millis(10)).unwrap();
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(3)),
@@ -468,7 +485,7 @@ mod tests {
 
     #[test]
     fn callback_contention_during_poll_invalidates_observation() {
-        let state = Observation::new(());
+        let state = Observation::new((), Arc::default());
         assert_eq!(state.poll(|_| Ok(None::<()>)), Ok(None));
         assert_eq!(
             state.poll(|_| {
@@ -484,7 +501,7 @@ mod tests {
 
     #[test]
     fn pending_callback_loss_cannot_pass_as_empty() {
-        let state = Observation::new(());
+        let state = Observation::new((), Arc::default());
         let result = state.poll(|_| {
             // Pause a callback at the gap between lock failure and its store.
             state.committing.fetch_add(1, Ordering::AcqRel);
@@ -499,9 +516,9 @@ mod tests {
 
     #[test]
     fn first_observer_loss_during_second_check_blocks_the_pair() {
-        let gate = PairGate::default();
-        let first = Observation::new(());
-        let second = Observation::new(());
+        let gate = Arc::new(PairGate::default());
+        let first = Observation::new((), gate.clone());
+        let second = Observation::new((), gate.clone());
         first.poll(|_| Ok(())).unwrap();
         second
             .poll(|_| {
@@ -520,8 +537,25 @@ mod tests {
     }
 
     #[test]
+    fn checked_poll_loss_blocks_both_observers_before_handoff() {
+        let gate = Arc::new(PairGate::default());
+        let first = Observation::new((), gate.clone());
+        let second = Observation::new((), gate.clone());
+        first.poll(|_| Ok(())).unwrap();
+        assert!(gate.admit());
+        let loss = second.poll::<()>(|_| {
+            assert!(!gate.admit());
+            Err(ObservationError::Dropped)
+        });
+        assert_eq!(loss, Err(ObservationError::Dropped));
+        assert!(!gate.admit());
+        first.poll(|_| Ok(())).unwrap();
+        assert!(!gate.admit());
+    }
+
+    #[test]
     fn loss_between_receive_and_handoff_is_terminal() {
-        let state = Observation::new(());
+        let state = Observation::new((), Arc::default());
         assert_eq!(state.poll(|_| Ok(None::<()>)), Ok(None));
         let callback = state.try_observe().unwrap();
         assert!(state.try_observe().is_none());
@@ -532,7 +566,7 @@ mod tests {
 
     #[test]
     fn revoked_observation_cannot_poll_as_empty() {
-        let state = Observation::new(());
+        let state = Observation::new((), Arc::default());
         state.invalidate();
         assert_eq!(state.poll(|_| Ok(())), Err(ObservationError::Invalidated));
     }

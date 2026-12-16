@@ -295,6 +295,13 @@ impl Reentry {
         }
     }
 
+    fn ensure_quiet(&self) -> Run {
+        if self.traffic.load(Ordering::Acquire) {
+            return Err("lab_replay");
+        }
+        Ok(())
+    }
+
     fn fresh(&self, own: u64, peer: u64, uid: &str) -> bool {
         self.prior != 0
             && self.peer != 0
@@ -302,7 +309,7 @@ impl Reentry {
             && self.peer == peer
             && !uid.is_empty()
             && self.uid.as_str() == uid
-            && !self.traffic.load(Ordering::Acquire)
+            && self.ensure_quiet().is_ok()
     }
 
     async fn verify(
@@ -420,7 +427,7 @@ pub(super) async fn run(mode: Mode) -> Run {
     let (closed_left, observed) = leave(&mut left, &right, room, result.is_ok()).await;
     let mut final_closed = closed_left;
     let mut reentry_result = Ok(());
-    if let Some(check) = reentry
+    if let Some(check) = &reentry
         && closed_left
         && observed
     {
@@ -447,6 +454,10 @@ pub(super) async fn run(mode: Mode) -> Run {
     );
     result?;
     reentry_result?;
+    // Callbacks remain armed through departure and the last disconnect.
+    if let Some(check) = reentry {
+        check.ensure_quiet()?;
+    }
     if !closed_left || !final_closed || !closed_right || !observed {
         return Err("lab_cleanup");
     }
@@ -520,7 +531,10 @@ mod tests {
         ] {
             assert!(!check.fresh(own, peer, uid));
         }
-        check.traffic.store(true, Ordering::Release);
+        assert!(check.ensure_quiet().is_ok());
+        let cleanup_callback = check.traffic.clone();
+        cleanup_callback.store(true, Ordering::Release);
+        assert_eq!(check.ensure_quiet(), Err("lab_replay"));
         assert!(!check.fresh(3, 1, "left"));
     }
     #[test]
