@@ -249,9 +249,10 @@ fn quit_observes_expiry_after_read_or_ack_but_never_authorizes_more_io() {
                 assert_eq!(result.unwrap(), if ack { ACK.len() } else { command.len() });
                 let sample = || Ok((live, expired.elapsed()));
                 assert!(Link::sample_quit(&mut active, Duration::MAX, sample).unwrap() >= END);
-                let next: io::Result<()> = Link::checked(&mut active, Duration::MAX, sample, |_| {
-                    panic!("I/O after session expiry")
-                });
+                let next: io::Result<()> =
+                    Link::checked(&mut active, Duration::MAX, sample, |_| {
+                        panic!("I/O after session expiry")
+                    });
                 assert_eq!(next.unwrap_err().kind(), ErrorKind::TimedOut);
             }
             assert!(active.is_none());
