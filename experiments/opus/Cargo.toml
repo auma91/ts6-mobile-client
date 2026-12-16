@@ -7,6 +7,9 @@ publish = false
 edition = "2021"
 license = "Apache-2.0"
 
+[lib]
+path = "lab_media.rs"
+
 [[bin]]
 name = "codec"
 path = "codec.rs"
