@@ -126,6 +126,16 @@ impl Callbacks {
             .compare_exchange(0, usize::MAX, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
+
+    // Both inboxes are already locked. A callback can have entered before
+    // either lock was taken and still be waiting to record a duplicate.
+    // Order this synchronous poll against callback entry before handing off.
+    fn poll_if_idle<T>(&self, poll: impl FnOnce() -> T) -> Result<T, Stop> {
+        self.0
+            .compare_exchange(0, 0, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| Stop::Unavailable)?;
+        Ok(poll())
+    }
 }
 
 impl Drop for InFlight<'_> {
@@ -178,10 +188,25 @@ impl Receiver<'_> {
 }
 
 pub struct Pair<'a> {
+    revoked: tsclient_rs::AbortSignal,
     callbacks: Arc<Callbacks>,
     receivers: [Receiver<'a>; 2],
     channel: u64,
     deadline: Instant,
+}
+
+// Use the same lock order as finish. Hold both guards through exactly one
+// synchronous poll. Never retain them across Pending or call an inbox handler.
+fn with_inboxes<T>(
+    left: &Mutex<Option<Inbox>>,
+    right: &Mutex<Option<Inbox>>,
+    poll: impl FnOnce() -> T,
+) -> Result<T, Stop> {
+    let a = left.lock().map_err(|_| Stop::Unavailable)?;
+    let b = right.lock().map_err(|_| Stop::Unavailable)?;
+    a.as_ref().ok_or(Stop::Unavailable)?.seen?;
+    b.as_ref().ok_or(Stop::Unavailable)?.seen?;
+    Ok(poll())
 }
 
 impl<'a> Pair<'a> {
@@ -230,6 +255,7 @@ impl<'a> Pair<'a> {
             }
         });
         let pair = Self {
+            revoked: tsclient_rs::AbortSignal::new(),
             callbacks: Arc::default(),
             receivers,
             channel,
@@ -260,7 +286,14 @@ impl<'a> Pair<'a> {
         Ok(pair)
     }
 
+    pub fn cancellation(&self) -> tsclient_rs::AbortSignal {
+        self.revoked.clone()
+    }
+
     fn check(&self) -> Result<(), Stop> {
+        if self.revoked.is_aborted() {
+            return Err(Stop::ScopeChanged);
+        }
         if Instant::now() >= self.deadline {
             return Err(Stop::Expired);
         }
@@ -269,6 +302,22 @@ impl<'a> Pair<'a> {
             .all(|r| r.current(self.channel))
             .then_some(())
             .ok_or(Stop::ScopeChanged)
+    }
+
+    /// Check both clients before polling an SDK operation, including after
+    /// a throttle wait. Never allow a prior observer failure to authorize a send.
+    pub async fn guard<T>(&self, operation: impl Future<Output = T>) -> Result<T, Stop> {
+        tokio::pin!(operation);
+        std::future::poll_fn(|cx| {
+            self.check()?;
+            let [left, right] = &self.receivers;
+            with_inboxes(&left.inbox, &right.inbox, || {
+                self.check()?;
+                self.callbacks
+                    .poll_if_idle(|| operation.as_mut().poll(cx).map(Ok))?
+            })?
+        })
+        .await
     }
 
     /// Keep both filters active through a bounded quiet window. Evidence covers
@@ -314,6 +363,40 @@ impl<'a> Pair<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_inboxes_are_locked_during_handoff_and_rechecked_on_resume() {
+        let left = Mutex::new(Some(inbox()));
+        let right = Mutex::new(Some(inbox()));
+        with_inboxes(&left, &right, || {
+            assert!(left.try_lock().is_err());
+            assert!(right.try_lock().is_err());
+        })
+        .unwrap();
+        left.lock().unwrap().as_mut().unwrap().seen = Err(Stop::UnexpectedCallback);
+        assert_eq!(
+            with_inboxes(&left, &right, || panic!("unexpected handoff")),
+            Err::<(), _>(Stop::UnexpectedCallback)
+        );
+    }
+
+    #[test]
+    fn a_callback_waiting_to_record_blocks_handoff() {
+        let callbacks = Callbacks::default();
+        let left = Mutex::new(Some(inbox()));
+        let right = Mutex::new(Some(inbox()));
+        let waiting = callbacks.enter().unwrap();
+        let blocked = with_inboxes(&left, &right, || {
+            assert!(right.try_lock().is_err());
+            callbacks.poll_if_idle(|| panic!("resumed with callback outstanding"))
+        })
+        .unwrap();
+        assert_eq!(blocked, Err::<(), _>(Stop::Unavailable));
+        drop(waiting);
+        assert_eq!(callbacks.poll_if_idle(|| 1), Ok(1));
+        assert!(callbacks.seal_if_idle());
+        assert!(callbacks.poll_if_idle(|| ()).is_err());
+    }
 
     #[test]
     fn a_duplicate_waiting_for_a_lock_prevents_sealing() {
