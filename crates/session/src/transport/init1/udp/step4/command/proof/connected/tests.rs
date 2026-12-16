@@ -359,6 +359,57 @@ fn quit_observes_expiry_after_read_or_ack_but_never_authorizes_more_io() {
     }
 }
 
+fn assert_terminal_expiry(
+    active: &mut Option<Link<FakeSocket>>,
+    deadline: Duration,
+    clock: &UdpSetupClock,
+    live: LiveSetup,
+) {
+    // Checked::sample reads the binding, rechecks the route, then reads the
+    // binding again. Cancellation at any point would mask the denial.
+    let mut calls = 0;
+    let mut sample = || {
+        calls += 1;
+        Ok((live, clock.elapsed()))
+    };
+    let before = Link::sample_quit(active, deadline, &mut sample).unwrap();
+    let route = Link::sample_quit(active, deadline, &mut sample).unwrap();
+    let now = Link::sample_quit(active, deadline, &mut sample).unwrap();
+    assert!(deadline <= before && before <= route && route <= now && now <= clock.elapsed());
+    assert_eq!(calls, 3);
+    assert!(active.is_none());
+}
+
+#[test]
+fn quit_expiry_at_ack_precheck_still_allows_one_terminal_observation() {
+    for owner_timeout in [false, true] {
+        let mut fixture = Fixture::connected();
+        let (mut active, clock, live) = connected(&mut fixture);
+        let deadline = END / 2;
+        Link::sample_quit(&mut active, deadline, || Ok((live, clock.elapsed()))).unwrap();
+        let receives = fixture.io.borrow().receives;
+        // Cross the cutoff between framing's last sample and ACK approval.
+        let expired = UdpSetupClock(Rc::new(Instant::now() - deadline));
+        active.as_mut().unwrap().held.clock = expired.clone();
+        let result = Link::checked(
+            &mut active,
+            deadline,
+            || {
+                if owner_timeout {
+                    return Err(ErrorKind::TimedOut.into());
+                }
+                Ok((live, expired.elapsed()))
+            },
+            |link| link.send(&ACK),
+        );
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert_terminal_expiry(&mut active, deadline, &expired, live);
+        let io = fixture.io.borrow();
+        assert!(io.dropped);
+        assert_eq!((io.sends.len(), io.receives), (3, receives));
+    }
+}
+
 #[test]
 fn failed_send_at_quit_expiry_keeps_the_socket_error_and_prevents_more_io() {
     for kind in [ErrorKind::WouldBlock, ErrorKind::BrokenPipe] {
@@ -366,6 +417,7 @@ fn failed_send_at_quit_expiry_keeps_the_socket_error_and_prevents_more_io() {
         let (mut active, clock, live) = connected(&mut fixture);
         let deadline = END / 2;
         Link::sample_quit(&mut active, deadline, || Ok((live, clock.elapsed()))).unwrap();
+        let receives = fixture.io.borrow().receives;
         fixture
             .io
             .borrow_mut()
@@ -396,11 +448,110 @@ fn failed_send_at_quit_expiry_keeps_the_socket_error_and_prevents_more_io() {
             assert!(Link::sample_quit(&mut active, END, sample).unwrap() >= deadline);
             let next = Link::checked(&mut active, END, sample, |link| link.send(&ACK));
             assert_eq!(next.unwrap_err().kind(), ErrorKind::TimedOut);
+        } else {
+            assert_terminal_expiry(&mut active, deadline, &expired, live);
         }
         assert!(active.is_none());
         let io = fixture.io.borrow();
         assert!(io.dropped);
-        assert_eq!(io.sends.len(), 4);
+        assert_eq!((io.sends.len(), io.receives), (4, receives));
+    }
+}
+
+#[test]
+fn terminal_check_rejects_changed_deadline_authority_path_or_more_io() {
+    enum Case {
+        Deadline,
+        Withdrawal,
+        Token,
+        Peer,
+        Future,
+        Send,
+        Receive,
+    }
+    for case in [
+        Case::Deadline,
+        Case::Withdrawal,
+        Case::Token,
+        Case::Peer,
+        Case::Future,
+        Case::Send,
+        Case::Receive,
+    ] {
+        let mut fixture = Fixture::connected();
+        let (mut active, clock, live) = connected(&mut fixture);
+        let deadline = END / 2;
+        Link::sample_quit(&mut active, deadline, || Ok((live, clock.elapsed()))).unwrap();
+        let receives = fixture.io.borrow().receives;
+        let expired = UdpSetupClock(Rc::new(Instant::now() - deadline));
+        active.as_mut().unwrap().held.clock = expired.clone();
+        let sample = || Ok((live, expired.elapsed()));
+        let first = Link::checked(&mut active, deadline, sample, |link| link.send(&ACK));
+        assert_eq!(first.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert!(Link::sample_quit(&mut active, deadline, sample).unwrap() >= deadline);
+        let no_io = || -> io::Result<Sample> { panic!("expired link requested packet approval") };
+        let error = match case {
+            Case::Send => {
+                Link::checked(&mut active, END, no_io, |link| link.send(&ACK)).unwrap_err()
+            }
+            Case::Receive => Link::checked(&mut active, END, no_io, Link::receive).unwrap_err(),
+            Case::Deadline => Link::sample_quit(&mut active, END, sample).unwrap_err(),
+            Case::Withdrawal => Link::sample_quit(&mut active, deadline, || {
+                Err(ErrorKind::PermissionDenied.into())
+            })
+            .unwrap_err(),
+            Case::Token => Link::sample_quit(&mut active, deadline, || {
+                Ok((
+                    LiveSetup {
+                        token: peer().token,
+                        ..live
+                    },
+                    expired.elapsed(),
+                ))
+            })
+            .unwrap_err(),
+            Case::Peer => Link::sample_quit(&mut active, deadline, || {
+                fixture.io.borrow_mut().peer = Some(WRONG_PORT);
+                sample()
+            })
+            .unwrap_err(),
+            Case::Future => {
+                Link::sample_quit(&mut active, deadline, || Ok((live, Duration::MAX))).unwrap_err()
+            }
+        };
+        let expected = if matches!(case, Case::Send | Case::Receive) {
+            ErrorKind::TimedOut
+        } else {
+            ErrorKind::PermissionDenied
+        };
+        assert_eq!(error.kind(), expected);
+        assert!(active.is_none());
+        let io = fixture.io.borrow();
+        assert!(io.dropped);
+        assert_eq!((io.sends.len(), io.receives), (3, receives));
+    }
+}
+
+#[test]
+fn early_timeout_or_broken_pipe_cannot_supply_quit_expiry() {
+    for kind in [ErrorKind::TimedOut, ErrorKind::BrokenPipe] {
+        let mut fixture = Fixture::connected();
+        let (mut active, clock, live) = connected(&mut fixture);
+        let sample = || Ok((live, clock.elapsed()));
+        Link::sample_quit(&mut active, END, sample).unwrap();
+        let result = if kind == ErrorKind::TimedOut {
+            Link::checked(&mut active, Duration::ZERO, sample, |link| link.send(&ACK))
+        } else {
+            fixture
+                .io
+                .borrow_mut()
+                .send_outcomes
+                .push_back(Err(kind.into()));
+            Link::checked(&mut active, END, sample, |link| link.send(&ACK))
+        };
+        assert_eq!(result.unwrap_err().kind(), kind);
+        assert!(active.is_none());
+        assert!(fixture.io.borrow().dropped);
     }
 }
 
@@ -434,11 +585,22 @@ fn invalid_frames_and_revoked_reads_cannot_escape() {
         assert_eq!(fixture.io.borrow().sends.len(), 3);
         assert!(fixture.io.borrow().dropped);
     }
-    for (len, revoked) in [(13, true), (12, true), (11, false), (501, false)] {
+    for (len, kind, revoked) in [
+        (13, 6, true),
+        (12, 6, true),
+        (11, 6, true),
+        (11, 0x22, false),
+        (11, 0x32, false),
+        (11, 7, false),
+        (10, 6, false),
+        (501, 6, false),
+    ] {
         let mut fixture = Fixture::connected();
         let (mut active, clock, live) = connected(&mut fixture);
         let mut frame = vec![0; len];
-        frame[10] = 6;
+        if len >= 11 {
+            frame[10] = kind;
+        }
         fixture.queue(frame, ENDPOINT);
         let mut count = 0;
         let result = Link::checked(
@@ -464,12 +626,14 @@ fn malformed_ack_reaches_framing_without_retiring_the_next_command() {
     let mut fixture = Fixture::connected();
     let (mut active, clock, live) = connected(&mut fixture);
     let short_ack = [0, 0, 0, 0, 0, 0, 0, 0, 0, 31, 6, 0];
+    let header_only = &short_ack[..11];
     let long_ack = [0, 0, 0, 0, 0, 0, 0, 0, 0, 31, 6, 0, 0, 0];
     let command = [1, 2, 3, 4, 5, 6, 7, 8, 0, 31, 0x22, 1];
     fixture.queue(long_ack.to_vec(), ENDPOINT);
     fixture.queue(short_ack.to_vec(), ENDPOINT);
+    fixture.queue(header_only.to_vec(), ENDPOINT);
     fixture.queue(command.to_vec(), ENDPOINT);
-    for frame in [&long_ack[..], &short_ack, &command] {
+    for frame in [&long_ack[..], &short_ack, header_only, &command] {
         let received = Link::checked(
             &mut active,
             END,
