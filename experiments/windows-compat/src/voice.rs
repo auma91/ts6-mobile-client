@@ -320,6 +320,10 @@ impl PairGate {
         self.0.fetch_or(1, Ordering::AcqRel);
     }
 
+    pub fn revoked_and_idle(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 1
+    }
+
     /// A successful comparison orders this handoff before later callbacks.
     /// The SDK cannot recall a frame once admitted.
     pub fn admit(&self) -> bool {
