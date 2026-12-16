@@ -122,9 +122,21 @@ fn execute(
     }
 }
 
+#[path = "live/challenge.rs"]
+mod challenge;
+
 fn main() -> ExitCode {
     if !cfg!(windows) {
         return ExitCode::from(1);
+    }
+    if std::env::args_os()
+        .skip(1)
+        .eq([OsString::from("--local-challenge")])
+    {
+        if io::stdin().is_terminal() {
+            return ExitCode::from(1);
+        }
+        return ExitCode::from(challenge::run(io::stdin().lock()));
     }
     let Some(mode) = invocation(std::env::args_os().skip(1)) else {
         return ExitCode::from(1);
