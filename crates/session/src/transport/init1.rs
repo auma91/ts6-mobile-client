@@ -173,15 +173,35 @@ impl<C: Clock> Opening<C> {
         if !build.matches_platform(endpoint) {
             return Err(Failure::InvalidState);
         }
+        Ok(Self::from_revision(
+            clock,
+            attempt,
+            endpoint,
+            deadline_ms,
+            build.revision,
+            unix_seconds,
+            nonce,
+        ))
+    }
+
+    fn from_revision(
+        clock: C,
+        attempt: Attempt,
+        endpoint: SocketAddr,
+        deadline_ms: u64,
+        revision: NonZeroU32,
+        unix_seconds: u32,
+        nonce: [u8; 4],
+    ) -> Self {
         let mut bytes = [0; 38];
         bytes[..13].copy_from_slice(CLIENT_HEADER);
-        bytes[13..17].copy_from_slice(&build.revision.get().to_be_bytes());
+        bytes[13..17].copy_from_slice(&revision.get().to_be_bytes());
         // Byte 17 is the initial step (0). The last eight hello bytes are reserved.
         bytes[18..22].copy_from_slice(&unix_seconds.to_be_bytes());
         bytes[22..26].copy_from_slice(&nonce);
-        Ok(Self {
+        Self {
             clock,
-            revision: build.revision,
+            revision,
             attempt,
             endpoint,
             deadline_ms,
@@ -189,7 +209,7 @@ impl<C: Clock> Opening<C> {
             state: State::Hello,
             received: None,
             bytes,
-        })
+        }
     }
 
     fn now(&mut self) -> Result<u64, Failure> {
@@ -279,5 +299,44 @@ impl<C: Clock> Opening<C> {
             }
             _ => Ok(None),
         }
+    }
+}
+
+/// Pre-identity reachability only. Uses the local project revision and the
+/// same Init1 codec. Never exposes a puzzle, socket or step-4 transition.
+pub struct ChallengeOnly<C>(Opening<C>);
+
+impl<C: Clock> ChallengeOnly<C> {
+    pub fn new(
+        clock: C,
+        attempt: Attempt,
+        endpoint: SocketAddr,
+        deadline_ms: u64,
+        revision: NonZeroU32,
+        unix_seconds: u32,
+        nonce: [u8; 4],
+    ) -> Self {
+        Self(Opening::from_revision(
+            clock,
+            attempt,
+            endpoint,
+            deadline_ms,
+            revision,
+            unix_seconds,
+            nonce,
+        ))
+    }
+
+    pub fn outbound(&mut self) -> Result<Option<(SocketAddr, &[u8])>, Failure> {
+        self.0.outbound()
+    }
+
+    pub fn receive(
+        &mut self,
+        attempt: Attempt,
+        source: SocketAddr,
+        packet: &[u8],
+    ) -> Result<bool, Failure> {
+        Ok(self.0.receive(attempt, source, packet)?.is_some())
     }
 }
