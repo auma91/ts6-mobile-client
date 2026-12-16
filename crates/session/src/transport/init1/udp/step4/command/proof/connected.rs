@@ -124,12 +124,27 @@ fn check_driver<S: Datagram>(
 /// handle access or other packet types. A failed authority check retires it.
 pub struct ConnectedUdp(Option<Link<UdpSocket>>);
 
-type Sample = (LiveSetup, Duration);
-
 struct Link<S> {
     held: CommandSocket<UdpSetupClock, S>,
     local: SocketAddr,
     expected: LiveSetup,
+    quit_deadline: Option<Duration>,
+    io: PacketIo,
+}
+
+enum PacketIo {
+    Open,
+    ExpiryObserved,
+    // One Checked::sample brackets route() with two samples. All three
+    // calls independently revalidate the proof socket through sample_quit.
+    FinalCheck(u8),
+}
+
+type Sample = (LiveSetup, Duration);
+
+enum Check {
+    Live(Duration),
+    Observe,
 }
 
 impl<S: Datagram> Link<S> {
@@ -161,10 +176,12 @@ impl<S: Datagram> Link<S> {
             held,
             local,
             expected,
+            quit_deadline: None,
+            io: PacketIo::Open,
         };
         let before = link.held.clock.elapsed();
         let sample = current().ok_or(Failure::Stale)?;
-        link.validate(before, sample, deadline)?;
+        link.validate(before, sample, Check::Live(deadline))?;
         Ok(link)
     }
 
@@ -172,8 +189,8 @@ impl<S: Datagram> Link<S> {
         &self,
         before: Duration,
         (live, at): Sample,
-        cutoff: Duration,
-    ) -> Result<(), Failure> {
+        check: Check,
+    ) -> Result<Duration, Failure> {
         let expected = self.expected;
         if live.context != expected.context
             || live.token != expected.token
@@ -188,10 +205,39 @@ impl<S: Datagram> Link<S> {
             return Err(Failure::Stale);
         }
         let deadline = Duration::from_millis(self.held.deadline_ms);
+        let cutoff = match (check, self.quit_deadline) {
+            (Check::Live(limit), quit) => limit.min(quit.unwrap_or(deadline)),
+            // Only the terminal drain can inspect an already completed operation
+            // at expiry. It still needs the original path and fresh authority.
+            (Check::Observe, Some(_)) => return Ok(now),
+            (Check::Observe, None) => deadline,
+        };
         if now >= cutoff || now >= deadline {
             return Err(Failure::Timeout);
         }
-        Ok(())
+        Ok(now)
+    }
+
+    fn quit_expired(&self, now: Duration) -> bool {
+        self.quit_deadline
+            .is_some_and(|quit| now >= quit.min(Duration::from_millis(self.held.deadline_ms)))
+    }
+
+    fn take_open(active: &mut Option<Self>) -> io::Result<Self> {
+        let link = active.take().ok_or(ErrorKind::PermissionDenied)?;
+        match link.io {
+            PacketIo::Open => Ok(link),
+            _ if link.quit_expired(link.held.clock.elapsed()) => Err(ErrorKind::TimedOut.into()),
+            _ => Err(ErrorKind::PermissionDenied.into()),
+        }
+    }
+
+    fn into_final_check(mut self) -> Option<Self> {
+        // Framing rechecks authority before reporting either Io or Expired.
+        // Keep only a closing link, without granting another packet operation.
+        self.quit_deadline?;
+        self.io = PacketIo::FinalCheck(3);
+        Some(self)
     }
 
     fn checked<R>(
@@ -200,18 +246,25 @@ impl<S: Datagram> Link<S> {
         mut current: impl FnMut() -> io::Result<Sample>,
         operation: impl FnOnce(&mut Self) -> io::Result<R>,
     ) -> io::Result<R> {
-        let mut link = active.take().ok_or(ErrorKind::PermissionDenied)?;
-        link.check(&mut current, cutoff)?;
+        let mut link = Self::take_open(active)?;
+        if let Err(error) = link.check(&mut current, Check::Live(cutoff)) {
+            // A callback timeout or shorter operation cutoff alone cannot
+            // establish expiry. Only the original clock and deadlines count.
+            if error.kind() == ErrorKind::TimedOut && link.quit_expired(link.held.clock.elapsed()) {
+                *active = link.into_final_check();
+            }
+            return Err(error);
+        }
         let result = operation(&mut link);
-        // The cutoff limits when an operation can start. Its result still
-        // requires fresh authority within the original setup deadline.
-        link.check(current, Duration::MAX)?;
+        link.check(current, Check::Observe)?;
         if result.is_ok()
             || result
                 .as_ref()
                 .is_err_and(|e| matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted))
         {
             *active = Some(link);
+        } else {
+            *active = link.into_final_check();
         }
         result
     }
@@ -219,10 +272,10 @@ impl<S: Datagram> Link<S> {
     fn check(
         &self,
         sample: impl FnOnce() -> io::Result<Sample>,
-        cutoff: Duration,
-    ) -> io::Result<()> {
+        check: Check,
+    ) -> io::Result<Duration> {
         let before = self.held.clock.elapsed();
-        self.validate(before, sample()?, cutoff).map_err(|failure| {
+        self.validate(before, sample()?, check).map_err(|failure| {
             io::Error::from(match failure {
                 Failure::Timeout => ErrorKind::TimedOut,
                 _ => ErrorKind::PermissionDenied,
@@ -234,10 +287,33 @@ impl<S: Datagram> Link<S> {
         active: &mut Option<Self>,
         current: impl FnOnce() -> io::Result<Sample>,
     ) -> io::Result<()> {
-        let link = active.take().ok_or(ErrorKind::PermissionDenied)?;
-        link.check(current, Duration::MAX)?;
+        let link = Self::take_open(active)?;
+        link.check(current, Check::Live(Duration::MAX))?;
         *active = Some(link);
         Ok(())
+    }
+
+    fn sample_quit(
+        active: &mut Option<Self>,
+        deadline: Duration,
+        current: impl FnOnce() -> io::Result<Sample>,
+    ) -> io::Result<Duration> {
+        let mut link = active.take().ok_or(ErrorKind::PermissionDenied)?;
+        if matches!(link.io, PacketIo::FinalCheck(_)) && link.quit_deadline != Some(deadline) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        link.quit_deadline = Some(link.quit_deadline.unwrap_or(deadline).min(deadline));
+        let now = link.check(current, Check::Observe)?;
+        if let PacketIo::FinalCheck(remaining) = &mut link.io {
+            *remaining -= 1;
+            if *remaining == 0 {
+                return Ok(now);
+            }
+        } else if link.quit_expired(now) {
+            link.io = PacketIo::ExpiryObserved;
+        }
+        *active = Some(link);
+        Ok(now)
     }
 
     fn send(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -280,6 +356,18 @@ impl ConnectedUdp {
         current: impl FnOnce() -> io::Result<(LiveSetup, Duration)>,
     ) -> io::Result<()> {
         Link::check_live(&mut self.0, current)
+    }
+
+    /// Enter or continue the terminal drain. Report the clock even at expiry
+    /// so framing can retain a denial. This can only shorten the I/O deadline.
+    /// After a hard I/O failure or expiry at the preflight check, only the
+    /// final binding, route and binding checks on the original deadline remain.
+    pub fn sample_quit(
+        &mut self,
+        deadline: Duration,
+        current: impl FnOnce() -> io::Result<(LiveSetup, Duration)>,
+    ) -> io::Result<Duration> {
+        Link::sample_quit(&mut self.0, deadline, current)
     }
 
     /// Recheck the live authorized setup and time before and after the write.
