@@ -20,14 +20,19 @@ struct Request {
 // Private pipe only. The operator confirms access restrictions independently.
 // The expected virtual server ID checks placement after the SDK handshake.
 // It cannot replace a shipping pre-credential pin.
-fn parse(input: impl Read) -> Option<Request> {
+fn parse(input: impl Read, rejoin: bool) -> Option<Request> {
     let mut bytes = Zeroizing::new(String::with_capacity(2305));
     input.take(2305).read_to_string(&mut bytes).ok()?;
     if bytes.len() > 2304 {
         return None;
     }
     let mut fields = bytes.splitn(4, '\n');
-    if fields.next()? != "restricted-lab-v1" {
+    let scope = if rejoin {
+        "restricted-lab-rejoin-v1"
+    } else {
+        "restricted-lab-v1"
+    };
+    if fields.next()? != scope {
         return None;
     }
     let server = fields.next()?;
@@ -214,10 +219,142 @@ fn observe_departure(left: &Client, right: &Client, room: Id) -> Arc<AtomicBool>
     result
 }
 
-pub(super) async fn run() -> Run {
+async fn leave(
+    left: &mut Participant,
+    right: &Participant,
+    room: Id,
+    observe: bool,
+) -> (bool, bool) {
+    let slot = left.0.client_id();
+    let departure = observe.then(|| observe_departure(&left.0, &right.0, room));
+    let closed_left = close(&mut left.0).await;
+    let observed = if let Some(seen) = departure {
+        timeout(Duration::from_secs(2), async {
+            while !seen.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok()
+            && right.0.status() == ClientStatus::Connected
+            && right.0.view_status() == ViewStatus::Live
+            && right.0.channel_id() == room.get()
+            && right.0.client(slot).is_none()
+    } else {
+        false
+    };
+
+    (closed_left, observed)
+}
+
+struct Reentry {
+    uid: Zeroizing<String>,
+    prior: u64,
+    peer: u64,
+    traffic: Arc<AtomicBool>,
+}
+
+impl Reentry {
+    // Only a boolean crosses the handler boundary. A quiet interval alone
+    // says nothing about packet loss or audibility.
+    fn start(left: &Client, right: &Client) -> Self {
+        let traffic = Arc::new(AtomicBool::new(false));
+        for client in [left, right] {
+            let text = traffic.clone();
+            let audio = traffic.clone();
+            client.on_text_message(Arc::new(move |_| text.store(true, Ordering::Release)));
+            client.on_voice_data(Arc::new(move |_| audio.store(true, Ordering::Release)));
+        }
+        Self {
+            uid: Zeroizing::new(left.uid()),
+            prior: left.session(),
+            peer: right.session(),
+            traffic,
+        }
+    }
+
+    fn fresh(&self, own: u64, peer: u64, uid: &str) -> bool {
+        self.prior != 0
+            && self.peer != 0
+            && self.prior.checked_add(1) == Some(own)
+            && self.peer == peer
+            && !uid.is_empty()
+            && self.uid.as_str() == uid
+            && !self.traffic.load(Ordering::Acquire)
+    }
+
+    async fn verify(
+        &self,
+        left: &mut Participant,
+        right: &Participant,
+        room: Id,
+        server: &str,
+        deadline: Deadline,
+    ) -> Run {
+        let observer = &right.0;
+        if observer.status() != ClientStatus::Connected
+            || observer.view_status() != ViewStatus::Live
+            || observer.channel_id() != room.get()
+            || observer.session() != self.peer
+            || observer.clients_in(room.get()).len() != 1
+            || !observer
+                .self_client()
+                .is_some_and(|me| me.input_muted == Some(true))
+            || self.traffic.load(Ordering::Acquire)
+        {
+            return Err("lab_reentry_scope");
+        }
+        // One deliberate re-entry on the existing client and exact resolver.
+        // No reconnect option, loop or retry after a failed admission.
+        let (client, handle, mute) = left;
+        timeout_at(deadline, welcome(client))
+            .await
+            .map_err(|_| "lab_reentry_deadline")??;
+        if !self.fresh(client.session(), observer.session(), &client.uid())
+            || client.channel_id() != room.get()
+            || !client
+                .server_info()
+                .is_some_and(|s| s.unique_identifier == server)
+        {
+            return Err("lab_reentry_identity");
+        }
+        // Rebuild project state with a fresh SDK session number. Its own
+        // deadline handles mute expiry and still closes the admitted Control.
+        state::admit(
+            client,
+            *handle,
+            Elapsed(Instant::now()),
+            mute,
+            deadline,
+            None,
+        )
+        .await?;
+        timeout_at(deadline, settle(client, observer, room))
+            .await
+            .map_err(|_| "lab_reentry_view")??;
+        let revisions = [client.view_revision(), observer.view_revision()];
+        timeout_at(deadline, tokio::time::sleep(Duration::from_millis(350)))
+            .await
+            .map_err(|_| "lab_reentry_deadline")?;
+        if !self.fresh(client.session(), observer.session(), &client.uid())
+            || [client, observer].iter().any(|c| {
+                c.status() != ClientStatus::Connected
+                    || c.view_status() != ViewStatus::Live
+                    || c.channel_id() != room.get()
+            })
+            || revisions != [client.view_revision(), observer.view_revision()]
+        {
+            return Err("lab_reentry_changed");
+        }
+        println!("fresh_reentry=true peer_saw_post_welcome_mute=true quiet_callback_window_ms=350");
+        Ok(())
+    }
+}
+
+pub(super) async fn run(rejoin: bool) -> Run {
     let (tx, rx) = oneshot::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(parse(io::stdin().lock()));
+        let _ = tx.send(parse(io::stdin().lock(), rejoin));
     });
     let Ok(Ok(Some(request))) = timeout(Duration::from_secs(3), rx).await else {
         return Err("lab_input");
@@ -240,38 +377,44 @@ pub(super) async fn run() -> Run {
     })
     .await
     .unwrap_or(Err("lab_deadline"));
-    drop(request);
+    let server = request.server;
+    drop(request.password);
     let result = match prepared {
         Ok(()) => exchange(&left, &right, room, deadline).await,
         Err(e) => Err(e),
     };
-    let slot = left.0.client_id();
-    let departure = result
-        .is_ok()
-        .then(|| observe_departure(&left.0, &right.0, room));
-    let closed_left = close(&mut left.0).await;
-    let observed = if let Some(seen) = departure {
-        timeout(Duration::from_secs(2), async {
-            while !seen.load(Ordering::Acquire) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .is_ok()
-            && right.0.status() == ClientStatus::Connected
-            && right.0.view_status() == ViewStatus::Live
-            && right.0.channel_id() == room.get()
-            && right.0.client(slot).is_none()
-    } else {
-        false
-    };
+    let reentry = (rejoin && result.is_ok()).then(|| Reentry::start(&left.0, &right.0));
+    let (closed_left, observed) = leave(&mut left, &right, room, result.is_ok()).await;
+    let mut final_closed = closed_left;
+    let mut reentry_result = Ok(());
+    if let Some(check) = reentry
+        && closed_left
+        && observed
+    {
+        reentry_result = check
+            .verify(
+                &mut left,
+                &right,
+                room,
+                &server,
+                Deadline::now() + Duration::from_secs(15),
+            )
+            .await;
+        let (closed, seen) = leave(&mut left, &right, room, reentry_result.is_ok()).await;
+        final_closed = closed;
+        println!("reentry_departure_observed={seen}");
+        if reentry_result.is_ok() && !seen {
+            reentry_result = Err("lab_reentry_departure")
+        }
+    }
     let closed_right = close(&mut right.0).await;
     println!(
         "both_local_closed={} first_departure_observed={observed} final_slot=unconfirmed",
-        closed_left && closed_right
+        closed_left && final_closed && closed_right
     );
     result?;
-    if !closed_left || !closed_right || !observed {
+    reentry_result?;
+    if !closed_left || !final_closed || !closed_right || !observed {
         return Err("lab_cleanup");
     }
     Ok(())
@@ -283,7 +426,11 @@ mod tests {
     #[test]
     fn private_modes_do_not_overlap() {
         let scoped = b"restricted-lab-v1\nexample\n1\n192.0.2.2:9987\nexample";
-        assert!(parse(&scoped[..]).is_some());
+        assert!(parse(&scoped[..], false).is_some());
+        assert!(parse(&scoped[..], true).is_none());
+        let extended = b"restricted-lab-rejoin-v1\nexample\n1\n192.0.2.2:9987\nexample";
+        assert!(parse(&extended[..], true).is_some());
+        assert!(parse(&extended[..], false).is_none());
         assert!(channel::input(&scoped[..], false).is_none());
         assert!(channel::input(&scoped[..], true).is_none());
         for prefix in [
@@ -292,8 +439,28 @@ mod tests {
             "restricted-lab-v1\n\n1\n",
             "restricted-lab-v1\nexample\n0\n",
         ] {
-            assert!(parse(format!("{prefix}192.0.2.2:9987\nexample").as_bytes()).is_none());
+            assert!(parse(format!("{prefix}192.0.2.2:9987\nexample").as_bytes(), false).is_none());
         }
+    }
+    #[test]
+    fn reentry_requires_one_fresh_session_and_no_observed_replay() {
+        let check = Reentry {
+            uid: Zeroizing::new("left".into()),
+            prior: 2,
+            peer: 1,
+            traffic: Arc::default(),
+        };
+        assert!(check.fresh(3, 1, "left"));
+        for (own, peer, uid) in [
+            (2, 1, "left"),
+            (4, 1, "left"),
+            (3, 2, "left"),
+            (3, 1, "right"),
+        ] {
+            assert!(!check.fresh(own, peer, uid));
+        }
+        check.traffic.store(true, Ordering::Release);
+        assert!(!check.fresh(3, 1, "left"));
     }
     #[test]
     fn departure_requires_the_original_occupant_in_the_same_room() {
