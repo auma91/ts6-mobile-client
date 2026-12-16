@@ -12,6 +12,8 @@ Use Conventional Commits (`type: subject` or `type(scope): subject`) and the `$c
 
 Use `$ts6-project-workflow` for planning and tracking project work. [BACKLOG.md](BACKLOG.md) links to the GitHub Project and issue tracker.
 
+Ship [one testable outcome](docs/delivery.md#size-and-sequence) at a time. Try the shortest safe path first. Reuse authorization within its scope. Justify each new prerequisite with a requirement, observed failure or specific risk.
+
 Use PStack selectively. Follow [model routing](docs/pstack-routing.md) for every delegation. Use a separate GPT-6.3 Astra principal for planning and major decisions. Use pinned Sol for subagents, research, reviews and routine coding. Session 3 may assign up to two direct Astra High writers for exceptional coding tasks within the eight-worker total. Only verified Sol can substitute. Stop dispatch if verification fails.
 
 Prioritize a runnable Rust client on the authorized server. Pause all Android frontend work until live connectivity, two-way voice and chat pass. See [Windows scheduling](docs/pstack-routing.md#windows-worker-pool) for the single remaining engine-validation slot. The existing preview is a checkpoint. Full visual polish remains a release requirement.
