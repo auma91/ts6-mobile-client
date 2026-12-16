@@ -132,3 +132,6 @@ mod tests {
         experiment(32000)
     }
 }
+
+#[cfg(all(test, windows))]
+mod speech;
