@@ -20,6 +20,17 @@ pub enum Error {
     Endpoint,
     Build,
     Trust,
+    Missing(RequiredField),
+}
+
+/// A required line omitted from the ordered local configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequiredField {
+    Version,
+    Revision,
+    Signature,
+    Pin,
+    AuthorizedRoot,
 }
 
 pub struct Profile {
@@ -65,15 +76,21 @@ impl Profile {
     /// peer from trusted configuration.
     ///
     /// Success establishes only structural validity and an exact destination
-    /// match. The caller remains responsible for build authenticity, peer trust
-    /// and authority to connect.
+    /// match. An omitted required line in an ordered config returns
+    /// [`Error::Missing`]. The caller remains responsible for build
+    /// authenticity, peer trust and authority to connect.
     pub fn from_local_config(bytes: &[u8], destination: SocketAddr) -> Result<Self, Error> {
         check_size(bytes)?;
-        let profile = Self::parse_fields(bytes, std::env::consts::OS)?;
-        if profile.endpoint != destination {
-            return Err(Error::Endpoint);
-        }
-        Ok(profile)
+        Self::parse_fields(bytes, std::env::consts::OS, Some(destination))
+    }
+
+    /// Check the trusted local configuration under the same rules as
+    /// [`Self::from_local_config`], returning only success or a redacted error.
+    /// Omissions are reported in manifest order after checking the layout,
+    /// destination, and available field encodings. A complete config must pass
+    /// both build and trust validation to succeed.
+    pub fn preflight_local_config(bytes: &[u8], destination: SocketAddr) -> Result<(), Error> {
+        Self::from_local_config(bytes, destination).map(drop)
     }
 
     fn parse_for_host(bytes: &[u8], approved_digest: &[u8; 32], host: &str) -> Result<Self, Error> {
@@ -81,44 +98,60 @@ impl Profile {
         if &Sha256::digest(bytes)[..] != approved_digest {
             return Err(Error::Approval);
         }
-        Self::parse_fields(bytes, host)
+        Self::parse_fields(bytes, host, None)
     }
 
-    fn parse_fields(bytes: &[u8], host: &str) -> Result<Self, Error> {
+    fn parse_fields(
+        bytes: &[u8],
+        host: &str,
+        destination: Option<SocketAddr>,
+    ) -> Result<Self, Error> {
         if !bytes.is_ascii() {
             return Err(Error::Format);
         }
         let text = std::str::from_utf8(bytes).map_err(|_| Error::Format)?;
-        let mut lines = text.strip_suffix('\n').ok_or(Error::Format)?.split('\n');
+        let mut lines = text
+            .strip_suffix('\n')
+            .ok_or(Error::Format)?
+            .split('\n')
+            .peekable();
         let level_requested = match lines.next() {
             Some("ts6-profile-v1") => false,
             Some("ts6-profile-v2") => true,
             _ => return Err(Error::Format),
         };
         let mut field = |prefix: &str| {
-            lines
-                .next()
-                .and_then(|line| line.strip_prefix(prefix))
-                .ok_or(Error::Format)
+            let value = lines.peek()?.strip_prefix(prefix)?;
+            lines.next();
+            Some(value)
         };
-        let address = field("endpoint=")?;
-        if field("os=")? != "Windows" || host != "windows" {
+        let address = field("endpoint=").ok_or(Error::Format)?;
+        if field("os=").ok_or(Error::Format)? != "Windows" || host != "windows" {
             return Err(Error::Platform);
         }
-        let version = field("version=")?;
-        let revision = field("revision=")?;
-        let signature = field("signature=")?;
-        let pin = field("pin=")?;
-        let root = field("authorized_root=")?;
+        let required = [
+            (RequiredField::Version, field("version=")),
+            (RequiredField::Revision, field("revision=")),
+            (RequiredField::Signature, field("signature=")),
+            (RequiredField::Pin, field("pin=")),
+            (RequiredField::AuthorizedRoot, field("authorized_root=")),
+        ];
         let identity_level = if level_requested {
-            match field("identity_level=")?.as_bytes() {
+            match field("identity_level=").ok_or(Error::Format)?.as_bytes() {
                 [digit @ b'0'..=b'8'] => digit - b'0',
                 _ => return Err(Error::Format),
             }
         } else {
             0
         };
+        // Unconsumed lines invalidate the layout even if fields are absent.
         if lines.next().is_some() {
+            return Err(Error::Format);
+        }
+        let missing = required
+            .iter()
+            .find_map(|&(name, value)| value.is_none().then_some(name));
+        if destination.is_none() && missing.is_some() {
             return Err(Error::Format);
         }
 
@@ -132,26 +165,41 @@ impl Profile {
         {
             return Err(Error::Endpoint);
         }
-        if version.trim() != version || version.contains('=') {
+        let [version, revision, signature, pin, root] = required.map(|(_, value)| value);
+        if version.is_some_and(|value| value.trim() != value || value.contains('=')) {
             return Err(Error::Build);
         }
-        let number: u32 = revision.parse().map_err(|_| Error::Build)?;
-        if number.to_string() != revision {
-            return Err(Error::Build);
+        let revision = revision.map(parse_revision).transpose()?;
+        let signature = signature
+            .map(|value| hex(value)?.try_into().map_err(|_| Error::Build))
+            .transpose()?;
+        let pin = pin.map(hex).transpose()?;
+        let authorized_root = root
+            .map(|value| hex(value)?.try_into().map_err(|_| Error::Trust))
+            .transpose()?;
+        if let (Some(version), Some(revision), Some(signature)) = (version, revision, &signature) {
+            windows_build(version, signature, revision)?;
         }
-
-        let profile = Self {
+        if let (Some(pin), Some(root)) = (&pin, &authorized_root) {
+            validate_trust_inputs(pin, root).map_err(|_| Error::Trust)?;
+        }
+        if destination.is_some_and(|destination| destination != endpoint) {
+            return Err(Error::Endpoint);
+        }
+        let (Some(version), Some(revision), Some(signature), Some(pin), Some(authorized_root)) =
+            (version, revision, signature, pin, authorized_root)
+        else {
+            return Err(missing.map_or(Error::Format, Error::Missing));
+        };
+        Ok(Self {
             endpoint,
             version: version.to_owned(),
-            revision: number,
+            revision,
             identity_level,
-            signature: hex(signature)?.try_into().map_err(|_| Error::Build)?,
-            pin: hex(pin)?,
-            authorized_root: hex(root)?.try_into().map_err(|_| Error::Trust)?,
-        };
-        profile.build()?;
-        validate_trust_inputs(&profile.pin, &profile.authorized_root).map_err(|_| Error::Trust)?;
-        Ok(profile)
+            signature,
+            pin,
+            authorized_root,
+        })
     }
 
     pub(crate) fn identity_level(&self) -> u8 {
@@ -163,13 +211,7 @@ impl Profile {
     }
 
     pub fn build(&self) -> Result<ClientBuild<'_>, Error> {
-        ClientBuild::new(
-            ClientPlatform::Windows,
-            &self.version,
-            &self.signature,
-            self.revision,
-        )
-        .map_err(|_| Error::Build)
+        windows_build(&self.version, &self.signature, self.revision)
     }
 
     pub fn trust(&self) -> Trust<'_> {
@@ -178,6 +220,23 @@ impl Profile {
             authorized_root: &self.authorized_root,
         }
     }
+}
+
+fn windows_build<'a>(
+    version: &'a str,
+    signature: &'a [u8; 64],
+    revision: u32,
+) -> Result<ClientBuild<'a>, Error> {
+    ClientBuild::new(ClientPlatform::Windows, version, signature, revision)
+        .map_err(|_| Error::Build)
+}
+
+fn parse_revision(value: &str) -> Result<u32, Error> {
+    let revision: u32 = value.parse().map_err(|_| Error::Build)?;
+    if revision.to_string() != value {
+        return Err(Error::Build);
+    }
+    Ok(revision)
 }
 
 fn check_size(bytes: &[u8]) -> Result<(), Error> {

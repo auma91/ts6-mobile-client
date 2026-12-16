@@ -51,13 +51,17 @@ fn windows_profile_preserves_approved_fields_and_checks_executable_target() {
 #[test]
 fn local_config_requires_windows() {
     let destination = DESTINATION.parse().unwrap();
-    let parsed = Profile::from_local_config(manifest().as_bytes(), destination);
+    let text = manifest();
+    let parsed = Profile::from_local_config(text.as_bytes(), destination);
+    let preflight = Profile::preflight_local_config(text.as_bytes(), destination);
     if cfg!(target_os = "windows") {
         let profile = parsed.unwrap();
         assert_eq!(profile.endpoint(), destination);
         assert_eq!(profile.identity_level(), 0);
+        assert_eq!(preflight, Ok(()));
     } else {
         assert_eq!(parsed.err(), Some(Error::Platform));
+        assert_eq!(preflight, Err(Error::Platform));
     }
 }
 
@@ -91,26 +95,75 @@ fn local_config_rejects_endpoint_substitution() {
 
 #[cfg(target_os = "windows")]
 #[test]
-fn local_config_requires_all_build_and_trust_fields() {
+fn local_preflight_reports_first_missing_required_field() {
     let text = manifest();
     let destination = DESTINATION.parse().unwrap();
-    for key in [
-        "version=",
-        "revision=",
-        "signature=",
-        "pin=",
-        "authorized_root=",
+    for (key, field) in [
+        ("version=", RequiredField::Version),
+        ("revision=", RequiredField::Revision),
+        ("signature=", RequiredField::Signature),
+        ("pin=", RequiredField::Pin),
+        ("authorized_root=", RequiredField::AuthorizedRoot),
     ] {
         let incomplete: String = text
             .split_inclusive('\n')
             .filter(|line| !line.starts_with(key))
             .collect();
         assert_eq!(
-            Profile::from_local_config(incomplete.as_bytes(), destination).err(),
-            Some(Error::Format),
-            "missing {key}"
+            Profile::preflight_local_config(incomplete.as_bytes(), destination),
+            Err(Error::Missing(field))
+        );
+        let digest = Sha256::digest(incomplete.as_bytes()).into();
+        assert_eq!(
+            Profile::parse(incomplete.as_bytes(), &digest).err(),
+            Some(Error::Format)
         );
     }
+
+    let v2 = text.replace("ts6-profile-v1", "ts6-profile-v2");
+    let incomplete: String = v2
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("revision=") && !line.starts_with("pin="))
+        .chain(["identity_level=8\n"])
+        .collect();
+    assert_eq!(
+        Profile::preflight_local_config(incomplete.as_bytes(), destination),
+        Err(Error::Missing(RequiredField::Revision))
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn local_preflight_rejects_malformed_incomplete_config() {
+    let destination = DESTINATION.parse().unwrap();
+    let incomplete = manifest().replace("version=Synthetic probe\n", "");
+    for malformed in [
+        incomplete.replace("ts6-profile-v1", "ts6-profile-v2"),
+        incomplete.replace("revision=81", "Revision=81"),
+        incomplete.replace("revision=81", "revision=81\nrevision=81"),
+        incomplete.replace("os=Windows\nrevision=81\n", "revision=81\nos=Windows\n"),
+        incomplete
+            .replace("revision=81\n", "")
+            .replace("pin=", "revision=81\npin="),
+        incomplete.replace("signature=2a", "signature=2g"),
+        incomplete.trim_end().to_owned(),
+    ] {
+        assert_eq!(
+            Profile::preflight_local_config(malformed.as_bytes(), destination),
+            Err(Error::Format)
+        );
+    }
+    assert_eq!(
+        Profile::preflight_local_config(
+            incomplete.replace("revision=81", "revision=01").as_bytes(),
+            destination
+        ),
+        Err(Error::Build)
+    );
+    assert_eq!(
+        Profile::preflight_local_config(incomplete.as_bytes(), "192.0.2.41:9987".parse().unwrap()),
+        Err(Error::Endpoint)
+    );
 }
 
 #[test]
