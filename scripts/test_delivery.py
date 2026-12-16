@@ -192,6 +192,23 @@ class Delivery(unittest.TestCase):
                     flow.deliver(12, HEAD, BASE, self.record, True)
                 self.assertEqual(self.calls, [])
 
+    def test_recheck_size_before_attesting_and_merging(self):
+        for stage, expected in [("ready", ["ready"]), ("review", ["ready", "review", "hold"])]:
+            for size in (None, 501):
+                self.pr.update(additions=40, isDraft=True)
+                self.calls.clear()
+                self.statuses.clear()
+
+                def changed(path, *args, **kwargs):
+                    if path == "rules/branches/master" and stage in self.calls:
+                        self.pr["additions"] = size
+                    return self.fake(path, *args, **kwargs)
+
+                with self.subTest(stage=stage, size=size), patch.object(flow, "api", changed):
+                    with self.assertRaisesRegex(flow.Hold, "size|Split"):
+                        flow.deliver(12, HEAD, BASE, self.record, True)
+                    self.assertEqual(self.calls, expected)
+
     def test_wrong_identity_never_mutates(self):
         self.login = "different-account"
         with patch.object(flow.subprocess, "run", side_effect=self.fake_gh) as run:
