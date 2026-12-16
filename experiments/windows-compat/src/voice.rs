@@ -313,15 +313,21 @@ impl Drop for Expiry {
 /// The low bit is permanent revocation. Each callback adds two before it
 /// inspects either queue. No lock is held across a call into the SDK.
 #[derive(Default)]
-pub struct PairGate(AtomicUsize);
+pub struct PairGate(AtomicUsize, AtomicBool);
 
 impl PairGate {
     pub fn revoke(&self) {
         self.0.fetch_or(1, Ordering::AcqRel);
     }
 
+    /// Permission changes must remain visible after normal bridge teardown.
+    pub fn permissions_changed(&self) {
+        self.1.store(true, Ordering::Release);
+        self.revoke();
+    }
+
     pub fn revoked_and_idle(&self) -> bool {
-        self.0.load(Ordering::Acquire) == 1
+        self.0.load(Ordering::Acquire) == 1 && !self.1.load(Ordering::Acquire)
     }
 
     /// A successful comparison orders this handoff before later callbacks.
