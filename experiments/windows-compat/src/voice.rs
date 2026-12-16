@@ -346,6 +346,24 @@ impl PairGate {
         self.0.load(Ordering::Acquire) & Self::REPLAY != 0
     }
 
+    pub fn quiet(&self) -> bool {
+        self.0.load(Ordering::Acquire) & !(Self::REVOKED | Self::WITHDRAWN | Self::REENTERED) == 0
+    }
+
+    // Enter before checking the sealed inbox. If it is closed, publish the
+    // replay before releasing this reservation against speech and reentry.
+    pub(crate) fn check_text<T>(&self, enter: impl FnOnce() -> Option<T>) -> Option<T> {
+        let mut active = None;
+        self.record(|| {
+            active = enter();
+            if active.is_none() {
+                self.report_replay();
+            }
+            true
+        });
+        active
+    }
+
     /// The first session must already be closed with departure confirmed.
     /// The SDK can clear its old permissions on disconnect. Reentry has no
     /// send rights and cannot reuse that session's grant.
@@ -551,6 +569,26 @@ mod tests {
         state.committing.fetch_sub(1, Ordering::AcqRel);
         assert_eq!(state.poll(|_| Ok(())), Err(ObservationError::Dropped));
         assert!(state.active.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn late_text_blocks_handoff_before_the_replay_bit_is_set() {
+        let gate = PairGate::default();
+        assert_eq!(gate.check_text(|| Some(1)), Some(1));
+        assert!(gate.admit());
+        assert_eq!(
+            gate.check_text(|| {
+                assert!(!gate.quiet());
+                assert!(!gate.admit());
+                assert!(!gate.begin_reentry());
+                None::<()>
+            }),
+            None
+        );
+        assert!(gate.replayed());
+        assert!(!gate.quiet());
+        assert!(!gate.admit());
+        assert!(!gate.begin_reentry());
     }
 
     #[test]
