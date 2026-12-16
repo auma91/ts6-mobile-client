@@ -7,7 +7,7 @@ use std::{
     task::Poll,
 };
 use ts6_command_frames::{acks::CommandsWithAcks, clientek, opening::OpeningPositions};
-use ts6_peer_proof::{CandidateSession, DisposableClientEk};
+use ts6_peer_proof::{CandidateSession, DisposableClientEk, Ts6Self};
 use ts6_session::{
     ports::Clock,
     transport::{
@@ -26,6 +26,7 @@ struct Active<'a, C> {
     scope: Scope,
     positions: OpeningPositions,
     offset: u64,
+    own: Ts6Self,
 }
 
 /// An unsent proof or one outstanding receipt. Drop to cancel.
@@ -40,6 +41,7 @@ pub struct Receipt<C> {
     scope: Scope,
     commands: CommandsWithAcks,
     offset: u64,
+    own: Ts6Self,
 }
 
 impl<C: Clock> Receipt<C> {
@@ -50,7 +52,7 @@ impl<C: Clock> Receipt<C> {
         mut self,
         attempt: Attempt,
         endpoint: SocketAddr,
-    ) -> Result<(UdpProofHandoff<C>, CommandsWithAcks, u64), Failure> {
+    ) -> Result<(UdpProofHandoff<C>, CommandsWithAcks, u64, Ts6Self), Failure> {
         if attempt != self.scope.attempt {
             return Err(Failure::Stale);
         }
@@ -58,7 +60,7 @@ impl<C: Clock> Receipt<C> {
             return Err(Failure::Endpoint);
         }
         self.socket.check_live(attempt, endpoint)?;
-        Ok((self.socket, self.commands, self.offset))
+        Ok((self.socket, self.commands, self.offset, self.own))
     }
 }
 
@@ -74,13 +76,14 @@ impl<'a, C: Clock> ProofWait<'a, C> {
             return Err(Failure::Protocol.into());
         }
         let positions = handoff.positions.ok_or(Failure::InvalidState)?;
-        let (candidate, packet, offset) = key.stage_exchange(handoff.candidate, |command| {
-            clientek::seal(
-                command,
-                config.inputs.placeholder_key,
-                config.inputs.placeholder_nonce,
-            )
-        })?;
+        let (candidate, packet, offset, own) =
+            key.stage_exchange(handoff.candidate, |command| {
+                clientek::seal(
+                    command,
+                    config.inputs.placeholder_key,
+                    config.inputs.placeholder_nonce,
+                )
+            })?;
         let packet = packet.map_err(|_| Failure::Protocol)?;
         scope.check_socket(&mut handoff.socket)?;
         // UDP calls activation after approval at each I/O boundary. Check
@@ -112,6 +115,7 @@ impl<'a, C: Clock> ProofWait<'a, C> {
                 scope,
                 positions,
                 offset,
+                own,
             }),
         })
     }
@@ -174,6 +178,7 @@ impl<'a, C: Clock> ProofWait<'a, C> {
             scope: active.scope,
             commands,
             offset: active.offset,
+            own: active.own,
         }))
     }
 }

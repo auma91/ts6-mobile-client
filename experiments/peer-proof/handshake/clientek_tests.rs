@@ -436,25 +436,47 @@ fn changes_during_signing_or_inspection_discard_the_result() {
 }
 
 #[test]
-fn stage_binds_one_checked_proof_to_its_original_candidate_and_offset() {
+fn stage_binds_proof_and_ts6_self_to_the_original_candidate() {
+    use sha2::{Digest, Sha256};
+
+    // Independent P-256 and SHA-256 vectors for the two synthetic scalars.
+    const ORIGINAL_UID: &str = "llCNhB9ZG5qAC/d20Og7XndDkSS9TDkhxCYTxsx2VFw=";
+    const UNRELATED_UID: &str = "cMOGyShP0f0OrUVWaLzdX3uZ6aTA4Y8LJUDQl7+HVwA=";
+
     let fixture = Fixture::signed(chain());
     let time = Cell::new(0);
     let (mut response, key) = level_fixture(&time, 4);
-    issue(&mut response);
+    let (mut unrelated, _) = level_fixture(&time, 43);
+    for (issued, uid) in [
+        (&mut response, ORIGINAL_UID),
+        (&mut unrelated, UNRELATED_UID),
+    ] {
+        let omega = issue_fields(issued).1.replace("\\/", "/");
+        assert_eq!(
+            escaped_base64(&Sha256::digest(omega)).replace("\\/", "/"),
+            uid
+        );
+    }
     let key = complete_level(&response, key, 8, 90);
     let agreed = candidate(response, &fixture, || Some(live()));
-    let (agreed, public, offset) = key
+    let (agreed, public, offset, ts6_self): (_, _, _, crate::Ts6Self) = key
         .stage_exchange(agreed, |command| {
             let text = std::str::from_utf8(command).expect("ASCII");
             let (ek, _) = text
                 .strip_prefix("clientek ek=")
-                .unwrap()
+                .expect("clientek prefix")
                 .split_once(" proof=")
-                .unwrap();
+                .expect("proof field");
             decode(ek)
         })
         .expect("local staging");
     assert_eq!(offset, 90);
+    assert!(ts6_self.matches(ORIGINAL_UID));
+    assert!(!ts6_self.matches(UNRELATED_UID));
+    assert!(!ts6_self.matches(ORIGINAL_UID.trim_end_matches('=')));
+    assert!(!ts6_self.matches(&ORIGINAL_UID.replace('/', "_")));
+    assert!(!ts6_self.matches(&ORIGINAL_UID.replace('/', "\\/")));
+    assert!(!ts6_self.matches(&ORIGINAL_UID.replace("w=", "x=")));
     agreed
         .with_material(attempt(), endpoint(), |material| {
             assert!(public == material.ephemeral_public());
