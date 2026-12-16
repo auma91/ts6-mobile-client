@@ -184,6 +184,20 @@ pub struct Pair<'a> {
     deadline: Instant,
 }
 
+// Use the same lock order as finish. Hold both guards through exactly one
+// synchronous poll. Never retain them across Pending or call an inbox handler.
+fn with_inboxes<T>(
+    left: &Mutex<Option<Inbox>>,
+    right: &Mutex<Option<Inbox>>,
+    poll: impl FnOnce() -> T,
+) -> Result<T, Stop> {
+    let a = left.lock().map_err(|_| Stop::Unavailable)?;
+    let b = right.lock().map_err(|_| Stop::Unavailable)?;
+    a.as_ref().ok_or(Stop::Unavailable)?.seen?;
+    b.as_ref().ok_or(Stop::Unavailable)?.seen?;
+    Ok(poll())
+}
+
 impl<'a> Pair<'a> {
     /// Bind each receiver once, before either synthetic message is sent. Use a
     /// fresh SDK client for each receiver and drop the pair on consent loss.
@@ -277,12 +291,11 @@ impl<'a> Pair<'a> {
         tokio::pin!(operation);
         std::future::poll_fn(|cx| {
             self.check()?;
-            for receiver in &self.receivers {
-                let slot = receiver.inbox.lock().map_err(|_| Stop::Unavailable)?;
-                slot.as_ref().ok_or(Stop::Unavailable)?.seen?;
-            }
-            self.check()?;
-            operation.as_mut().poll(cx).map(Ok)
+            let [left, right] = &self.receivers;
+            with_inboxes(&left.inbox, &right.inbox, || {
+                self.check()?;
+                operation.as_mut().poll(cx).map(Ok)
+            })?
         })
         .await
     }
@@ -330,6 +343,22 @@ impl<'a> Pair<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_inboxes_are_locked_during_handoff_and_rechecked_on_resume() {
+        let left = Mutex::new(Some(inbox()));
+        let right = Mutex::new(Some(inbox()));
+        with_inboxes(&left, &right, || {
+            assert!(left.try_lock().is_err());
+            assert!(right.try_lock().is_err());
+        })
+        .unwrap();
+        left.lock().unwrap().as_mut().unwrap().seen = Err(Stop::UnexpectedCallback);
+        assert_eq!(
+            with_inboxes(&left, &right, || panic!("unexpected handoff")),
+            Err::<(), _>(Stop::UnexpectedCallback)
+        );
+    }
 
     #[test]
     fn a_duplicate_waiting_for_a_lock_prevents_sealing() {
