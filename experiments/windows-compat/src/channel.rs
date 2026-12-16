@@ -17,7 +17,8 @@ type Login = (SocketAddr, Zeroizing<String>);
 const CHANNEL_PERMISSION: &str = "b_client_channel_textmessage_send";
 const REPLY: &str = "TS6 test reply";
 
-pub(super) struct Plan {
+pub(super) struct Plan<'a> {
+    pub(super) lab: Option<lab::Step<'a>>,
     room: Id,
     pub(super) peer: Zeroizing<String>,
     expected: Zeroizing<String>,
@@ -25,7 +26,7 @@ pub(super) struct Plan {
 
 // The first three lines exist only for the opt-in channel check. Never fall
 // back to the two-field login parser if a channel plan is incomplete.
-pub(super) fn input(input: impl Read, chat: bool) -> Option<(Login, Option<Plan>)> {
+pub(super) fn input(input: impl Read, chat: bool) -> Option<(Login, Option<Plan<'static>>)> {
     if !chat {
         return read(input).map(|login| (login, None));
     }
@@ -50,6 +51,7 @@ pub(super) fn input(input: impl Read, chat: bool) -> Option<(Login, Option<Plan>
     Some((
         login,
         Some(Plan {
+            lab: None,
             room,
             peer: Zeroizing::new(uid.to_owned()),
             expected: Zeroizing::new(format!("TS6 check {word}")),
@@ -86,11 +88,12 @@ impl Outbox {
         chat: &mut Chat,
         app: &mut Control<impl Transport, impl AudioSource, impl Clock>,
         room: Id,
+        text: &str,
     ) -> Result<Payload, &'static str> {
         let scope = chat.sync(app).map_err(|_| "chat_scope")?;
         let target = Target::Channel(room);
         let draft = chat
-            .draft(app, scope, target, REPLY)
+            .draft(app, scope, target, text)
             .map_err(|_| "chat_draft")?;
         let command = Command {
             schema: SCHEMA,
@@ -104,14 +107,23 @@ impl Outbox {
         let payload = self.payload.take();
         result.map_err(|_| "chat_rejected")?;
         payload
-            .filter(|p| p.command() == command && p.text() == REPLY)
+            .filter(|p| p.command() == command && p.text() == text)
             .ok_or("chat_handoff")
     }
 }
 
-impl Plan {
+impl<'a> Plan<'a> {
+    pub(super) fn paired(room: Id, peer: String, expected: String, step: lab::Step<'a>) -> Self {
+        Self {
+            room,
+            peer: Zeroizing::new(peer),
+            expected: Zeroizing::new(expected),
+            lab: Some(step),
+        }
+    }
+
     pub(super) async fn exchange(
-        &self,
+        mut self,
         client: &Client,
         app: &mut Control<impl Transport, impl AudioSource, impl Clock>,
         identities: &BTreeMap<String, MemberId>,
@@ -155,7 +167,11 @@ impl Plan {
             },
         };
         // Permission notifications do not necessarily change the view revision.
-        let cancel = AbortSignal::new();
+        let cancel = self
+            .lab
+            .as_ref()
+            .map(|leg| leg.pair.cancellation())
+            .unwrap_or_else(AbortSignal::new);
         let revoke = cancel.clone();
         client.on_own_permissions_changed(Arc::new(move |_| revoke.abort()));
         let mut bridge = ChannelText::open(client, app, &mut chat, consent, deadline, cancel)
@@ -191,32 +207,50 @@ impl Plan {
             },
         )
         .map_err(|_| "chat_membership")?;
-        println!("channel_inbox=true");
-        bridge
-            .receive_once(app, &mut chat, Id::new(2).unwrap())
-            .await
-            .map_err(|_| "chat_receive")?;
-        if !chat.history().last().is_some_and(|m| {
-            m.sender() == peer.0
-                && m.conversation() == Target::Channel(room)
-                && m.text() == self.expected.as_str()
-        }) {
-            return Err("chat_mismatch");
+        // Official-peer mode waits for its challenge. Paired mode arms both
+        // inboxes and checks both grants before either project owner sends.
+        let outbound = match self.lab.take() {
+            Some(step) => Some(step.ready().await?),
+            None => None,
+        };
+        let first = outbound.is_some();
+        for sending in [first, !first] {
+            if sending {
+                if deadline.saturating_duration_since(tokio::time::Instant::now())
+                    < Duration::from_secs(1)
+                    || !client
+                        .self_client()
+                        .is_some_and(|c| c.input_muted == Some(true))
+                {
+                    return Err("chat_scope");
+                }
+                let payload = outbox.reply(
+                    &mut chat,
+                    app,
+                    room,
+                    outbound.as_ref().map_or(REPLY, |s| s.as_str()),
+                )?;
+                bridge
+                    .send_once(app, &mut chat, payload)
+                    .await
+                    .map_err(|_| "chat_unconfirmed")?;
+                println!("text_handed_off=true peer_receipt=unconfirmed");
+            } else {
+                println!("channel_inbox=true");
+                bridge
+                    .receive_once(app, &mut chat, Id::new(2).unwrap())
+                    .await
+                    .map_err(|_| "chat_receive")?;
+                if !chat.history().last().is_some_and(|m| {
+                    m.sender() == peer.0
+                        && m.conversation() == Target::Channel(room)
+                        && m.text() == self.expected.as_str()
+                }) {
+                    return Err("chat_mismatch");
+                }
+                println!("project_text_received=true");
+            }
         }
-        println!("project_text_received=true");
-        if deadline.saturating_duration_since(tokio::time::Instant::now()) < Duration::from_secs(1)
-            || !client
-                .self_client()
-                .is_some_and(|c| c.input_muted == Some(true))
-        {
-            return Err("chat_scope");
-        }
-        let payload = outbox.reply(&mut chat, app, room)?;
-        bridge
-            .send_once(app, &mut chat, payload)
-            .await
-            .map_err(|_| "chat_unconfirmed")?;
-        println!("reply_handed_off=true peer_receipt=unconfirmed");
         Ok(())
     }
 }
