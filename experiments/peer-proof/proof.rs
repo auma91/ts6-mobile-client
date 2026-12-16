@@ -93,6 +93,23 @@ pub fn validate_trust_inputs(pin: &[u8], authorized_root: &[u8; 32]) -> Result<(
     Ok(())
 }
 
+/// Structural diagnostic only. Check the encoded fields and time windows
+/// before operator trust inputs exist. This never verifies a signature,
+/// authenticates a peer, or authorizes a subsequent exchange.
+pub fn inspect_untrusted_encoding(
+    omega: &[u8],
+    proof: &[u8],
+    license: &[u8],
+    now: u64,
+) -> Result<(), Error> {
+    parse_omega(omega).ok_or(Error::InvalidKey)?;
+    if !(8..=72).contains(&proof.len()) {
+        return Err(Error::InvalidSignature);
+    }
+    canonical_signature(proof)?;
+    license::inspect_encoding(license, now)
+}
+
 /// Require a canonical TS3 key supplied independently of the reply. Success
 /// covers only the license bytes. Anyone can replay them with a different beta.
 pub fn check_license_signature(pin: Option<&[u8]>, reply: ServerReply<'_>) -> Result<(), Error> {
@@ -116,13 +133,18 @@ pub fn check_license_signature(pin: Option<&[u8]>, reply: ServerReply<'_>) -> Re
     if omega != pin {
         return Err(Error::PinMismatch);
     }
+    let signature = canonical_signature(proof)?;
+    // P-256's message verifier applies SHA-256 once.
+    key.verify(license, &signature)
+        .map_err(|_| Error::InvalidSignature)
+}
+
+fn canonical_signature(proof: &[u8]) -> Result<Signature, Error> {
     let signature = Signature::from_der(proof).map_err(|_| Error::InvalidSignature)?;
     if signature.to_der().as_bytes() != proof {
         return Err(Error::InvalidSignature);
     }
-    // P-256's message verifier applies SHA-256 once.
-    key.verify(license, &signature)
-        .map_err(|_| Error::InvalidSignature)
+    Ok(signature)
 }
 
 // Inverse of ts6-session's Init1 omega encoder. Even two sign-padded
