@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU16;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use ts6_audio::wire::{self, LocalSlot, OpusFrame, Room, Speech};
@@ -193,6 +193,7 @@ pub enum ObservationError {
 
 struct Observation<T> {
     active: Mutex<Option<T>>,
+    committing: AtomicUsize,
     dropped: AtomicBool,
 }
 
@@ -200,6 +201,7 @@ impl<T> Observation<T> {
     fn new(active: T) -> Self {
         Self {
             active: Mutex::new(Some(active)),
+            committing: AtomicUsize::new(0),
             dropped: AtomicBool::new(false),
         }
     }
@@ -209,10 +211,14 @@ impl<T> Observation<T> {
     }
 
     fn try_observe(&self) -> Option<MutexGuard<'_, Option<T>>> {
-        let Ok(mut active) = self.active.try_lock() else {
+        // Cover the interval between failing try_lock and publishing the loss.
+        self.committing.fetch_add(1, Ordering::AcqRel);
+        let guard = self.active.try_lock();
+        if guard.is_err() {
             self.dropped.store(true, Ordering::Release);
-            return None;
-        };
+        }
+        self.committing.fetch_sub(1, Ordering::AcqRel);
+        let mut active = guard.ok()?;
         if self.dropped.load(Ordering::Acquire) {
             *active = None;
             return None;
@@ -232,14 +238,20 @@ impl<T> Observation<T> {
             .as_mut()
             .ok_or(ObservationError::Invalidated)
             .and_then(read);
-        // A callback can miss the lock while the poll is checking scope.
-        let result = if self.dropped.load(Ordering::Acquire) {
-            Err(ObservationError::Dropped)
-        } else {
-            result
-        };
         if result.is_err() {
             *active = None;
+        }
+        drop(active);
+        // After releasing the mutex, no new callback can lose a packet to
+        // this poll. An unresolved admission makes this observation unusable.
+        if self.committing.load(Ordering::Acquire) != 0 {
+            self.dropped.store(true, Ordering::Release);
+        }
+        if self.dropped.load(Ordering::Acquire) {
+            if let Ok(mut active) = self.active.try_lock() {
+                *active = None;
+            }
+            return Err(ObservationError::Dropped);
         }
         result
     }
@@ -412,6 +424,21 @@ mod tests {
             }),
             Err(ObservationError::Dropped)
         );
+        assert_eq!(state.poll(|_| Ok(())), Err(ObservationError::Dropped));
+        assert!(state.active.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn pending_callback_loss_cannot_pass_as_empty() {
+        let state = Observation::new(());
+        let result = state.poll(|_| {
+            // Pause a callback at the gap between lock failure and its store.
+            state.committing.fetch_add(1, Ordering::AcqRel);
+            assert!(state.active.try_lock().is_err());
+            Ok(None::<()>)
+        });
+        assert_eq!(result, Err(ObservationError::Dropped));
+        state.committing.fetch_sub(1, Ordering::AcqRel);
         assert_eq!(state.poll(|_| Ok(())), Err(ObservationError::Dropped));
         assert!(state.active.lock().unwrap().is_none());
     }
