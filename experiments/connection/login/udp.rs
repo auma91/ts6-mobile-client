@@ -138,18 +138,29 @@ impl<'a> UdpPort<'a> {
         match &mut self.socket {
             Socket::Loopback(socket, local) => self.checks.loopback(socket, *local),
             Socket::Proof(socket) => {
-                socket.check_live(|| {
+                let closing = self.checks.quit_deadline();
+                let sample = || {
                     self.checks
                         .sample()
                         .map(live)
                         .ok_or(ErrorKind::PermissionDenied.into())
-                })?;
-                Ok(self
+                };
+                let observed = if let Some(deadline) = closing {
+                    Some(socket.sample_quit(deadline, sample)?)
+                } else {
+                    socket.check_live(sample)?;
+                    None
+                };
+                let guard = self
                     .checks
                     .guard
-                    .as_ref()
-                    .ok_or(ErrorKind::PermissionDenied)?
-                    .expected)
+                    .as_mut()
+                    .ok_or(ErrorKind::PermissionDenied)?;
+                // The original clock can cross expiry during the path check.
+                if let Some(now) = observed {
+                    guard.expected.now = now;
+                }
+                Ok(guard.expected)
             }
         }
     }
@@ -188,6 +199,10 @@ impl<'a> Checks<'a> {
         self.sample().ok_or(ErrorKind::PermissionDenied.into())
     }
 
+    fn quit_deadline(&self) -> Option<Duration> {
+        self.owner.as_ref().and_then(ChannelGuard::quit_deadline)
+    }
+
     fn before_io(&mut self, cutoff: Duration, send: Option<(&[u8], SocketAddr)>) -> io::Result<()> {
         // A wrapper that fails to forward registration must not silently
         // fall back to the pre-channel write policy.
@@ -196,7 +211,7 @@ impl<'a> Checks<'a> {
             return Err(ErrorKind::PermissionDenied.into());
         }
         let guard = self.guard.as_ref().ok_or(ErrorKind::PermissionDenied)?;
-        let closing = self.owner.as_ref().and_then(ChannelGuard::quit_deadline);
+        let closing = self.quit_deadline();
         if guard.expected.now >= guard.deadline.min(cutoff)
             || closing.is_some_and(|deadline| guard.expected.now >= deadline)
         {
@@ -241,12 +256,7 @@ impl<'a> Checks<'a> {
         // A closing turn can still authenticate a denial on the last read.
         // Report its actual time to Established, even after a completed ACK.
         // before_io independently prevents any new operation at the cutoff.
-        if self
-            .owner
-            .as_ref()
-            .and_then(ChannelGuard::quit_deadline)
-            .is_some()
-        {
+        if self.quit_deadline().is_some() {
             guard.refresh().ok()?;
         } else {
             guard.check().ok()?;

@@ -72,6 +72,7 @@ impl<C: Clock, A: FnMut() -> Option<(Attempt, SocketAddr)>> UdpProof<C, A> {
                 UdpProofHandoff {
                     held: Some(held),
                     local: self.local,
+                    origin: std::sync::Arc::new(()),
                     verified: None,
                 },
                 ack,
@@ -84,10 +85,18 @@ impl<C: Clock, A: FnMut() -> Option<(Attempt, SocketAddr)>> UdpProof<C, A> {
 pub struct UdpProofHandoff<C> {
     held: Option<CommandSocket<C, UdpSocket>>,
     local: Option<SocketAddr>,
+    origin: std::sync::Arc<()>,
     verified: Option<crate::transport::SetupToken>,
 }
 
 impl<C: Clock> UdpProofHandoff<C> {
+    /// A non-authorizing witness for state split off this particular handoff.
+    /// Compare with Weak::ptr_eq before reuniting it. A retained weak reference
+    /// prevents address reuse even if the first socket has already closed.
+    pub fn origin(&self) -> std::sync::Weak<()> {
+        std::sync::Arc::downgrade(&self.origin)
+    }
+
     /// Recheck the original scope, peer and deadline. An error closes the socket.
     pub fn check_live(&mut self, attempt: Attempt, endpoint: SocketAddr) -> Result<(), Failure> {
         CommandSocket::check_live(&mut self.held, attempt, endpoint)
@@ -205,4 +214,21 @@ impl<C: Clock, S: Datagram, A: FnMut() -> Option<(Attempt, SocketAddr)>> Proof<C
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_closed_handoff_cannot_be_replaced_with_identical_coordinates() {
+    let fresh = || UdpProofHandoff::<UdpSetupClock> {
+        held: None,
+        local: Some(([127, 0, 0, 1], 9987).into()),
+        origin: std::sync::Arc::new(()),
+        verified: None,
+    };
+    let first = fresh();
+    let origin = first.origin();
+    assert!(origin.ptr_eq(&first.origin()));
+    drop(first);
+    let replacement = fresh();
+    assert!(!origin.ptr_eq(&replacement.origin()));
 }

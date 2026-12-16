@@ -127,9 +127,15 @@ struct Link<S> {
     held: CommandSocket<UdpSetupClock, S>,
     local: SocketAddr,
     expected: LiveSetup,
+    quit_deadline: Option<Duration>,
 }
 
 type Sample = (LiveSetup, Duration);
+
+enum Check {
+    Live(Duration),
+    Observe,
+}
 
 impl<S: Datagram> Link<S> {
     fn new(
@@ -160,9 +166,11 @@ impl<S: Datagram> Link<S> {
             held,
             local,
             expected,
+            quit_deadline: None,
         };
         let before = link.held.clock.elapsed();
-        link.validate(before, current().ok_or(Failure::Stale)?, deadline)?;
+        let sample = current().ok_or(Failure::Stale)?;
+        link.validate(before, sample, Check::Live(deadline))?;
         Ok(link)
     }
 
@@ -170,8 +178,8 @@ impl<S: Datagram> Link<S> {
         &self,
         before: Duration,
         (live, at): Sample,
-        cutoff: Duration,
-    ) -> Result<(), Failure> {
+        check: Check,
+    ) -> Result<Duration, Failure> {
         let expected = self.expected;
         if live.context != expected.context
             || live.token != expected.token
@@ -185,10 +193,18 @@ impl<S: Datagram> Link<S> {
         if at < before || at > now {
             return Err(Failure::Stale);
         }
-        if now >= cutoff || now >= Duration::from_millis(self.held.deadline_ms) {
+        let deadline = Duration::from_millis(self.held.deadline_ms);
+        let cutoff = match (check, self.quit_deadline) {
+            (Check::Live(limit), quit) => limit.min(quit.unwrap_or(deadline)),
+            // Only the terminal drain can inspect an already completed operation
+            // at expiry. It still needs the original path and fresh authority.
+            (Check::Observe, Some(_)) => return Ok(now),
+            (Check::Observe, None) => deadline,
+        };
+        if now >= cutoff || now >= deadline {
             return Err(Failure::Timeout);
         }
-        Ok(())
+        Ok(now)
     }
 
     fn checked<R>(
@@ -198,11 +214,9 @@ impl<S: Datagram> Link<S> {
         operation: impl FnOnce(&mut Self) -> io::Result<R>,
     ) -> io::Result<R> {
         let mut link = active.take().ok_or(ErrorKind::PermissionDenied)?;
-        link.check(&mut current, cutoff)?;
+        link.check(&mut current, Check::Live(cutoff))?;
         let result = operation(&mut link);
-        // Preserve the original setup deadline. The framing owner handles a
-        // shorter receipt/quit cutoff crossed during the operation.
-        link.check(current, Duration::MAX)?;
+        link.check(current, Check::Observe)?;
         if result.is_ok()
             || result
                 .as_ref()
@@ -216,15 +230,27 @@ impl<S: Datagram> Link<S> {
     fn check(
         &self,
         sample: impl FnOnce() -> io::Result<Sample>,
-        cutoff: Duration,
-    ) -> io::Result<()> {
+        check: Check,
+    ) -> io::Result<Duration> {
         let before = self.held.clock.elapsed();
-        self.validate(before, sample()?, cutoff).map_err(|failure| {
+        self.validate(before, sample()?, check).map_err(|failure| {
             io::Error::from(match failure {
                 Failure::Timeout => ErrorKind::TimedOut,
                 _ => ErrorKind::PermissionDenied,
             })
         })
+    }
+
+    fn sample_quit(
+        active: &mut Option<Self>,
+        deadline: Duration,
+        current: impl FnOnce() -> io::Result<Sample>,
+    ) -> io::Result<Duration> {
+        let mut link = active.take().ok_or(ErrorKind::PermissionDenied)?;
+        link.quit_deadline = Some(link.quit_deadline.unwrap_or(deadline).min(deadline));
+        let now = link.check(current, Check::Observe)?;
+        *active = Some(link);
+        Ok(now)
     }
 
     fn send(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -245,8 +271,9 @@ impl<S: Datagram> Link<S> {
         if source != bound.endpoint || !(12..=500).contains(&n) {
             return Err(ErrorKind::InvalidData.into());
         }
-        match (bound.buffer[10], n) {
-            (0x22 | 0x32, _) | (6, 13) => Ok((n, source)),
+        // Framing discards malformed ACKs without consuming a position.
+        match bound.buffer[10] {
+            0x22 | 0x32 | 6 => Ok((n, source)),
             _ => Err(ErrorKind::InvalidData.into()),
         }
     }
@@ -259,9 +286,19 @@ impl ConnectedUdp {
         current: impl FnOnce() -> io::Result<(LiveSetup, Duration)>,
     ) -> io::Result<()> {
         let link = self.0.take().ok_or(ErrorKind::PermissionDenied)?;
-        link.check(current, Duration::MAX)?;
+        link.check(current, Check::Live(Duration::MAX))?;
         self.0 = Some(link);
         Ok(())
+    }
+
+    /// Enter or continue the terminal drain. Report the clock even at expiry
+    /// so framing can retain a denial. This can only shorten the I/O deadline.
+    pub fn sample_quit(
+        &mut self,
+        deadline: Duration,
+        current: impl FnOnce() -> io::Result<(LiveSetup, Duration)>,
+    ) -> io::Result<Duration> {
+        Link::sample_quit(&mut self.0, deadline, current)
     }
 
     /// Recheck the live authorized setup and time before and after the write.
