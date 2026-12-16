@@ -216,13 +216,24 @@ impl<C: Clock + Clone> Direct<C> {
 
     /// Consume this preview even on denial. The caller must discard the
     /// returned codec immediately on withdrawal. No socket or send authority.
-    pub fn begin(mut self, config: Config<'_>) -> Result<Opening<C>, Error> {
+    pub fn begin(self, config: Config<'_>) -> Result<Opening<C>, Error> {
+        self.begin_with(config, None)
+    }
+
+    pub(crate) fn begin_with(
+        mut self,
+        config: Config<'_>,
+        clientek_revision: Option<std::num::NonZeroU32>,
+    ) -> Result<Opening<C>, Error> {
         self.live(&config)?;
-        let build = config.build.ok_or(Error::MissingBuild)?;
-        let authorized = (config.authorize_build)(build);
-        self.live(&config)?;
-        if !authorized {
-            return Err(Error::BuildDenied);
+        if let Some(build) = config.build {
+            let authorized = (config.authorize_build)(build);
+            self.live(&config)?;
+            if !authorized || clientek_revision.is_some() {
+                return Err(Error::BuildDenied);
+            }
+        } else if clientek_revision.is_none() {
+            return Err(Error::MissingBuild);
         }
         let trust = config.trust.as_ref().ok_or(Error::TrustConfiguration)?;
         let validation = ts6_peer_proof::validate_trust_inputs(trust.pin, trust.authorized_root);
@@ -237,13 +248,20 @@ impl<C: Clock + Clone> Direct<C> {
         let now = self.live(&config)?;
         // The codec enforces the executable platform and confines fixtures
         // to loopback while consuming this resolver's original deadline.
-        let opening = self.resolver.begin_init1(
-            self.attempt.epoch,
-            self.endpoint,
-            build,
-            now,
-            nonce.ok_or(Error::EntropyUnavailable)?,
-        );
+        let nonce = nonce.ok_or(Error::EntropyUnavailable)?;
+        let epoch = self.attempt.epoch;
+        let opening = match config.build {
+            Some(build) => self
+                .resolver
+                .begin_init1(epoch, self.endpoint, build, now, nonce),
+            None => self.resolver.begin_clientek(
+                epoch,
+                self.endpoint,
+                clientek_revision.ok_or(Error::MissingBuild)?,
+                now,
+                nonce,
+            ),
+        };
         self.live(&config)?;
         opening.map_err(|failure| match failure {
             Failure::InvalidState => Error::BuildDenied,

@@ -65,6 +65,73 @@ fn local_config_requires_windows() {
     }
 }
 
+#[test]
+fn local_clientek_requires_the_compiled_revision_and_independent_trust() {
+    let destination = DESTINATION.parse().unwrap();
+    let signed = manifest();
+    let minimal: String = signed
+        .split_inclusive('\n')
+        .filter(|line| {
+            !["version=", "revision=", "signature="]
+                .iter()
+                .any(|&key| line.starts_with(key))
+        })
+        .collect();
+    let parse = |text: &str, compiled: Option<&str>| {
+        Profile::parse_fields(
+            text.as_bytes(),
+            "windows",
+            ParseMode::ClientEk(destination, compiled),
+        )
+    };
+    let proof = parse(&minimal, Some("81")).unwrap();
+    assert_eq!(proof.clientek_revision().unwrap().get(), 81);
+    assert_eq!(proof.trust().pin, hex(PIN).unwrap());
+    assert_eq!(proof.trust().authorized_root, &point(1));
+    assert_eq!(proof.build().err(), Some(Error::Build));
+    assert!(crate::flow::acquire::ProfileBuild::new(&proof).is_err());
+
+    let explicit = minimal.replace("pin=", "revision=81\npin=");
+    assert!(parse(&explicit, Some("81")).is_ok());
+    for text in [&minimal, &explicit] {
+        assert_eq!(
+            parse(text, None).err(),
+            Some(Error::Missing(RequiredField::Revision))
+        );
+    }
+    for invalid in ["", "0", "081", "+81", "4294967296"] {
+        assert_eq!(parse(&minimal, Some(invalid)).err(), Some(Error::Build));
+    }
+    assert_eq!(parse(&explicit, Some("82")).err(), Some(Error::Build));
+    assert_eq!(parse(&signed, Some("81")).err(), Some(Error::Build));
+
+    for (key, field) in [
+        ("pin=", RequiredField::Pin),
+        ("authorized_root=", RequiredField::AuthorizedRoot),
+    ] {
+        let partial: String = minimal
+            .split_inclusive('\n')
+            .filter(|line| !line.starts_with(key))
+            .collect();
+        assert_eq!(
+            parse(&partial, Some("81")).err(),
+            Some(Error::Missing(field))
+        );
+    }
+    let root = format!("58{}", "66".repeat(31));
+    for malformed in [
+        minimal.replace(PIN, "30"),
+        minimal.replace(&root, &"ff".repeat(32)),
+    ] {
+        assert_eq!(parse(&malformed, Some("81")).err(), Some(Error::Trust));
+    }
+    assert_eq!(
+        parse(&minimal.replace(DESTINATION, "192.0.2.41:9987"), Some("81")).err(),
+        Some(Error::Endpoint)
+    );
+    rejects(minimal.as_bytes(), Error::Format);
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 fn local_config_rejects_endpoint_substitution() {

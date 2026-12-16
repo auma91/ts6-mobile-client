@@ -1,5 +1,5 @@
 //! One approved disposable proof with optional session-key confirmation.
-use super::{Cause, Config, Handoff, Scope};
+use super::{Cause, Handoff, RunningConfig, Scope};
 use std::{
     cell::{Cell, RefCell},
     net::SocketAddr,
@@ -27,6 +27,31 @@ struct Active<'a, C> {
     positions: OpeningPositions,
     offset: u64,
     own: Ts6Self,
+}
+
+impl<'a, C> Active<'a, C> {
+    fn poll_udp<T>(
+        &mut self,
+        mut approve: impl FnMut(Attempt, SocketAddr) -> bool,
+        exchange: impl FnOnce(
+            &mut UdpProof<C, Activation<'a>>,
+            &mut dyn FnMut(Attempt, SocketAddr) -> bool,
+        ) -> Poll<Result<T, Failure>>,
+    ) -> Poll<Result<T, Cause>> {
+        let mut denied = false;
+        let result = exchange(&mut self.proof, &mut |id, peer| {
+            let approved = approve(id, peer);
+            denied |= !approved;
+            approved
+        });
+        if let Some(error) = self.failure.take() {
+            return Poll::Ready(Err(error.into()));
+        }
+        if denied {
+            return Poll::Ready(Err(Cause::ApprovalDenied));
+        }
+        result.map_err(Into::into)
+    }
 }
 
 /// An unsent proof or one outstanding receipt. Drop to cancel.
@@ -86,7 +111,7 @@ impl<'a, C: Clock> ProofWait<'a, C> {
     pub(super) fn stage(
         mut handoff: Handoff<'a, C>,
         key: DisposableClientEk,
-        config: &Config<'a>,
+        config: &RunningConfig<'a>,
     ) -> Result<Self, Cause> {
         let scope = handoff.scope;
         scope.check_socket(&mut handoff.socket)?;
@@ -166,6 +191,18 @@ impl<'a, C: Clock> ProofWait<'a, C> {
         )
     }
 
+    pub(super) fn poll_disposable(
+        &mut self,
+        approve: impl FnMut(Attempt, SocketAddr) -> bool,
+    ) -> Poll<Result<(), Cause>> {
+        let mut active = self.active.take().ok_or(Failure::InvalidState)?;
+        let result = active.poll_udp(approve, |proof, check| proof.poll_disposable(check));
+        if result.is_pending() {
+            self.active = Some(active);
+        }
+        result
+    }
+
     fn poll_with<T>(
         &mut self,
         mut approve: impl FnMut(Attempt, SocketAddr) -> bool,
@@ -181,21 +218,7 @@ impl<'a, C: Clock> ProofWait<'a, C> {
     ) -> Poll<Result<Sent<C>, Cause>> {
         let mut active = self.active.take().ok_or(Failure::InvalidState)?;
         let Scope { attempt, endpoint } = active.scope;
-        let mut denied = None;
-        let result = exchange(&mut active.proof, &mut |id, peer| {
-            if !approve(id, peer) {
-                denied = Some(Cause::ApprovalDenied);
-                return false;
-            }
-            true
-        });
-        if let Some(error) = active.failure.take() {
-            return Poll::Ready(Err(error.into()));
-        }
-        if let Some(error) = denied {
-            return Poll::Ready(Err(error));
-        }
-        let (mut socket, response) = match result {
+        let (mut socket, response) = match active.poll_udp(&mut approve, exchange) {
             Poll::Pending => {
                 self.active = Some(active);
                 return Poll::Pending;
