@@ -71,6 +71,48 @@ fn bad_tag_gap_and_conflicting_copy_are_protocol_errors() {
 }
 
 #[test]
+fn pre_key_ack_envelopes_leave_opening_fragments_and_pending_acks_intact() {
+    let mut ack = [0; 14];
+    ack[10] = 0x06;
+    for malformed in [&ack[..12], &ack[..]] {
+        assert_eq!(deframer().receive(malformed), Err(Failure::Protocol));
+    }
+    ack[10] = 0x46;
+    assert_eq!(deframer().receive(&ack[..13]), Err(Failure::Protocol));
+
+    let mut passive = deframer();
+    let completed = Arc::new(OnceLock::new());
+    let mut acknowledging = Deframer::Acknowledging {
+        receiver: OpeningWithAcks::new(FIRST_ID, 7, 0x231, KEY, NONCE),
+        pending: None,
+        completed: Arc::clone(&completed),
+    };
+    for kind in [0x06, 0x86] {
+        ack[10] = kind;
+        for receiver in [&mut passive, &mut acknowledging] {
+            assert_eq!(receiver.receive(&ack[..13]), Ok(None));
+            assert!(receiver.take_ack().is_none());
+        }
+    }
+
+    let [first, last] = frames();
+    assert_eq!(acknowledging.receive(&first), Ok(None));
+    assert_eq!(
+        acknowledging.receive(&ack[..13]),
+        Err(Failure::InvalidState)
+    );
+    assert!(valid_ack(&acknowledging.take_ack().unwrap(), 7, FIRST_ID));
+    assert_eq!(acknowledging.receive(&ack[..13]), Ok(None));
+    assert!(acknowledging.take_ack().is_none());
+    assert!(completed.get().is_none());
+
+    assert_eq!(passive.receive(&first), Ok(None));
+    let command = passive.receive(&last).unwrap().unwrap();
+    assert_eq!(acknowledging.receive(&last), Ok(Some(command)));
+    assert!(valid_ack(&acknowledging.take_ack().unwrap(), 8, 0));
+}
+
+#[test]
 fn signed_fragments_reach_agreement_in_memory() {
     let attempt = Attempt {
         server: NonZeroU64::MIN,
