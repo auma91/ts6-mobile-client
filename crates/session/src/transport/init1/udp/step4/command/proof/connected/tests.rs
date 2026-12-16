@@ -7,6 +7,7 @@ use std::num::NonZeroU64;
 
 const END: Duration = Duration::from_millis(DEADLINE);
 const LOCAL: SocketAddr = SocketAddr::new(ENDPOINT.ip(), 40000);
+const ACK: [u8; 15] = [1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 0, 0, 6, 2, 3];
 
 fn held(fixture: &mut Fixture, clock: &UdpSetupClock) -> CommandSocket<UdpSetupClock, FakeSocket> {
     let socket = super::super::tests::handoff(fixture);
@@ -265,5 +266,228 @@ fn live_check_retires_an_expired_link() {
     let result = Link::check_live(&mut active, || Ok((live, expired.elapsed())));
     assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
     assert!(active.is_none());
+    assert!(fixture.io.borrow().dropped);
+}
+
+#[test]
+fn checks_each_side_of_io_and_retires_on_withdrawal_or_changed_peer() {
+    for case in 0..5 {
+        let mut fixture = Fixture::connected();
+        let (mut active, clock, mut live) = connected(&mut fixture);
+        let mut calls = 0;
+        let cutoff = if case == 0 { Duration::ZERO } else { END };
+        let result = Link::checked(
+            &mut active,
+            cutoff,
+            || {
+                calls += 1;
+                match (case, calls) {
+                    (1, 1) | (2, 2) => return Err(ErrorKind::PermissionDenied.into()),
+                    (3, 2) => live.token = peer().token,
+                    (4, 2) => fixture.io.borrow_mut().peer = Some(WRONG_PORT),
+                    _ => {}
+                }
+                Ok((live, clock.elapsed()))
+            },
+            |link| link.send(&ACK),
+        );
+        assert!(result.is_err());
+        assert!(active.is_none());
+        assert!(fixture.io.borrow().dropped);
+        assert_eq!(fixture.io.borrow().sends.len(), 3 + usize::from(case >= 2));
+    }
+}
+
+#[test]
+fn completed_io_respects_the_original_setup_deadline() {
+    for ack in [false, true] {
+        for (cutoff, elapsed) in [(END / 2, END / 2), (Duration::MAX, END)] {
+            let mut fixture = Fixture::connected();
+            let (mut active, clock, live) = connected(&mut fixture);
+            let command = [1, 2, 3, 4, 5, 6, 7, 8, 0, 31, 0x22, 1];
+            fixture.queue(command.to_vec(), ENDPOINT);
+            // Advance the fake link's elapsed time at syscall return, without
+            // sleeping or changing the original deadline.
+            let advanced = UdpSetupClock(Rc::new(Instant::now() - elapsed));
+            let mut samples = 0;
+            let result = Link::checked(
+                &mut active,
+                cutoff,
+                || {
+                    samples += 1;
+                    let clock = if samples == 1 { &clock } else { &advanced };
+                    Ok((live, clock.elapsed()))
+                },
+                |link| {
+                    let result = if ack {
+                        link.send(&ACK)
+                    } else {
+                        link.receive().map(|(n, _)| n)
+                    };
+                    link.held.clock = advanced.clone();
+                    result
+                },
+            );
+            assert_eq!(samples, 2);
+            if elapsed == END {
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+                assert!(active.is_none());
+                assert!(fixture.io.borrow().dropped);
+            } else {
+                assert_eq!(result.unwrap(), if ack { ACK.len() } else { command.len() });
+                assert!(active.is_some());
+                assert!(!fixture.io.borrow().dropped);
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_frames_and_revoked_reads_cannot_escape() {
+    for (len, kind) in [(13, 0x22), (14, 6), (16, 6), (20, 8), (501, 0x32)] {
+        let mut fixture = Fixture::connected();
+        let (mut active, clock, live) = connected(&mut fixture);
+        let mut frame = vec![0; len];
+        frame[12] = kind;
+        let result = Link::checked(
+            &mut active,
+            END,
+            || Ok((live, clock.elapsed())),
+            |link| link.send(&frame),
+        );
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(fixture.io.borrow().sends.len(), 3);
+        assert!(fixture.io.borrow().dropped);
+    }
+    for (len, kind, revoked) in [
+        (13, 6, true),
+        (12, 6, true),
+        (11, 6, true),
+        (11, 0x22, true),
+        (11, 0x32, true),
+        (11, 7, false),
+        (11, 7, true),
+        (13, 0x46, false),
+        (10, 6, false),
+        (501, 6, false),
+    ] {
+        let mut fixture = Fixture::connected();
+        let (mut active, clock, live) = connected(&mut fixture);
+        let mut frame = vec![0; len];
+        if len >= 11 {
+            frame[10] = kind;
+        }
+        fixture.queue(frame, ENDPOINT);
+        let next = [1, 2, 3, 4, 5, 6, 7, 8, 0, 31, 0x22, 1];
+        fixture.queue(next.to_vec(), ENDPOINT);
+        let receives = fixture.io.borrow().receives;
+        let mut count = 0;
+        let result = Link::checked(
+            &mut active,
+            END,
+            || {
+                count += 1;
+                if revoked && count == 2 {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                Ok((live, clock.elapsed()))
+            },
+            Link::receive,
+        );
+        let expected = if revoked {
+            ErrorKind::PermissionDenied
+        } else {
+            ErrorKind::Interrupted
+        };
+        assert_eq!(result.unwrap_err().kind(), expected);
+        assert_eq!(count, 2);
+        assert_eq!(fixture.io.borrow().receives, receives + 1);
+        assert_eq!(active.is_none(), revoked);
+        assert_eq!(fixture.io.borrow().dropped, revoked);
+        if !revoked {
+            let received = Link::checked(
+                &mut active,
+                END,
+                || Ok((live, clock.elapsed())),
+                Link::receive,
+            );
+            assert_eq!(received.unwrap(), (next.len(), ENDPOINT));
+        }
+    }
+}
+
+#[test]
+fn malformed_acks_and_empty_commands_reach_framing_without_losing_the_next_command() {
+    let mut fixture = Fixture::connected();
+    let (mut active, clock, live) = connected(&mut fixture);
+    let short_ack = [0, 0, 0, 0, 0, 0, 0, 0, 0, 31, 6, 0];
+    let empty_ack = &short_ack[..11];
+    let long_ack = [0, 0, 0, 0, 0, 0, 0, 0, 0, 31, 6, 0, 0, 0];
+    let command = [1, 2, 3, 4, 5, 6, 7, 8, 0, 31, 0x22, 1];
+    let empty_command = &command[..11];
+    let empty_boundary = [1, 2, 3, 4, 5, 6, 7, 8, 0, 31, 0x32];
+    let frames: [&[u8]; 6] = [
+        &long_ack,
+        &short_ack,
+        empty_ack,
+        empty_command,
+        &empty_boundary,
+        &command,
+    ];
+    for frame in frames {
+        fixture.queue(frame.to_vec(), ENDPOINT);
+    }
+    for frame in frames {
+        let received = Link::checked(
+            &mut active,
+            END,
+            || Ok((live, clock.elapsed())),
+            Link::receive,
+        );
+        assert_eq!(received.unwrap(), (frame.len(), ENDPOINT));
+        let buffer = &active.as_ref().unwrap().held.bound.buffer;
+        assert_eq!(&buffer[..frame.len()], frame);
+    }
+    assert_eq!(fixture.io.borrow().sends.len(), 3);
+}
+
+#[test]
+fn only_connected_complete_frames_reach_the_authenticated_owner() {
+    let mut fixture = Fixture::connected();
+    let (mut active, clock, live) = connected(&mut fixture);
+    let sample = || Ok((live, clock.elapsed()));
+    assert_eq!(
+        Link::checked(&mut active, END, sample, |link| link.send(&ACK)).unwrap(),
+        ACK.len()
+    );
+    assert_eq!(fixture.io.borrow().sends[3], (ACK.to_vec(), ENDPOINT));
+    assert_eq!(
+        Link::checked(&mut active, END, sample, Link::receive)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::WouldBlock
+    );
+    let frame = [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0x22, 1];
+    let mut changed_flags = frame;
+    changed_flags[10] = 0x62;
+    fixture.queue(changed_flags.to_vec(), ENDPOINT);
+    fixture.queue(frame.to_vec(), ENDPOINT);
+    for candidate in [changed_flags, frame] {
+        assert_eq!(
+            Link::checked(&mut active, END, sample, Link::receive).unwrap(),
+            (candidate.len(), ENDPOINT)
+        );
+        assert_eq!(
+            &active.as_ref().unwrap().held.bound.buffer[..candidate.len()],
+            &candidate
+        );
+    }
+    fixture.queue(frame.to_vec(), WRONG_PORT);
+    assert_eq!(
+        Link::checked(&mut active, END, sample, Link::receive)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
     assert!(fixture.io.borrow().dropped);
 }
