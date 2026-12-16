@@ -1,5 +1,6 @@
 //! Passive callback evidence for two disposable, already admitted SDK clients.
 
+use crate::voice::PairGate;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -121,17 +122,20 @@ impl Callbacks {
         Some(InFlight(self))
     }
 
-    fn admit_or_report(&self, late: &dyn Fn()) -> Option<InFlight<'_>> {
-        self.enter().or_else(|| {
-            late();
-            None
-        })
-    }
-
     fn seal_if_idle(&self) -> bool {
         self.0
             .compare_exchange(0, usize::MAX, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
+    }
+
+    // Both inboxes are already locked. A callback can have entered before
+    // either lock was taken and still be waiting to record a duplicate.
+    // Order this synchronous poll against callback entry before handing off.
+    fn poll_if_idle<T>(&self, poll: impl FnOnce() -> T) -> Result<T, Stop> {
+        self.0
+            .compare_exchange(0, 0, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| Stop::Unavailable)?;
+        Ok(poll())
     }
 }
 
@@ -159,10 +163,10 @@ impl Receiver<'_> {
             && self.client.view_revision() == self.revision
     }
 
-    fn subscribe(&self, callbacks: Arc<Callbacks>, late: Arc<dyn Fn() + Send + Sync>) {
+    fn subscribe(&self, callbacks: Arc<Callbacks>, gate: Arc<PairGate>) {
         let inbox = Arc::downgrade(&self.inbox);
         self.client.on_text_message(Arc::new(move |event| {
-            let Some(_active) = callbacks.admit_or_report(late.as_ref()) else {
+            let Some(_active) = gate.check_text(|| callbacks.enter()) else {
                 return;
             };
             let Some(inbox) = inbox.upgrade() else { return };
@@ -214,17 +218,17 @@ impl<'a> Pair<'a> {
         audience: &ConfirmedAudience<'_>,
         deadline: Instant,
     ) -> Result<Self, Stop> {
-        Self::bind_monitored(clients, audience, deadline, Arc::new(|| {}))
+        Self::bind_monitored(clients, audience, deadline, Arc::default())
     }
 
     /// Keep detecting callbacks after the successful drain, even if already
-    /// scheduled when the original receiver pair is dropped. The hook must
-    /// be nonblocking and must not retain messages or SDK clients.
+    /// scheduled when the original receiver pair is dropped. Use the same gate
+    /// for subsequent speech and reentry.
     pub fn bind_monitored(
         clients: [&'a Client; 2],
         audience: &ConfirmedAudience<'_>,
         deadline: Instant,
-        late: Arc<dyn Fn() + Send + Sync>,
+        gate: Arc<PairGate>,
     ) -> Result<Self, Stop> {
         let channel = audience.channel;
         let [left, right] = &audience.members;
@@ -289,7 +293,7 @@ impl<'a> Pair<'a> {
         }
         pair.check()?;
         for receiver in &pair.receivers {
-            receiver.subscribe(pair.callbacks.clone(), late.clone());
+            receiver.subscribe(pair.callbacks.clone(), gate.clone());
         }
         pair.check()?;
         Ok(pair)
@@ -322,7 +326,8 @@ impl<'a> Pair<'a> {
             let [left, right] = &self.receivers;
             with_inboxes(&left.inbox, &right.inbox, || {
                 self.check()?;
-                operation.as_mut().poll(cx).map(Ok)
+                self.callbacks
+                    .poll_if_idle(|| operation.as_mut().poll(cx).map(Ok))?
             })?
         })
         .await
@@ -389,6 +394,24 @@ mod tests {
     }
 
     #[test]
+    fn a_callback_waiting_to_record_blocks_handoff() {
+        let callbacks = Callbacks::default();
+        let left = Mutex::new(Some(inbox()));
+        let right = Mutex::new(Some(inbox()));
+        let waiting = callbacks.enter().unwrap();
+        let blocked = with_inboxes(&left, &right, || {
+            assert!(right.try_lock().is_err());
+            callbacks.poll_if_idle(|| panic!("resumed with callback outstanding"))
+        })
+        .unwrap();
+        assert_eq!(blocked, Err::<(), _>(Stop::Unavailable));
+        drop(waiting);
+        assert_eq!(callbacks.poll_if_idle(|| 1), Ok(1));
+        assert!(callbacks.seal_if_idle());
+        assert!(callbacks.poll_if_idle(|| ()).is_err());
+    }
+
+    #[test]
     fn a_duplicate_waiting_for_a_lock_prevents_sealing() {
         let callbacks = Callbacks::default();
         let channel = i32::from(TextMessageTarget::Channel);
@@ -406,9 +429,10 @@ mod tests {
         drop(waiting);
         assert_eq!(inbox.lock().unwrap().seen, Err(Stop::Duplicate));
         assert!(callbacks.seal_if_idle());
-        let late = std::cell::Cell::new(false);
-        assert!(callbacks.admit_or_report(&|| late.set(true)).is_none());
-        assert!(late.get());
+        let gate = PairGate::default();
+        assert!(gate.check_text(|| callbacks.enter()).is_none());
+        assert!(gate.replayed());
+        assert!(!gate.begin_reentry());
     }
 
     fn inbox() -> Inbox {
