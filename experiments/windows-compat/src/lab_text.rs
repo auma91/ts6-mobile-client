@@ -1,5 +1,6 @@
 //! Passive callback evidence for two disposable, already admitted SDK clients.
 
+use crate::voice::PairGate;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -162,10 +163,10 @@ impl Receiver<'_> {
             && self.client.view_revision() == self.revision
     }
 
-    fn subscribe(&self, callbacks: Arc<Callbacks>) {
+    fn subscribe(&self, callbacks: Arc<Callbacks>, gate: Arc<PairGate>) {
         let inbox = Arc::downgrade(&self.inbox);
         self.client.on_text_message(Arc::new(move |event| {
-            let Some(_active) = callbacks.enter() else {
+            let Some(_active) = gate.check_text(|| callbacks.enter()) else {
                 return;
             };
             let Some(inbox) = inbox.upgrade() else { return };
@@ -216,6 +217,18 @@ impl<'a> Pair<'a> {
         clients: [&'a Client; 2],
         audience: &ConfirmedAudience<'_>,
         deadline: Instant,
+    ) -> Result<Self, Stop> {
+        Self::bind_monitored(clients, audience, deadline, Arc::default())
+    }
+
+    /// Keep detecting callbacks after the successful drain, even if already
+    /// scheduled when the original receiver pair is dropped. Use the same gate
+    /// for subsequent speech and reentry.
+    pub fn bind_monitored(
+        clients: [&'a Client; 2],
+        audience: &ConfirmedAudience<'_>,
+        deadline: Instant,
+        gate: Arc<PairGate>,
     ) -> Result<Self, Stop> {
         let channel = audience.channel;
         let [left, right] = &audience.members;
@@ -280,7 +293,7 @@ impl<'a> Pair<'a> {
         }
         pair.check()?;
         for receiver in &pair.receivers {
-            receiver.subscribe(pair.callbacks.clone());
+            receiver.subscribe(pair.callbacks.clone(), gate.clone());
         }
         pair.check()?;
         Ok(pair)
@@ -416,7 +429,10 @@ mod tests {
         drop(waiting);
         assert_eq!(inbox.lock().unwrap().seen, Err(Stop::Duplicate));
         assert!(callbacks.seal_if_idle());
-        assert!(callbacks.enter().is_none());
+        let gate = PairGate::default();
+        assert!(gate.check_text(|| callbacks.enter()).is_none());
+        assert!(gate.replayed());
+        assert!(!gate.begin_reentry());
     }
 
     fn inbox() -> Inbox {

@@ -16,6 +16,8 @@ pub(super) enum Mode {
     Rejoin,
     #[cfg(feature = "lab-speech")]
     Speech,
+    #[cfg(feature = "lab-speech")]
+    Conversation,
 }
 impl Mode {
     pub(super) fn from_flag(flag: &std::ffi::OsStr) -> Option<Self> {
@@ -24,15 +26,33 @@ impl Mode {
             "--sdk-lab-rejoin-once" => Some(Self::Rejoin),
             #[cfg(feature = "lab-speech")]
             "--sdk-lab-voice-once" => Some(Self::Speech),
+            #[cfg(feature = "lab-speech")]
+            "--sdk-lab-conversation-once" => Some(Self::Conversation),
             _ => None,
         }
     }
+    fn rejoin(self) -> bool {
+        match self {
+            Self::Rejoin => true,
+            #[cfg(feature = "lab-speech")]
+            Self::Conversation => true,
+            _ => false,
+        }
+    }
+
+    #[cfg(feature = "lab-speech")]
+    fn speech(self) -> bool {
+        matches!(self, Self::Speech | Self::Conversation)
+    }
+
     fn header(self) -> &'static str {
         match self {
             Self::Chat => "restricted-lab-v1",
             Self::Rejoin => "restricted-lab-rejoin-v1",
             #[cfg(feature = "lab-speech")]
             Self::Speech => "restricted-lab-synthetic-plaintext-v1",
+            #[cfg(feature = "lab-speech")]
+            Self::Conversation => "restricted-lab-chat-synthetic-plaintext-rejoin-v1",
         }
     }
 }
@@ -160,7 +180,47 @@ async fn settle(left: &Client, right: &Client, room: Id) -> Run {
     }
 }
 
-async fn exchange(left: &Participant, right: &Participant, room: Id, deadline: Deadline) -> Run {
+// This latch outlives the first connection. SDK permission revocation,
+// including normal permission reset on disconnect, never clears it.
+#[derive(Clone, Default)]
+pub(crate) struct Watch {
+    pub(crate) gate: Arc<windows_compat::voice::PairGate>,
+}
+
+impl Watch {
+    fn unexpected(&self) {
+        self.gate.report_replay();
+    }
+
+    #[cfg(feature = "lab-speech")]
+    fn before_speech(
+        &self,
+        original: [(u64, i32, u64); 2],
+        current: [(u64, i32, u64); 2],
+        deadline: Deadline,
+    ) -> Run {
+        self.ensure_quiet()?;
+        if current != original || Deadline::now() >= deadline || !self.gate.admit() {
+            return Err("lab_transition");
+        }
+        Ok(())
+    }
+
+    fn ensure_quiet(&self) -> Run {
+        if !self.gate.quiet() {
+            return Err("lab_replay");
+        }
+        Ok(())
+    }
+}
+
+async fn exchange(
+    left: &Participant,
+    right: &Participant,
+    room: Id,
+    deadline: Deadline,
+    watch: &Watch,
+) -> Run {
     let clients = [&left.0, &right.0];
     let ids = clients.map(|c| Zeroizing::new(c.uid()));
     let mut nonce = [0u8; 8];
@@ -177,7 +237,8 @@ async fn exchange(left: &Participant, right: &Participant, room: Id, deadline: D
             synthetic_text: &words[i],
         }),
     };
-    let pair = Pair::bind(clients, &audience, deadline.into_std()).map_err(|_| "lab_bind")?;
+    let pair = Pair::bind_monitored(clients, &audience, deadline.into_std(), watch.gate.clone())
+        .map_err(|_| "lab_bind")?;
     let [a, b] = barrier();
     let plan = |me: usize, ready| {
         channel::Plan::paired(
@@ -273,33 +334,24 @@ struct Reentry {
     uid: Zeroizing<String>,
     prior: u64,
     peer: u64,
-    traffic: Arc<AtomicBool>,
+    watch: Watch,
 }
 
 impl Reentry {
-    // Only a boolean crosses the handler boundary. A quiet interval alone
+    // Only callback presence crosses the handler boundary. A quiet interval alone
     // says nothing about packet loss or audibility.
-    fn start(left: &Client, right: &Client) -> Self {
-        let traffic = Arc::new(AtomicBool::new(false));
+    fn start(left: &Client, right: &Client, watch: Watch) -> Self {
         for client in [left, right] {
-            let text = traffic.clone();
-            let audio = traffic.clone();
-            client.on_text_message(Arc::new(move |_| text.store(true, Ordering::Release)));
-            client.on_voice_data(Arc::new(move |_| audio.store(true, Ordering::Release)));
+            // The original text observers continue to latch late callbacks.
+            let audio = watch.clone();
+            client.on_voice_data(Arc::new(move |_| audio.unexpected()));
         }
         Self {
             uid: Zeroizing::new(left.uid()),
             prior: left.session(),
             peer: right.session(),
-            traffic,
+            watch,
         }
-    }
-
-    fn ensure_quiet(&self) -> Run {
-        if self.traffic.load(Ordering::Acquire) {
-            return Err("lab_replay");
-        }
-        Ok(())
     }
 
     fn fresh(&self, own: u64, peer: u64, uid: &str) -> bool {
@@ -309,7 +361,7 @@ impl Reentry {
             && self.peer == peer
             && !uid.is_empty()
             && self.uid.as_str() == uid
-            && self.ensure_quiet().is_ok()
+            && !self.watch.gate.replayed()
     }
 
     async fn verify(
@@ -329,13 +381,16 @@ impl Reentry {
             || !observer
                 .self_client()
                 .is_some_and(|me| me.input_muted == Some(true))
-            || self.traffic.load(Ordering::Acquire)
+            || self.watch.gate.replayed()
         {
             return Err("lab_reentry_scope");
         }
         // One deliberate re-entry on the existing client and exact resolver.
         // No reconnect option, loop or retry after a failed admission.
         let (client, handle, mute) = left;
+        if Deadline::now() >= deadline || !self.watch.gate.begin_reentry() {
+            return Err("lab_reentry_scope");
+        }
         timeout_at(deadline, welcome(client))
             .await
             .map_err(|_| "lab_reentry_deadline")??;
@@ -389,7 +444,7 @@ pub(super) async fn run(mode: Mode) -> Run {
         return Err("lab_input");
     };
     #[cfg(feature = "lab-speech")]
-    let tracks = if mode == Mode::Speech {
+    let tracks = if mode.speech() {
         Some(ts6_codec_probe::track::Track::pair().ok_or("speech_source")?)
     } else {
         None
@@ -414,20 +469,37 @@ pub(super) async fn run(mode: Mode) -> Run {
     .unwrap_or(Err("lab_deadline"));
     let server = request.server;
     drop(request.password);
-    let result = match prepared {
+    let watch = Watch::default();
+    // Keep all stage failures inside this block so they always reach leave().
+    let result = async {
+        prepared?;
         #[cfg(feature = "lab-speech")]
-        Ok(()) if mode == Mode::Speech => {
-            state::speech::run([&left, &right], &server, room, deadline, tracks).await
+        if mode.speech() {
+            let clients = [&left.0, &right.0];
+            for c in clients {
+                let cancel = watch.gate.clone();
+                c.on_own_permissions_changed(Arc::new(move |_| cancel.permissions_changed()));
+            }
+            if mode == Mode::Conversation {
+                let stamp = || clients.map(|c| (c.session(), c.client_id(), c.view_revision()));
+                let original = stamp();
+                windows_compat::lab_policy::approve(clients, &server, room)?;
+                exchange(&left, &right, room, deadline, &watch).await?;
+                watch.before_speech(original, stamp(), deadline)?;
+            }
+            state::speech::run([&left, &right], &server, room, deadline, tracks, &watch).await?;
+            return watch.ensure_quiet();
         }
-        Ok(()) => exchange(&left, &right, room, deadline).await,
-        Err(e) => Err(e),
-    };
+        exchange(&left, &right, room, deadline, &watch).await?;
+        watch.ensure_quiet()
+    }
+    .await;
     let reentry =
-        (mode == Mode::Rejoin && result.is_ok()).then(|| Reentry::start(&left.0, &right.0));
+        (mode.rejoin() && result.is_ok()).then(|| Reentry::start(&left.0, &right.0, watch.clone()));
     let (closed_left, observed) = leave(&mut left, &right, room, result.is_ok()).await;
     let mut final_closed = closed_left;
     let mut reentry_result = Ok(());
-    if let Some(check) = &reentry
+    if let Some(check) = reentry
         && closed_left
         && observed
     {
@@ -454,9 +526,8 @@ pub(super) async fn run(mode: Mode) -> Run {
     );
     result?;
     reentry_result?;
-    // Callbacks remain armed through departure and the last disconnect.
-    if let Some(check) = reentry {
-        check.ensure_quiet()?;
+    if mode.rejoin() {
+        watch.ensure_quiet()?;
     }
     if !closed_left || !final_closed || !closed_right || !observed {
         return Err("lab_cleanup");
@@ -467,6 +538,73 @@ pub(super) async fn run(mode: Mode) -> Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn conversation_is_a_separate_choice() {
+        let flag = std::ffi::OsStr::new("--sdk-lab-conversation-once");
+        let record=b"restricted-lab-chat-synthetic-plaintext-rejoin-v1\nexample\n1\n192.0.2.2:9987\nexample";
+        for mode in [Mode::Chat, Mode::Rejoin] {
+            assert!(parse(&record[..], mode).is_none());
+        }
+        #[cfg(not(feature = "lab-speech"))]
+        assert!(Mode::from_flag(flag).is_none());
+        #[cfg(feature = "lab-speech")]
+        {
+            let mode = Mode::from_flag(flag).unwrap();
+            assert!(mode == Mode::Conversation && mode.speech() && mode.rejoin());
+            assert!(parse(&record[..], mode).is_some());
+            for other in [Mode::Chat, Mode::Rejoin, Mode::Speech] {
+                assert!(parse(&record[..], other).is_none());
+                let input = format!("{}\nexample\n1\n192.0.2.2:9987\nexample", other.header());
+                assert!(parse(input.as_bytes(), mode).is_none());
+                assert!(!(other.speech() && other.rejoin()));
+            }
+        }
+    }
+
+    #[cfg(feature = "lab-speech")]
+    #[test]
+    fn failed_chat_scope_cannot_arm_speech() {
+        let original = [(1, 2, 3), (4, 5, 6)];
+        let until = Deadline::now() + Duration::from_secs(5);
+        let watch = Watch::default();
+        assert!(watch.before_speech(original, original, until).is_ok());
+        for changed in [
+            [(2, 2, 3), original[1]],
+            [original[0], (4, 7, 6)],
+            [original[0], (4, 5, 7)],
+        ] {
+            assert!(watch.before_speech(original, changed, until).is_err());
+        }
+        assert!(
+            watch
+                .before_speech(original, original, Deadline::now())
+                .is_err()
+        );
+        watch.gate.revoke();
+        assert!(watch.before_speech(original, original, until).is_err());
+        // Disconnect clears SDK permission state. That is not message replay.
+        assert!(watch.ensure_quiet().is_ok());
+    }
+
+    #[test]
+    fn late_text_invalidates_speech_and_reentry() {
+        let watch = Watch::default();
+        let copy = watch.clone();
+        let check = Reentry {
+            uid: Zeroizing::new("left".into()),
+            prior: 1,
+            peer: 2,
+            watch: watch.clone(),
+        };
+        assert!(check.fresh(2, 2, "left"));
+        copy.unexpected();
+        assert!(!check.watch.gate.begin_reentry());
+        assert!(watch.ensure_quiet().is_err());
+        assert!(!check.fresh(2, 2, "left"));
+        #[cfg(feature = "lab-speech")]
+        assert!(!watch.gate.admit());
+    }
+
     #[test]
     fn private_modes_do_not_overlap() {
         let speech = b"restricted-lab-synthetic-plaintext-v1\nexample\n1\n192.0.2.2:9987\nexample";
@@ -520,7 +658,7 @@ mod tests {
             uid: Zeroizing::new("left".into()),
             prior: 2,
             peer: 1,
-            traffic: Arc::default(),
+            watch: Watch::default(),
         };
         assert!(check.fresh(3, 1, "left"));
         for (own, peer, uid) in [
@@ -531,10 +669,7 @@ mod tests {
         ] {
             assert!(!check.fresh(own, peer, uid));
         }
-        assert!(check.ensure_quiet().is_ok());
-        let cleanup_callback = check.traffic.clone();
-        cleanup_callback.store(true, Ordering::Release);
-        assert_eq!(check.ensure_quiet(), Err("lab_replay"));
+        check.watch.unexpected();
         assert!(!check.fresh(3, 1, "left"));
     }
     #[test]
