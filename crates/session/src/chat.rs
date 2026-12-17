@@ -294,6 +294,14 @@ impl fmt::Debug for Attempt {
     }
 }
 
+/// Binds a single peer opt-in to its originating chat and placement.
+/// It carries no authority until a fresh membership reports the grant.
+pub struct PeerCheck {
+    token: Arc<()>,
+    scope: Scope,
+    peer: Id,
+}
+
 /// Chat projection. Call `sync` after processing Control updates or deadlines
 /// and before acknowledging chat receipts. Use `reconnect` to keep the
 /// projection across epochs of the same Control.
@@ -305,6 +313,7 @@ pub struct Chat {
     sequence: u64,
     local: Option<Id>,
     access: Option<Access>,
+    peer_check: Option<Arc<()>>,
     last_send: u64,
     drafts: BTreeMap<Id, Draft>,
     attempts: VecDeque<Attempt>,
@@ -342,6 +351,7 @@ impl Chat {
             sequence: 0,
             local: None,
             access: None,
+            peer_check: None,
             last_send: 0,
             drafts: BTreeMap::new(),
             attempts: VecDeque::new(),
@@ -504,11 +514,30 @@ impl Chat {
                 .is_some_and(|access| require_permission(access.send_channel).is_ok())
     }
 
-    /// Read send authority for an exact stable peer in the last synchronized
-    /// membership. Call sync first and refresh after membership changes.
-    pub fn can_send_peer(&self, scope: Scope, peer: Id) -> bool {
-        self.scope == scope
-            && scope.channel.is_some()
+    /// Call after subscribing to revocations. Forget the old permission so
+    /// the next send needs a fresh snapshot. Supersede any previous opt-in.
+    pub fn begin_peer_check(&mut self, peer: Id) -> PeerCheck {
+        if let Some(entry) = self.access.as_mut().and_then(|a| a.peers.get_mut(&peer)) {
+            entry.send_private = Capability::Unknown;
+        }
+        let token = Arc::new(());
+        self.peer_check = Some(token.clone());
+        PeerCheck {
+            token,
+            scope: self.scope,
+            peer,
+        }
+    }
+
+    /// Call sync first. A check from a different owner or placement is stale.
+    pub fn can_send_peer(&self, check: &PeerCheck, peer: Id) -> bool {
+        self.scope == check.scope
+            && self.scope.channel.is_some()
+            && peer == check.peer
+            && self
+                .peer_check
+                .as_ref()
+                .is_some_and(|token| Arc::ptr_eq(token, &check.token))
             && self
                 .access
                 .as_ref()
