@@ -55,11 +55,12 @@ internal class LabSpeech private constructor(
         return true
     }
 
-    /** Score the receive window once against phrase two and dispose of the run. */
+    /** Score only a complete receive window against phrase two, then dispose of the run. */
     @Synchronized
     fun finish(): Boolean {
         if (stopped) return false
         try {
+            if (receivedCount != receiveTickLimit) return false
             if (receivedLevels.count { it >= ACTIVE_RMS } < 3) return false
             val receivedNorm = norm(receivedLevels)
             val score = similarity(phraseTwoLevels, receivedNorm)

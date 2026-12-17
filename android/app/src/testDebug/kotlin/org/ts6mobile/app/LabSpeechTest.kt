@@ -46,9 +46,31 @@ class LabSpeechTest {
     }
 
     @Test
+    fun requiresTheWholeWindowAfterAMatchingPrefix() {
+        open().use { speech ->
+            observeSecond(speech, ticks = 16)
+            assertFalse(speech.finish())
+            assertStopped(speech)
+        }
+        open().use { speech ->
+            observeSecond(speech)
+            assertTrue(speech.finish())
+        }
+    }
+
+    @Test
+    fun rejectsTrailingEchoInTheCompleteWindow() {
+        open().use { speech ->
+            observeSecond(speech, ticks = speech.receiveTickLimit - 4)
+            repeat(4) { assertTrue(speech.receiveTick(frame())) }
+            assertFalse(speech.finish())
+        }
+    }
+
+    @Test
     fun rejectsPhraseOneAndAmbiguousDirections() {
         open().use { speech ->
-            repeat(25) { tick ->
+            repeat(speech.receiveTickLimit) { tick ->
                 assertTrue(speech.receiveTick(if (tick in 0..2) frame() else null))
             }
             assertFalse(speech.finish())
@@ -87,7 +109,7 @@ class LabSpeechTest {
         val second = phrase(12..13)
         second.fill(1, 14 * FRAME_SAMPLES, 16 * FRAME_SAMPLES)
         open(pair(second = second)).use { speech ->
-            repeat(14) { tick ->
+            repeat(speech.receiveTickLimit) { tick ->
                 assertTrue(speech.receiveTick(if (tick in 12..13) frame() else null))
             }
             assertFalse(speech.finish())
@@ -118,9 +140,7 @@ class LabSpeechTest {
     fun malformedOrExcessReceiveTicksCancelEvenAfterMatchingEvidence() {
         for (size in listOf(0, FRAME_SAMPLES - 1, FRAME_SAMPLES + 1)) {
             open().use { speech ->
-                repeat(16) { tick ->
-                    assertTrue(speech.receiveTick(if (tick in 12..15) frame() else null))
-                }
+                observeSecond(speech, ticks = speech.receiveTickLimit - 1)
                 assertFalse(speech.receiveTick(ShortArray(size)))
                 assertStopped(speech)
             }
@@ -148,9 +168,10 @@ class LabSpeechTest {
         delay: Int = 0,
         amplitude: Short = 1_000,
         lostTick: Int = -1,
+        ticks: Int = speech.receiveTickLimit,
     ) {
         val reused = ShortArray(FRAME_SAMPLES)
-        repeat(speech.receiveTickLimit) { tick ->
+        repeat(ticks) { tick ->
             val phraseTick = tick - delay
             if (phraseTick in 12..15 && phraseTick != lostTick) {
                 reused.fill(amplitude)
