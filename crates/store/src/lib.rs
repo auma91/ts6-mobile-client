@@ -62,6 +62,7 @@ mod backup;
 mod deletion;
 mod metadata;
 mod migration;
+pub mod persistence;
 
 pub use backup::{
     BackupError, BackupPort, BackupPortError, BackupReference, BackupTarget, VerifiedBackup,
