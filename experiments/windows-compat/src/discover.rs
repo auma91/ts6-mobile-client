@@ -35,16 +35,46 @@ fn parse(input: impl Read) -> Option<Request> {
     })
 }
 
-fn placement(
+const SERVER_UID: &str = "virtualserver_unique_identifier";
+
+// Inspect the SDK's decoded field map. Never unescape a second time or let
+// the separate TS6 UUID satisfy the UID comparison.
+fn check_uid(
     expected: &str,
-    reported: &str,
-    own: u64,
-    channels: &[ChannelInfo],
-) -> Option<NonZeroU64> {
-    let id = NonZeroU64::new(own)?;
-    if expected.is_empty() || expected != reported {
-        return None;
+    fields: &std::collections::HashMap<String, String>,
+    cached: &str,
+    welcome: &str,
+) -> Run {
+    if expected.is_empty() {
+        return Err("discovery_expected_empty");
     }
+    let raw = fields.get(SERVER_UID).ok_or("discovery_uid_missing")?;
+    if raw.is_empty() {
+        return Err("discovery_uid_empty");
+    }
+    if raw != cached {
+        return Err("discovery_uid_cache_conflict");
+    }
+    if raw != expected {
+        if fields
+            .get("virtualserver_uuid")
+            .is_some_and(|uuid| uuid == expected)
+        {
+            return Err("discovery_uuid_only");
+        }
+        return Err("discovery_uid_mismatch");
+    }
+    if welcome.is_empty() {
+        return Err("discovery_welcome_uid_empty");
+    }
+    if welcome != expected {
+        return Err("discovery_welcome_uid_mismatch");
+    }
+    Ok(())
+}
+
+fn placement(own: u64, channels: &[ChannelInfo]) -> Option<NonZeroU64> {
+    let id = NonZeroU64::new(own)?;
     let mut defaults = channels.iter().filter(|c| c.is_default == Some(true));
     (defaults.next()?.id == own && defaults.next().is_none()).then_some(id)
 }
@@ -59,19 +89,16 @@ fn current(client: &Client, expected: &str, muted: bool) -> Result<NonZeroU64, &
     {
         return Err("discovery_view");
     }
-    if !client
+    let info = client
         .server_info()
-        .is_some_and(|s| s.unique_identifier == expected)
-    {
-        return Err("discovery_uid");
-    }
-    let room = placement(
+        .ok_or("discovery_server_info_missing")?;
+    check_uid(
         expected,
+        &info.raw,
+        &info.unique_identifier,
         &client.server_capabilities().server_uid,
-        client.channel_id(),
-        &client.channels(),
-    )
-    .ok_or("discovery_default")?;
+    )?;
+    let room = placement(client.channel_id(), &client.channels()).ok_or("discovery_default")?;
     let uid = Zeroizing::new(client.uid());
     if uid.is_empty()
         || !client.self_client().is_some_and(|me| {
@@ -161,31 +188,81 @@ mod tests {
     }
 
     #[test]
-    fn default_requires_matching_server_self_and_one_flagged_channel() {
+    fn server_failures_are_distinct_and_never_echo_identifiers() {
+        let mut fields = std::collections::HashMap::new();
+        let expected = "expected";
+        let check = |fields: &std::collections::HashMap<String, String>, reported: &str| {
+            check_uid(expected, fields, reported, reported)
+        };
+        assert_eq!(check(&fields, ""), Err("discovery_uid_missing"));
+        fields.insert(SERVER_UID.to_string(), String::new());
+        assert_eq!(check(&fields, ""), Err("discovery_uid_empty"));
+        fields.insert(SERVER_UID.to_string(), "other".to_owned());
+        assert_eq!(check(&fields, "other"), Err("discovery_uid_mismatch"));
+        fields.insert("virtualserver_uuid".to_owned(), expected.to_owned());
+        assert_eq!(check(&fields, "other"), Err("discovery_uuid_only"));
+        assert_eq!(
+            check(&fields, expected),
+            Err("discovery_uid_cache_conflict")
+        );
+        fields.insert(SERVER_UID.to_owned(), expected.to_owned());
+        assert_eq!(
+            check_uid("", &fields, "", ""),
+            Err("discovery_expected_empty")
+        );
+        assert_eq!(
+            check_uid(expected, &fields, expected, ""),
+            Err("discovery_welcome_uid_empty")
+        );
+        assert_eq!(
+            check_uid(expected, &fields, expected, "other"),
+            Err("discovery_welcome_uid_mismatch")
+        );
+        assert!(check(&fields, expected).is_ok());
+    }
+
+    #[test]
+    fn sdk_unescapes_the_wire_value_once_and_retains_padding() {
+        let expected = "a+/b==";
+        let wire = tsclient_rs::escape(expected);
+        let fields = std::collections::HashMap::from([(
+            SERVER_UID.to_owned(),
+            tsclient_rs::unescape(&wire.0),
+        )]);
+        let reported = tsclient_rs::parse_server_capabilities(&fields).server_uid;
+        assert_ne!(wire.0, expected);
+        assert_eq!(reported, expected);
+        assert!(check_uid(expected, &fields, &reported, &reported).is_ok());
+        assert_eq!(
+            check_uid(&wire.0, &fields, &reported, &reported),
+            Err("discovery_uid_mismatch")
+        );
+    }
+
+    #[test]
+    fn default_requires_matching_self_and_one_flagged_channel() {
         let mut ch = ChannelInfo {
             id: 37,
             is_default: Some(true),
             ..Default::default()
         };
         let one = std::slice::from_ref(&ch);
-        assert_eq!(placement("known", "known", 37, one), NonZeroU64::new(37));
-        assert!(placement("known", "other", 37, one).is_none());
-        assert!(placement("", "", 37, one).is_none());
-        assert!(placement("known", "known", 1, one).is_none());
-        assert!(placement("known", "known", 0, one).is_none());
-        assert!(placement("known", "known", 37, &[]).is_none());
+        assert_eq!(placement(37, one), NonZeroU64::new(37));
+        assert!(placement(1, one).is_none());
+        assert!(placement(0, one).is_none());
+        assert!(placement(37, &[]).is_none());
         let mut other = ch.clone();
         other.id = 51;
-        assert!(placement("known", "known", 37, &[ch.clone(), other.clone()]).is_none());
+        assert!(placement(37, &[ch.clone(), other.clone()]).is_none());
         other.is_default = Some(false);
         assert_eq!(
-            placement("known", "known", 37, &[other.clone(), ch.clone()]),
+            placement(37, &[other.clone(), ch.clone()]),
             NonZeroU64::new(37)
         );
-        assert!(placement("known", "known", 51, &[ch.clone(), other]).is_none());
+        assert!(placement(51, &[ch.clone(), other]).is_none());
         for flag in [None, Some(false)] {
             ch.is_default = flag;
-            assert!(placement("known", "known", 37, std::slice::from_ref(&ch)).is_none());
+            assert!(placement(37, std::slice::from_ref(&ch)).is_none());
         }
     }
 }
