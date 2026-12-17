@@ -1,4 +1,4 @@
-//! Explicitly scoped receive-only SDK Opus observations.
+//! Explicitly scoped SDK Opus observations and generated lab speech.
 
 #![forbid(unsafe_code)]
 
@@ -23,6 +23,11 @@ use tsclient_rs::{
     VoiceData,
 };
 use zeroize::Zeroizing;
+
+#[cfg(feature = "lab-speech")]
+mod send;
+#[cfg(feature = "lab-speech")]
+pub use send::{NativeSpeechSender, PairedSpeechConsent, SpeechSendError};
 
 const MAX_UID_BYTES: usize = 128;
 const QUEUE_CAPACITY: usize = 32;
@@ -81,9 +86,8 @@ impl Scope {
 }
 
 struct Speaker {
-    // Legacy Windows polling rechecks the raw roster. The native session
-    // pins its membership sequence in the admitted room scope instead.
-    #[cfg(windows)]
+    // The send path also rechecks the exact audience in the Rust roster.
+    #[cfg(any(windows, feature = "lab-speech"))]
     member: MemberId,
     slot: NonZeroU16,
     uid: Zeroizing<String>,
@@ -190,7 +194,7 @@ impl Active {
             local_uid,
             route,
             speaker: Speaker {
-                #[cfg(windows)]
+                #[cfg(any(windows, feature = "lab-speech"))]
                 member: peer,
                 slot: grant.slot,
                 uid: Zeroizing::new(grant.uid.to_owned()),
@@ -285,14 +289,14 @@ fn project_members<'a>(
     room: ChannelId,
     local: MemberId,
     peer: MemberId,
-    route: Route,
+    exact_pair: bool,
 ) -> bool {
     let in_room = members.filter(|row| row.channel == room);
     local != peer
         && [local, peer]
             .into_iter()
             .all(|id| in_room.clone().any(|row| row.id == id))
-        && (route == Route::Channel || in_room.count() == 2)
+        && (!exact_pair || in_room.count() == 2)
 }
 
 fn matches_pair(
@@ -623,7 +627,7 @@ impl<'client> VoiceBridge<'client> {
                     grant.room,
                     grant.local.member,
                     peer,
-                    route,
+                    route == Route::Whisper,
                 )
             {
                 return None;
@@ -740,7 +744,7 @@ impl<'client> VoiceBridge<'client> {
                                     active.scope.room,
                                     active.local.member,
                                     active.speaker.member,
-                                    active.route,
+                                    true,
                                 )
                         }))
                 && active.sdk_members_match(self.client)
@@ -795,7 +799,13 @@ impl<'client> NativeVoiceBridge<'client> {
             if grant.local.context.epoch.get() != grant.session {
                 return None;
             }
-            session_room_scope(session, grant.local, grant.room, peer, route)
+            session_room_scope(
+                session,
+                grant.local,
+                grant.room,
+                peer,
+                route == Route::Whisper,
+            )
         })
         .filter(|active| active.sdk_listener_matches(client) && active.scope.is_current(client))
         .and_then(|mut active| {
@@ -841,7 +851,7 @@ fn session_room_scope(
     local: LocalSlot,
     room: ChannelId,
     peer: MemberId,
-    route: Route,
+    exact_pair: bool,
 ) -> Option<wire::Scope> {
     let cursor = session.snapshot().cursor();
     let original = session.room_scope(local).ok()?;
@@ -851,7 +861,7 @@ fn session_room_scope(
     // to catch changes to either the control cursor or the roster sequence.
     (view.channel == room
         && members.local == local.member
-        && project_members(members.members.iter(), room, local.member, peer, route)
+        && project_members(members.members.iter(), room, local.member, peer, exact_pair)
         && session.room_scope(local).ok()? == original)
         .then_some(original)
 }
@@ -1002,7 +1012,8 @@ mod tests {
             };
             session.replace_roster(stamp, local.member, &members)
         };
-        let scope = |route| session_room_scope(&session, local, room, speaker, route);
+        let scope =
+            |route| session_room_scope(&session, local, room, speaker, route == Route::Whisper);
         assert_eq!(scope(Route::Whisper), None);
 
         install(1, &[local.member, speaker]).unwrap();
