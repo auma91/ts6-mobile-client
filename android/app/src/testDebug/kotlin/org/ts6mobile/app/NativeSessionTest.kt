@@ -1,0 +1,226 @@
+package org.ts6mobile.app
+
+import java.util.ArrayDeque
+import java.util.concurrent.Executor
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Test
+import org.ts6mobile.feature.LinkPhase
+import org.ts6mobile.feature.LiveChannel
+import org.ts6mobile.feature.LiveMember
+import org.ts6mobile.feature.LiveSessionState
+
+class NativeSessionTest {
+    private val tasks = ArrayDeque<Runnable>()
+    private val delivered = mutableListOf<LiveSessionState>()
+    private val port = TestPort()
+    private val session = NativeSession(port, Executor { tasks.addLast(it) }) { delivered.add(it) }
+    private val self = LiveMember(401, "synthetic self", true)
+    private val root = LiveChannel(121, null, "synthetic root", emptyList())
+    private val child = LiveChannel(122, root.id, "synthetic child", listOf(self))
+    private val connected = LiveSessionState(LinkPhase.Connected, listOf(root, child), muted = true)
+
+    @Test
+    fun deliversMutedSnapshotsAndWaitsForExplicitCloseAcknowledgement() {
+        session.connect()
+        session.connect()
+        val request = port.requests.single()
+        val owner = TestOwner()
+        request.events.connected(owner, connected)
+        assertPhase(LinkPhase.Connecting)
+        drain()
+        assertEquals(connected, session.state)
+
+        val updated = connected.copy(channels = listOf(root, child.copy(name = "updated")))
+        request.events.snapshot(updated)
+        drain()
+        assertEquals(updated, session.state)
+        session.connect()
+        session.disconnect()
+        session.disconnect()
+        session.connect()
+        assertEquals(LiveSessionState(LinkPhase.Disconnecting), session.state)
+        assertEquals(1, port.requests.size)
+        assertEquals(0, request.cancels)
+        assertEquals(1, owner.closes)
+
+        request.events.snapshot(connected)
+        request.events.failed()
+        owner.finishClose()
+        drain()
+        assertEquals(LiveSessionState(LinkPhase.Disconnected), session.state)
+        assertEquals(listOf(LinkPhase.Connecting, LinkPhase.Connected, LinkPhase.Connected,
+            LinkPhase.Disconnecting, LinkPhase.Disconnected), delivered.map { it.phase })
+    }
+
+    @Test
+    fun cancelsPendingAdmissionImmediatelyAndDisposesLateSuccessAcrossAttempts() {
+        session.connect()
+        val first = port.requests.single()
+        first.events.failed()
+        session.disconnect()
+        assertEquals(1, first.cancels)
+        assertPhase(LinkPhase.Disconnected)
+        session.connect()
+        val second = port.requests.last()
+        val owner = TestOwner()
+        second.events.connected(owner, connected)
+
+        val stale = TestOwner()
+        first.events.connected(stale, connected)
+        assertEquals(1, stale.closes)
+        first.events.snapshot(connected.copy(muted = false))
+        drain()
+        assertEquals(connected, session.state)
+        assertEquals(0, owner.closes)
+    }
+
+    @Test
+    fun closesOwnerTransferredBeforeItsConnectedCallbackReachesUi() {
+        session.connect()
+        val request = port.requests.single()
+        val owner = TestOwner()
+        request.events.connected(owner, connected)
+        session.disconnect()
+        assertEquals(1, request.cancels)
+        assertEquals(1, owner.closes)
+        assertPhase(LinkPhase.Disconnecting)
+        owner.finishClose()
+        drain()
+        assertPhase(LinkPhase.Disconnected)
+        assertFalse(delivered.any { it.phase == LinkPhase.Connected })
+    }
+
+    @Test
+    fun lifecycleCloseCancelsPendingAdmissionAndPermanentlyFencesCallbacks() {
+        session.connect()
+        val request = port.requests.single()
+        session.close()
+        session.close()
+        val late = TestOwner()
+        request.events.connected(late, connected)
+        request.events.failed()
+        session.connect()
+        drain()
+        assertEquals(1, request.cancels)
+        assertEquals(1, late.closes)
+        assertEquals(1, port.requests.size)
+        assertEquals(listOf(LinkPhase.Connecting), delivered.map { it.phase })
+        assertEquals(LiveSessionState(LinkPhase.Disconnected), session.state)
+    }
+
+    @Test
+    fun lifecycleCloseReleasesAnActiveOwnerAndClearsTheSnapshot() {
+        val owner = admit()
+        port.requests.single().events.snapshot(connected.copy(muted = false))
+        session.close()
+        session.close()
+        owner.finishClose()
+        drain()
+        assertEquals(1, owner.closes)
+        assertEquals(LiveSessionState(LinkPhase.Disconnected), session.state)
+        assertEquals(listOf(LinkPhase.Connecting, LinkPhase.Connected), delivered.map { it.phase })
+    }
+
+    @Test
+    fun rejectsMalformedInitialSnapshotsAndOnlyRetriesOnExplicitConnect() {
+        val invalid = listOf(
+            LiveSessionState(LinkPhase.Connected, listOf(root, child)),
+            connected.copy(phase = LinkPhase.Connecting),
+            connected.copy(muted = false),
+            connected.copy(channels = emptyList()),
+            connected.copy(channels = listOf(child, root)),
+            connected.copy(channels = listOf(root, root, child)),
+            connected.copy(channels = listOf(root, child.copy(id = 0))),
+            connected.copy(channels = listOf(root, child.copy(members = listOf(self.copy(id = -1))))),
+            connected.copy(channels = listOf(root.copy(members = listOf(self)), child)),
+            connected.copy(channels = listOf(root.copy(members = listOf(self.copy(id = 402))), child)),
+        )
+
+        invalid.forEachIndexed { index, snapshot ->
+            session.connect()
+            val owner = TestOwner()
+            port.requests.last().events.connected(owner, snapshot)
+            drain()
+            assertPhase(LinkPhase.Disconnecting)
+            session.connect()
+            assertEquals(index + 1, port.requests.size)
+            owner.finishClose()
+            drain()
+            assertEquals(LiveSessionState(LinkPhase.Failed), session.state)
+            assertEquals(1, owner.closes)
+            assertEquals(index + 1, port.requests.size)
+        }
+        assertFalse(delivered.any { it.phase == LinkPhase.Connected })
+    }
+
+    @Test
+    fun unmutedUpdateClosesTheOwnerAndClearsConnectedState() {
+        val owner = admit()
+        val events = port.requests.single().events
+        events.snapshot(connected.copy(muted = false))
+        events.snapshot(connected)
+        drain()
+        assertEquals(1, owner.closes)
+        assertEquals(LiveSessionState(LinkPhase.Disconnecting), session.state)
+        owner.finishClose()
+        drain()
+        assertEquals(LiveSessionState(LinkPhase.Failed), session.state)
+        assertFalse(delivered.any { it.phase == LinkPhase.Connected && !it.muted })
+    }
+
+    @Test
+    fun admissionFailureCancelsAndLeavesManualRetryAvailable() {
+        session.connect()
+        port.requests.single().events.failed()
+        drain()
+        assertEquals(LiveSessionState(LinkPhase.Failed), session.state)
+        assertEquals(1, port.requests.single().cancels)
+        session.connect()
+        assertEquals(2, port.requests.size)
+    }
+
+    @Test
+    fun redactsNamesAndHandlesFromStrings() {
+        for (value in listOf(self, root, child, connected)) {
+            assertFalse(value.toString().contains("synthetic"))
+            assertFalse(listOf("121", "122", "401").any { value.toString().contains(it) })
+        }
+    }
+
+    private fun admit(): TestOwner = TestOwner().also { owner ->
+        session.connect()
+        port.requests.single().events.connected(owner, connected)
+        drain()
+    }
+
+    private fun assertPhase(expected: LinkPhase) = assertEquals(expected, session.state.phase)
+
+    private fun drain() {
+        while (tasks.isNotEmpty()) tasks.removeFirst().run()
+    }
+
+    private class TestPort : NativeSessionPort {
+        val requests = mutableListOf<Request>()
+
+        override fun connectMuted(events: NativeSessionPort.Events): NativeSessionPort.Admission =
+            Request(events).also { requests.add(it) }
+
+        class Request(val events: NativeSessionPort.Events) : NativeSessionPort.Admission {
+            var cancels = 0
+            override fun cancel() { cancels++ }
+        }
+    }
+
+    private class TestOwner : NativeSessionPort.Owner {
+        var closes = 0
+        private var onClosed: (() -> Unit)? = null
+
+        override fun close(onClosed: () -> Unit) {
+            closes++
+            this.onClosed = onClosed
+        }
+
+        fun finishClose() = checkNotNull(onClosed).invoke()
+    }
+}
