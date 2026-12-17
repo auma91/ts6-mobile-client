@@ -1,6 +1,7 @@
 package org.ts6mobile.app
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -9,6 +10,26 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class PairedSpeechDriverTest {
+    @Test
+    fun lateAuthorizationAndCancelledHandoffCannotAdvance() {
+        val root = InstrumentationRegistry.getInstrumentation().targetContext.cacheDir.toPath()
+        var now = 0L
+        val files = PairedSpeechFiles(root, 1L) { now }
+        var calls = 0
+        val handoff = {
+            calls++
+            now = 1L
+            true
+        }
+        val late = runCatching { files.activeVoiceCall(handoff) }
+        assertTrue(late.exceptionOrNull() is IllegalStateException)
+        assertTrue(runCatching { files.activeVoiceCall(handoff) }.isFailure)
+        now = 0L
+        files.cancel()
+        assertTrue(runCatching { files.activeVoiceCall(handoff) }.isFailure)
+        assertTrue(calls == 1)
+    }
+
     @Test
     fun rejectsDifferentSpeechDigest() {
         assertFalse(hasStagedSpeechDigest(ByteArray(871_592) { 1 }))
