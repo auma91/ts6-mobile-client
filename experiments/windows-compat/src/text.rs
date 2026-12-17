@@ -1,4 +1,4 @@
-//! One-shot channel text probe on an already admitted tsclient-rs 0.4.0 client.
+//! One-shot text probes on an already admitted tsclient-rs 0.4.0 client.
 //!
 //! The caller owns consent, admission and teardown. Use a dedicated room with
 //! only the two consenting participants and an independently verified roster.
@@ -17,7 +17,7 @@ use tokio::sync::oneshot;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use ts6_session::ChannelId;
 use ts6_session::chat::{MAX_TEXT_BYTES, Payload};
-use ts6_session::control::{Context, Intent, SCHEMA, Target};
+use ts6_session::control::{Command, Context, Intent, SCHEMA, Snapshot, Target};
 use ts6_session::{
     chat::{self, Chat, Incoming},
     control::{Control, Outcome, Phase},
@@ -68,16 +68,43 @@ pub enum SendError {
     Unconfirmed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Channel,
+    Peer,
+}
+
+impl Mode {
+    fn matches_recipient(self, mode: i32, target: u64, channel: u64, local_slot: i32) -> bool {
+        match self {
+            Self::Channel => {
+                mode == i32::from(TextMessageTarget::Channel) && (target == 0 || target == channel)
+            }
+            Self::Peer => mode == 1 && valid_slot(local_slot) && target == local_slot as u64,
+        }
+    }
+}
+
 struct Scope<'a> {
     client: &'a Client,
     consent: RoomConsent<'a>,
+    mode: Mode,
     revision: u64,
     deadline: Instant,
-    cancel: AbortSignal,
+    cancel: Arc<AbortSignal>,
 }
 
 impl Scope<'_> {
     fn check(&self) -> Result<(), Stop> {
+        self.check_session()?;
+        if self.mode == Mode::Peer {
+            self.check_members()?;
+            self.check_session()?;
+        }
+        Ok(())
+    }
+
+    fn check_session(&self) -> Result<(), Stop> {
         if self.cancel.is_aborted() {
             return Err(Stop::Cancelled);
         }
@@ -96,6 +123,15 @@ impl Scope<'_> {
             return Err(Stop::RoomChanged);
         }
         Ok(())
+    }
+
+    fn check_members(&self) -> Result<(), Stop> {
+        let room = &self.consent;
+        let channel = room.channel.get();
+        let members = self.client.clients_in(channel);
+        matches_room(&members, channel, &room.local, &room.peer)
+            .then_some(())
+            .ok_or(Stop::RoomChanged)
     }
 
     async fn within<T>(&self, operation: impl Future<Output = T>) -> Result<T, Stop> {
@@ -126,13 +162,19 @@ impl Scope<'_> {
 struct Inbox {
     deadline: Instant,
     cancel: AbortSignal,
+    peer_slot: i32,
     peer_uid: Zeroizing<String>,
     sender: Mutex<Option<oneshot::Sender<Zeroizing<String>>>>,
 }
 
 impl Inbox {
-    fn offer(&self, text: Zeroizing<String>) {
-        if let Ok(mut slot) = self.sender.lock()
+    fn offer(&self, slot: i32, uid: &str, text: Zeroizing<String>) {
+        if slot == self.peer_slot
+            && uid == self.peer_uid.as_str()
+            && !text.is_empty()
+            && text.len() <= MAX_TEXT_BYTES
+            && !text.contains('\0')
+            && let Ok(mut slot) = self.sender.lock()
             && let Some(sender) = slot.take()
             && !self.cancel.is_aborted()
             && Instant::now() < self.deadline
@@ -144,6 +186,7 @@ impl Inbox {
 
 pub struct ChannelText<'a> {
     scope: Scope<'a>,
+    local_member: MemberId,
     peer_member: MemberId,
     projection: chat::Scope,
     inbox: Option<(Arc<Inbox>, oneshot::Receiver<Zeroizing<String>>)>,
@@ -161,6 +204,41 @@ impl<'a> ChannelText<'a> {
         deadline: Instant,
         cancel: AbortSignal,
     ) -> Result<Self, Stop> {
+        Self::open_mode(
+            client,
+            control,
+            chat,
+            consent,
+            deadline,
+            cancel,
+            Mode::Channel,
+        )
+    }
+
+    /// Explicitly opt in to direct text with the consenting peer in a dedicated
+    /// two-member test room. Before enqueueing, publish a fresh, independently
+    /// verified per-peer grant to Chat. Abort on any external loss of scope or
+    /// permission. An SDK own-permissions change also revokes this opt-in.
+    pub fn open_peer(
+        client: &'a Client,
+        control: &Control<impl Transport, impl AudioSource, impl Clock>,
+        chat: &mut Chat,
+        consent: RoomConsent<'a>,
+        deadline: Instant,
+        cancel: AbortSignal,
+    ) -> Result<Self, Stop> {
+        Self::open_mode(client, control, chat, consent, deadline, cancel, Mode::Peer)
+    }
+
+    fn open_mode(
+        client: &'a Client,
+        control: &Control<impl Transport, impl AudioSource, impl Clock>,
+        chat: &mut Chat,
+        consent: RoomConsent<'a>,
+        deadline: Instant,
+        cancel: AbortSignal,
+        mode: Mode,
+    ) -> Result<Self, Stop> {
         let state = control.snapshot();
         if state.context != consent.context
             || state.view.phase != Phase::Ready
@@ -177,11 +255,12 @@ impl<'a> ChannelText<'a> {
         let scope = Scope {
             client,
             consent,
+            mode,
             revision: client.view_revision(),
             deadline,
-            cancel,
+            cancel: Arc::new(cancel),
         };
-        scope.check()?;
+        scope.check_session()?;
         let RoomConsent {
             channel,
             local,
@@ -189,8 +268,7 @@ impl<'a> ChannelText<'a> {
             ..
         } = &scope.consent;
         let channel = channel.get();
-        let members = client.clients_in(channel);
-        let local_member = scope
+        let local_member = *scope
             .consent
             .identities
             .get(local.uid)
@@ -200,30 +278,30 @@ impl<'a> ChannelText<'a> {
             .identities
             .get(peer.uid)
             .ok_or(Stop::RoomChanged)?;
-        if *local_member == peer_member
-            || local.slot == peer.slot
-            || local.uid == peer.uid
-            || members.len() != 2
-            || !members
-                .iter()
-                .any(|info| matches_member(info, channel, local))
-            || !members
-                .iter()
-                .any(|info| matches_member(info, channel, peer))
-        {
+        if local_member == peer_member {
             return Err(Stop::RoomChanged);
         }
-        scope.check()?;
+        scope.check_members()?;
+        scope.check_session()?;
+        if mode == Mode::Peer {
+            let revoke = Arc::downgrade(&scope.cancel);
+            client.on_own_permissions_changed(Arc::new(move |_| {
+                if let Some(cancel) = revoke.upgrade() {
+                    cancel.abort();
+                }
+            }));
+        }
         // Subscribe before handing off a send so a fast reply cannot be lost.
         let (sender, receiver) = oneshot::channel();
         let inbox = Arc::new(Inbox {
             deadline,
-            cancel: scope.cancel.clone(),
+            cancel: scope.cancel.as_ref().clone(),
+            peer_slot: peer.slot,
             peer_uid: Zeroizing::new(peer.uid.to_owned()),
             sender: Mutex::new(Some(sender)),
         });
         let weak_inbox = Arc::downgrade(&inbox);
-        let peer_slot = peer.slot;
+        let local_slot = local.slot;
         client.on_text_message(Arc::new(move |event| {
             let Event::TextMessage(message) = event else {
                 return;
@@ -232,21 +310,15 @@ impl<'a> ChannelText<'a> {
             let Some(inbox) = weak_inbox.upgrade() else {
                 return;
             };
-            if message.target_mode == i32::from(TextMessageTarget::Channel)
-                && (message.target_id == 0 || message.target_id == channel)
-                && message.invoker_id == peer_slot
-                && message.invoker_uid == inbox.peer_uid.as_str()
-                && !text.is_empty()
-                && text.len() <= MAX_TEXT_BYTES
-                && !text.contains('\0')
-            {
-                inbox.offer(text);
+            if mode.matches_recipient(message.target_mode, message.target_id, channel, local_slot) {
+                inbox.offer(message.invoker_id, &message.invoker_uid, text);
             }
         }));
 
         scope.check()?;
         Ok(Self {
             scope,
+            local_member,
             peer_member,
             projection,
             inbox: Some((inbox, receiver)),
@@ -274,7 +346,10 @@ impl<'a> ChannelText<'a> {
             sequence,
             Incoming {
                 sender: self.peer_member.0,
-                recipient: Target::Channel(self.scope.consent.channel),
+                recipient: match self.scope.mode {
+                    Mode::Channel => Target::Channel(self.scope.consent.channel),
+                    Mode::Peer => Target::Peer(self.local_member.0),
+                },
                 text: text.as_str(),
                 echo: None,
             },
@@ -297,26 +372,18 @@ impl<'a> ChannelText<'a> {
         }
         self.scope.check().map_err(SendError::Stopped)?;
         let command = payload.command();
+        let mode = self.scope.mode;
+        let target = match mode {
+            Mode::Channel => Target::Channel(self.scope.consent.channel),
+            Mode::Peer => Target::Peer(self.peer_member.0),
+        };
         control.tick();
-        if !control
-            .snapshot()
-            .view
-            .message
-            .is_some_and(|r| r.command == command && r.outcome == Outcome::Pending)
-            || chat.sync(control) != Ok(self.projection)
-            || !chat.can_send_channel(self.projection)
-            || command.schema != SCHEMA
-            || command.context != self.scope.consent.context
-            || !matches!(
-                command.intent,
-                Intent::Send { target: Target::Channel(channel), .. }
-                    if channel == self.scope.consent.channel
-            )
+        if command.context != self.scope.consent.context
+            || !handoff_allowed(control, chat, self.projection, command, target)
         {
             return Err(SendError::InvalidPayload);
         }
-        let text = payload.text();
-        let line = channel_command(text)?;
+        let line = text_command(mode, self.scope.consent.peer.slot, payload.text())?;
         drop(payload);
         self.scope.check().map_err(SendError::Stopped)?;
         self.send_used = true;
@@ -330,15 +397,11 @@ impl<'a> ChannelText<'a> {
             .within(poll_fn(|cx| {
                 // The SDK throttle may suspend. Expire a due receipt before each poll.
                 control.tick();
-                if !control
-                    .snapshot()
-                    .view
-                    .message
-                    .is_some_and(|r| r.command == command && r.outcome == Outcome::Pending)
-                {
-                    return Poll::Ready(Err(tsclient_rs::Error::NotConnected));
-                }
-                if self.scope.check().is_err() {
+                let allowed = match mode {
+                    Mode::Channel => pending_message(control.snapshot(), command),
+                    Mode::Peer => handoff_allowed(control, chat, self.projection, command, target),
+                };
+                if !allowed || self.scope.check().is_err() {
                     return Poll::Ready(Err(tsclient_rs::Error::NotConnected));
                 }
                 send.as_mut().poll(cx)
@@ -351,15 +414,65 @@ impl<'a> ChannelText<'a> {
     }
 }
 
+fn pending_message(state: Snapshot, command: Command) -> bool {
+    state
+        .view
+        .message
+        .is_some_and(|receipt| receipt.command == command && receipt.outcome == Outcome::Pending)
+}
+
+fn handoff_allowed(
+    control: &Control<impl Transport, impl AudioSource, impl Clock>,
+    chat: &mut Chat,
+    projection: chat::Scope,
+    command: Command,
+    target: Target,
+) -> bool {
+    let state = control.snapshot();
+    command.schema == SCHEMA
+        && command.context == state.context
+        && matches!(command.intent, Intent::Send { target: actual, .. } if actual == target)
+        && pending_message(state, command)
+        && chat.sync(control) == Ok(projection)
+        && match target {
+            Target::Channel(_) => chat.can_send_channel(projection),
+            Target::Peer(peer) => chat.can_send_peer(projection, peer),
+            Target::Server => false,
+        }
+}
+
+fn matches_room(
+    members: &[ClientInfo],
+    channel: u64,
+    local: &Member<'_>,
+    peer: &Member<'_>,
+) -> bool {
+    let has_member = |member| {
+        members
+            .iter()
+            .any(|info| matches_member(info, channel, member))
+    };
+    local.slot != peer.slot
+        && local.uid != peer.uid
+        && members.len() == 2
+        && has_member(local)
+        && has_member(peer)
+}
+
+fn valid_slot(slot: i32) -> bool {
+    (1..=i32::from(u16::MAX)).contains(&slot)
+}
+
 fn matches_member(info: &ClientInfo, channel: u64, member: &Member<'_>) -> bool {
-    member.slot > 0
+    valid_slot(member.slot)
         && !member.uid.is_empty()
         && info.id == member.slot
         && info.channel_id == channel
         && info.r#type == i32::from(ClientType::Voice)
         && info.uid.as_deref() == Some(member.uid)
 }
-fn channel_command(text: &str) -> Result<Zeroizing<String>, SendError> {
+
+fn text_command(mode: Mode, peer_slot: i32, text: &str) -> Result<Zeroizing<String>, SendError> {
     if text.is_empty()
         || text.len() > MAX_TEXT_BYTES
         || text.chars().any(|ch| {
@@ -370,10 +483,14 @@ fn channel_command(text: &str) -> Result<Zeroizing<String>, SendError> {
     }
 
     let escaped = Zeroizing::new(tsclient_rs::escape(text).0);
-    let line = Zeroizing::new(format!(
-        "sendtextmessage targetmode=2 msg={}",
-        escaped.as_str()
-    ));
+    let line = Zeroizing::new(match mode {
+        Mode::Channel => format!("sendtextmessage targetmode=2 msg={}", escaped.as_str()),
+        Mode::Peer if valid_slot(peer_slot) => format!(
+            "sendtextmessage targetmode=1 target={peer_slot} msg={}",
+            escaped.as_str()
+        ),
+        Mode::Peer => return Err(SendError::InvalidPayload),
+    });
     drop(escaped);
 
     Ok(line)
@@ -381,42 +498,183 @@ fn channel_command(text: &str) -> Result<Zeroizing<String>, SendError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use ts6_session::chat::{Membership, Payloads, Peer};
+    use ts6_session::control::{ACK_TIMEOUT_MS, Capability, Error, Evidence};
+    use ts6_session::ports::mock::{MockAudio, MockKey};
+
     #[test]
-    fn expired_or_cancelled_inbox_drops_late_text() {
-        for cancel_first in [true, false] {
+    fn inbox_accepts_only_one_current_message_from_the_bound_peer() {
+        for (cancel_first, expired) in [(true, false), (false, true), (false, false)] {
             let cancel = AbortSignal::new();
-            let deadline = if cancel_first {
+            if cancel_first {
                 cancel.abort();
-                Instant::now() + Duration::from_secs(30)
-            } else {
+            }
+            let deadline = if expired {
                 Instant::now()
+            } else {
+                Instant::now() + Duration::from_secs(30)
             };
             let (sender, mut rx) = oneshot::channel();
             let inbox = Inbox {
                 cancel,
                 deadline,
-                peer_uid: Zeroizing::new(String::new()),
+                peer_slot: 2,
+                peer_uid: Zeroizing::new("peer".to_owned()),
                 sender: Mutex::new(Some(sender)),
             };
-            inbox.offer(Zeroizing::new("late".to_owned()));
-            assert!(matches!(
-                rx.try_recv(),
-                Err(oneshot::error::TryRecvError::Closed)
-            ));
+            inbox.offer(3, "peer", Zeroizing::new("wrong slot".to_owned()));
+            inbox.offer(2, "other", Zeroizing::new("wrong UID".to_owned()));
+            inbox.offer(2, "peer", Zeroizing::new("direct".to_owned()));
+            inbox.offer(2, "peer", Zeroizing::new("duplicate".to_owned()));
+            if cancel_first || expired {
+                assert!(matches!(
+                    rx.try_recv(),
+                    Err(oneshot::error::TryRecvError::Closed)
+                ));
+            } else {
+                assert_eq!(rx.try_recv().unwrap().as_str(), "direct");
+            }
         }
     }
 
     #[test]
     fn channel_text_cannot_add_a_command_or_another_target() {
+        let text = "A |targetmode=3\nB\\";
         assert_eq!(
-            channel_command("A |targetmode=3\nB\\").unwrap().as_str(),
+            text_command(Mode::Channel, 0, text).unwrap().as_str(),
             r"sendtextmessage targetmode=2 msg=A\s\ptargetmode=3\nB\\"
         );
         for text in ["", "\0", "\u{1b}", &"x".repeat(MAX_TEXT_BYTES + 1)] {
             assert!(matches!(
-                channel_command(text),
+                text_command(Mode::Channel, 0, text),
                 Err(SendError::InvalidPayload)
             ));
         }
+        assert_eq!(
+            text_command(Mode::Peer, 17, text).unwrap().as_str(),
+            r"sendtextmessage targetmode=1 target=17 msg=A\s\ptargetmode=3\nB\\"
+        );
+        for slot in [-1, 0, 65536] {
+            assert!(text_command(Mode::Peer, slot, "x").is_err());
+        }
+    }
+
+    #[test]
+    fn peer_text_requires_direct_mode_and_own_slot() {
+        assert!(Mode::Peer.matches_recipient(1, 12, 30, 12));
+        for (mode, target) in [(1, 0), (1, 17), (2, 30), (2, 12)] {
+            assert!(!Mode::Peer.matches_recipient(mode, target, 30, 12));
+        }
+    }
+
+    #[test]
+    fn peer_binding_rejects_reused_slots_and_a_third_member() {
+        let [local, peer] = [(12, "local"), (17, "peer")].map(|(slot, uid)| Member { slot, uid });
+        let row = |id, uid: &str| ClientInfo {
+            id,
+            channel_id: 30,
+            r#type: i32::from(ClientType::Voice),
+            uid: Some(uid.into()),
+            ..Default::default()
+        };
+        let mut rows = vec![row(12, "local"), row(17, "peer")];
+        assert!(matches_room(&rows, 30, &local, &peer));
+        rows[1] = row(17, "other");
+        assert!(!matches_room(&rows, 30, &local, &peer));
+        rows[1] = row(18, "peer");
+        assert!(!matches_room(&rows, 30, &local, &peer));
+        rows[1] = row(17, "peer");
+        rows.push(row(18, "other"));
+        assert!(!matches_room(&rows, 30, &local, &peer));
+    }
+
+    struct Outbox(Payloads);
+
+    impl Transport for Outbox {
+        fn enqueue(&mut self, command: Command) -> Result<(), Error> {
+            self.0.take(command).map(drop).ok_or(Error::WrongTarget)
+        }
+
+        fn complete(&mut self, _: Context, _: NonZeroU64) {}
+        fn cancel(&mut self, _: Context, _: NonZeroU64) {}
+        fn disconnect(&mut self, _: Context) {}
+    }
+
+    struct TestClock<'a>(&'a Cell<u64>);
+
+    impl Clock for TestClock<'_> {
+        fn now_ms(&self) -> u64 {
+            self.0.get()
+        }
+    }
+
+    #[test]
+    fn peer_handoff_rechecks_exact_command_grant_and_pending_receipt() {
+        let id = |n| NonZeroU64::new(n).unwrap();
+        let (local, peer, other, room) = (id(10), id(11), id(12), id(30));
+        let keys = MockKey {
+            server: id(1),
+            identity: id(2),
+            locked: false,
+        };
+        let context = Context::new(keys.server, keys.identity, id(1));
+        let now = Cell::new(0);
+        let payloads = Payloads::default();
+        let outbox = Outbox(payloads.clone());
+        let audio = MockAudio::default();
+        let mut control =
+            Control::ready(context, room, &keys, outbox, audio, TestClock(&now)).unwrap();
+        let mut chat = Chat::new(&control, payloads);
+        let scope = chat.sync(&control).unwrap();
+        let allowed = Capability::Available(Evidence::Synthetic);
+        let access = |chat: &mut Chat, control: &_, sequence, send_private| {
+            chat.replace_membership(
+                control,
+                scope,
+                id(sequence),
+                Membership {
+                    local,
+                    peers: &[Peer {
+                        uid: peer,
+                        channel: Some(room),
+                        send_private,
+                    }],
+                    send_server: Capability::Unknown,
+                    send_channel: allowed,
+                },
+            )
+            .unwrap();
+        };
+        access(&mut chat, &control, 1, allowed);
+        let target = Target::Peer(peer);
+        let draft = chat.draft(&control, scope, target, "direct").unwrap();
+        chat.send(&mut control, draft, id(1)).unwrap();
+        let command = chat.attempts().next().unwrap().payload().command();
+        let current =
+            |control: &_, chat: &mut Chat| handoff_allowed(control, chat, scope, command, target);
+        assert!(current(&control, &mut chat));
+        for wrong in [Target::Peer(other), Target::Channel(room)] {
+            let intent = Intent::Send {
+                target: wrong,
+                draft,
+            };
+            let changed = Command { intent, ..command };
+            assert!(!handoff_allowed(&control, &mut chat, scope, changed, wrong));
+            assert!(!handoff_allowed(&control, &mut chat, scope, command, wrong));
+        }
+        access(&mut chat, &control, 2, Capability::Unknown);
+        assert!(!current(&control, &mut chat));
+        access(&mut chat, &control, 3, allowed);
+        assert!(current(&control, &mut chat));
+        now.set(ACK_TIMEOUT_MS);
+        control.tick();
+        assert!(!current(&control, &mut chat));
+        chat.sync(&control).unwrap();
+        let attempt = chat.attempts().next().unwrap();
+        assert_eq!(attempt.outcome(), Outcome::Uncertain);
+        let replay = chat.send(&mut control, draft, id(2));
+        assert_eq!(replay, Err(Error::WrongTarget.into()));
+        assert_eq!(chat.attempts().count(), 1);
     }
 }

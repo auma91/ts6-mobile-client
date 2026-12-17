@@ -504,6 +504,17 @@ impl Chat {
                 .is_some_and(|access| require_permission(access.send_channel).is_ok())
     }
 
+    /// Read send authority for an exact stable peer in the last synchronized
+    /// membership. Call sync first and refresh after membership changes.
+    pub fn can_send_peer(&self, scope: Scope, peer: Id) -> bool {
+        self.scope == scope
+            && scope.channel.is_some()
+            && self
+                .access
+                .as_ref()
+                .is_some_and(|access| access.require_peer_send(peer).is_ok())
+    }
+
     /// Create a single-use draft with immutable text and target. The caller can
     /// read or discard a stale draft and must select a fresh scope to compose again.
     pub fn draft<T: Transport, A: AudioSource, C: Clock>(
@@ -573,18 +584,11 @@ impl Chat {
             return Err(control::Error::Busy.into());
         }
         let access = self.access.as_ref().ok_or(control::Error::Unverified)?;
-        let permission = match draft.target {
-            Target::Server => access.send_server,
-            Target::Channel(_) => access.send_channel,
-            Target::Peer(uid) => {
-                access
-                    .peers
-                    .get(&uid)
-                    .ok_or(control::Error::WrongTarget)?
-                    .send_private
-            }
-        };
-        require_permission(permission)?;
+        match draft.target {
+            Target::Server => require_permission(access.send_server)?,
+            Target::Channel(_) => require_permission(access.send_channel)?,
+            Target::Peer(uid) => access.require_peer_send(uid)?,
+        }
         let command = Command {
             schema: control::SCHEMA,
             context: self.cursor.context,
@@ -798,6 +802,11 @@ impl Chat {
 }
 
 impl Access {
+    fn require_peer_send(&self, uid: Id) -> Result<(), Error> {
+        let peer = self.peers.get(&uid).ok_or(control::Error::WrongTarget)?;
+        require_permission(peer.send_private)
+    }
+
     fn conversation(
         &self,
         channel: ChannelId,
