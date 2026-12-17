@@ -1,18 +1,17 @@
 #![forbid(unsafe_code)]
 use std::{
     ffi::OsString,
-    io::{self, Read},
+    io::{self, IsTerminal, Read},
     net::{Ipv4Addr, SocketAddr},
     num::NonZeroU64,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 use tokio::time::timeout;
 use ts6_connection_probe::direct::{Direct, parse_port};
 use ts6_session::{ports::Clock, transport::Attempt};
-use tsclient_rs::{
-    AbortSignal, AddrResolver, Client, ClientOptions, ClientStatus, ClientUpdateProperties, Error,
-    ResolvedAddr, ViewStatus, generate_identity,
-};
+use tsclient_rs::{AbortSignal, Client, ClientStatus, Error, Event, ViewStatus};
+use windows_compat::connection::{self, Milestone, Mute, disposable};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy)]
@@ -63,130 +62,26 @@ fn destination(text: &str, profile: Profile) -> Option<SocketAddr> {
     (preview.endpoint() == target).then_some(target)
 }
 
-// No SRV, nickname search, TSDNS, redirect or second candidate.
-struct ExactPeer(SocketAddr);
-#[async_trait::async_trait]
-impl AddrResolver for ExactPeer {
-    async fn resolve(
-        &self,
-        addr: &str,
-        _: Option<&AbortSignal>,
-    ) -> Result<Vec<ResolvedAddr>, Error> {
-        if addr != self.0.to_string() {
-            return Err(Error::NotConnected);
-        }
-        Ok(vec![ResolvedAddr {
-            addr: self.0.to_string(),
-            source: "direct".into(),
-            expiry: Instant::now() + Duration::from_secs(15),
-        }])
-    }
-}
-
-fn describe(e: Error) -> &'static str {
-    match e {
-        Error::Handshake(_) => "handshake",
-        Error::CryptoInit(_) => "crypto",
-        Error::ServerError { .. } => "server",
-        Error::CommandTimeout { .. } => "command-timeout",
-        Error::NotConnected => "disconnected",
-        Error::InvalidAddress(_) => "invalid-address",
-        Error::Removed(_) => "removed",
-        _ => "transport",
-    }
-}
 mod channel;
 mod discover;
 mod lab;
 mod state;
-use std::io::IsTerminal;
-use std::sync::{
-    Arc,
-    atomic::{AtomicI32, Ordering},
-};
-use tsclient_rs::{Event, Patch};
 type Run = Result<(), &'static str>;
 
-#[derive(Default, Clone)]
-struct Mute(Arc<AtomicI32>);
-impl Mute {
-    fn install(&self, client: &Client) {
-        let seen = self.0.clone();
-        client.on_client_updated(Arc::new(move |event| {
-            if let Event::ClientUpdated(change) = event
-                && change.id > 0
-                && matches!(change.changes.input_muted, Patch::Set(true))
-            {
-                let _ = seen.compare_exchange(
-                    change.id,
-                    -change.id,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-            }
-        }));
-    }
-    async fn observe(&self, client: &Client, me: i32, room: NonZeroU64) -> Run {
-        self.0.store(me, Ordering::Release);
-        client
-            .update_client(&ClientUpdateProperties {
-                input_muted: Some(true),
-                input_hardware: Some(false),
-                output_hardware: Some(false),
-                ..Default::default()
-            })
-            .await
-            .map_err(describe)?;
-        println!("mute_update=true");
-        timeout(Duration::from_millis(1600), async {
-            loop {
-                if client.status() != ClientStatus::Connected
-                    || client.view_status() != ViewStatus::Live
-                    || client.channel_id() != room.get()
-                    || client.client_id() != me
-                {
-                    return Err("mute_scope");
-                }
-                if client.self_client().is_some_and(|c| {
-                    c.id == me && c.channel_id == room.get() && c.input_muted == Some(true)
-                }) {
-                    println!(
-                        "own_mute_seen=true update_event={}",
-                        self.0.load(Ordering::Acquire) == -me
-                    );
-                    return Ok(());
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .map_err(|_| "mute_timeout")?
+fn report(milestone: Milestone) {
+    match milestone {
+        Milestone::Connecting => println!("step=connect"),
+        Milestone::Login { major } => println!("login=true major={major}"),
+        Milestone::Welcome => println!("welcome=true"),
+        Milestone::MuteUpdate => println!("mute_update=true"),
+        Milestone::MuteSeen { update_event } => {
+            println!("own_mute_seen=true update_event={update_event}")
+        }
     }
 }
 
 async fn welcome(client: &mut Client) -> Run {
-    println!("step=connect");
-    client.connect().await.map_err(describe)?;
-    client.wait_connected(None).await.map_err(describe)?;
-    if client.status() != ClientStatus::Connected {
-        return Err("disconnected");
-    }
-    let caps = client.server_capabilities();
-    let major = match caps.major {
-        3 => 3,
-        6 => 6,
-        _ => 0,
-    };
-    println!("login=true major={major}");
-    if caps.host_message_mode == 3 {
-        return Err("host_quit");
-    }
-    client.wait_view_ready(None).await.map_err(describe)?;
-    if client.view_status() != ViewStatus::Live {
-        return Err("view");
-    }
-    println!("welcome=true");
-    Ok(())
+    connection::welcome(client, report).await
 }
 
 fn read(input: impl Read) -> Option<(SocketAddr, Zeroizing<String>)> {
@@ -210,38 +105,13 @@ fn credentials(record: &str, profile: Profile) -> Option<(SocketAddr, Zeroizing<
         return None;
     }
     let (address, secret) = record.split_once('\n')?;
-    if secret.is_empty() || secret.len() > 1024 || secret.chars().any(char::is_control) {
+    if !connection::valid_password(secret) {
         return None;
     }
     Some((
         destination(address, profile)?,
         Zeroizing::new(secret.to_owned()),
     ))
-}
-
-fn disposable(
-    peer: SocketAddr,
-    mut secret: Zeroizing<String>,
-) -> Option<(Client, NonZeroU64, Mute)> {
-    let mut bytes = [0u8; 11];
-    getrandom::getrandom(&mut bytes).ok()?;
-    let handle = NonZeroU64::new(u64::from_be_bytes(bytes[3..].try_into().ok()?))?;
-    let nick = format!("Rust-Test-{:02x}{:02x}{:02x}", bytes[0], bytes[1], bytes[2]);
-    // Explicit private compatibility mode. SDK identification and normal SDK
-    // verification only. No persisted identity, capture, relay, files or retries.
-    let opts = ClientOptions {
-        resolver: Some(Box::new(ExactPeer(peer))),
-        reconnect: None,
-        server_password: Some(std::mem::take(&mut *secret)),
-        ..Default::default()
-    };
-    // The SDK may fall back to the original destination after resolution.
-    // Give it the same numeric peer that ExactPeer allows.
-    let client = Client::new(generate_identity(8), peer.to_string(), nick, opts);
-    let mute = Mute::default();
-    mute.install(&client);
-
-    Some((client, handle, mute))
 }
 
 async fn close(client: &mut Client) -> bool {
@@ -396,8 +266,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn loopback_port_and_resolver_allow_only_one_numeric_peer() {
+    #[test]
+    fn loopback_accepts_only_canonical_port_input() {
         for (port, expected) in [("1", 1), ("9987", 9987), ("65535", 65535)] {
             assert_eq!(
                 destination(port, Profile::LoopbackOnly),
@@ -422,38 +292,14 @@ mod tests {
         ] {
             assert!(destination(invalid, Profile::LoopbackOnly).is_none());
         }
-
-        let peer = destination("9987", Profile::LoopbackOnly).unwrap();
-        let resolver = ExactPeer(peer);
-        let original = peer.to_string();
-        let matching = resolver.resolve(&original, None).await.unwrap();
-        assert_eq!(matching.len(), 1);
-        assert_eq!(matching[0].addr, original);
-        assert_eq!(original, "127.0.0.1:9987");
-        for other in [
-            "9987",
-            "localhost:9987",
-            "127.0.0.1:9988",
-            "127.0.0.2:9987",
-            "192.0.2.2:9987",
-            "[::1]:9987",
-        ] {
-            assert!(resolver.resolve(other, None).await.is_err());
-        }
     }
 
-    #[tokio::test]
-    async fn only_selected_numeric_peer() {
-        let target = destination("192.0.2.2:9987", Profile::Direct).unwrap();
-        let resolver = ExactPeer(target);
-        assert!(resolver.resolve("192.0.2.2:9988", None).await.is_err());
+    #[test]
+    fn direct_accepts_only_canonical_non_loopback_ipv4() {
+        let direct = "192.0.2.2:9987";
         assert_eq!(
-            resolver
-                .resolve(&target.to_string(), None)
-                .await
-                .unwrap()
-                .len(),
-            1
+            destination(direct, Profile::Direct),
+            Some(direct.parse().unwrap())
         );
         for addr in [
             "localhost:9987",
