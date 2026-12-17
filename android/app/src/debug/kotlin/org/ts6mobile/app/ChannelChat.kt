@@ -17,10 +17,11 @@ internal interface ChannelTextPort {
 /**
  * One explicitly enabled lab exchange on an already admitted current channel.
  * The port belongs exclusively to this attempt. Rust owns routing, permissions, peer checks
- * and history. The connection owner must retire that port on stop or a placement change.
+ * and history. The connection owner must close this controller before retiring its port
+ * on stop, a placement change, or a membership change in the same channel.
  *
- * Call submit, poll and close on the UI thread. [worker] must enqueue off that thread,
- * and [ui] must enqueue on it. Create a fresh controller and port for each admission.
+ * Call submit, poll, close and [retireForMembershipChange] on the UI thread. [worker] enqueues off
+ * that thread and [ui] enqueues on it. Create a fresh controller and port for each admission.
  */
 internal class ChannelChat(
     private val epoch: Long,
@@ -46,6 +47,10 @@ internal class ChannelChat(
         data object ReceiveUncertain : Result
     }
 
+    private class Dispatch {
+        var claimed = false // Accessed under this dispatch's monitor.
+    }
+
     private sealed interface State {
         data object Ready : State
         data object AwaitingRemote : State
@@ -53,9 +58,10 @@ internal class ChannelChat(
         data object Finished : State
         data object Closed : State
 
-        sealed interface Pending : State {
-            class Send(val requestId: Long, val text: String) : Pending
-            data object Poll : Pending
+        sealed class Pending : State {
+            val dispatch = Dispatch()
+            class Send(val requestId: Long, val text: String) : Pending()
+            class Poll : Pending()
         }
 
         class Completed(val next: State, val result: Result? = null) : State
@@ -66,8 +72,8 @@ internal class ChannelChat(
     )
 
     /**
-     * True means queued. The first valid submission consumes this attempt, including if
-     * dispatch is refused. Request IDs are positive and single-use within the attempt.
+     * True means queued or already claimed by the worker. The first valid submission
+     * consumes this attempt even if dispatch is refused. Use a positive request ID.
      */
     fun submit(epoch: Long, channel: Long, requestId: Long, text: String): Boolean {
         if (epoch != this.epoch || channel != this.channel || requestId <= 0 ||
@@ -79,7 +85,7 @@ internal class ChannelChat(
     /** Queue at most one read. Poll again explicitly after an empty read reaches the UI queue. */
     fun poll(epoch: Long, channel: Long): Boolean {
         if (epoch != this.epoch || channel != this.channel) return false
-        return enqueue(State.AwaitingRemote, State.Pending.Poll)
+        return enqueue(State.AwaitingRemote, State.Pending.Poll())
     }
 
     /** Discard pending work and results. An already claimed call can finish on its old port. */
@@ -87,24 +93,36 @@ internal class ChannelChat(
         state.set(State.Closed)
     }
 
+    /** Close before applying changed membership, including when epoch and channel are unchanged. */
+    fun retireForMembershipChange() = close()
+
     private fun enqueue(expected: State, pending: State.Pending): Boolean {
         if (!state.compareAndSet(expected, pending)) return false
+        val dispatch = pending.dispatch
         return try {
-            worker.execute(::runPending)
+            worker.execute { runPending(dispatch) }
             true
         } catch (_: RejectedExecutionException) {
-            val next = if (pending is State.Pending.Send) State.Finished else expected
-            state.compareAndSet(pending, next)
-            false
+            synchronized(dispatch) {
+                if (dispatch.claimed) true else {
+                    val next = if (pending is State.Pending.Send) State.Finished else expected
+                    state.compareAndSet(pending, next)
+                    false
+                }
+            }
         }
     }
 
-    private fun runPending() {
-        val pending = state.get() as? State.Pending ?: return
-        if (!state.compareAndSet(pending, State.Running)) return
+    private fun runPending(dispatch: Dispatch) {
+        val pending = synchronized(dispatch) {
+            val queued = state.get() as? State.Pending ?: return
+            if (queued.dispatch !== dispatch || !state.compareAndSet(queued, State.Running)) return
+            dispatch.claimed = true
+            queued
+        }
         val completed = when (pending) {
             is State.Pending.Send -> send(pending)
-            State.Pending.Poll -> receive()
+            is State.Pending.Poll -> receive()
         }
         if (!state.compareAndSet(State.Running, completed)) return
         try {

@@ -136,12 +136,22 @@ class ChannelChatTest {
         replacement.close()
         ui.runNext()
         assertEquals(1, results.size)
+    }
 
-        val receiving = chat(TestPort().also { it.receive = { "old remote response" } })
-        submitAndDrain(receiving)
-        assertTrue(receiving.poll(Epoch, Channel))
+    @Test
+    fun sameRoomMembershipChangeFencesAQueuedRemoteMessage() {
+        port.receive = { "old remote response" }
+        submitAndDrain(chat)
+        assertTrue(chat.poll(Epoch, Channel))
         worker.runNext()
-        receiving.close()
+        assertEquals(1, port.takes)
+
+        chat.retireForMembershipChange()
+        val replacement = chat(TestPort())
+        assertTrue(replacement.submit(Epoch, Channel, Request, "new membership"))
+        worker.runNext()
+        ui.runNext()
+        assertEquals(1, results.size)
         ui.runNext()
         assertEquals(2, results.size)
         assertTrue(results.all { it is Result.SendOutcome })
@@ -209,6 +219,38 @@ class ChannelChatTest {
     }
 
     @Test
+    fun rejectionAfterWorkerClaimStillReportsOwnership() {
+        val attempt = chat(port, executor = Executor { task ->
+            task.run()
+            throw RejectedExecutionException()
+        })
+        assertTrue(attempt.submit(Epoch, Channel, Request, "claimed"))
+        assertFalse(attempt.submit(Epoch, Channel, Request, "replay"))
+        ui.runNext()
+        assertEquals(listOf("claimed"), port.sent)
+        assertEquals(listOf(Result.SendOutcome(Request, SendStatus.LOCALLY_ACCEPTED)), results)
+    }
+
+    @Test
+    fun unclaimedRejectedPollCannotTakeTheNextPollsWork() {
+        var reject = false
+        val attempt = chat(port, executor = Executor { task ->
+            worker.execute(task)
+            if (reject) throw RejectedExecutionException()
+        })
+        submitAndDrain(attempt)
+        reject = true
+        assertFalse(attempt.poll(Epoch, Channel))
+        reject = false
+        assertTrue(attempt.poll(Epoch, Channel))
+        worker.runNext()
+        assertEquals(0, port.takes)
+        worker.runNext()
+        ui.runNext()
+        assertEquals(1, port.takes)
+    }
+
+    @Test
     fun resultDiagnosticsOmitHandlesAndText() {
         assertFalse(Result.SendOutcome(Request, SendStatus.UNCERTAIN).toString().contains(Request.toString()))
         assertFalse(Result.RemoteReceived("synthetic content").toString().contains("synthetic content"))
@@ -237,7 +279,8 @@ class ChannelChatTest {
         enabled: Boolean = true,
         epoch: Long = Epoch,
         channel: Long = Channel,
-    ) = ChannelChat(epoch, channel, enabled, port, worker, ui) { e, c, result ->
+        executor: Executor = worker,
+    ) = ChannelChat(epoch, channel, enabled, port, executor, ui) { e, c, result ->
         delivered.add(Triple(e, c, result))
     }
 
