@@ -1,0 +1,489 @@
+//! One-use worker control for the private paired lab.
+
+use super::{ChatError, ChatPair};
+use crate::{
+    admitted::{MutedSnapshot, number},
+    lab_policy::Placement,
+    text::{
+        Member, PairSide, Stop,
+        pair::{CHALLENGE, REPLY},
+    },
+};
+use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::{future::Future, num::NonZeroU64, pin::pin, sync::Mutex, time::Duration};
+use tokio::{
+    sync::oneshot,
+    time::{Instant, sleep, sleep_until},
+};
+use tsclient_rs::{AbortSignal, ClientType};
+use zeroize::{Zeroize, Zeroizing};
+
+const VIEW_CHECK: Duration = Duration::from_millis(50);
+
+// The trusted harness relays a digest from the other disposable client over
+// a private channel. No raw UID or slot crosses the application boundary.
+type Proof = [u8; 32];
+
+struct PrivateChatIdentity {
+    uid: Zeroizing<String>,
+    slot: i32,
+}
+
+impl PrivateChatIdentity {
+    fn proof(&self) -> Proof {
+        Sha256::new()
+            .chain_update(b"paired-native-chat-v1\0")
+            .chain_update(self.slot.to_be_bytes())
+            .chain_update(self.uid.as_bytes())
+            .finalize()
+            .into()
+    }
+
+    fn valid(&self) -> bool {
+        (1..=i32::from(u16::MAX)).contains(&self.slot)
+            && !self.uid.is_empty()
+            && self.uid.len() <= 128
+            && self.uid.bytes().all(|byte| byte.is_ascii_graphic())
+    }
+}
+
+#[cfg_attr(feature = "paired-ffi", derive(uniffi::Record))]
+pub struct ChatReady {
+    pub snapshot: MutedSnapshot,
+    pub peer: i64,
+}
+
+pub struct ChatReception {
+    pub peer: i64,
+    pub received_text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatControlError {
+    Stopped,
+    Deadline,
+    Closed,
+    OutOfOrder,
+    InvalidPeer,
+    InvalidMessage,
+    Scope,
+    Pair(ChatError),
+}
+
+struct SendRequest {
+    expected: &'static str,
+    grant: oneshot::Sender<()>,
+}
+
+type ReadyNotice = (ChatReady, SendRequest);
+type Outcome = Result<ChatReception, ChatControlError>;
+
+/// Single consumer. Blocking waits are for a thread outside the UI and Tokio.
+/// Stop stays available while the consumer waits.
+pub struct ChatCaller {
+    cancel: AbortSignal,
+    // The owner also aborts on normal completion. Only explicit Stop hides success.
+    stop_requested: AtomicBool,
+    identity: Mutex<Option<oneshot::Receiver<Proof>>>,
+    peer: Mutex<Option<oneshot::Sender<Proof>>>,
+    ready: Mutex<Option<oneshot::Receiver<ReadyNotice>>>,
+    request: Mutex<Option<SendRequest>>,
+    outcome: Mutex<Option<oneshot::Receiver<Outcome>>>,
+}
+
+pub struct ChatOwner {
+    cancel: AbortSignal,
+    handshake: Handshake,
+    outcome: oneshot::Sender<Outcome>,
+}
+
+struct Handshake {
+    identity: oneshot::Sender<Proof>,
+    peer: oneshot::Receiver<Proof>,
+    ready: oneshot::Sender<ReadyNotice>,
+}
+
+pub fn chat_control() -> (ChatCaller, ChatOwner) {
+    let cancel = AbortSignal::new();
+    let (identity, caller_identity) = oneshot::channel();
+    let (caller_peer, peer) = oneshot::channel();
+    let (ready, caller_ready) = oneshot::channel();
+    let (outcome, caller_outcome) = oneshot::channel();
+    (
+        ChatCaller {
+            cancel: cancel.clone(),
+            stop_requested: AtomicBool::new(false),
+            identity: Mutex::new(Some(caller_identity)),
+            peer: Mutex::new(Some(caller_peer)),
+            ready: Mutex::new(Some(caller_ready)),
+            request: Mutex::new(None),
+            outcome: Mutex::new(Some(caller_outcome)),
+        },
+        ChatOwner {
+            cancel,
+            handshake: Handshake {
+                identity,
+                peer,
+                ready,
+            },
+            outcome,
+        },
+    )
+}
+
+impl ChatCaller {
+    pub fn await_pair_proof(&self) -> Result<Proof, ChatControlError> {
+        self.check_running()?;
+        let identity = receive(&self.identity)?;
+        self.check_running()?;
+        Ok(identity)
+    }
+
+    pub fn supply_peer(&self, peer: Proof) -> Result<(), ChatControlError> {
+        self.check_running()?;
+        let sender = take(&self.peer)?;
+        sender.send(peer).map_err(|_| ChatControlError::Closed)
+    }
+
+    pub fn await_ready(&self) -> Result<ChatReady, ChatControlError> {
+        self.check_running()?;
+        let (ready, request) = receive(&self.ready)?;
+        self.check_running()?;
+        *self.request.lock().map_err(|_| ChatControlError::Closed)? = Some(request);
+        Ok(ready)
+    }
+
+    /// The harness releases this only after both endpoints report readiness.
+    pub fn request_send(&self, text: &str) -> Result<(), ChatControlError> {
+        self.check_running()?;
+        let request = take(&self.request)?;
+        if text != request.expected {
+            self.request_stop();
+            return Err(ChatControlError::InvalidMessage);
+        }
+        request.grant.send(()).map_err(|_| ChatControlError::Closed)
+    }
+
+    /// Wait for the worker's result, including any native retirement failure.
+    /// A caller stop suppresses a queued success.
+    pub fn await_outcome(&self) -> Result<ChatReception, ChatControlError> {
+        let reception = receive(&self.outcome)??;
+        // The worker also aborts the shared signal on normal completion.
+        if self.stop_requested.load(Ordering::Acquire) {
+            return Err(ChatControlError::Stopped);
+        }
+        Ok(reception)
+    }
+
+    pub fn request_stop(&self) {
+        self.stop_requested.store(true, Ordering::Release);
+        self.cancel.abort();
+    }
+
+    fn check_running(&self) -> Result<(), ChatControlError> {
+        if self.cancel.is_aborted() {
+            return Err(ChatControlError::Stopped);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ChatCaller {
+    fn drop(&mut self) {
+        self.request_stop();
+    }
+}
+
+fn take<T>(slot: &Mutex<Option<T>>) -> Result<T, ChatControlError> {
+    slot.lock()
+        .map_err(|_| ChatControlError::Closed)?
+        .take()
+        .ok_or(ChatControlError::OutOfOrder)
+}
+
+fn receive<T>(slot: &Mutex<Option<oneshot::Receiver<T>>>) -> Result<T, ChatControlError> {
+    take(slot)?
+        .blocking_recv()
+        .map_err(|_| ChatControlError::Closed)
+}
+
+impl ChatOwner {
+    /// Drive on the admitted worker through completion. Stop via the shared
+    /// signal and keep polling so `ChatPair` can verify native retirement.
+    /// The worker remains responsible for SDK disconnect.
+    pub async fn run(
+        self,
+        placement: &Placement<'_>,
+        handle: NonZeroU64,
+        side: PairSide,
+        deadline: Instant,
+    ) -> Result<(), ChatControlError> {
+        let result = exchange(
+            placement,
+            handle,
+            side,
+            deadline,
+            &self.cancel,
+            self.handshake,
+        )
+        .await;
+        self.cancel.abort();
+        let status = result.as_ref().map(|_| ()).map_err(|&err| err);
+        let _ = self.outcome.send(result);
+        status
+    }
+}
+
+async fn exchange(
+    placement: &Placement<'_>,
+    handle: NonZeroU64,
+    side: PairSide,
+    deadline: Instant,
+    cancel: &AbortSignal,
+    Handshake {
+        identity,
+        peer,
+        ready,
+    }: Handshake,
+) -> Outcome {
+    running(cancel, deadline)?;
+    if !placement.current_muted_loopback() {
+        return Err(ChatControlError::Scope);
+    }
+    let client = placement.client();
+    let local = PrivateChatIdentity {
+        uid: Zeroizing::new(client.uid()),
+        slot: client.client_id(),
+    };
+    if !local.valid() || !placement.current_muted_loopback() {
+        return Err(ChatControlError::Scope);
+    }
+    running(cancel, deadline)?;
+    identity
+        .send(local.proof())
+        .map_err(|_| ChatControlError::Closed)?;
+
+    let proof = before_binding(cancel, deadline, peer)
+        .await?
+        .map_err(|_| ChatControlError::Closed)?;
+    if proof == local.proof() {
+        return Err(ChatControlError::InvalidPeer);
+    }
+    let peer = before_binding(cancel, deadline, async {
+        loop {
+            if !placement.current_muted_loopback() {
+                return Err(ChatControlError::Scope);
+            }
+            let rows = client.clients_in(client.channel_id());
+            if rows.len() > 2 {
+                return Err(ChatControlError::Scope);
+            }
+            if let Some(row) = rows.into_iter().find(|row| row.id != local.slot)
+                && let Some(uid) = row.uid
+            {
+                let peer = PrivateChatIdentity {
+                    slot: row.id,
+                    uid: Zeroizing::new(uid),
+                };
+                if !peer.valid() || peer.uid == local.uid || peer.proof() != proof {
+                    return Err(ChatControlError::InvalidPeer);
+                }
+                if muted_pair(placement, &local, &peer)? {
+                    return Ok(peer);
+                }
+            }
+            sleep(VIEW_CHECK).await;
+        }
+    })
+    .await??;
+    running(cancel, deadline)?;
+
+    let expected = match side {
+        PairSide::Android => CHALLENGE,
+        PairSide::Windows => REPLY,
+    };
+    let (local, peer) = (&local, &peer);
+    let pair = ChatPair {
+        side,
+        peer: Member {
+            slot: peer.slot,
+            uid: peer.uid.as_str(),
+        },
+        deadline,
+        cancel: cancel.clone(),
+    };
+    let mut run = pin!(
+        pair.run(placement, handle, async move |snapshot, peer_handle| {
+            let check_mute = || match muted_pair(placement, local, peer) {
+                Ok(true) => Ok(()),
+                _ => Err(Stop::RoomChanged),
+            };
+            check_mute()?;
+            let (grant, approved) = oneshot::channel();
+            ready
+                .send((
+                    ChatReady {
+                        snapshot,
+                        peer: peer_handle,
+                    },
+                    SendRequest { expected, grant },
+                ))
+                .map_err(|_| Stop::Cancelled)?;
+            approved.await.map_err(|_| Stop::Cancelled)?;
+            check_mute()
+        })
+    );
+    let result = tokio::select! {
+        biased;
+        _ = sleep_until(deadline) => {
+            cancel.abort();
+            run.await
+        }
+        result = &mut run => result,
+    };
+    // A rejected admission drops the ready sender. Its caller may immediately
+    // stop both attempts. Preserve the original worker failure across that race.
+    let result = result.map_err(ChatControlError::Pair)?;
+    running(cancel, deadline)?;
+    Ok(ChatReception {
+        peer: number(result.peer.0).map_err(|_| ChatControlError::Scope)?,
+        received_text: result.received_text,
+    })
+}
+
+fn running(cancel: &AbortSignal, deadline: Instant) -> Result<(), ChatControlError> {
+    if Instant::now() >= deadline {
+        cancel.abort();
+        return Err(ChatControlError::Deadline);
+    }
+    if cancel.is_aborted() {
+        return Err(ChatControlError::Stopped);
+    }
+    Ok(())
+}
+
+async fn before_binding<T>(
+    cancel: &AbortSignal,
+    deadline: Instant,
+    future: impl Future<Output = T>,
+) -> Result<T, ChatControlError> {
+    running(cancel, deadline)?;
+    tokio::select! {
+        biased;
+        _ = sleep_until(deadline) => {
+            cancel.abort();
+            Err(ChatControlError::Deadline)
+        }
+        _ = cancel.wait_for_abort() => Err(ChatControlError::Stopped),
+        result = future => {
+            running(cancel, deadline)?;
+            Ok(result)
+        }
+    }
+}
+
+fn muted_pair(
+    placement: &Placement<'_>,
+    local: &PrivateChatIdentity,
+    peer: &PrivateChatIdentity,
+) -> Result<bool, ChatControlError> {
+    let client = placement.client();
+    let revision = client.view_revision();
+    if !placement.current_muted_loopback() {
+        return Err(ChatControlError::Scope);
+    }
+    let room = client.channel_id();
+    let mut rows = client.clients_in(room);
+    let allowed = rows.len() <= 2
+        && rows.iter().all(|row| {
+            row.channel_id == room
+                && row.r#type == i32::from(ClientType::Voice)
+                && [local, peer].into_iter().any(|member| {
+                    member.slot == row.id
+                        && row
+                            .uid
+                            .as_deref()
+                            .is_none_or(|uid| uid == member.uid.as_str())
+                })
+        });
+    let complete = rows.len() == 2
+        && [local, peer].into_iter().all(|member| {
+            rows.iter().any(|row| {
+                row.id == member.slot
+                    && row.uid.as_deref() == Some(member.uid.as_str())
+                    && row.input_muted == Some(true)
+            })
+        });
+    for uid in rows.iter_mut().filter_map(|row| row.uid.as_mut()) {
+        uid.zeroize();
+    }
+    if !placement.current_muted_loopback() || !allowed {
+        return Err(ChatControlError::Scope);
+    }
+    Ok(complete && client.view_revision() == revision)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        future::poll_fn,
+        task::{Context, Poll, Waker},
+    };
+
+    #[test]
+    fn dropping_the_caller_stops_work_before_binding() {
+        let (caller, owner) = chat_control();
+        drop(caller);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let work = poll_fn(|_| -> Poll<()> { panic!("polled after caller dropped") });
+        let mut wait = pin!(before_binding(&owner.cancel, deadline, work));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(
+            wait.as_mut().poll(&mut cx),
+            Poll::Ready(Err(ChatControlError::Stopped))
+        );
+    }
+
+    #[test]
+    fn queued_success_is_hidden_after_stop_but_worker_failure_survives() {
+        let teardown = ChatControlError::Pair(ChatError::Admission(crate::native::Error::Teardown));
+        for (worker_result, stop, expected) in [
+            (Ok(()), false, Ok((7, "synthetic"))),
+            (Ok(()), true, Err(ChatControlError::Stopped)),
+            (Err(teardown), true, Err(teardown)),
+        ] {
+            let (caller, owner) = chat_control();
+            owner.cancel.abort();
+            let outcome = worker_result.map(|()| ChatReception {
+                peer: 7,
+                received_text: "synthetic".into(),
+            });
+            assert!(owner.outcome.send(outcome).is_ok());
+            if stop {
+                caller.request_stop();
+            }
+            let result = caller.await_outcome();
+            let observed = result
+                .as_ref()
+                .map(|reception| (reception.peer, reception.received_text.as_str()))
+                .map_err(|&error| error);
+            assert_eq!(observed, expected);
+        }
+    }
+
+    #[test]
+    fn pair_proof_rejects_new_slot_or_reused_slot_with_another_identity() {
+        let mut peer = PrivateChatIdentity {
+            uid: Zeroizing::new("synthetic".into()),
+            slot: 2,
+        };
+        let expected = peer.proof();
+        peer.slot = 3;
+        assert_ne!(expected, peer.proof());
+        peer.slot = 2;
+        peer.uid.push('X');
+        assert_ne!(expected, peer.proof());
+    }
+}
