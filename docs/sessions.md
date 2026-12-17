@@ -4,9 +4,11 @@ The product baseline and compact illustrated night direction are approved. Read 
 
 ## Session 3 · Windows
 
-Use a fresh interactive Codex CLI session in the trusted checkout. Launch from PowerShell with `python scripts/run_pstack.py --principal`. The designated coordinator is GPT-6.3 Astra High. Use the [adaptive Windows pool](pstack-routing.md#windows-worker-pool) for up to eight workers across all worktrees. The coordinator schedules work, owns interfaces, reviews changes and integrates evidence. Keep product decisions with the owner.
+Resume the existing Windows sessions when available. Session 3 leads Rust and is the sole integrator. A dedicated Android coordinator plans and delegates native app work. Both run GPT-6.3 Astra High and use the [same adaptive pool](pstack-routing.md#windows-worker-pool) across worktrees. Keep product decisions with the owner.
 
-Enter this in the new session.
+On a fresh setup use the trusted Desktop project or launch the principal from PowerShell with `python scripts/run_pstack.py --principal`. Verify the existing sessions and reservations before starting either role. The Android coordinator reads the same baseline, takes the first unclaimed Android issue within its allocation, and returns draft PRs and evidence to Session 3. Keep the Windows goal and review queue with Session 3.
+
+Start the Windows goal in Session 3.
 
 ```text
 /goal Execute Session 3 in docs/sessions.md. Complete all feasible Windows work on the portable Rust engine and polished Android release candidate. Verify routing and worktrees, then resume the open Windows priorities on #2 and #10. Follow the approved design, real server compatibility matrix and release gates. Use verified Sol subagents and at most two direct Astra High coding sessions. Continue independent work when blocked. Finish with verified evidence, synchronized GitHub tracking and a pushed docs/MAC_HANDOFF.md, then notify the owner to switch to Mac. Do not publish releases.
