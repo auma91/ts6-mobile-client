@@ -1,7 +1,5 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-
-use crate::ProfileState;
 
 use super::PersistenceError::{Commit, InvalidNativeState, Load, Metadata, Reserve, Retired};
 use super::*;
@@ -18,6 +16,8 @@ struct MemoryState {
     lose_next_reservation: bool,
     next_commit: Option<NextCommit>,
     commit_attempts: usize,
+    unlock_result: Option<(Scope, Result<NonZeroU64, KeyError>)>,
+    lookups: Cell<usize>,
 }
 
 enum NextCommit {
@@ -28,21 +28,26 @@ enum NextCommit {
 #[derive(Clone, Default)]
 struct MemoryPort(Rc<RefCell<MemoryState>>);
 
-impl CheckpointPort for MemoryPort {
-    fn load(&mut self) -> Result<OpenState, LoadError> {
-        let state = self.0.borrow();
-        if state.recovery_pending {
+impl MemoryState {
+    fn open_state(&self) -> Result<OpenState, LoadError> {
+        if self.recovery_pending {
             return Err(LoadError::RecoveryRequired);
         }
-        if let Some(error) = state.load_error {
+        if let Some(error) = self.load_error {
             return Err(error);
         }
         Ok(OpenState {
-            committed_generation: state.committed,
-            last_reserved_generation: state.reserved,
-            authenticated_bytes: state.bytes.clone(),
-            inventory: state.inventory.clone(),
+            committed_generation: self.committed,
+            last_reserved_generation: self.reserved,
+            authenticated_bytes: self.bytes.clone(),
+            inventory: self.inventory.clone(),
         })
+    }
+}
+
+impl CheckpointPort for MemoryPort {
+    fn load(&mut self) -> Result<OpenState, LoadError> {
+        self.0.borrow().open_state()
     }
 
     fn reserve_generation(&mut self) -> Result<Generation, ReserveError> {
@@ -99,6 +104,24 @@ impl CheckpointPort for MemoryPort {
     }
 }
 
+impl CheckpointUnlockPort for MemoryPort {
+    fn with_unlock<T>(
+        &mut self,
+        scope: Scope,
+        operation: impl FnOnce(OpenState, &dyn Fn() -> Result<NonZeroU64, KeyError>) -> T,
+    ) -> Result<T, LoadError> {
+        // Keep the shared state borrowed until the operation and lookup return.
+        let state = self.0.borrow();
+        let opened = state.open_state()?;
+        Ok(operation(opened, &|| {
+            state.lookups.set(state.lookups.get() + 1);
+            let (expected, result) = state.unlock_result.expect("unexpected native lookup");
+            assert!(scope == expected);
+            result
+        }))
+    }
+}
+
 fn id(value: u64) -> NonZeroU64 {
     NonZeroU64::new(value).unwrap()
 }
@@ -123,6 +146,209 @@ fn open_error(port: &MemoryPort) -> PersistenceError {
         Ok(_) => panic!("open should fail"),
         Err(error) => error,
     }
+}
+
+fn set_pin(owner: &mut CheckpointOwner<MemoryPort>, scope: Scope, pin: PeerFingerprint) {
+    let mut edit = owner.edit_metadata().unwrap();
+    let confirmation = edit.prepare_peer(scope, pin).unwrap();
+    edit.confirm_peer(confirmation).unwrap();
+}
+
+#[test]
+fn committed_peer_check_retires_owner_after_pin_replacement() {
+    let port = seeded_port();
+    let scope = Scope::new(id(1), id(2));
+    let original = PeerFingerprint::new([7; 32]);
+    let replacement = PeerFingerprint::new([8; 32]);
+    let mut writer = CheckpointOwner::open(port.clone()).unwrap();
+    set_pin(&mut writer, scope, original);
+    assert_eq!(writer.checkpoint(), Ok(id(2)));
+
+    let mut reader = CheckpointOwner::open(port.clone()).unwrap();
+    let mut unlocker = CheckpointOwner::open(port.clone()).unwrap();
+    assert_eq!(reader.check_committed_peer(scope, original), Ok(()));
+    assert_eq!(unlocker.check_committed_peer(scope, original), Ok(()));
+    set_pin(&mut writer, scope, replacement);
+    assert_eq!(writer.checkpoint(), Ok(id(3)));
+
+    assert_eq!(
+        reader.check_committed_peer(scope, original),
+        Err(LoginError::Persistence(Metadata(MetadataError::Stale)))
+    );
+    assert_eq!(
+        reader.check_committed_peer(scope, replacement),
+        Err(LoginError::Persistence(Retired))
+    );
+    assert!(matches!(reader.edit_metadata(), Err(Retired)));
+    assert_eq!(reader.checkpoint(), Err(Retired));
+    assert_eq!(
+        unlocker.unlock_profile(scope, original),
+        Err(LoginError::Persistence(Metadata(MetadataError::Stale)))
+    );
+    assert_eq!(
+        unlocker.unlock_profile(scope, replacement),
+        Err(LoginError::Persistence(Retired))
+    );
+    assert_eq!(
+        unlocker.lock_profile(scope.identity),
+        Err(LoginError::Persistence(Retired))
+    );
+    assert_eq!(port.0.borrow().lookups.get(), 0);
+
+    let mut reopened = CheckpointOwner::open(reader.into_port()).unwrap();
+    assert_eq!(reopened.check_committed_peer(scope, replacement), Ok(()));
+}
+
+#[test]
+fn committed_peer_check_rejects_unpublished_registration_and_pin() {
+    let port = MemoryPort::default();
+    let scope = Scope::new(id(1), id(2));
+    let original = PeerFingerprint::new([7; 32]);
+    let replacement = PeerFingerprint::new([8; 32]);
+    let mut owner = CheckpointOwner::open(port.clone()).unwrap();
+    owner
+        .edit_metadata()
+        .unwrap()
+        .register_profile(scope.identity, id(3))
+        .unwrap();
+    set_pin(&mut owner, scope, original);
+    assert_eq!(
+        owner.check_committed_peer(scope, original),
+        Err(LoginError::UncommittedRegistration)
+    );
+    assert_eq!(
+        owner.unlock_profile(scope, original),
+        Err(LoginError::UncommittedRegistration)
+    );
+    port.0.borrow_mut().inventory.push((scope.identity, id(3)));
+    assert_eq!(owner.checkpoint(), Ok(id(1)));
+    set_pin(&mut owner, scope, replacement);
+
+    assert_eq!(
+        owner.check_committed_peer(scope, original),
+        Err(LoginError::Store(StoreError::ChangedPeer))
+    );
+    assert_eq!(
+        owner.check_committed_peer(scope, replacement),
+        Err(LoginError::UncommittedPin)
+    );
+    let other_server = Scope::new(id(4), scope.identity);
+    set_pin(&mut owner, other_server, original);
+    assert_eq!(
+        owner.check_committed_peer(other_server, original),
+        Err(LoginError::UncommittedPin)
+    );
+    assert_eq!(
+        owner.unlock_profile(other_server, original),
+        Err(LoginError::UncommittedPin)
+    );
+    port.0.borrow_mut().next_commit = Some(NextCommit::Fail);
+    assert_eq!(owner.checkpoint(), Err(Commit(CommitError::Unavailable)));
+    assert_eq!(
+        owner.check_committed_peer(scope, replacement),
+        Err(LoginError::UncommittedPin)
+    );
+    assert_eq!(owner.checkpoint(), Ok(id(3)));
+    assert_eq!(owner.check_committed_peer(scope, replacement), Ok(()));
+    assert_eq!(port.0.borrow().lookups.get(), 0);
+}
+
+#[test]
+fn committed_peer_check_retires_owner_on_native_revalidation_failure() {
+    for (handle, load_error, expected) in [
+        (id(5), None, Metadata(MetadataError::Inventory)),
+        (
+            id(3),
+            Some(LoadError::Authentication),
+            Load(LoadError::Authentication),
+        ),
+        (
+            id(3),
+            Some(LoadError::RecoveryRequired),
+            Load(LoadError::RecoveryRequired),
+        ),
+    ] {
+        let port = seeded_port();
+        let scope = Scope::new(id(1), id(2));
+        let pin = PeerFingerprint::new([7; 32]);
+        let mut owner = CheckpointOwner::open(port.clone()).unwrap();
+        set_pin(&mut owner, scope, pin);
+        assert_eq!(owner.checkpoint(), Ok(id(2)));
+        let mut unlocker = CheckpointOwner::open(port.clone()).unwrap();
+        {
+            let mut state = port.0.borrow_mut();
+            state.inventory[0].1 = handle;
+            state.load_error = load_error;
+        }
+
+        assert_eq!(
+            owner.check_committed_peer(scope, pin),
+            Err(LoginError::Persistence(expected))
+        );
+        assert!(matches!(owner.edit_metadata(), Err(Retired)));
+        assert_eq!(owner.checkpoint(), Err(Retired));
+        assert_eq!(
+            unlocker.unlock_profile(scope, pin),
+            Err(LoginError::Persistence(expected))
+        );
+        assert_eq!(unlocker.checkpoint(), Err(Retired));
+        assert_eq!(port.0.borrow().lookups.get(), 0);
+        assert_eq!(port.0.borrow().reserved, Some(id(2)));
+    }
+}
+
+#[test]
+fn local_unlock_validates_native_handle_and_preserves_lock_failures() {
+    let port = seeded_port();
+    let scope = Scope::new(id(1), id(2));
+    let pin = PeerFingerprint::new([7; 32]);
+    let mut owner = CheckpointOwner::open(port.clone()).unwrap();
+    set_pin(&mut owner, scope, pin);
+    assert_eq!(owner.checkpoint(), Ok(id(2)));
+    port.0.borrow_mut().unlock_result = Some((scope, Ok(id(3))));
+
+    assert_eq!(
+        owner.lock_profile(id(5)),
+        Err(LoginError::Store(StoreError::MissingProfile))
+    );
+    assert_eq!(owner.unlock_profile(scope, pin), Ok(()));
+    assert!(matches!(
+        owner.store.profile(scope.identity).unwrap().state,
+        ProfileState::Unlocked
+    ));
+    assert_eq!(owner.lock_profile(scope.identity), Ok(()));
+    assert!(matches!(
+        owner.store.profile(scope.identity).unwrap().state,
+        ProfileState::Locked
+    ));
+    assert_eq!(owner.unlock_profile(scope, pin), Ok(()));
+
+    assert_eq!(
+        owner.unlock_profile(scope, PeerFingerprint::new([8; 32])),
+        Err(LoginError::Store(StoreError::ChangedPeer))
+    );
+    assert!(matches!(
+        owner.store.profile(scope.identity).unwrap().state,
+        ProfileState::Locked
+    ));
+    assert_eq!(port.0.borrow().lookups.get(), 2);
+
+    assert_eq!(owner.unlock_profile(scope, pin), Ok(()));
+    for (result, error) in [
+        (Ok(id(5)), KeyError::KeyUnavailable),
+        (Err(KeyError::Denied), KeyError::Denied),
+    ] {
+        port.0.borrow_mut().unlock_result = Some((scope, result));
+        assert_eq!(
+            owner.unlock_profile(scope, pin),
+            Err(LoginError::Store(StoreError::KeyPort(error)))
+        );
+        assert!(matches!(
+            owner.store.profile(scope.identity).unwrap().state,
+            ProfileState::Locked
+        ));
+    }
+    assert_eq!(port.0.borrow().lookups.get(), 5);
 }
 
 #[test]
