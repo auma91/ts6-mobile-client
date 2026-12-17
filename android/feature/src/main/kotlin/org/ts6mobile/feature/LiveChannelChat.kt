@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
@@ -56,74 +57,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 
-@JvmInline
-value class LiveChatEpoch(val value: Long) {
-    init { require(value > 0) }
-    override fun toString() = "LiveChatEpoch(redacted)"
-}
-
-@JvmInline
-value class LiveChatChannel(val value: Long) {
-    init { require(value > 0) }
-    override fun toString() = "LiveChatChannel(redacted)"
-}
-
-@JvmInline
-value class LiveChatRequestId(val value: Long) {
-    init { require(value > 0) }
-    override fun toString() = "LiveChatRequestId(redacted)"
-}
-
-data class LiveChatScope(val epoch: LiveChatEpoch, val channel: LiveChatChannel)
-
-enum class LiveChatSendStatus { Pending, AcceptedLocally, Failed, Uncertain }
-
-sealed interface LiveChatMessage {
-    val text: String
-
-    data class Outgoing(override val text: String, val status: LiveChatSendStatus) : LiveChatMessage {
-        override fun toString() = "Outgoing(status=$status)"
-    }
-
-    data class VerifiedRemote(override val text: String) : LiveChatMessage {
-        override fun toString() = "VerifiedRemote(redacted)"
-    }
-}
-
-data class LiveChatConversation(
-    val scope: LiveChatScope,
-    val channelName: String,
-    val localName: String,
-    val remoteName: String,
-    /** The owner's one-use submission grant for the admitted epoch. */
-    val requestId: LiveChatRequestId? = null,
-    /** Current-attempt messages in observation order, with names verified by the owner. */
-    val messages: List<LiveChatMessage> = emptyList(),
-) {
-    override fun toString() = "LiveChatConversation(redacted)"
-}
-
-data class LiveChannelChatState(
-    val admittedScope: LiveChatScope? = null,
-    val confirmedMuted: Boolean = false,
-    val isolatedPairEnabled: Boolean = false,
-    val conversation: LiveChatConversation? = null,
-)
-
-sealed interface LiveChannelChatEvent {
-    val scope: LiveChatScope
-
-    data class Send(
-        override val scope: LiveChatScope,
-        val requestId: LiveChatRequestId,
-        val text: String,
-    ) : LiveChannelChatEvent {
-        override fun toString() = "Send(redacted)"
-    }
-
-    data class Stop(override val scope: LiveChatScope) : LiveChannelChatEvent
-}
-
 /**
  * Displays an isolated pair's current channel. The owner issues a fresh epoch on a new
  * attempt and publishes an immutable projection of verified names and text. Revalidate the
@@ -137,22 +70,20 @@ fun LiveChannelChat(
     dark: Boolean = isSystemInDarkTheme(),
 ) {
     var submittedEpoch by remember { mutableStateOf<LiveChatEpoch?>(null) }
-    val scope = state.admittedScope ?: return
-    if (!state.confirmedMuted || !state.isolatedPairEnabled) return
-    val conversation = state.conversation?.takeIf { it.scope == scope }
+    val admitted = state.admittedChat() ?: return
+    val scope = admitted.scope
 
     ClientTheme(dark) {
         Surface(modifier, color = LocalPalette.current.canvas, contentColor = LocalPalette.current.ink) {
             key(scope) {
-                val requestId = conversation
-                    ?.takeUnless { chat -> chat.messages.any { it is LiveChatMessage.Outgoing } }
-                    ?.requestId
+                val requestId = admitted.availableRequestId(submittedEpoch)
                 ChannelChatLayout(
-                    conversation = conversation,
-                    canCompose = requestId != null && submittedEpoch != scope.epoch,
+                    conversation = admitted.conversation,
+                    confirmedMuted = state.confirmedMuted,
+                    requestId = requestId,
                     stop = { onEvent(LiveChannelChatEvent.Stop(scope)) },
                     send = { text ->
-                        if (requestId != null && submittedEpoch != scope.epoch) {
+                        if (requestId != null && admitted.availableRequestId(submittedEpoch) == requestId) {
                             submittedEpoch = scope.epoch
                             onEvent(LiveChannelChatEvent.Send(scope, requestId, text))
                         }
@@ -166,7 +97,8 @@ fun LiveChannelChat(
 @Composable
 private fun ChannelChatLayout(
     conversation: LiveChatConversation?,
-    canCompose: Boolean,
+    confirmedMuted: Boolean,
+    requestId: LiveChatRequestId?,
     stop: () -> Unit,
     send: (String) -> Unit,
 ) {
@@ -182,7 +114,7 @@ private fun ChannelChatLayout(
             .padding(horizontal = 12.dp),
     ) {
         val compact = maxHeight < 144.dp
-        val showMuteLabel = !compact || maxWidth >= 480.dp
+        val showMuteLabel = confirmedMuted && (!compact || maxWidth >= 480.dp)
         val p = LocalPalette.current
         Layout(
             modifier = Modifier.fillMaxSize(),
@@ -192,14 +124,18 @@ private fun ChannelChatLayout(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Symbol(Glyph.MicOff, Modifier.semantics {
-                        if (!showMuteLabel) contentDescription = "Mic muted"
-                    }, tint = p.danger)
-                    if (showMuteLabel) {
+                    if (confirmedMuted) {
+                        Symbol(Glyph.MicOff, Modifier.semantics {
+                            if (!showMuteLabel) contentDescription = "Mic muted"
+                        }, tint = p.danger)
+                    }
+                    if (!compact || showMuteLabel) {
                         val headingWidth = if (compact) Modifier else Modifier.weight(1f)
                         Column(headingWidth.padding(vertical = 4.dp)) {
                             if (!compact && conversation != null) ChatTitle(conversation.channelName)
-                            Text("Mic muted", color = p.danger, style = MaterialTheme.typography.labelLarge)
+                            if (showMuteLabel) {
+                                Text("Mic muted", color = p.danger, style = MaterialTheme.typography.labelLarge)
+                            }
                         }
                     }
                     TextButton(
@@ -218,12 +154,14 @@ private fun ChannelChatLayout(
                         )
                     }
                 }
-                ChatTranscript(conversation, compact)
+                if (conversation == null) Spacer(Modifier) else ChatTranscript(conversation, compact)
                 Box {
-                    if (canCompose) {
-                        ChatComposer(dismissKeyboard) { text ->
-                            dismissKeyboard()
-                            send(text)
+                    if (requestId != null) {
+                        key(requestId) {
+                            ChatComposer(dismissKeyboard) { text ->
+                                dismissKeyboard()
+                                send(text)
+                            }
                         }
                     }
                 }
@@ -256,40 +194,38 @@ private fun ChatTitle(channelName: String, maxLines: Int = 1) {
 }
 
 @Composable
-private fun ChatTranscript(conversation: LiveChatConversation?, compact: Boolean) {
+private fun ChatTranscript(conversation: LiveChatConversation, compact: Boolean) {
     val p = LocalPalette.current
     LazyColumn(
         contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (conversation != null) {
-            if (compact) item { ChatTitle(conversation.channelName, maxLines = Int.MAX_VALUE) }
-            item {
-                Column {
-                    Text("Channel members", style = MaterialTheme.typography.labelLarge, color = p.secondary)
-                    Text("${conversation.localName} (you)", style = MaterialTheme.typography.bodyMedium)
-                    Text(conversation.remoteName, style = MaterialTheme.typography.bodyMedium)
-                }
+        if (compact) item { ChatTitle(conversation.channelName, maxLines = Int.MAX_VALUE) }
+        item {
+            Column {
+                Text("Channel members", style = MaterialTheme.typography.labelLarge, color = p.secondary)
+                Text("${conversation.localName} (you)", style = MaterialTheme.typography.bodyMedium)
+                Text(conversation.remoteName, style = MaterialTheme.typography.bodyMedium)
             }
-            items(conversation.messages) { message ->
-                Column {
-                    val sender = when (message) {
-                        is LiveChatMessage.Outgoing -> "${conversation.localName} (you)"
-                        is LiveChatMessage.VerifiedRemote -> conversation.remoteName
+        }
+        items(conversation.messages) { message ->
+            Column {
+                val sender = when (message) {
+                    is LiveChatMessage.Outgoing -> "${conversation.localName} (you)"
+                    is LiveChatMessage.VerifiedRemote -> conversation.remoteName
+                }
+                Text(sender, style = MaterialTheme.typography.titleMedium)
+                Text(message.text, style = MaterialTheme.typography.bodyLarge)
+                if (message is LiveChatMessage.Outgoing) {
+                    val status = when (message.status) {
+                        LiveChatSendStatus.Pending -> "Pending"
+                        LiveChatSendStatus.AcceptedLocally -> "Accepted locally"
+                        LiveChatSendStatus.Failed -> "Send failed"
+                        LiveChatSendStatus.Uncertain -> "Send outcome uncertain"
                     }
-                    Text(sender, style = MaterialTheme.typography.titleMedium)
-                    Text(message.text, style = MaterialTheme.typography.bodyLarge)
-                    if (message is LiveChatMessage.Outgoing) {
-                        val status = when (message.status) {
-                            LiveChatSendStatus.Pending -> "Pending"
-                            LiveChatSendStatus.AcceptedLocally -> "Accepted locally"
-                            LiveChatSendStatus.Failed -> "Send failed"
-                            LiveChatSendStatus.Uncertain -> "Send outcome uncertain"
-                        }
-                        Text(status, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                            color = if (message.status == LiveChatSendStatus.Failed) p.danger else p.secondary,
-                            style = MaterialTheme.typography.labelLarge)
-                    }
+                    Text(status, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        color = if (message.status == LiveChatSendStatus.Failed) p.danger else p.secondary,
+                        style = MaterialTheme.typography.labelLarge)
                 }
             }
         }

@@ -82,6 +82,38 @@ class LiveChannelChatTest {
         }
     }
 
+    @Test
+    fun stopRemainsOperableAfterMuteConfirmationOrOptInIsRevoked() {
+        val initial = ready()
+        val live = initial.copy(conversation = initial.conversation!!.copy(messages = listOf(exchange.last())))
+        val state = mutableStateOf(live)
+        val events = mutableListOf<LiveChannelChatEvent>()
+        compose.setContent { LiveChannelChat(state.value, { events.add(it) }) }
+
+        val stop = compose.onNodeWithContentDescription("Stop connection")
+        for (revoked in listOf(live.copy(confirmedMuted = false), live.copy(isolatedPairEnabled = false))) {
+            compose.runOnIdle { state.value = live }
+            field().assertIsDisplayed()
+            compose.onNodeWithText("Reading you").assertIsDisplayed()
+            compose.runOnIdle { state.value = revoked }
+            for (text in listOf("Atrium", "Listener (you)", "Peer", "Reading you", "Send")) {
+                compose.onNodeWithText(text).assertDoesNotExist()
+            }
+            field().assertDoesNotExist()
+            if (!revoked.confirmedMuted) {
+                compose.onNodeWithText("Mic muted").assertDoesNotExist()
+                compose.onNodeWithContentDescription("Mic muted").assertDoesNotExist()
+            }
+            stop.assertIsDisplayed().assertIsEnabled().assertHeightIsAtLeast(48.dp)
+                .performTouchInput { click() }
+        }
+        val expected = LiveChannelChatEvent.Stop(scope)
+        assertEquals(listOf(expected, expected), compose.runOnIdle { events.toList() })
+
+        compose.runOnIdle { state.value = live.copy(admittedScope = null) }
+        stop.assertDoesNotExist()
+    }
+
     @OptIn(ExperimentalLayoutApi::class)
     @Test
     fun explicitSendConsumesTheAttemptAndStopCarriesCurrentScope() {
@@ -161,6 +193,24 @@ class LiveChannelChatTest {
             if (next.admittedScope == null) field().assertDoesNotExist()
             else compose.onNodeWithText("Send").assertIsNotEnabled()
         }
+    }
+
+    @Test
+    fun replacingANonNullGrantInTheSameScopeDiscardsTheDraft() {
+        val state = mutableStateOf(ready())
+        val events = mutableListOf<LiveChannelChatEvent>()
+        compose.setContent { LiveChannelChat(state.value, { events.add(it) }) }
+
+        val input = field()
+        val send = compose.onNodeWithText("Send")
+        input.performTextInput("Draft for the old grant")
+        send.assertIsEnabled()
+        compose.runOnIdle { state.value = ready(grant = LiveChatRequestId(8)) }
+
+        input.assertIsDisplayed()
+        compose.onNodeWithText("Draft for the old grant").assertDoesNotExist()
+        send.assertIsNotEnabled()
+        assertTrue(compose.runOnIdle { events.isEmpty() })
     }
 
     @Test
