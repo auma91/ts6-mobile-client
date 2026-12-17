@@ -10,8 +10,9 @@ use ts6_audio::{
 };
 use ts6_codec_probe::track::Track;
 use ts6_session::control::{Capability, Evidence, Permissions, Update};
-use tsclient_rs::Codec;
+use tsclient_rs::{ClientUpdateProperties, Codec};
 use windows_compat::{
+    connection::describe,
     lab_policy::{self, Placement},
     voice::{PairGate, SpeakerConsent, VoiceBridge},
 };
@@ -363,7 +364,7 @@ pub(crate) async fn run(
     let restore = |i: usize| {
         sides[i]
             .mute
-            .observe(clients[i], window.sessions[i].1, room)
+            .observe(clients[i], window.sessions[i].1, room, report)
     };
     let (left, right) = timeout(Duration::from_secs(4), async {
         tokio::join!(restore(0), restore(1))
