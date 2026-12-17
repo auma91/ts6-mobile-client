@@ -37,7 +37,7 @@ use zeroize::Zeroizing;
 
 mod native_send;
 mod outbox;
-mod pair;
+pub(crate) mod pair;
 pub use native_send::{ChannelGrantSnapshot, ChannelSender};
 pub use outbox::Outbox;
 pub use pair::{PairError, PairPlan, PairResult, PairSide};
