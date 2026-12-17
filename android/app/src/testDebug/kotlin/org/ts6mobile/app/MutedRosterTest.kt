@@ -9,6 +9,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 import org.ts6mobile.app.MutedRoster.Member
 import org.ts6mobile.app.MutedRoster.Room
+import org.ts6mobile.app.NativeSessionPort.CloseResult
 import org.ts6mobile.feature.LinkPhase
 import org.ts6mobile.feature.LiveChannel
 import org.ts6mobile.feature.LiveMember
@@ -153,22 +154,32 @@ class MutedRosterTest {
         val port = object : NativeSessionPort {
             override fun connectMuted(events: NativeSessionPort.Events): NativeSessionPort.Admission {
                 attempts.add(events)
-                return NativeSessionPort.Admission { cancels++ }
+                return object : NativeSessionPort.Admission {
+                    override fun cancel() { cancels++ }
+
+                    override fun close(onClosed: (CloseResult) -> Unit) {
+                        cancel()
+                        onClosed(CloseResult.STOPPED)
+                    }
+                }
             }
         }
         val session = NativeSession(port, Executor { tasks.addLast(it) }) { delivered.add(it) }
 
         session.connect()
         val canceled = attempts.single()
-        canceled.failed() // Queued while current, delivered after the next attempt starts.
+        canceled.failed() // Queued before cancellation and ignored while disconnecting.
         session.disconnect()
         assertEquals(1, cancels)
+        assertEquals(LinkPhase.Disconnecting, session.state.phase)
+        while (tasks.isNotEmpty()) tasks.removeFirst().run()
+        assertEquals(LinkPhase.Disconnected, session.state.phase)
         session.connect()
         assertEquals(2, attempts.size)
         var freshCloses = 0
         val freshOwner = NativeSessionPort.Owner { onClosed ->
             freshCloses++
-            onClosed()
+            onClosed(CloseResult.STOPPED)
         }
         attempts.last().connected(freshOwner, fresh)
         while (tasks.isNotEmpty()) tasks.removeFirst().run()
@@ -177,7 +188,7 @@ class MutedRosterTest {
         var staleCloses = 0
         val staleOwner = NativeSessionPort.Owner { onClosed ->
             staleCloses++
-            onClosed()
+            onClosed(CloseResult.STOPPED)
         }
         canceled.connected(staleOwner, stale)
         canceled.snapshot(stale)
