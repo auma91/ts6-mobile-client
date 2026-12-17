@@ -133,6 +133,9 @@ async fn run(
     else {
         return End::Failed;
     };
+    // Locals drop in reverse order. Retire queued readiness before the SDK
+    // client is dropped, including when the admitted worker unwinds.
+    let retirement = lifetime;
     let admission = async {
         connection::welcome(&mut client, |_| {}).await?;
         let placement =
@@ -156,7 +159,7 @@ async fn run(
             _ => End::Failed,
         }
     };
-    drop(lifetime);
+    drop(retirement);
     finish(&client, result).await
 }
 
