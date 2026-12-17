@@ -1,6 +1,6 @@
 # TeamSpeak Mobile Client
 
-A free, open-source native client for TeamSpeak 3 and 6 in early development. iPhone and iPad guide the experience. The Windows phase validates the shared Rust engine on Android first. The [Android preview](android/README.md) uses sample data. Separate development builds have exchanged chat and generated speech on an isolated TS6 server. See the [test scope](docs/product.md) for remaining checks. Development continues on `codex/windows-integration`.
+A free, open-source native client for TeamSpeak 3 and 6 in early development. iPhone and iPad guide the experience. The Windows phase validates the shared Rust engine on Android first. The [Android preview](android/README.md) uses sample data. Live server access remains unverified. Development continues on `codex/windows-integration`.
 
 The approved goal is [feature coverage on existing servers](docs/compatibility.md). Original project code uses [Apache-2.0](LICENSE). Third-party components retain their own licenses.
 
