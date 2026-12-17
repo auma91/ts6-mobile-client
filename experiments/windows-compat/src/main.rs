@@ -252,6 +252,7 @@ async fn close(client: &mut Client) -> bool {
 }
 
 enum Invocation {
+    Native,
     Discover(discover::Mode),
     Paired(lab::Mode, Profile),
     Login { chat: bool },
@@ -264,6 +265,7 @@ fn invocation(args: &[OsString]) -> Option<Invocation> {
         _ => return None,
     };
     match (profile, flag.to_str()?) {
+        (Profile::LoopbackOnly, "--sdk-native-session") => Some(Invocation::Native),
         (_, "--sdk-discover-default-once") => {
             Some(Invocation::Discover(discover::Mode::Default(profile)))
         }
@@ -285,6 +287,13 @@ async fn main() {
         std::process::exit(2)
     }
     let chat = match invocation(&args) {
+        Some(Invocation::Native) => {
+            if let Err(stage) = lab::native::run().await {
+                println!("stop={stage}");
+                std::process::exit(6);
+            }
+            return;
+        }
         Some(Invocation::Discover(mode)) => {
             if let Err(stage) = discover::run(mode).await {
                 println!("stop={stage}");
