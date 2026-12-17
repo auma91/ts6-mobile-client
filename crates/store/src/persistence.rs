@@ -4,7 +4,12 @@
 
 use std::num::NonZeroU64;
 
-use crate::{Bookmark, MetadataError, PeerConfirmation, PeerFingerprint, Scope, Store, StoreError};
+use ts6_session::control::Error as KeyError;
+
+use crate::{
+    Bookmark, MetadataError, PeerConfirmation, PeerFingerprint, Profile, ProfileState, Scope,
+    Store, StoreError,
+};
 
 #[cfg(test)]
 mod tests;
@@ -76,6 +81,17 @@ pub enum PersistenceError {
     Retired,
 }
 
+/// Sanitized outcomes of checking committed trust and changing local lock state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginError {
+    Persistence(PersistenceError),
+    Store(StoreError),
+    /// The selected identity and handle pair is absent from the checkpoint.
+    UncommittedRegistration,
+    /// The checkpoint lacks a matching pin for the selected identity and server.
+    UncommittedPin,
+}
+
 /// Trusted synchronous operations for one local store. Implementations must
 /// coordinate across writers and prevent either counter from rolling back after
 /// restart. The native host owns inventory recovery and prevents handle rebinding.
@@ -114,6 +130,21 @@ pub trait CheckpointPort {
         inventory: &[(NonZeroU64, NonZeroU64)],
         plaintext: &[u8],
     ) -> Result<(), CommitError>;
+}
+
+/// Native support for a serialized local profile unlock.
+pub trait CheckpointUnlockPort: CheckpointPort {
+    /// Serialize across all ports for this store with checkpoint publication,
+    /// native inventory changes and recovery. Hold that boundary while loading
+    /// a fresh view with the guarantees of [`CheckpointPort::load`] and running
+    /// `operation`. Resolve the native handle for `scope` only on demand from
+    /// the operation, under the same boundary. Return load or recovery errors
+    /// without running the operation.
+    fn with_unlock<T>(
+        &mut self,
+        scope: Scope,
+        operation: impl FnOnce(OpenState, &dyn Fn() -> Result<NonZeroU64, KeyError>) -> T,
+    ) -> Result<T, LoadError>;
 }
 
 /// Owns a private store opened against the committed generation.
@@ -235,6 +266,81 @@ impl<P: CheckpointPort> CheckpointOwner<P> {
         })
     }
 
+    /// Check that the staged registration and scoped peer pin agree with the
+    /// current authenticated checkpoint. A native revalidation failure retires
+    /// this owner. Local trust errors allow edits and publication before retrying.
+    /// Success describes the loaded view. Authentication and admission still
+    /// require connection-bound authorization.
+    pub fn check_committed_peer(
+        &mut self,
+        scope: Scope,
+        fingerprint: PeerFingerprint,
+    ) -> Result<(), LoginError> {
+        if self.retired {
+            return Err(LoginError::Persistence(PersistenceError::Retired));
+        }
+        // Leave the owner retired if the native load fails or unwinds.
+        self.retired = true;
+        let state = self
+            .port
+            .load()
+            .map_err(PersistenceError::Load)
+            .map_err(LoginError::Persistence)?;
+        let committed =
+            Self::revalidate_checkpoint(&state, self.committed, &mut self.last_reserved)
+                .map_err(LoginError::Persistence)?;
+        self.retired = false;
+        Self::check_checkpoint_peer(&self.store, &committed, scope, fingerprint)?;
+        Ok(())
+    }
+
+    /// Lock one local profile without accessing native keys.
+    pub fn lock_profile(&mut self, identity: NonZeroU64) -> Result<(), LoginError> {
+        if self.retired {
+            return Err(LoginError::Persistence(PersistenceError::Retired));
+        }
+        self.store.lock_profile(identity).map_err(LoginError::Store)
+    }
+
+    fn check_checkpoint_peer<'a>(
+        store: &'a Store,
+        committed: &Store,
+        scope: Scope,
+        fingerprint: PeerFingerprint,
+    ) -> Result<&'a Profile, LoginError> {
+        let local = store.profile(scope.identity).map_err(LoginError::Store)?;
+        let durable = committed
+            .profile(scope.identity)
+            .map_err(|_| LoginError::UncommittedRegistration)?;
+        if durable.instance.handle() != local.instance.handle() {
+            return Err(LoginError::UncommittedRegistration);
+        }
+        local
+            .check_peer(scope.server, Some(fingerprint))
+            .map_err(LoginError::Store)?;
+        durable
+            .check_peer(scope.server, Some(fingerprint))
+            .map_err(|_| LoginError::UncommittedPin)?;
+        Ok(local)
+    }
+
+    fn revalidate_checkpoint(
+        state: &OpenState,
+        expected: Option<Generation>,
+        last_reserved: &mut Option<Generation>,
+    ) -> Result<Store, PersistenceError> {
+        if state.committed_generation < expected || state.last_reserved_generation < *last_reserved
+        {
+            return Err(PersistenceError::InvalidNativeState);
+        }
+        if state.committed_generation != expected {
+            return Err(PersistenceError::Metadata(MetadataError::Stale));
+        }
+        let committed = state.reopen_store()?;
+        *last_reserved = state.last_reserved_generation;
+        Ok(committed)
+    }
+
     /// Discard process-local state and return the port for native recovery.
     pub fn into_port(self) -> P {
         self.port
@@ -295,5 +401,46 @@ impl<P: CheckpointPort> CheckpointOwner<P> {
         result.map_err(PersistenceError::Metadata)?;
         self.committed = Some(generation);
         Ok(generation)
+    }
+}
+
+impl<P: CheckpointUnlockPort> CheckpointOwner<P> {
+    /// Unlock one local profile using the committed registration and scoped pin.
+    /// Failed unlocks leave an available profile locked. Native revalidation
+    /// failures retire the owner. Authentication and admission require their
+    /// own connection-bound authorization.
+    pub fn unlock_profile(
+        &mut self,
+        scope: Scope,
+        fingerprint: PeerFingerprint,
+    ) -> Result<(), LoginError> {
+        if self.retired {
+            return Err(LoginError::Persistence(PersistenceError::Retired));
+        }
+        let locked = self.store.lock_profile(scope.identity);
+        self.retired = true;
+        let result = self
+            .port
+            .with_unlock(scope, |state, lookup| {
+                let committed =
+                    Self::revalidate_checkpoint(&state, self.committed, &mut self.last_reserved)
+                        .map_err(LoginError::Persistence)?;
+                locked.map_err(LoginError::Store)?;
+                let local =
+                    Self::check_checkpoint_peer(&self.store, &committed, scope, fingerprint)?;
+                local
+                    .verify_handle(lookup())
+                    .map_err(|error| LoginError::Store(StoreError::KeyPort(error)))?;
+                Ok(())
+            })
+            .map_err(|error| LoginError::Persistence(PersistenceError::Load(error)))
+            .and_then(|result| result);
+        self.retired = matches!(result, Err(LoginError::Persistence(_)));
+        result?;
+        self.store
+            .profile_mut(scope.identity)
+            .map_err(LoginError::Store)?
+            .state = ProfileState::Unlocked;
+        Ok(())
     }
 }
