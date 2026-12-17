@@ -25,6 +25,7 @@ struct RoomNames {
 }
 
 /// In-memory only. The cursor and identity handles never cross into the UI.
+#[cfg_attr(feature = "local-ffi", derive(uniffi::Record))]
 pub struct MutedSnapshot {
     pub rooms: Vec<NamedRoom>,
     pub members: Vec<VisibleMember>,
@@ -33,12 +34,14 @@ pub struct MutedSnapshot {
     pub muted: bool,
 }
 
+#[cfg_attr(feature = "local-ffi", derive(uniffi::Record))]
 pub struct NamedRoom {
     pub id: i64,
     pub parent: Option<i64>,
     pub name: String,
 }
 
+#[cfg_attr(feature = "local-ffi", derive(uniffi::Record))]
 pub struct VisibleMember {
     pub id: i64,
     pub channel: i64,
