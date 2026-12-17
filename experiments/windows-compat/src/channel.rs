@@ -3,13 +3,14 @@
 //! agreed room, stable peer UID and fresh check word over the private pipe.
 //! Incoming content, credentials and identifiers are never echoed or logged.
 use super::*;
-use std::{cell::Cell, collections::BTreeMap};
+use std::collections::BTreeMap;
 use ts6_session::{
-    chat::{Chat, Membership, Payload, Payloads, Peer},
-    control::{Capability, Command, Control, Error as Denied, Evidence, Intent, SCHEMA, Target},
+    chat::{Chat, Membership, Peer},
+    control::{Capability, Control, Evidence, Target},
     ports::{AudioSource, Clock, Transport},
     roster::MemberId,
 };
+pub(super) use windows_compat::text::Outbox;
 use windows_compat::text::{ChannelText, Member, RoomConsent};
 
 type Id = NonZeroU64;
@@ -59,59 +60,6 @@ pub(super) fn input(input: impl Read, chat: bool) -> Option<(Login, Option<Plan<
     ))
 }
 
-#[derive(Default)]
-pub(super) struct Outbox {
-    payloads: Payloads,
-    armed: Cell<Option<Command>>,
-    payload: Cell<Option<Payload>>,
-}
-impl Outbox {
-    pub(super) fn accept(&self, cmd: Command) -> Result<(), Denied> {
-        if self.armed.take() != Some(cmd)
-            || !matches!(
-                cmd.intent,
-                Intent::Send {
-                    target: Target::Channel(_),
-                    ..
-                }
-            )
-        {
-            return Err(Denied::Unsupported);
-        }
-        let payload = self.payloads.take(cmd).ok_or(Denied::Unverified)?;
-        self.payload.set(Some(payload));
-        Ok(())
-    }
-
-    fn reply(
-        &self,
-        chat: &mut Chat,
-        app: &mut Control<impl Transport, impl AudioSource, impl Clock>,
-        room: Id,
-        text: &str,
-    ) -> Result<Payload, &'static str> {
-        let scope = chat.sync(app).map_err(|_| "chat_scope")?;
-        let target = Target::Channel(room);
-        let draft = chat
-            .draft(app, scope, target, text)
-            .map_err(|_| "chat_draft")?;
-        let command = Command {
-            schema: SCHEMA,
-            context: app.snapshot().context,
-            id: Id::MIN,
-            intent: Intent::Send { target, draft },
-        };
-        self.armed.set(Some(command));
-        let result = chat.send(app, draft, command.id);
-        self.armed.set(None);
-        let payload = self.payload.take();
-        result.map_err(|_| "chat_rejected")?;
-        payload
-            .filter(|p| p.command() == command && p.text() == text)
-            .ok_or("chat_handoff")
-    }
-}
-
 impl<'a> Plan<'a> {
     pub(super) fn paired(room: Id, peer: String, expected: String, step: lab::Step<'a>) -> Self {
         Self {
@@ -151,7 +99,7 @@ impl<'a> Plan<'a> {
             .find(|c| c.uid.as_deref() == Some(self.peer.as_str()))
             .ok_or("chat_peer")?
             .id;
-        let mut chat = Chat::new(app, outbox.payloads.clone());
+        let mut chat = Chat::new(app, outbox.payloads());
         let consent = RoomConsent {
             context: state.context,
             identities,
