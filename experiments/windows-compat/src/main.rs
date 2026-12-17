@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 use std::{
+    ffi::OsString,
     io::{self, Read},
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     num::NonZeroU64,
     time::{Duration, Instant},
 };
 use tokio::time::timeout;
-use ts6_connection_probe::direct::Direct;
+use ts6_connection_probe::direct::{Direct, parse_port};
 use ts6_session::{ports::Clock, transport::Attempt};
 use tsclient_rs::{
     AbortSignal, AddrResolver, Client, ClientOptions, ClientStatus, ClientUpdateProperties, Error,
@@ -22,11 +23,38 @@ impl Clock for Elapsed {
     }
 }
 
-fn destination(text: &str) -> Option<SocketAddr> {
-    let target = text.parse::<SocketAddr>().ok()?;
-    if !target.is_ipv4() || target.ip().is_loopback() || target.to_string() != text {
-        return None;
+#[derive(Clone, Copy)]
+enum Profile {
+    Direct,
+    LoopbackOnly,
+}
+
+impl Profile {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Direct => "",
+            Self::LoopbackOnly => "loopback-only-v1\n",
+        }
     }
+}
+
+fn destination(text: &str, profile: Profile) -> Option<SocketAddr> {
+    let target = match profile {
+        Profile::Direct => {
+            let target = text.parse::<SocketAddr>().ok()?;
+            if !target.is_ipv4() || target.ip().is_loopback() || target.to_string() != text {
+                return None;
+            }
+            target
+        }
+        Profile::LoopbackOnly => {
+            let port = parse_port(text)?;
+            if port.to_string() != text {
+                return None;
+            }
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port.get()))
+        }
+    };
     let attempt = Attempt {
         server: NonZeroU64::MIN,
         epoch: NonZeroU64::MIN,
@@ -164,6 +192,20 @@ async fn welcome(client: &mut Client) -> Run {
 fn read(input: impl Read) -> Option<(SocketAddr, Zeroizing<String>)> {
     let mut record = Zeroizing::new(String::with_capacity(2049));
     input.take(2049).read_to_string(&mut record).ok()?;
+    credentials(&record, Profile::Direct)
+}
+
+fn scoped_record(input: impl Read, profile: Profile) -> Option<Zeroizing<String>> {
+    let limit = 2304 + profile.prefix().len();
+    let mut record = Zeroizing::new(String::with_capacity(limit + 1));
+    input
+        .take((limit + 1) as u64)
+        .read_to_string(&mut record)
+        .ok()?;
+    (record.len() <= limit).then_some(record)
+}
+
+fn credentials(record: &str, profile: Profile) -> Option<(SocketAddr, Zeroizing<String>)> {
     if record.len() > 2048 {
         return None;
     }
@@ -171,7 +213,10 @@ fn read(input: impl Read) -> Option<(SocketAddr, Zeroizing<String>)> {
     if secret.is_empty() || secret.len() > 1024 || secret.chars().any(char::is_control) {
         return None;
     }
-    Some((destination(address)?, Zeroizing::new(secret.to_owned())))
+    Some((
+        destination(address, profile)?,
+        Zeroizing::new(secret.to_owned()),
+    ))
 }
 
 fn disposable(
@@ -190,6 +235,8 @@ fn disposable(
         server_password: Some(std::mem::take(&mut *secret)),
         ..Default::default()
     };
+    // The SDK may fall back to the original destination after resolution.
+    // Give it the same numeric peer that ExactPeer allows.
     let client = Client::new(generate_identity(8), peer.to_string(), nick, opts);
     let mute = Mute::default();
     mute.install(&client);
@@ -204,6 +251,26 @@ async fn close(client: &mut Client) -> bool {
     ) && client.status() == ClientStatus::Disconnected
 }
 
+enum Invocation {
+    Discover(Profile),
+    Paired(lab::Mode, Profile),
+    Login { chat: bool },
+}
+
+fn invocation(args: &[OsString]) -> Option<Invocation> {
+    let (profile, flag) = match args {
+        [flag] => (Profile::Direct, flag),
+        [prefix, flag] if prefix == "--sdk-loopback-only" => (Profile::LoopbackOnly, flag),
+        _ => return None,
+    };
+    match (profile, flag.to_str()?) {
+        (_, "--sdk-discover-default-once") => Some(Invocation::Discover(profile)),
+        (Profile::Direct, "--sdk-defaults-once") => Some(Invocation::Login { chat: false }),
+        (Profile::Direct, "--sdk-channel-once") => Some(Invocation::Login { chat: true }),
+        _ => lab::Mode::from_flag(flag).map(|mode| Invocation::Paired(mode, profile)),
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     std::panic::set_hook(Box::new(|_| eprintln!("internal failure")));
@@ -211,24 +278,23 @@ async fn main() {
     if !cfg!(windows) || io::stdin().is_terminal() || io::stdout().is_terminal() {
         std::process::exit(2)
     }
-    let chat = match args.as_slice() {
-        [flag] if flag == "--sdk-discover-default-once" => {
-            if let Err(stage) = discover::run().await {
+    let chat = match invocation(&args) {
+        Some(Invocation::Discover(profile)) => {
+            if let Err(stage) = discover::run(profile).await {
                 println!("stop={stage}");
                 std::process::exit(6);
             }
             return;
         }
-        [flag] if let Some(mode) = lab::Mode::from_flag(flag) => {
-            if let Err(stage) = lab::run(mode).await {
+        Some(Invocation::Paired(mode, profile)) => {
+            if let Err(stage) = lab::run(mode, profile).await {
                 println!("stop={stage}");
                 std::process::exit(6);
             }
             return;
         }
-        [flag] if flag == "--sdk-defaults-once" => false,
-        [flag] if flag == "--sdk-channel-once" => true,
-        _ => std::process::exit(2),
+        Some(Invocation::Login { chat }) => chat,
+        None => std::process::exit(2),
     };
     let (send, recv) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
@@ -264,9 +330,104 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_flag_only_prefixes_supported_lab_or_discovery_modes() {
+        let parse = |args: &[&str]| {
+            let args = args.iter().copied().map(OsString::from).collect::<Vec<_>>();
+            invocation(&args)
+        };
+        let local = "--sdk-loopback-only";
+        let discover = "--sdk-discover-default-once";
+        assert!(matches!(
+            parse(&[local, discover]),
+            Some(Invocation::Discover(Profile::LoopbackOnly))
+        ));
+        assert!(matches!(
+            parse(&[discover]),
+            Some(Invocation::Discover(Profile::Direct))
+        ));
+        for flag in [
+            "--sdk-lab-chat-once",
+            "--sdk-lab-rejoin-once",
+            #[cfg(feature = "lab-speech")]
+            "--sdk-lab-voice-once",
+            #[cfg(feature = "lab-speech")]
+            "--sdk-lab-conversation-once",
+        ] {
+            assert!(matches!(
+                parse(&[local, flag]),
+                Some(Invocation::Paired(_, Profile::LoopbackOnly))
+            ));
+            assert!(matches!(
+                parse(&[flag]),
+                Some(Invocation::Paired(_, Profile::Direct))
+            ));
+        }
+        for args in [
+            &[local][..],
+            &[discover, local],
+            &[local, discover, local],
+            &[local, "--sdk-defaults-once"],
+            &[local, "--sdk-channel-once"],
+            #[cfg(not(feature = "lab-speech"))]
+            &[local, "--sdk-lab-voice-once"],
+            #[cfg(not(feature = "lab-speech"))]
+            &[local, "--sdk-lab-conversation-once"],
+        ] {
+            assert!(parse(args).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_port_and_resolver_allow_only_one_numeric_peer() {
+        for (port, expected) in [("1", 1), ("9987", 9987), ("65535", 65535)] {
+            assert_eq!(
+                destination(port, Profile::LoopbackOnly),
+                Some(SocketAddr::from((Ipv4Addr::LOCALHOST, expected)))
+            );
+            assert!(destination(port, Profile::Direct).is_none());
+        }
+        for invalid in [
+            "",
+            "0",
+            "09987",
+            "+9987",
+            "-1",
+            "65536",
+            " 9987",
+            "9987 ",
+            "９９８７",
+            "localhost:9987",
+            "127.0.0.1:9987",
+            "192.0.2.2:9987",
+            "[::1]:9987",
+        ] {
+            assert!(destination(invalid, Profile::LoopbackOnly).is_none());
+        }
+
+        let peer = destination("9987", Profile::LoopbackOnly).unwrap();
+        let resolver = ExactPeer(peer);
+        let original = peer.to_string();
+        let matching = resolver.resolve(&original, None).await.unwrap();
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].addr, original);
+        assert_eq!(original, "127.0.0.1:9987");
+        for other in [
+            "9987",
+            "localhost:9987",
+            "127.0.0.1:9988",
+            "127.0.0.2:9987",
+            "192.0.2.2:9987",
+            "[::1]:9987",
+        ] {
+            assert!(resolver.resolve(other, None).await.is_err());
+        }
+    }
+
     #[tokio::test]
     async fn only_selected_numeric_peer() {
-        let target = destination("192.0.2.2:9987").unwrap();
+        let target = destination("192.0.2.2:9987", Profile::Direct).unwrap();
         let resolver = ExactPeer(target);
         assert!(resolver.resolve("192.0.2.2:9988", None).await.is_err());
         assert_eq!(
@@ -283,7 +444,7 @@ mod tests {
             "192.0.2.2:0",
             "0.0.0.0:9987",
         ] {
-            assert!(destination(addr).is_none());
+            assert!(destination(addr, Profile::Direct).is_none());
         }
     }
     #[test]
