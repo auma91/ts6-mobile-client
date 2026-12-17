@@ -1,0 +1,401 @@
+use super::{
+    NativeSpeechSender, PairedSpeechConsent, SpeechSendError, admit_scope, session_room_scope,
+};
+use crate::voice::PairGate;
+use std::ptr;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
+use ts6_audio::{
+    CaptureCallback, CaptureRegistrations, CaptureSender, CaptureSource, PcmFrame, wire,
+};
+use ts6_bindings::{Command, SCHEMA, Session, Snapshot};
+use ts6_codec_probe::track::{Sender, Track};
+use ts6_session::{
+    RequestId,
+    control::{Capability, Evidence, Intent, Phase},
+    ports::{Clock, Transport},
+};
+use zeroize::Zeroizing;
+
+/// Close this PTT ring from a cancellation or permission observer.
+#[derive(Clone)]
+pub struct CaptureRevocation {
+    pub(super) gate: Arc<PairGate>,
+    input: Arc<Mutex<Option<CaptureCallback>>>,
+}
+
+impl CaptureRevocation {
+    /// Revoke SDK admission before closing the input and purging the ring.
+    /// The Session owner still releases or interrupts the PTT state.
+    pub fn revoke(&self) {
+        self.gate.revoke();
+        let input = self
+            .input
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(input);
+    }
+
+    pub(super) fn capture(&self, pcm: &PcmFrame, now_ms: u64) -> usize {
+        self.input
+            .lock()
+            .ok()
+            .and_then(|mut input| input.as_mut().map(|input| input.capture(pcm, now_ms)))
+            .unwrap_or(0)
+    }
+}
+
+fn press_command(snapshot: Snapshot, id: RequestId) -> Command {
+    Command {
+        schema: SCHEMA,
+        context: snapshot.context,
+        id,
+        intent: Intent::Press(snapshot.view.capture_generation),
+    }
+}
+
+fn owns_capture(pressed: Snapshot, current: Snapshot) -> bool {
+    pressed.context == current.context
+        && pressed.view.capture_generation == current.view.capture_generation
+        && current.view.microphone_open
+}
+
+fn interrupt_capture(
+    session: &mut Session<impl Transport, CaptureSource, impl Clock>,
+    pressed: Snapshot,
+) {
+    if owns_capture(pressed, session.snapshot()) {
+        let _ = session.interrupt();
+    }
+}
+
+/// Own the generated-only callback and exclusively borrow the Session.
+#[must_use]
+pub struct GeneratedPtt<'session, T: Transport, C: Clock, K: Clock> {
+    pub(super) capture: PttCapture<'session, T, C>,
+    pub(super) project: wire::Scope,
+    pub(super) clock: &'session K,
+    pub(super) track: Sender,
+    control: Zeroizing<PcmFrame>,
+}
+
+pub(super) struct PttCapture<'session, T: Transport, C: Clock> {
+    pub(super) session: &'session mut Session<T, CaptureSource, C>,
+    pub(super) sender: CaptureSender,
+    pub(super) deadline: Instant,
+    pub(super) revocation: CaptureRevocation,
+    pressed: Snapshot,
+    release_id: RequestId,
+}
+
+impl NativeSpeechSender<'_, '_> {
+    /// Take the sole generated capture from an admitted Session with paired
+    /// consent and no hardware callbacks. Receiver setup uses the press cursor.
+    pub fn press_generated<'session, T: Transport, C: Clock, K: Clock>(
+        session: &'session mut Session<T, CaptureSource, C>,
+        registrations: &mut CaptureRegistrations,
+        (consent, gate): (&PairedSpeechConsent<'_>, Arc<PairGate>),
+        (press_id, release_id): (RequestId, RequestId),
+        track: Track,
+        clock: &'session K,
+    ) -> Result<GeneratedPtt<'session, T, C, K>, SpeechSendError> {
+        let grant = consent.speaker;
+        let before = session.snapshot();
+        (move || {
+            if !ptr::eq(gate.as_ref(), consent.gate)
+                || !gate.admit()
+                || Instant::now() >= grant.deadline
+                || before.context != grant.local.context
+                || before.context.epoch.get() != grant.session
+                || before.view.phase != Phase::Ready
+                || before.view.channel != Some(grant.room)
+                || before.view.permissions.talk
+                    != Capability::Available(Evidence::ServerPermissions)
+                || !before.view.mic_allowed
+                || before.view.deafened
+            {
+                return Err(SpeechSendError::Scope);
+            }
+            let peer = *grant
+                .identities
+                .get(grant.uid)
+                .ok_or(SpeechSendError::Scope)?;
+            session_room_scope(session, grant.local, grant.room, peer, true)
+                .ok_or(SpeechSendError::Scope)?;
+            let control = Zeroizing::new(*track.active_control().ok_or(SpeechSendError::Capture)?);
+            let track = track.into_sender().ok_or(SpeechSendError::Capture)?;
+
+            admit_scope(&gate, grant.deadline)?;
+            let mut capture = PttCapture::press(
+                session,
+                registrations,
+                before,
+                (press_id, release_id),
+                gate,
+                grant.deadline,
+            )?;
+            let now_ms = clock.now_ms();
+            if capture.revocation.capture(&control, now_ms) != 1
+                || capture
+                    .session
+                    .transmit_next(&mut capture.sender, now_ms, |pcm, timestamp| {
+                        pcm == &*control && timestamp == now_ms
+                    })
+                    != Some(true)
+            {
+                return Err(SpeechSendError::Capture);
+            }
+            let project = session_room_scope(capture.session, grant.local, grant.room, peer, true)
+                .ok_or(SpeechSendError::Scope)?;
+            admit_scope(&capture.revocation.gate, grant.deadline)?;
+            Ok(GeneratedPtt {
+                capture,
+                project,
+                clock,
+                track,
+                control,
+            })
+        })()
+        .inspect_err(|_| consent.gate.revoke())
+    }
+}
+
+impl<T: Transport, C: Clock, K: Clock> GeneratedPtt<'_, T, C, K> {
+    /// Install this handle in the parent's local cancellation path.
+    pub fn revocation(&self) -> CaptureRevocation {
+        self.capture.revocation.clone()
+    }
+
+    /// Release after draining observations and report the completed phrase.
+    pub fn release(mut self) -> Result<usize, SpeechSendError> {
+        self.capture
+            .release_checked(&self.control, self.clock.now_ms())?;
+        let count = self.track.finish().ok_or(SpeechSendError::Capture)?;
+        let deadline = self.capture.deadline;
+        drop(self.capture);
+        (Instant::now() < deadline)
+            .then_some(count)
+            .ok_or(SpeechSendError::Scope)
+    }
+}
+
+impl<'session, T: Transport, C: Clock> PttCapture<'session, T, C> {
+    fn press(
+        session: &'session mut Session<T, CaptureSource, C>,
+        registrations: &mut CaptureRegistrations,
+        before: Snapshot,
+        (press_id, release_id): (RequestId, RequestId),
+        gate: Arc<PairGate>,
+        deadline: Instant,
+    ) -> Result<Self, SpeechSendError> {
+        if session.snapshot().view.microphone_open {
+            return Err(SpeechSendError::Scope);
+        }
+        session
+            .submit(press_command(before, press_id))
+            .map_err(|_| SpeechSendError::Capture)?;
+        let pressed = session.snapshot();
+        let Some((input, sender)) = registrations.take() else {
+            gate.revoke();
+            interrupt_capture(session, pressed);
+            return Err(SpeechSendError::Capture);
+        };
+        Ok(Self {
+            session,
+            sender,
+            deadline,
+            pressed,
+            release_id,
+            revocation: CaptureRevocation {
+                gate,
+                input: Arc::new(Mutex::new(Some(input))),
+            },
+        })
+    }
+
+    pub(super) fn check_current(&self) -> Result<(), SpeechSendError> {
+        (owns_capture(self.pressed, self.session.snapshot()) && Instant::now() < self.deadline)
+            .then_some(())
+            .ok_or(SpeechSendError::Scope)
+    }
+
+    // Queue a nonzero control without encoding it and prove release purges it.
+    fn release_checked(&mut self, control: &PcmFrame, now_ms: u64) -> Result<(), SpeechSendError> {
+        self.check_current()?;
+        let primed = self.revocation.gate.admit() && self.revocation.capture(control, now_ms) == 1;
+        self.session
+            .submit(Command {
+                schema: SCHEMA,
+                context: self.pressed.context,
+                id: self.release_id,
+                intent: Intent::Release,
+            })
+            .map_err(|_| SpeechSendError::Capture)?;
+        let rejected = self.revocation.capture(control, now_ms) == 0;
+        let empty = self
+            .session
+            .transmit_next(&mut self.sender, now_ms, |_, _| ())
+            .is_none();
+        if !primed
+            || self.session.snapshot().view.microphone_open
+            || !self.sender.is_closed()
+            || !rejected
+            || !empty
+            || self.revocation.gate.is_closed()
+        {
+            return Err(SpeechSendError::Capture);
+        }
+        Ok(())
+    }
+
+    pub(super) fn abort(&mut self) {
+        self.revocation.revoke();
+        // Release applies Mute, which advances the generation before Drop.
+        interrupt_capture(self.session, self.pressed);
+    }
+}
+
+impl<T: Transport, C: Clock> Drop for PttCapture<'_, T, C> {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use ts6_audio::{FRAME_SAMPLES, capture_source};
+    use ts6_bindings::{Context, Update};
+    use ts6_session::{
+        control::{Control, Permissions},
+        ports::mock::{FakeClock, MockKey, MockTransport},
+    };
+
+    type Endpoint = Session<MockTransport, CaptureSource, FakeClock>;
+    const ID: RequestId = RequestId::MIN;
+    const SECOND: RequestId = RequestId::new(2).unwrap();
+    const CONTROL: PcmFrame = [1500; FRAME_SAMPLES];
+    const KEYS: MockKey = MockKey {
+        server: ID,
+        identity: ID,
+        locked: false,
+    };
+
+    fn endpoint() -> (Endpoint, CaptureRegistrations) {
+        let (source, registrations) = capture_source();
+        let session = Session::open(
+            Control::ready(
+                Context::new(ID, ID, ID),
+                ID,
+                &KEYS,
+                MockTransport::default(),
+                source,
+                FakeClock::default(),
+            )
+            .unwrap(),
+        );
+        authorize(&session);
+        (session, registrations)
+    }
+
+    fn authorize(session: &Endpoint) {
+        let context = session.snapshot().context;
+        let permissions = Permissions {
+            talk: Capability::Available(Evidence::ServerPermissions),
+            ..Default::default()
+        };
+        session
+            .update(context, 2, Update::Permissions(ID, permissions))
+            .unwrap();
+        session
+            .update(context, 3, Update::MicPermission(true))
+            .unwrap();
+    }
+
+    fn pressed<'a>(
+        session: &'a mut Endpoint,
+        registrations: &mut CaptureRegistrations,
+        before: Snapshot,
+        deadline: Instant,
+    ) -> Result<PttCapture<'a, MockTransport, FakeClock>, SpeechSendError> {
+        PttCapture::press(
+            session,
+            registrations,
+            before,
+            (ID, SECOND),
+            Arc::default(),
+            deadline,
+        )
+    }
+
+    fn forward(session: &Endpoint, sender: &mut CaptureSender) -> Option<PcmFrame> {
+        session.transmit_next(sender, 0, |pcm, _| *pcm)
+    }
+
+    #[test]
+    fn revoked_and_expired_capture_are_purged() {
+        for duration in [Duration::from_secs(60), Duration::ZERO] {
+            let (mut session, mut registrations) = endpoint();
+            let before = session.snapshot();
+            let deadline = Instant::now() + duration;
+            let mut ptt = pressed(&mut session, &mut registrations, before, deadline).unwrap();
+            let revocation = ptt.revocation.clone();
+            assert_eq!(revocation.capture(&CONTROL, 0), 1);
+            assert_eq!(forward(ptt.session, &mut ptt.sender), Some(CONTROL));
+            assert_eq!(revocation.capture(&CONTROL, 0), 1);
+            if duration.is_zero() {
+                assert_eq!(ptt.check_current(), Err(SpeechSendError::Scope));
+                let result = ptt.release_checked(&CONTROL, 0);
+                assert_eq!(result, Err(SpeechSendError::Scope));
+            } else {
+                revocation.revoke();
+                assert!(ptt.session.snapshot().view.microphone_open);
+                assert!(!revocation.gate.admit());
+                assert!(ptt.sender.is_closed());
+                assert_eq!(revocation.capture(&CONTROL, 0), 0);
+                assert_eq!(forward(ptt.session, &mut ptt.sender), None);
+            }
+            drop(ptt);
+            assert_eq!(revocation.capture(&CONTROL, 0), 0);
+            assert!(!revocation.gate.admit());
+            assert!(!session.snapshot().view.microphone_open);
+        }
+    }
+
+    #[test]
+    fn stale_release_and_drop_preserve_replacement_capture() {
+        for (reconnect, release) in [(false, true), (false, false), (true, true), (true, false)] {
+            let (mut session, mut registrations) = endpoint();
+            let before = session.snapshot();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut ptt = pressed(&mut session, &mut registrations, before, deadline).unwrap();
+            if reconnect {
+                let context = ptt.session.snapshot().context;
+                ptt.session.update(context, 4, Update::Lost).unwrap();
+                let next = Context::new(context.server, context.identity, SECOND);
+                ptt.session.reconnect(next, ID, &KEYS).unwrap();
+                authorize(ptt.session);
+            } else {
+                ptt.release_checked(&CONTROL, 0).unwrap();
+            }
+            let command = press_command(ptt.session.snapshot(), RequestId::new(3).unwrap());
+            ptt.session.submit(command).unwrap();
+            let replacement = ptt.session.snapshot();
+            let (mut input, mut sender) = registrations.take().unwrap();
+            assert_eq!(input.capture(&CONTROL, 0), 1);
+            if release {
+                let result = ptt.release_checked(&CONTROL, 0);
+                assert_eq!(result, Err(SpeechSendError::Scope));
+            }
+            drop(ptt);
+            assert!(matches!(
+                pressed(&mut session, &mut registrations, before, deadline),
+                Err(SpeechSendError::Scope)
+            ));
+            assert_eq!(session.snapshot(), replacement);
+            assert_eq!(forward(&session, &mut sender), Some(CONTROL));
+        }
+    }
+}

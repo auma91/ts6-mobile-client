@@ -5,15 +5,17 @@ use super::{
 use crate::lab_policy::{Placement, SpeechPolicy};
 use std::ptr;
 use std::time::Instant;
-use ts6_audio::{CaptureSender, CaptureSource, CaptureStats, FRAME_MS, PcmFrame};
+use ts6_audio::{CaptureSource, CaptureStats, FRAME_MS, wire};
 use ts6_bindings::Session;
-use ts6_codec_probe::{LocalEncoder, MAX_BYTES};
 use ts6_session::{
     control::{Capability, Evidence, Phase},
     ports::{Clock, Transport},
 };
 use tsclient_rs::{ClientInfo, Codec};
 use zeroize::Zeroizing;
+
+mod capture;
+use capture::GeneratedPtt;
 
 /// Terminal failure of the scoped lab send. The pair must be retired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,58 +85,63 @@ impl<'a, 'client> NativeSpeechSender<'a, 'client> {
         })
     }
 
-    /// Consume one frame from the same local Rust session used by the receiver.
-    /// The parent owns the PTT press, generated-only capture endpoint, exact
-    /// fixture frame and its timestamp on this capture clock. Keep the capture
-    /// endpoint and any revocation guard on the owner through enqueue. Use the
-    /// shared gate for external cancellation and retire capture on any error.
-    /// The parent also owns codec/platform builds, FFI and offline integration
-    /// tests. Returned bytes describe the local SDK enqueue for comparison with
-    /// SDK observations. They provide no authenticated packet provenance.
+    /// Submit the next staged fixture frame through the local Session. `None`
+    /// means the staged phrase is exhausted. Returned bytes describe the local
+    /// SDK enqueue for comparison with SDK observations. They provide no
+    /// authenticated packet provenance.
     pub fn send_frame(
         &self,
-        session: &mut Session<impl Transport, CaptureSource, impl Clock>,
-        (sender, clock): (&mut CaptureSender, &impl Clock),
-        encoder: &mut LocalEncoder,
-        (expected, captured_ms): (&PcmFrame, u64),
-    ) -> Result<Zeroizing<Vec<u8>>, SpeechSendError> {
+        ptt: &mut GeneratedPtt<'_, impl Transport, impl Clock, impl Clock>,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, SpeechSendError> {
         let client = self.receiver.0.client;
         let gate = self.consent.gate;
-        let deadline = self.consent.speaker.deadline;
+        let capture = &mut ptt.capture;
+        let deadline = capture.deadline.min(self.consent.speaker.deadline);
         let result = (|| {
-            self.check(session)?;
-            let admitted_ms = clock.now_ms();
+            if !ptr::eq(capture.revocation.gate.as_ref(), gate) {
+                return Err(SpeechSendError::Scope);
+            }
+            capture.check_current()?;
+            self.check(capture.session, ptt.project)?;
+            let captured_ms = ptt.clock.now_ms();
+            admit_scope(gate, deadline)?;
+            if capture.sender.is_closed() {
+                return Err(SpeechSendError::Capture);
+            }
+            let Some(expected) = ptt.track.next_frame() else {
+                return Ok(None);
+            };
+            if capture.revocation.capture(expected, captured_ms) != 1 {
+                return Err(SpeechSendError::Capture);
+            }
+            let admitted_ms = ptt.clock.now_ms();
             if !capture_is_fresh(captured_ms, admitted_ms, admitted_ms) {
                 return Err(SpeechSendError::Capture);
             }
-            let stats = sender.stats();
-            if stats != CaptureStats::default() {
+            if capture.sender.stats() != CaptureStats::default() {
                 return Err(SpeechSendError::Capture);
             }
             // Only match and copy under the Session lock. Exclusive owner
             // access keeps the local Rust session stable until SDK enqueue.
-            let pcm = session
-                .transmit_next(sender, admitted_ms, |frame, timestamp| {
+            let pcm = capture
+                .session
+                .transmit_next(&mut capture.sender, admitted_ms, |frame, timestamp| {
                     (timestamp == captured_ms && frame == expected).then(|| Zeroizing::new(*frame))
                 })
                 .flatten()
                 .ok_or(SpeechSendError::Capture)?;
-            let started_ms = clock.now_ms();
-            if sender.is_closed() || sender.stats() != stats {
+            let started_ms = ptt.clock.now_ms();
+            if capture.sender.is_closed() || capture.sender.stats() != CaptureStats::default() {
                 return Err(SpeechSendError::Capture);
             }
             admit_frame(gate, deadline, captured_ms, admitted_ms, started_ms)?;
 
-            let mut output = Zeroizing::new([0; MAX_BYTES]);
-            let length = encoder
-                .encode(&pcm, &mut output[..])
-                .ok_or(SpeechSendError::Encode)?;
-            let bytes = Zeroizing::new(output[..length].to_vec());
+            let bytes = Zeroizing::new(ptt.track.encode(&pcm).ok_or(SpeechSendError::Encode)?);
             let packet = bytes.to_vec();
 
-            self.check(session)?;
-            let now_ms = clock.now_ms();
-            if sender.is_closed() || sender.stats() != stats {
+            self.check(capture.session, ptt.project)?;
+            let now_ms = ptt.clock.now_ms();
+            if capture.sender.is_closed() || capture.sender.stats() != CaptureStats::default() {
                 return Err(SpeechSendError::Capture);
             }
             // The private worker also drives SDK inbound updates. Do not yield
@@ -151,10 +158,11 @@ impl<'a, 'client> NativeSpeechSender<'a, 'client> {
             client
                 .send_voice(packet, Codec::OpusVoice as i32)
                 .map_err(|_| SpeechSendError::Enqueue)?;
-            Ok(bytes)
+            Ok(Some(bytes))
         })();
         if result.is_err() {
             gate.revoke();
+            capture.abort();
         }
         result
     }
@@ -162,6 +170,7 @@ impl<'a, 'client> NativeSpeechSender<'a, 'client> {
     fn check(
         &self,
         session: &Session<impl Transport, CaptureSource, impl Clock>,
+        original: wire::Scope,
     ) -> Result<(), SpeechSendError> {
         let view = session.snapshot().view;
         if view.phase != Phase::Ready
@@ -181,6 +190,7 @@ impl<'a, 'client> NativeSpeechSender<'a, 'client> {
                 if self.consent.gate.is_closed()
                     || active.route != Route::Channel
                     || !self.consent.matches(active)
+                    || active.project != original
                     || !scope.is_current(client)
                     || session_room_scope(
                         session,
@@ -247,6 +257,10 @@ fn admit_frame(
     if !capture_is_fresh(captured_ms, admitted_ms, now_ms) {
         return Err(SpeechSendError::Capture);
     }
+    admit_scope(gate, deadline)
+}
+
+fn admit_scope(gate: &PairGate, deadline: Instant) -> Result<(), SpeechSendError> {
     (Instant::now() < deadline && gate.admit())
         .then_some(())
         .ok_or(SpeechSendError::Scope)
