@@ -26,6 +26,7 @@ class InteractiveChannelChatTest {
     private val worker = Queue()
     private val ui = Queue()
     private val conversations = mutableListOf<LiveChatConversation?>()
+    private var observe: (LiveChatConversation?) -> Unit = {}
     private val port = TestPort()
     private val chat = requireNotNull(admit(port))
 
@@ -121,30 +122,24 @@ class InteractiveChannelChatTest {
     }
 
     @Test
-    fun everyRetirementPathClearsProjectionAndDropsQueuedSendAndPoll() {
-        val retirements = listOf<(InteractiveChannelChat) -> Unit>(
-            { assertTrue(it.onEvent(Stop(it.scope))) },
-            { it.updateScope(null, confirmedMuted = false, rosterChanged = false) },
-            { it.updateScope(null, confirmedMuted = true, rosterChanged = false) },
-            { it.updateScope(it.scope, confirmedMuted = false, rosterChanged = false) },
-            { it.updateScope(it.scope, confirmedMuted = true, rosterChanged = true) },
-            { it.updateScope(it.scope.copy(channel = LiveChatChannel(6)), confirmedMuted = true, rosterChanged = false) },
-        )
-        for (retire in retirements) {
-            val ownedPort = TestPort()
-            val active = requireNotNull(admit(ownedPort))
-            val event = send(active)
-            assertTrue(active.onEvent(event))
-            assertTrue(active.poll(active.scope))
-            retire(active)
-            assertNull(active.conversation)
-            assertNull(conversations.last())
-            repeat(2) { worker.runNext() }
-            assertTrue(ui.isEmpty())
-            assertFalse(active.onEvent(event))
-            assertFalse(active.poll(active.scope))
-            assertTrue(ownedPort.sent.isEmpty())
-            assertEquals(0, ownedPort.takes)
+    fun scopeReplacementAndDisconnectAlsoRetireStop() {
+        assertInvalidation(false) { assertTrue(it.onEvent(Stop(it.scope))) }
+        assertInvalidation(false) { it.updateScope(null, confirmedMuted = false, rosterChanged = false) }
+        assertInvalidation(false) { it.updateScope(null, confirmedMuted = true, rosterChanged = false) }
+        assertInvalidation(false) {
+            it.updateScope(it.scope, confirmedMuted = false, rosterChanged = false)
+            it.updateScope(it.scope, confirmedMuted = true, rosterChanged = true)
+        }
+        assertInvalidation(false) {
+            it.updateScope(it.scope.copy(channel = LiveChatChannel(6)), confirmedMuted = true, rosterChanged = false)
+        }
+    }
+
+    @Test
+    fun muteAndAuthorizationLossPreserveOnlyTheCurrentStop() {
+        assertInvalidation(true) { it.updateScope(it.scope, confirmedMuted = false, rosterChanged = false) }
+        assertInvalidation(true) {
+            it.updateScope(it.scope, confirmedMuted = true, rosterChanged = false, chatAuthorized = false)
         }
     }
 
@@ -164,6 +159,7 @@ class InteractiveChannelChatTest {
         val replacement = requireNotNull(admit(replacementPort))
         assertEquals(chat.scope.channel, replacement.scope.channel)
         assertNotEquals(chat.scope.epoch, replacement.scope.epoch)
+        assertFalse(chat.onEvent(Stop(chat.scope)))
         assertFalse(replacement.onEvent(oldComposer))
         assertFalse(replacement.onEvent(Stop(oldComposer.scope)))
         assertFalse(replacement.poll(oldComposer.scope))
@@ -178,16 +174,25 @@ class InteractiveChannelChatTest {
     }
 
     @Test
-    fun readFailureFencesQueuedSendsBeforeUiDelivery() {
-        port.readFails = true
-        assertTrue(chat.poll(chat.scope))
-        assertTrue(chat.onEvent(send()))
-        repeat(2) { worker.runNext() }
-        assertNull(chat.conversation)
-        assertTrue(port.sent.isEmpty())
-        ui.runNext()
-        assertNull(conversations.last())
-        assertFalse(chat.poll(chat.scope))
+    fun readFailureFencesQueuedSendsAndPreservesStopBeforeAndAfterUiDelivery() {
+        for (stopBeforeDelivery in listOf(false, true)) {
+            val owner = TestPort().also { it.readFails = true }
+            val active = requireNotNull(admit(owner))
+            assertTrue(active.poll(active.scope))
+            assertTrue(active.onEvent(send(active)))
+            repeat(2) { worker.runNext() }
+            assertNull(active.conversation)
+            assertTrue(owner.sent.isEmpty())
+            val count = conversations.size
+            val stop = Stop(active.scope)
+            if (stopBeforeDelivery) assertTrue(active.onEvent(stop))
+            ui.runNext()
+            assertEquals(count + 1, conversations.size)
+            assertNull(conversations.last())
+            assertFalse(active.poll(active.scope))
+            assertEquals(!stopBeforeDelivery, active.onEvent(stop))
+            assertFalse(active.onEvent(stop))
+        }
     }
 
     @Test
@@ -211,8 +216,59 @@ class InteractiveChannelChatTest {
         assertEquals(count, conversations.size)
     }
 
+    @Test
+    fun throwingObserverCannotStrandPendingOrPreventStop() {
+        observe = { error("synthetic observer failure") }
+        val event = send()
+        assertTrue(chat.onEvent(event))
+        assertEquals(Outgoing(event.text, Pending), messages().last())
+        drain()
+        assertEquals(Outgoing(event.text, AcceptedLocally), messages().last())
+        assertFalse(chat.onEvent(event))
+        assertEquals(listOf(event.text), port.sent)
+        assertTrue(chat.onEvent(Stop(chat.scope)))
+        assertFalse(chat.onEvent(Stop(chat.scope)))
+    }
+
+    @Test
+    fun reentrantStopFromThrowingObserverCancelsThePendingSend() {
+        val stop = Stop(chat.scope)
+        observe = { projection ->
+            assertEquals(projection != null, chat.onEvent(stop))
+            error("synthetic observer failure")
+        }
+        assertTrue(chat.onEvent(send()))
+        assertNull(chat.conversation)
+        assertTrue(worker.isEmpty())
+        assertTrue(port.sent.isEmpty())
+        assertFalse(chat.onEvent(stop))
+    }
+
+    private fun assertInvalidation(canStop: Boolean, invalidate: (InteractiveChannelChat) -> Unit) {
+        val ownedPort = TestPort()
+        val active = requireNotNull(admit(ownedPort))
+        val event = send(active)
+        assertTrue(active.onEvent(event))
+        assertTrue(active.poll(active.scope))
+        invalidate(active)
+        active.updateScope(active.scope, confirmedMuted = true, rosterChanged = false)
+        assertNull(active.conversation)
+        assertNull(conversations.last())
+        repeat(2) { worker.runNext() }
+        assertTrue(ui.isEmpty())
+        assertFalse(active.onEvent(event))
+        assertFalse(active.poll(active.scope))
+        assertTrue(ownedPort.sent.isEmpty())
+        assertEquals(0, ownedPort.takes)
+        assertEquals(canStop, active.onEvent(Stop(active.scope)))
+        assertFalse(active.onEvent(Stop(active.scope)))
+    }
+
     private fun admit(owner: TestPort?, muted: Boolean = true) =
-        InteractiveChannelChat.admit(owner, muted, worker, ui) { conversations.add(it) }
+        InteractiveChannelChat.admit(owner, muted, worker, ui) {
+            conversations.add(it)
+            observe(it)
+        }
     private fun send(active: InteractiveChannelChat = chat, text: String = "explicit send") =
         Send(active.scope, requireNotNull(active.conversation?.requestId), text)
     private fun messages(active: InteractiveChannelChat = chat) = requireNotNull(active.conversation).messages
