@@ -13,11 +13,14 @@ internal class MutedPlayback(
 
     private class Press(var authorized: Boolean = false)
 
-    private class Tick(val press: Press?, val playbackEpoch: Long)
+    private enum class Receive { READY, UNFOCUSED, DISCARDING }
+
+    private class Tick(val press: Press?, val playbackEpoch: Long, val receive: Receive)
 
     private val lock = Any()
     private var currentPress: Press? = null
     private var playbackEpoch = 0L
+    private var receive = Receive.READY
     private var stopsInProgress = 0
     private var pumping = false
     private var closeRequested = false
@@ -37,14 +40,21 @@ internal class MutedPlayback(
 
     /** Queue a fresh user press locally. The worker performs authorization. */
     fun press(): Boolean = synchronized(lock) {
-        if (closeRequested || currentPress != null) return@synchronized false
+        if (closeRequested || currentPress != null || receive == Receive.UNFOCUSED) return false
         currentPress = Press()
         true
     }
 
     fun release() = stopTalk()
     fun cancel() = stopTalk(discardPlayback = true)
-    fun onFocusLost() = cancel()
+    fun onFocusLost() = stopTalk(discardPlayback = true, loseFocus = true)
+
+    /** Re-arm listening at the next fresh receive boundary. Talking requires a new press. */
+    fun onFocusGained(): Unit = synchronized(lock) {
+        if (closeRequested || receive != Receive.UNFOCUSED) return
+        receive = Receive.DISCARDING
+    }
+
     fun onInterrupted() = cancel()
     override fun close() = stopTalk(discardPlayback = true, closeSession = true)
 
@@ -56,19 +66,34 @@ internal class MutedPlayback(
         val tick = synchronized(lock) {
             if (closeRequested || pumping || stopsInProgress != 0) return
             pumping = true
-            Tick(currentPress, playbackEpoch)
+            Tick(currentPress, playbackEpoch, receive)
         }
         try {
-            val received = voice.takeVoice()
-            if (received != null && received.size == FrameSamples) {
-                playback.offer(tick.playbackEpoch, received)
-            }
+            pumpReceive(tick)
             tick.press?.let { pumpTalk(it, generate) }
         } catch (failure: Throwable) {
             close()
             throw failure
         } finally {
             synchronized(lock) { pumping = false }
+        }
+    }
+
+    private fun pumpReceive(tick: Tick) {
+        if (tick.receive == Receive.DISCARDING) {
+            // VoicePort has no timestamps. An empty poll separates the old receive backlog.
+            repeat(ReceiveRecoveryPolls) {
+                if (voice.takeVoice() != null) return@repeat
+                synchronized(lock) {
+                    if (playbackEpoch == tick.playbackEpoch) receive = Receive.READY
+                }
+                return
+            }
+            return
+        }
+        val received = voice.takeVoice()
+        if (tick.receive == Receive.READY && received?.size == FrameSamples) {
+            playback.offer(tick.playbackEpoch, received)
         }
     }
 
@@ -103,11 +128,13 @@ internal class MutedPlayback(
         expected: Press? = null,
         discardPlayback: Boolean = false,
         closeSession: Boolean = false,
+        loseFocus: Boolean = false,
     ) {
         val nextEpoch = synchronized(lock) {
             if (expected == null || currentPress === expected) currentPress = null
             stopsInProgress++
             if (closeSession) closeRequested = true
+            if (loseFocus) receive = Receive.UNFOCUSED
             if (discardPlayback) ++playbackEpoch else null
         }
         try {
@@ -126,5 +153,6 @@ internal class MutedPlayback(
     companion object {
         const val FrameSamples = 960
         const val FrameMillis = 20
+        private const val ReceiveRecoveryPolls = 4
     }
 }

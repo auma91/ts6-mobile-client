@@ -103,8 +103,43 @@ class MutedPlaybackTest {
             }
             playback.pumpFrame { error("Unexpected resume") }
             assertEquals(previousEnds + 1, voice.ends)
+            playback.onFocusGained()
+            playback.pumpFrame()
         }
         assertEquals(exits.size, voice.sends)
+    }
+
+    @Test
+    fun focusGainDropsTheReceiveBacklogAndRequiresANewPress() {
+        assertTrue(playback.press())
+        playback.pumpFrame { pcm(100) }
+        playback.onFocusLost()
+        assertFalse(voice.open)
+        assertTrue(voice.outgoing.isEmpty())
+        assertFalse(playback.press())
+
+        voice.incoming.add(pcm(200))
+        playback.pumpFrame { error("Unfocused generation") }
+        assertNull(sink.take())
+        repeat(5) { voice.incoming.add(pcm(300 + it)) }
+
+        playback.onFocusGained()
+        playback.pumpFrame { error("Unexpected transmit after gain") }
+        assertNull(sink.take())
+        assertEquals(1, voice.incoming.size)
+        playback.pumpFrame()
+        assertNull(sink.take())
+
+        val fresh = pcm(500)
+        voice.incoming.add(fresh)
+        playback.pumpFrame { error("Unexpected transmit with fresh receive") }
+        assertArrayEquals(fresh, sink.take())
+        assertEquals(TalkState.MUTED, playback.talkState)
+        assertEquals(1, voice.sends)
+
+        assertTrue(playback.press())
+        playback.pumpFrame { pcm(600) }
+        assertEquals(2, voice.sends)
     }
 
     @Test

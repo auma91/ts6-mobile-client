@@ -3,32 +3,39 @@ package org.ts6mobile.app
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 
 internal interface PlatformPlaybackOutput {
     fun play()
+
+    /** Nonblocking, including when the platform buffer is full. */
     fun write(pcm: ShortArray, offset: Int, count: Int): Int
     fun discard()
     fun release()
 }
 
-/**
- * Playback for one muted session. One owning worker calls [drain] regularly and once more
- * after [close]. Only that worker touches AudioTrack. A [flush] fences queued frames immediately
- * and the worker pauses and discards platform buffers before playing a newer epoch.
- */
+/** One session's playout. The platform worker also wakes for flush and close without a drain. */
 internal class PlatformPlayback(
-    private val openOutput: () -> PlatformPlaybackOutput = ::openAudioTrack,
+    executor: Executor?,
+    private val openOutput: () -> PlatformPlaybackOutput,
 ) : PlaybackSink, AutoCloseable {
+    constructor(openOutput: () -> PlatformPlaybackOutput = ::openAudioTrack) : this(null, openOutput)
+
     private class Frame(val epoch: Long, val pcm: ShortArray) {
         var offset = 0
     }
 
+    private val ownedWorker = if (executor == null) Executors.newSingleThreadExecutor() else null
+    private val worker = executor ?: checkNotNull(ownedWorker)
     private val lock = Any()
     private var epoch = 0L
     private var pending: Frame? = null
     private var closed = false
+    private var workScheduled = false
+    private var drainRequested = false
 
-    // Only the draining worker touches these fields.
+    // Only the scheduled worker touches these fields.
     private var output: PlatformPlaybackOutput? = null
     private var outputEpoch = 0L
     private var playing = false
@@ -41,31 +48,57 @@ internal class PlatformPlayback(
         }
     }
 
-    override fun flush(epoch: Long) {
-        synchronized(lock) {
-            if (closed || epoch <= this.epoch) return
-            this.epoch = epoch
-            pending = null
-        }
+    override fun flush(epoch: Long): Unit = requestWork {
+        if (closed || epoch <= this.epoch) return
+        this.epoch = epoch
+        pending = null
     }
 
-    override fun close() {
-        synchronized(lock) {
-            closed = true
-            pending = null
-        }
+    override fun close(): Unit = requestWork {
+        if (closed) return
+        closed = true
+        pending = null
     }
 
-    /** Worker only. Do at most one nonblocking write and retain any unwritten samples. */
-    fun drain() {
-        try {
-            applyControl()
-            writeFrame()
-            // A platform call can overlap a producer's flush or close.
-            applyControl()
-        } catch (_: RuntimeException) {
-            close()
-            releaseOutput()
+    /** Request one nonblocking write. Requests coalesce if the platform worker is busy. */
+    fun drain(): Unit = requestWork {
+        if (closed) return
+        drainRequested = true
+    }
+
+    private inline fun requestWork(update: () -> Unit) {
+        synchronized(lock) {
+            update()
+            if (workScheduled) return
+            workScheduled = true
+        }
+        worker.execute(::runWorker)
+    }
+
+    private fun runWorker() {
+        while (true) {
+            val requestedEpoch = synchronized(lock) {
+                if (closed) return@synchronized null
+                if (epoch != outputEpoch) return@synchronized epoch
+                if (!drainRequested) {
+                    workScheduled = false
+                    return
+                }
+                drainRequested = false
+                epoch
+            }
+
+            if (requestedEpoch == null) {
+                releaseOutput()
+                ownedWorker?.shutdown()
+                return
+            }
+
+            try {
+                if (requestedEpoch == outputEpoch) writeFrame() else discardOutput(requestedEpoch)
+            } catch (_: RuntimeException) {
+                close()
+            }
         }
     }
 
@@ -79,40 +112,30 @@ internal class PlatformPlayback(
         } ?: return
 
         val target = output ?: openOutput().also { output = it }
-        if (!isCurrent(frame)) return
         if (!playing) {
+            if (synchronized(lock) { closed || epoch != frame.epoch }) return
             playing = true
             target.play()
         }
-        if (!isCurrent(frame)) return
 
-        val remaining = frame.pcm.size - frame.offset
-        val written = target.write(frame.pcm, frame.offset, remaining)
-        if (written !in 0..remaining) {
-            close()
-            return
+        synchronized(lock) {
+            // Serialize the final admission and nonblocking native handoff with epoch changes.
+            // Opening, starting, discarding and releasing a track run outside this lock.
+            if (closed || epoch != frame.epoch) return
+            val remaining = frame.pcm.size - frame.offset
+            val written = target.write(frame.pcm, frame.offset, remaining)
+            check(written in 0..remaining)
+            frame.offset += written
+            if (frame.offset == frame.pcm.size) active = null
         }
-        frame.offset += written
-        if (frame.offset == frame.pcm.size) active = null
     }
 
-    private fun isCurrent(frame: Frame): Boolean = synchronized(lock) {
-        !closed && epoch == frame.epoch
-    }
-
-    private fun applyControl() {
-        val requestedEpoch = synchronized(lock) { if (closed) null else epoch }
-        if (requestedEpoch == null) {
-            releaseOutput()
-            return
-        }
-        if (requestedEpoch == outputEpoch) return
+    private fun discardOutput(epoch: Long) {
         active = null
-        outputEpoch = requestedEpoch
-        if (playing) {
-            playing = false
-            output?.discard()
-        }
+        outputEpoch = epoch
+        if (!playing) return
+        playing = false
+        output?.discard()
     }
 
     private fun releaseOutput() {
@@ -141,20 +164,18 @@ private fun openAudioTrack(): PlatformPlaybackOutput {
         SampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT,
     )
     check(minimumBytes > 0)
+    val attributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
+    val format = AudioFormat.Builder()
+        .setSampleRate(SampleRate)
+        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+        .build()
     val track = AudioTrack.Builder()
-        .setAudioAttributes(
-            AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                .build(),
-        )
-        .setAudioFormat(
-            AudioFormat.Builder()
-                .setSampleRate(SampleRate)
-                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .build(),
-        )
+        .setAudioAttributes(attributes)
+        .setAudioFormat(format)
         .setTransferMode(AudioTrack.MODE_STREAM)
         .setBufferSizeInBytes(maxOf(minimumBytes, 2 * MutedPlayback.FrameSamples * Short.SIZE_BYTES))
         .build()
