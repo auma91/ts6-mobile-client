@@ -6,10 +6,18 @@ use tokio::{
     sync::oneshot,
     time::{Instant as Deadline, timeout_at},
 };
+use windows_compat::lab_policy::Placement;
 use windows_compat::lab_text::{ConfirmedAudience, Member, Pair};
 
 type Id = NonZeroU64;
-pub(crate) type Participant = (Client, Id, Mute);
+type Participant = (Client, Id, Mute);
+
+pub(crate) struct Admitted<'a> {
+    pub(crate) placement: Placement<'a>,
+    pub(crate) handle: Id,
+    pub(crate) mute: &'a Mute,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Chat,
@@ -58,10 +66,33 @@ impl Mode {
 }
 
 struct Request {
+    destination: Destination,
+    password: Zeroizing<String>,
+}
+
+struct Destination {
     server: Zeroizing<String>,
     room: Id,
     target: SocketAddr,
-    password: Zeroizing<String>,
+    profile: Profile,
+}
+
+impl Destination {
+    async fn welcome<'a>(&'a self, client: &'a mut Client) -> Result<Placement<'a>, &'static str> {
+        welcome(client).await?;
+        match self.profile {
+            Profile::LoopbackOnly => {
+                Placement::loopback(client, &self.server, self.room, self.target).await
+            }
+            Profile::Direct => {
+                let placement = Placement::direct(client, &self.server, self.room);
+                placement
+                    .current()
+                    .then_some(placement)
+                    .ok_or("lab_destination")
+            }
+        }
+    }
 }
 
 // Private pipe only. The operator confirms access restrictions independently.
@@ -80,9 +111,12 @@ fn parse(input: impl Read, mode: Mode, profile: Profile) -> Option<Request> {
     let room = fields.next()?.parse::<Id>().ok()?;
     let (target, password) = credentials(fields.next()?, profile)?;
     Some(Request {
-        server: Zeroizing::new(server.to_owned()),
-        room,
-        target,
+        destination: Destination {
+            server: Zeroizing::new(server.to_owned()),
+            room,
+            target,
+            profile,
+        },
         password,
     })
 }
@@ -114,12 +148,16 @@ impl Ready {
 
 pub(super) struct Step<'a> {
     pub(super) pair: &'a Pair<'a>,
+    placements: [&'a Placement<'a>; 2],
     ready: Ready,
     body: Zeroizing<String>,
 }
 impl Step<'_> {
     pub(super) async fn ready(self) -> Result<Zeroizing<String>, &'static str> {
         self.ready.wait().await?;
+        if !self.placements.iter().all(|proof| proof.current()) {
+            return Err("lab_destination");
+        }
         Ok(self.body)
     }
 }
@@ -140,14 +178,10 @@ fn sole_member(
         && (!require_mute || me.input_muted == Some(true))
 }
 
-fn alone(client: &Client, room: Id, server: &str, require_mute: bool) -> bool {
+fn alone(placement: &Placement<'_>, room: Id, require_mute: bool) -> bool {
+    let client = placement.client();
     let revision = client.view_revision();
-    client.status() == ClientStatus::Connected
-        && client.view_status() == ViewStatus::Live
-        && client.channel_id() == room.get()
-        && client
-            .server_info()
-            .is_some_and(|s| s.unique_identifier == server)
+    placement.current()
         && sole_member(
             &client.clients_in(room.get()),
             client.client_id(),
@@ -158,20 +192,24 @@ fn alone(client: &Client, room: Id, server: &str, require_mute: bool) -> bool {
         && client.view_revision() == revision
 }
 
-async fn connect(side: &mut Participant, request: &Request, first: bool) -> Run {
-    let (client, _, mute) = side;
-    welcome(client).await?;
-    if client.channel_id() != request.room.get()
-        || !client
-            .server_info()
-            .is_some_and(|s| s.unique_identifier == request.server.as_str())
-    {
-        return Err("lab_destination");
-    }
-    if first && !alone(client, request.room, &request.server, false) {
+async fn connect<'a>(
+    side: &'a mut Participant,
+    destination: &'a Destination,
+    first: bool,
+) -> Result<Admitted<'a>, &'static str> {
+    let (client, handle, mute) = side;
+    let placement = destination.welcome(client).await?;
+    let client = placement.client();
+    if first && !alone(&placement, destination.room, false) {
         return Err("lab_audience");
     }
-    mute.observe(client, client.client_id(), request.room).await
+    mute.observe(client, client.client_id(), destination.room)
+        .await?;
+    Ok(Admitted {
+        placement,
+        handle: *handle,
+        mute,
+    })
 }
 
 fn visible(client: &Client, room: Id, peer: &str) -> bool {
@@ -186,16 +224,16 @@ fn visible(client: &Client, room: Id, peer: &str) -> bool {
 
 // Both connections have already been muted. Allow the two views to converge
 // before pinning revision numbers. Never wait out an unexpected participant.
-async fn settle(left: &Client, right: &Client, room: Id) -> Run {
+async fn settle(placements: [&Placement<'_>; 2], room: Id) -> Run {
+    let [left, right] = placements.map(Placement::client);
     let uids = [Zeroizing::new(left.uid()), Zeroizing::new(right.uid())];
     if uids[0].is_empty() || uids[1].is_empty() || uids[0] == uids[1] {
         return Err("lab_identity");
     }
     loop {
-        for c in [left, right] {
-            if c.status() != ClientStatus::Connected
-                || c.view_status() != ViewStatus::Live
-                || c.channel_id() != room.get()
+        for placement in placements {
+            let c = placement.client();
+            if !placement.current()
                 || !c.self_client().is_some_and(|r| r.input_muted == Some(true))
                 || c.clients_in(room.get()).iter().any(|r| {
                     !uids
@@ -211,6 +249,24 @@ async fn settle(left: &Client, right: &Client, room: Id) -> Run {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+async fn prepare<'l, 'r, 'd>(
+    left: &'l mut Participant,
+    right: &'r mut Participant,
+    destination: &'d Destination,
+) -> Result<(Admitted<'l>, Admitted<'r>), &'static str>
+where
+    'd: 'l + 'r,
+{
+    let left = connect(left, destination, true).await?;
+    // The mute update awaited the SDK. Recheck before admitting a peer.
+    if !alone(&left.placement, destination.room, true) {
+        return Err("lab_audience");
+    }
+    let right = connect(right, destination, false).await?;
+    settle([&left.placement, &right.placement], destination.room).await?;
+    Ok((left, right))
 }
 
 // This latch outlives the first connection. SDK permission revocation,
@@ -247,14 +303,9 @@ impl Watch {
     }
 }
 
-async fn exchange(
-    left: &Participant,
-    right: &Participant,
-    room: Id,
-    deadline: Deadline,
-    watch: &Watch,
-) -> Run {
-    let clients = [&left.0, &right.0];
+async fn exchange(sides: [&Admitted<'_>; 2], room: Id, deadline: Deadline, watch: &Watch) -> Run {
+    let placements = sides.map(|side| &side.placement);
+    let clients = placements.map(Placement::client);
     let ids = clients.map(|c| Zeroizing::new(c.uid()));
     let mut nonce = [0u8; 8];
     getrandom::getrandom(&mut nonce).map_err(|_| "lab_nonce")?;
@@ -270,6 +321,9 @@ async fn exchange(
             synthetic_text: &words[i],
         }),
     };
+    if !placements.iter().all(|proof| proof.current()) {
+        return Err("lab_destination");
+    }
     let pair = Pair::bind_monitored(clients, &audience, deadline.into_std(), watch.gate.clone())
         .map_err(|_| "lab_bind")?;
     let [a, b] = barrier();
@@ -280,6 +334,7 @@ async fn exchange(
             words[1 - me].to_string(),
             Step {
                 pair: &pair,
+                placements,
                 ready,
                 body: words[me].clone(),
             },
@@ -287,23 +342,26 @@ async fn exchange(
     };
     let clock = Elapsed(Instant::now());
     // Always drive both owners through Control::close, even on a failed leg.
-    let (one, two) = tokio::join!(
-        state::admit(&left.0, left.1, clock, &left.2, deadline, Some(plan(0, a))),
+    let admit = |i: usize, ready| {
         state::admit(
-            &right.0,
-            right.1,
+            clients[i],
+            sides[i].handle,
             clock,
-            &right.2,
+            sides[i].mute,
             deadline,
-            Some(plan(1, b))
+            Some(plan(i, ready)),
         )
-    );
+    };
+    let (one, two) = tokio::join!(admit(0, a), admit(1, b));
     one?;
     two?;
     timeout_at(deadline, pair.finish())
         .await
         .map_err(|_| "lab_deadline")?
         .map_err(|_| "lab_observation")?;
+    if !placements.iter().all(|proof| proof.current()) {
+        return Err("lab_destination");
+    }
     println!("both_project_receivers=true one_peer_callback_each=true");
     Ok(())
 }
@@ -335,16 +393,11 @@ fn observe_departure(left: &Client, right: &Client, room: Id) -> Arc<AtomicBool>
     result
 }
 
-async fn leave(
-    left: &mut Participant,
-    right: &Participant,
-    room: Id,
-    observe: bool,
-) -> (bool, bool) {
+async fn leave(left: &mut Participant, observer: Option<&Client>, room: Id) -> (bool, bool) {
     let slot = left.0.client_id();
-    let departure = observe.then(|| observe_departure(&left.0, &right.0, room));
+    let departure = observer.map(|client| (client, observe_departure(&left.0, client, room)));
     let closed_left = close(&mut left.0).await;
-    let observed = if let Some(seen) = departure {
+    let observed = if let Some((client, seen)) = departure {
         timeout(Duration::from_secs(2), async {
             while !seen.load(Ordering::Acquire) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -352,10 +405,10 @@ async fn leave(
         })
         .await
         .is_ok()
-            && right.0.status() == ClientStatus::Connected
-            && right.0.view_status() == ViewStatus::Live
-            && right.0.channel_id() == room.get()
-            && right.0.client(slot).is_none()
+            && client.status() == ClientStatus::Connected
+            && client.view_status() == ViewStatus::Live
+            && client.channel_id() == room.get()
+            && client.client(slot).is_none()
     } else {
         false
     };
@@ -400,14 +453,14 @@ impl Reentry {
     async fn verify(
         &self,
         left: &mut Participant,
-        right: &Participant,
-        room: Id,
-        server: &str,
+        right: &Placement<'_>,
+        destination: &Destination,
         deadline: Deadline,
     ) -> Run {
-        let observer = &right.0;
+        let room = destination.room;
+        let observer = right.client();
         if observer.session() != self.peer
-            || !alone(observer, room, server, true)
+            || !alone(right, room, true)
             || self.watch.gate.replayed()
         {
             return Err("lab_reentry_scope");
@@ -418,14 +471,13 @@ impl Reentry {
         if Deadline::now() >= deadline || !self.watch.gate.begin_reentry() {
             return Err("lab_reentry_scope");
         }
-        timeout_at(deadline, welcome(client))
+        let placement = timeout_at(deadline, destination.welcome(client))
             .await
             .map_err(|_| "lab_reentry_deadline")??;
+        let client = placement.client();
         if !self.fresh(client.session(), observer.session(), &client.uid())
-            || client.channel_id() != room.get()
-            || !client
-                .server_info()
-                .is_some_and(|s| s.unique_identifier == server)
+            || !placement.current()
+            || !right.current()
         {
             return Err("lab_reentry_identity");
         }
@@ -440,7 +492,8 @@ impl Reentry {
             None,
         )
         .await?;
-        timeout_at(deadline, settle(client, observer, room))
+        let placements = [&placement, right];
+        timeout_at(deadline, settle(placements, room))
             .await
             .map_err(|_| "lab_reentry_view")??;
         let revisions = [client.view_revision(), observer.view_revision()];
@@ -448,11 +501,7 @@ impl Reentry {
             .await
             .map_err(|_| "lab_reentry_deadline")?;
         if !self.fresh(client.session(), observer.session(), &client.uid())
-            || [client, observer].iter().any(|c| {
-                c.status() != ClientStatus::Connected
-                    || c.view_status() != ViewStatus::Live
-                    || c.channel_id() != room.get()
-            })
+            || !placements.iter().all(|proof| proof.current())
             || revisions != [client.view_revision(), observer.view_revision()]
         {
             return Err("lab_reentry_changed");
@@ -476,7 +525,11 @@ pub(super) async fn run(mode: Mode, profile: Profile) -> Run {
     } else {
         None
     };
-    let make = || disposable(request.target, request.password.clone()).ok_or("lab_identity");
+    let Request {
+        destination,
+        password,
+    } = request;
+    let make = || disposable(destination.target, password.clone()).ok_or("lab_identity");
     let mut left = make()?;
     let mut right = make()?;
     if left.1 == right.1 {
@@ -486,27 +539,19 @@ pub(super) async fn run(mode: Mode, profile: Profile) -> Run {
         "compatibility=tsclient-rs-0.4.0 lab=paired identity=disposable build=sdk_defaults independent_pin=false"
     );
     let deadline = Deadline::now() + Duration::from_secs(30);
-    let room = request.room;
-    let prepared = timeout_at(deadline, async {
-        connect(&mut left, &request, true).await?;
-        // The mute update awaited the SDK. Recheck before admitting a peer.
-        if !alone(&left.0, room, &request.server, true) {
-            return Err("lab_audience");
-        }
-        connect(&mut right, &request, false).await?;
-        settle(&left.0, &right.0, room).await
-    })
-    .await
-    .unwrap_or(Err("lab_deadline"));
-    let server = request.server;
-    drop(request.password);
+    let room = destination.room;
+    let prepared = timeout_at(deadline, prepare(&mut left, &mut right, &destination))
+        .await
+        .unwrap_or(Err("lab_deadline"));
+    drop(password);
     let watch = Watch::default();
     // Keep all stage failures inside this block so they always reach leave().
     let result = async {
-        prepared?;
+        let (left, right) = prepared.as_ref().map_err(|&stage| stage)?;
+        let sides = [left, right];
         #[cfg(feature = "lab-speech")]
         if mode.speech() {
-            let clients = [&left.0, &right.0];
+            let clients = sides.map(|side| side.placement.client());
             for c in clients {
                 let cancel = watch.gate.clone();
                 c.on_own_permissions_changed(Arc::new(move |_| cancel.permissions_changed()));
@@ -514,42 +559,56 @@ pub(super) async fn run(mode: Mode, profile: Profile) -> Run {
             if mode == Mode::Conversation {
                 let stamp = || clients.map(|c| (c.session(), c.client_id(), c.view_revision()));
                 let original = stamp();
-                windows_compat::lab_policy::approve(clients, &server, room)?;
-                exchange(&left, &right, room, deadline, &watch).await?;
+                let placements = sides.map(|side| &side.placement);
+                windows_compat::lab_policy::approve_placed(placements, room)?;
+                exchange(sides, room, deadline, &watch).await?;
                 watch.before_speech(original, stamp(), deadline)?;
             }
-            state::speech::run([&left, &right], &server, room, deadline, tracks, &watch).await?;
+            state::speech::run(sides, room, deadline, tracks, &watch).await?;
             return watch.ensure_quiet();
         }
-        exchange(&left, &right, room, deadline, &watch).await?;
+        exchange(sides, room, deadline, &watch).await?;
         watch.ensure_quiet()
     }
     .await;
-    let reentry =
-        (mode.rejoin() && result.is_ok()).then(|| Reentry::start(&left.0, &right.0, watch.clone()));
-    let (closed_left, observed) = leave(&mut left, &right, room, result.is_ok()).await;
+    let (reentry, observer) = match prepared {
+        Ok((left, right)) => {
+            let reentry = (mode.rejoin() && result.is_ok()).then(|| {
+                Reentry::start(
+                    left.placement.client(),
+                    right.placement.client(),
+                    watch.clone(),
+                )
+            });
+            (reentry, Some(right.placement))
+        }
+        Err(_) => (None, None),
+    };
+    let watching = observer.as_ref().filter(|_| result.is_ok());
+    let (closed_left, observed) = leave(&mut left, watching.map(Placement::client), room).await;
     let mut final_closed = closed_left;
     let mut reentry_result = Ok(());
-    if let Some(check) = reentry
+    if let Some((check, observer)) = reentry.zip(watching)
         && closed_left
         && observed
     {
         reentry_result = check
             .verify(
                 &mut left,
-                &right,
-                room,
-                &server,
+                observer,
+                &destination,
                 Deadline::now() + Duration::from_secs(15),
             )
             .await;
-        let (closed, seen) = leave(&mut left, &right, room, reentry_result.is_ok()).await;
+        let watching = reentry_result.is_ok().then(|| observer.client());
+        let (closed, seen) = leave(&mut left, watching, room).await;
         final_closed = closed;
         println!("reentry_departure_observed={seen}");
         if reentry_result.is_ok() && !seen {
             reentry_result = Err("lab_reentry_departure")
         }
     }
+    drop(observer);
     let closed_right = close(&mut right.0).await;
     println!(
         "both_local_closed={} first_departure_observed={observed} final_slot=unconfirmed",
@@ -584,7 +643,7 @@ mod tests {
             let record = format!("loopback-only-v1\n{header}\nexample\n1\n9987\nexample");
             let request = parse(record.as_bytes(), mode, Profile::LoopbackOnly).unwrap();
             assert_eq!(
-                request.target,
+                request.destination.target,
                 SocketAddr::from((Ipv4Addr::LOCALHOST, 9987))
             );
             assert!(parse(record.as_bytes(), mode, Profile::Direct).is_none());
