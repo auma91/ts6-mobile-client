@@ -260,7 +260,7 @@ class MutedPlaybackTest {
     }
 
     @Test(timeout = 10000)
-    fun closedPlaybackIsEmptyEvenWhileEndTalkIsStalled() {
+    fun closeFlushesPlaybackAndWithholdsClosedWhileEndTalkIsStalled() {
         voice.incoming.add(pcm(100))
         assertTrue(playback.press())
         playback.pumpFrame { pcm(200) }
@@ -279,13 +279,17 @@ class MutedPlaybackTest {
 
         try {
             assertTrue(enteredEnd.await(5, SECONDS))
-            assertEquals(TalkState.CLOSED, playback.talkState)
+            assertTrue(voice.open)
+            assertEquals(TalkState.STOPPING, playback.talkState)
             assertNull(sink.take())
             assertFalse(playback.press())
-            playback.pumpFrame { error("Closed generation") }
+            playback.pumpFrame { error("Retired generation") }
             assertEquals(1, voice.takes)
 
             playback.cancel()
+            assertFalse(voice.open)
+            assertEquals(TalkState.STOPPING, playback.talkState)
+
             playback.close()
             assertEquals(TalkState.CLOSED, playback.talkState)
             assertNull(sink.take())
@@ -293,6 +297,7 @@ class MutedPlaybackTest {
             finishEnd.countDown()
         }
         closer.get(5, SECONDS)
+        assertEquals(TalkState.CLOSED, playback.talkState)
         assertFalse(voice.open)
     }
 

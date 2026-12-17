@@ -65,7 +65,7 @@ internal class MutedPlayback(
     private val voice: VoicePort,
     private val playback: PlaybackSink,
 ) : AutoCloseable {
-    enum class TalkState { MUTED, STARTING, TALKING, CLOSED }
+    enum class TalkState { MUTED, STARTING, TALKING, STOPPING, CLOSED }
 
     private class Press(var authorized: Boolean = false)
 
@@ -84,6 +84,7 @@ internal class MutedPlayback(
             val press = currentPress
             when {
                 closed -> TalkState.CLOSED
+                closeRequested || (press == null && stopsInProgress != 0) -> TalkState.STOPPING
                 press == null -> TalkState.MUTED
                 press.authorized -> TalkState.TALKING
                 else -> TalkState.STARTING
@@ -166,9 +167,7 @@ internal class MutedPlayback(
             if (discardPlayback) ++playbackEpoch else null
         }
         try {
-            // Fence late offers and clear buffered playout before publishing CLOSED.
             if (nextEpoch != null) playback.flush(nextEpoch)
-            if (closeSession) synchronized(lock) { closed = true }
         } finally {
             try {
                 voice.endTalk()
@@ -176,6 +175,8 @@ internal class MutedPlayback(
                 synchronized(lock) { stopsInProgress-- }
             }
         }
+        // Local admission stays retired while playout and the port finish stopping.
+        if (closeSession) synchronized(lock) { closed = true }
     }
 
     companion object {
