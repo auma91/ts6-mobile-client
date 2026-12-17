@@ -1,0 +1,209 @@
+package org.ts6mobile.feature
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imeAnimationTarget
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.assertWidthIsAtLeast
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+
+class LiveChannelChatTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    @Test
+    fun disclosureRequiresAdmissionMuteOptInAndMatchingScope() {
+        val live = ready().let { it.copy(conversation = it.conversation!!.copy(messages = exchange)) }
+        val state = mutableStateOf(live)
+        compose.setContent { LiveChannelChat(state.value, {}) }
+
+        for (hidden in listOf(
+            live.copy(admittedScope = null),
+            live.copy(confirmedMuted = false),
+            live.copy(isolatedPairEnabled = false),
+            live.copy(admittedScope = scope.copy(epoch = LiveChatEpoch(2))),
+            live.copy(admittedScope = scope.copy(channel = LiveChatChannel(9))),
+        )) {
+            compose.runOnIdle { state.value = hidden }
+            for (text in listOf("Atrium", "Listener (you)", "Peer", "Check one", "Reading you", "Send")) {
+                compose.onNodeWithText(text).assertDoesNotExist()
+            }
+            field().assertDoesNotExist()
+        }
+
+        compose.runOnIdle { state.value = live }
+        compose.onNodeWithText("Atrium").assertIsDisplayed()
+        compose.onNodeWithText("Mic muted").assertIsDisplayed()
+        val outgoing = compose.onNodeWithText("Check one").assertIsDisplayed()
+        val remote = compose.onNodeWithText("Reading you").assertIsDisplayed()
+        assertTrue(outgoing.getBoundsInRoot().top < remote.getBoundsInRoot().top)
+        for ((status, label) in listOf(
+            LiveChatSendStatus.Pending to "Pending",
+            LiveChatSendStatus.AcceptedLocally to "Accepted locally",
+            LiveChatSendStatus.Failed to "Send failed",
+            LiveChatSendStatus.Uncertain to "Send outcome uncertain",
+        )) {
+            compose.runOnIdle {
+                state.value = live.copy(conversation = live.conversation!!.copy(
+                    messages = listOf(LiveChatMessage.Outgoing("Check one", status), exchange.last()),
+                ))
+            }
+            compose.onNodeWithText(label).assertIsDisplayed()
+            compose.onNodeWithText("Send").assertDoesNotExist()
+        }
+    }
+
+    @OptIn(ExperimentalLayoutApi::class)
+    @Test
+    fun explicitSendConsumesTheAttemptAndStopCarriesCurrentScope() {
+        val state = mutableStateOf(ready())
+        val events = mutableListOf<LiveChannelChatEvent>()
+        lateinit var imeSettled: (visible: Boolean) -> Boolean
+        compose.setContent {
+            val ime = WindowInsets.ime
+            val target = WindowInsets.imeAnimationTarget
+            val density = LocalDensity.current
+            SideEffect {
+                imeSettled = { visible ->
+                    val bottom = ime.getBottom(density)
+                    (bottom > 0) == visible && bottom == target.getBottom(density)
+                }
+            }
+            LiveChannelChat(state.value, { events.add(it) })
+        }
+
+        val send = compose.onNodeWithText("Send")
+        val channel = compose.onNodeWithText("Atrium")
+        val input = field()
+        channel.assertIsDisplayed()
+        compose.onNodeWithText("Listener (you)").assertIsDisplayed()
+        compose.onNodeWithText("Peer").assertIsDisplayed()
+        compose.waitUntil(timeoutMillis = 5_000) { compose.runOnUiThread { imeSettled(false) } }
+        val restingSendBounds = send.assertIsNotEnabled().getBoundsInRoot()
+        input.performTouchInput { click() }
+        compose.waitUntil(timeoutMillis = 5_000) { compose.runOnUiThread { imeSettled(true) } }
+        input.performTextInput("  ")
+        send.assertIsNotEnabled()
+        input.performTextInput("Hello peer  ")
+        val text = "  Hello peer  "
+        channel.assertIsDisplayed()
+        input.assertTextContains(text)
+        input.performImeAction()
+
+        // The platform IME can move Send after Compose reports idle.
+        compose.waitUntil(timeoutMillis = 5_000) {
+            compose.runOnUiThread { imeSettled(false) } && send.getBoundsInRoot() == restingSendBounds
+        }
+        assertTrue(compose.runOnIdle { events.isEmpty() })
+        input.assertTextContains(text)
+        channel.assertIsDisplayed()
+        send.assertIsEnabled().performTouchInput { click() }
+        val expected = LiveChannelChatEvent.Send(scope, request, text)
+        assertEquals(listOf(expected), compose.runOnIdle { events.toList() })
+        send.assertDoesNotExist()
+
+        val moved = scope.copy(channel = LiveChatChannel(9))
+        compose.runOnIdle { state.value = ready(moved, LiveChatRequestId(8)) }
+        send.assertDoesNotExist()
+        compose.onNodeWithContentDescription("Stop connection").performClick()
+        assertEquals(listOf(expected, LiveChannelChatEvent.Stop(moved)), compose.runOnIdle { events.toList() })
+
+        compose.runOnIdle { state.value = ready(moved.copy(epoch = LiveChatEpoch(2)), LiveChatRequestId(9)) }
+        field().assertIsDisplayed()
+        send.assertIsNotEnabled()
+    }
+
+    @Test
+    fun draftIsDiscardedOnChannelEpochAndAdmissionChanges() {
+        val state = mutableStateOf(ready())
+        compose.setContent { LiveChannelChat(state.value, {}) }
+
+        val moved = scope.copy(channel = LiveChatChannel(9))
+        val reconnected = moved.copy(epoch = LiveChatEpoch(2))
+        for (next in listOf(
+            ready(moved),
+            ready(reconnected),
+            LiveChannelChatState(),
+            ready(reconnected.copy(epoch = LiveChatEpoch(3))),
+        )) {
+            if (state.value.admittedScope != null) field().performTextInput("Private draft")
+            compose.runOnIdle { state.value = next }
+            compose.onNodeWithText("Private draft").assertDoesNotExist()
+            if (next.admittedScope == null) field().assertDoesNotExist()
+            else compose.onNodeWithText("Send").assertIsNotEnabled()
+        }
+    }
+
+    @Test
+    fun stopAndComposerStayReachableAtLargeTypeInRtlAndShortWindows() {
+        val height = mutableStateOf(640.dp)
+        val events = mutableListOf<LiveChannelChatEvent>()
+        compose.setContent {
+            val portrait = height.value == 640.dp
+            Box(Modifier.size(if (portrait) 320.dp else 720.dp, height.value)) {
+                CompositionLocalProvider(
+                    LocalDensity provides Density(LocalDensity.current.density, 2f),
+                    LocalLayoutDirection provides LayoutDirection.Rtl,
+                ) {
+                    LiveChannelChat(ready(), { events.add(it) }, dark = portrait)
+                }
+            }
+        }
+
+        val stop = compose.onNodeWithContentDescription("Stop connection")
+        for (window in listOf(640.dp, 360.dp, 128.dp)) {
+            compose.runOnIdle { height.value = window }
+            stop.assertIsDisplayed().assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
+            assertEquals(stop.getUnclippedBoundsInRoot(), stop.getBoundsInRoot())
+            field().assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+            compose.onNodeWithText("Send").assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+        }
+        stop.performClick()
+        assertEquals(listOf(LiveChannelChatEvent.Stop(scope)), compose.runOnIdle { events.toList() })
+    }
+
+    private fun field() = compose.onNodeWithContentDescription("Channel message")
+
+    private val scope = LiveChatScope(LiveChatEpoch(1), LiveChatChannel(3))
+    private val request = LiveChatRequestId(7)
+    private val exchange = listOf(
+        LiveChatMessage.Outgoing("Check one", LiveChatSendStatus.Pending),
+        LiveChatMessage.VerifiedRemote("Reading you"),
+    )
+
+    private fun ready(at: LiveChatScope = scope, grant: LiveChatRequestId = request) = LiveChannelChatState(
+        admittedScope = at,
+        confirmedMuted = true,
+        isolatedPairEnabled = true,
+        conversation = LiveChatConversation(at, "Atrium", "Listener", "Peer", grant),
+    )
+}
