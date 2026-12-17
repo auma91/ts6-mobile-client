@@ -5,7 +5,7 @@ use super::{
     publish_channel_membership,
 };
 use std::future::{Future, poll_fn};
-use std::{num::NonZeroU64 as Id, sync::Arc};
+use std::num::NonZeroU64 as Id;
 use tokio::time::Instant;
 use ts6_bindings::{ReceiptId, Session, chat::Message};
 use ts6_session::{
@@ -117,7 +117,7 @@ impl PairPlan<'_> {
                 self.revision,
                 receiver.roster_sequence,
                 self.deadline,
-                Arc::clone(&receiver.scope.cancel),
+                receiver.scope.cancel.clone(),
             ),
         )
         .await?
