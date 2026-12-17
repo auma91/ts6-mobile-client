@@ -14,6 +14,7 @@ import tomllib
 from unittest.mock import MagicMock, patch
 
 import run_pstack
+from design_tokens import check_tokens
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -605,4 +606,5 @@ if __name__ == "__main__":
     check_preflight_timeout()
     check_linked_launcher()
     check_repository_files()
+    check_tokens()
     print("Repository configuration, Sol guard, launcher and bootstrap probes, board link, and local-file exclusions verified.")
