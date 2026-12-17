@@ -24,9 +24,26 @@ internal class LabVoicePump(
 
     private val claimed = AtomicBoolean()
     private val stopped = CountDownLatch(1)
+    private var startedAt = 0L // Worker only.
     private val sink = BufferedPlaybackSink()
-    private val playback = MutedPlayback(voice, sink)
+    private val guardedVoice = object : VoicePort by voice {
+        override fun takeVoice(): ShortArray? = voice.takeVoice()?.also { frame ->
+            if (frame.size != MutedPlayback.FrameSamples) {
+                frame.fill(0)
+                error("Malformed inbound PCM")
+            }
+        }
+
+        override fun beginTalk(): Boolean = canTransmit() && voice.beginTalk()
+
+        override fun sendVoice(pcm: ShortArray): Boolean = canTransmit() && voice.sendVoice(pcm)
+    }
+    private val playback = MutedPlayback(guardedVoice, sink)
     private val isStopped: Boolean get() = stopped.count == 0L
+
+    private fun elapsedNanos(): Long = time.nowNanos() - startedAt
+
+    private fun canTransmit(): Boolean = !isStopped && elapsedNanos() < TimeoutNanos
 
     /** Run on a worker. The result describes local PCM only. */
     fun run(): Result {
@@ -65,7 +82,7 @@ internal class LabVoicePump(
     }
 
     private fun pump(): Result {
-        val started = time.nowNanos()
+        startedAt = time.nowNanos()
         playback.release()
         if (!playback.press()) return Result.FAILED
 
@@ -77,7 +94,7 @@ internal class LabVoicePump(
         try {
             while (sending || received < receiveLimit) {
                 if (isStopped) return Result.STOPPED
-                val now = time.nowNanos() - started
+                val now = elapsedNanos()
                 if (now >= TimeoutNanos) return Result.TIMED_OUT
                 if (now < wakeAt) {
                     time.awaitNanos(minOf(wakeAt, TimeoutNanos) - now, stopped)
@@ -87,9 +104,7 @@ internal class LabVoicePump(
                 var generated: ShortArray? = null
                 try {
                     playback.pumpFrame {
-                        if (isStopped || time.nowNanos() - started >= TimeoutNanos) {
-                            return@pumpFrame null
-                        }
+                        if (!canTransmit()) return@pumpFrame null
                         generated = nextFrame ?: speech.nextFrame()
                         // Look ahead only under PTT so EOF releases the gate on the last send.
                         nextFrame = if (generated != null) speech.nextFrame() else null
@@ -102,7 +117,7 @@ internal class LabVoicePump(
                 val inbound = sink.take()
                 try {
                     if (isStopped) return Result.STOPPED
-                    if (time.nowNanos() - started >= TimeoutNanos) return Result.TIMED_OUT
+                    if (elapsedNanos() >= TimeoutNanos) return Result.TIMED_OUT
                     if (sending) {
                         if (playback.talkState != MutedPlayback.TalkState.TALKING) return Result.REFUSED
                         if (generated == null) return Result.FAILED
@@ -121,13 +136,13 @@ internal class LabVoicePump(
                 }
 
                 // Skip elapsed wake deadlines and leave time after a late wake or stalled tick.
-                val finished = time.nowNanos() - started
+                val finished = elapsedNanos()
                 if (finished >= TimeoutNanos) return Result.TIMED_OUT
                 val nextDeadline = (now / FrameNanos + 1) * FrameNanos
                 wakeAt = maxOf(nextDeadline, finished + MinimumTickGapNanos)
             }
             val matched = speech.finish()
-            if (time.nowNanos() - started >= TimeoutNanos) return Result.TIMED_OUT
+            if (elapsedNanos() >= TimeoutNanos) return Result.TIMED_OUT
             return if (matched) Result.PEER_MATCHED else Result.PEER_UNMATCHED
         } finally {
             nextFrame?.fill(0)
