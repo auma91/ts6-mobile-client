@@ -61,7 +61,10 @@ staged AAR local and discard the disposable copy after the test.
 
 ## Paired chat JVM check
 
-Use a second clean export of the same revision and the same verified JNA AAR.
+Use the same verified JNA AAR and a second clean export of the reviewed
+paired chat revision. In the export step above, replace the ordinary host
+commit with `HEAD` from the checkout containing this guide. Use the paired
+Rust generator, Android host, adapter and tests from that one commit.
 Run `python -IB bindings/android/generate_lab.py --paired-chat` in that export.
 Use the generated `windows_compat.kt` from the printed
 `.audit/paired-chat-binding-*` directory. The paired generator checks the

@@ -74,6 +74,7 @@ pub enum ChatControlError {
 struct SendRequest {
     expected: &'static str,
     grant: oneshot::Sender<()>,
+    deadline: Instant,
 }
 
 type ReadyNotice = (ChatReady, SendRequest);
@@ -154,10 +155,25 @@ impl ChatCaller {
         Ok(ready)
     }
 
+    /// Recheck after the peer barrier, before publishing the saved view.
+    /// This does not consume the request or authorize a send.
+    pub fn grant_is_current(&self) -> bool {
+        let Ok(request) = self.request.lock() else {
+            return false;
+        };
+        request.as_ref().is_some_and(|request| {
+            Instant::now() < request.deadline
+                && !request.grant.is_closed()
+                && !self.stop_requested.load(Ordering::Acquire)
+                && !self.cancel.is_aborted()
+        })
+    }
+
     /// The harness releases this only after both endpoints report readiness.
     pub fn request_send(&self, text: &str) -> Result<(), ChatControlError> {
         self.check_running()?;
         let request = take(&self.request)?;
+        running(&self.cancel, request.deadline)?;
         if text != request.expected {
             self.request_stop();
             return Err(ChatControlError::InvalidMessage);
@@ -327,7 +343,11 @@ async fn exchange(
                         snapshot,
                         peer: peer_handle,
                     },
-                    SendRequest { expected, grant },
+                    SendRequest {
+                        expected,
+                        grant,
+                        deadline,
+                    },
                 ))
                 .map_err(|_| Stop::Cancelled)?;
             approved.await.map_err(|_| Stop::Cancelled)?;
@@ -431,6 +451,40 @@ mod tests {
         future::poll_fn,
         task::{Context, Poll, Waker},
     };
+
+    #[test]
+    fn peer_barrier_cannot_revive_a_retired_request() {
+        let ready = |deadline| {
+            let (caller, owner) = chat_control();
+            assert!(!caller.grant_is_current());
+            let (grant, pending) = oneshot::channel();
+            *caller.request.lock().unwrap() = Some(SendRequest {
+                expected: CHALLENGE,
+                grant,
+                deadline,
+            });
+            (caller, owner, pending)
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (caller, _owner, mut pending) = ready(deadline);
+        assert!(caller.grant_is_current());
+        caller.request_send(CHALLENGE).unwrap();
+        assert!(pending.try_recv().is_ok());
+        assert!(!caller.grant_is_current());
+
+        let (caller, owner, _pending) = ready(deadline);
+        owner.cancel.abort();
+        assert!(!caller.grant_is_current());
+        let (caller, _owner, pending) = ready(deadline);
+        drop(pending);
+        assert!(!caller.grant_is_current());
+        let (caller, _owner, _pending) = ready(Instant::now());
+        assert!(!caller.grant_is_current());
+        assert_eq!(
+            caller.request_send(CHALLENGE),
+            Err(ChatControlError::Deadline)
+        );
+    }
 
     #[test]
     fn dropping_the_caller_stops_work_before_binding() {
