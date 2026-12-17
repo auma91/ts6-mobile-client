@@ -4,10 +4,16 @@ import android.os.Looper
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.referentialEqualityPolicy
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.SemanticsNodeInteractionsProvider
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performScrollToNode
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -36,15 +42,14 @@ class LiveClientTest {
         val late = TestOwner()
         first.events.connected(late, snapshot("Cancelled listener"))
         assertEquals(1, late.closes.get())
-        compose.onNodeWithText("Cancelled listener").assertDoesNotExist()
+        compose.assertRosterHidden("Cancelled listener")
 
         val second = connect(port)
         val owner = TestOwner()
         second.events.connected(owner, snapshot("Initial listener"))
-        compose.onNodeWithText("Initial listener").assertIsDisplayed()
+        compose.assertRosterRowsDisplayed("Sample room", "Initial listener")
         second.events.snapshot(snapshot("Updated listener"))
-        compose.onNodeWithText("Updated listener").assertIsDisplayed()
-        compose.onNodeWithText("Initial listener").assertDoesNotExist()
+        compose.assertRosterRowsDisplayed("Sample room", "Updated listener", "Initial listener")
         compose.onNodeWithText("Stop connection").performClick()
         compose.onNodeWithText("Disconnected").assertIsDisplayed()
         assertEquals(1, owner.closes.get())
@@ -76,18 +81,18 @@ class LiveClientTest {
         lateinit var acknowledgeClose: (CloseResult) -> Unit
         val oldOwner = TestOwner { acknowledgeClose = it }
         beforeStop.events.connected(oldOwner, snapshot("Before stop"))
-        compose.onNodeWithText("Before stop").assertIsDisplayed()
+        compose.assertRosterRowsDisplayed("Sample room", "Before stop")
         compose.runOnIdle {
             beforeStop.events.snapshot(snapshot("Queued before stop"))
             host.lifecycle.currentState = Lifecycle.State.CREATED
         }
         compose.onNodeWithText("Disconnecting").assertIsDisplayed()
-        compose.onNodeWithText("Before stop").assertDoesNotExist()
+        compose.assertRosterHidden("Before stop")
         assertEquals(1, oldOwner.closes.get())
         compose.runOnIdle { host.lifecycle.currentState = Lifecycle.State.RESUMED }
         compose.onNodeWithText("Connect muted").assertDoesNotExist()
         assertEquals(2, compose.runOnIdle { first.requests.size })
-        compose.onNodeWithText("Queued before stop").assertDoesNotExist()
+        compose.assertRosterHidden("Queued before stop")
         acknowledgeClose(CloseResult.STOPPED)
         compose.onNodeWithText("Disconnected").assertIsDisplayed()
 
@@ -100,12 +105,11 @@ class LiveClientTest {
         val current = connect(replacement)
         val newOwner = TestOwner()
         current.events.connected(newOwner, snapshot("Replacement listener"))
-        compose.onNodeWithText("Replacement listener").assertIsDisplayed()
+        compose.assertRosterRowsDisplayed("Sample room", "Replacement listener")
         val stale = TestOwner()
         replaced.events.connected(stale, snapshot("Replaced listener"))
         assertEquals(1, stale.closes.get())
-        compose.onNodeWithText("Replaced listener").assertDoesNotExist()
-        compose.onNodeWithText("Replacement listener").assertIsDisplayed()
+        compose.assertRosterRowsDisplayed("Sample room", "Replacement listener", "Replaced listener")
 
         compose.runOnIdle { port.value = null }
         compose.waitForIdle()
@@ -113,7 +117,7 @@ class LiveClientTest {
         current.events.snapshot(snapshot("Disposed listener"))
         compose.runOnIdle { port.value = replacement }
         compose.onNodeWithText("Disconnected").assertIsDisplayed()
-        compose.onNodeWithText("Disposed listener").assertDoesNotExist()
+        compose.assertRosterHidden("Disposed listener")
         assertEquals(1, compose.runOnIdle { replacement.requests.size })
     }
 
@@ -168,4 +172,29 @@ class LiveClientTest {
             acknowledge(onClosed)
         }
     }
+}
+
+private val liveRosterList = SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex)
+
+internal fun SemanticsNodeInteractionsProvider.assertRosterRowsDisplayed(
+    channel: String,
+    member: String,
+    vararg staleLabels: String,
+) {
+    val roster = onNode(liveRosterList)
+    if (staleLabels.isNotEmpty()) {
+        // Check the location at the top, then the channel and member rows that reuse the old keys.
+        roster.performScrollToIndex(0)
+        staleLabels.forEach { onNodeWithText(it).assertDoesNotExist() }
+    }
+    for (row in listOf(hasText(channel) and hasText("Current channel"), hasText(member))) {
+        roster.performScrollToNode(row)
+        onNode(row).assertIsDisplayed()
+        staleLabels.forEach { onNodeWithText(it).assertDoesNotExist() }
+    }
+}
+
+internal fun SemanticsNodeInteractionsProvider.assertRosterHidden(vararg labels: String) {
+    onNode(liveRosterList).assertDoesNotExist()
+    labels.forEach { onNodeWithText(it).assertDoesNotExist() }
 }
