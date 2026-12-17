@@ -3,18 +3,23 @@ package org.ts6mobile.feature
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imeAnimationTarget
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertWidthIsAtLeast
@@ -239,6 +244,45 @@ class LiveChannelChatTest {
         }
         stop.performClick()
         assertEquals(listOf(LiveChannelChatEvent.Stop(scope)), compose.runOnIdle { events.toList() })
+    }
+
+    @Test
+    fun narrowCompactViewportKeepsControlsUnclippedAndPreservesTheDraft() {
+        val height = mutableStateOf(128.dp)
+        compose.setContent {
+            Box(
+                Modifier.size(200.dp, height.value)
+                    .consumeWindowInsets(WindowInsets.safeDrawing.union(WindowInsets.ime))
+                    .clipToBounds(),
+            ) {
+                CompositionLocalProvider(
+                    LocalDensity provides Density(LocalDensity.current.density, 2f),
+                    LocalLayoutDirection provides LayoutDirection.Rtl,
+                ) {
+                    LiveChannelChat(ready(), {})
+                }
+            }
+        }
+
+        val input = field()
+        val stop = compose.onNodeWithContentDescription("Stop connection")
+        val send = compose.onNodeWithText("Send")
+        val (stopBounds, inputBounds, sendBounds) = listOf(stop, input, send).map { control ->
+            control.assertIsDisplayed().assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
+            control.getBoundsInRoot().also { assertEquals(control.getUnclippedBoundsInRoot(), it) }
+        }
+        assertTrue(stopBounds.bottom <= minOf(inputBounds.top, sendBounds.top))
+        assertTrue(sendBounds.right <= inputBounds.left)
+
+        compose.runOnIdle { height.value = 360.dp }
+        val draft = "Keep this draft"
+        input.performTextInput(draft)
+        input.assertIsFocused()
+        compose.runOnIdle { height.value = 128.dp }
+        input.assertIsFocused().assertTextContains(draft)
+        send.assertIsEnabled()
+        compose.runOnIdle { height.value = 360.dp }
+        input.assertIsFocused().assertTextContains(draft)
     }
 
     private fun field() = compose.onNodeWithContentDescription("Channel message")
