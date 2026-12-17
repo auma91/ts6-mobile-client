@@ -128,11 +128,10 @@ impl<'a> Placement<'a> {
         if peer.ip() != Ipv4Addr::LOCALHOST || peer.port() == 0 || server.is_empty() {
             return Err("lab_destination");
         }
-        let local = LocalBinding::read(client, server, room);
+        let local = LocalBinding::read(client, server, room).ok_or("lab_destination")?;
         let reply = client.who_am_i().await.map_err(|_| "lab_whoami")?;
         let server_uid = Zeroizing::new(reply.server_uid);
         let own_uid = Zeroizing::new(reply.uid);
-        let local = local.ok_or("lab_destination")?;
         let report = Report {
             server: &server_uid,
             port: reply.server_port,
