@@ -172,9 +172,10 @@ class LiveSessionSearchTest {
     @Test
     fun narrowCompactSearchKeepsEditorVisibleBesideClear() {
         var stops = 0
+        val width = mutableStateOf(240.dp)
         val height = mutableStateOf(96.dp)
         compose.setContent {
-            TestViewport(240.dp, height.value, fontScale = 2f) {
+            TestViewport(width.value, height.value, fontScale = 2f) {
                 LiveSessionScreen(connected, {}, { stops++ }, Modifier.testTag("live-search-viewport"))
             }
         }
@@ -192,11 +193,15 @@ class LiveSessionSearchTest {
         assertInsideViewport(compose.onNodeWithText("Muted"), viewport)
 
         compose.runOnIdle { height.value = 64.dp }
-        val short = compose.onNodeWithTag("live-search-viewport").fetchSemanticsNode().boundsInRoot
-        assertInsideViewport(editor.assertWidthIsAtLeast(48.dp), short)
-        assertInsideViewport(clear, short)
-        assertInsideViewport(stop, short)
-        assertInsideViewport(compose.onNodeWithText("Muted"), short)
+        for (shortWidth in listOf(240.dp, 239.dp)) {
+            compose.runOnIdle { width.value = shortWidth }
+            val short = compose.onNodeWithTag("live-search-viewport").fetchSemanticsNode().boundsInRoot
+            assertInsideViewport(editor.assertWidthIsAtLeast(47.dp), short)
+            assertInsideViewport(clear.assertHeightIsAtLeast(48.dp), short)
+            assertInsideViewport(stop.assertHeightIsAtLeast(48.dp), short)
+            assertInsideViewport(compose.onNodeWithText("Muted"), short)
+            field.assertIsFocused().assertHeightIsAtLeast(48.dp)
+        }
         field.assertIsFocused().performTextInput("bin")
         field.assertTextContains("Robin")
         field.performImeAction()
