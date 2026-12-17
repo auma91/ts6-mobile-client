@@ -1,4 +1,4 @@
-//! Placement and read-only speech policy for the paired lab.
+//! SDK placement validation and read-only speech policy for the lab.
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -54,7 +54,7 @@ fn in_room(client: &Client, room: NonZeroU64) -> bool {
 }
 
 impl LocalBinding {
-    fn read(client: &Client, server: &str, room: NonZeroU64) -> Option<Self> {
+    fn read(client: &Client, server: &str, room: NonZeroU64, require_muted: bool) -> Option<Self> {
         let revision = client.view_revision();
         let session = client.session();
         let slot = client.client_id();
@@ -68,11 +68,7 @@ impl LocalBinding {
             return None;
         }
         let me = client.self_client()?;
-        if me.id != slot
-            || me.channel_id != room.get()
-            || me.r#type != i32::from(ClientType::Voice)
-            || me.uid.as_deref() != Some(uid.as_str())
-        {
+        if !confirms_self(&me, slot, room.get(), &uid, require_muted) {
             return None;
         }
         let info = client.server_info()?;
@@ -107,6 +103,14 @@ impl LocalBinding {
     }
 }
 
+fn confirms_self(row: &ClientInfo, slot: i32, room: u64, uid: &str, require_muted: bool) -> bool {
+    row.id == slot
+        && row.channel_id == room
+        && row.r#type == i32::from(ClientType::Voice)
+        && row.uid.as_deref() == Some(uid)
+        && (!require_muted || row.input_muted == Some(true))
+}
+
 impl<'a> Placement<'a> {
     pub fn direct(client: &'a Client, server: &'a str, room: NonZeroU64) -> Self {
         Self {
@@ -128,7 +132,7 @@ impl<'a> Placement<'a> {
         if peer.ip() != Ipv4Addr::LOCALHOST || peer.port() == 0 || server.is_empty() {
             return Err("lab_destination");
         }
-        let local = LocalBinding::read(client, server, room).ok_or("lab_destination")?;
+        let local = LocalBinding::read(client, server, room, false).ok_or("lab_destination")?;
         let reply = client.who_am_i().await.map_err(|_| "lab_whoami")?;
         let server_uid = Zeroizing::new(reply.server_uid);
         let own_uid = Zeroizing::new(reply.uid);
@@ -164,7 +168,8 @@ impl<'a> Placement<'a> {
     pub fn current(&self) -> bool {
         match &self.local {
             Some(bound) => {
-                LocalBinding::read(self.client, self.server, self.room).as_ref() == Some(bound)
+                LocalBinding::read(self.client, self.server, self.room, false).as_ref()
+                    == Some(bound)
             }
             None => {
                 in_room(self.client, self.room)
@@ -174,6 +179,12 @@ impl<'a> Placement<'a> {
                         .is_some_and(|info| self.accepts_cache(None, &info.unique_identifier))
             }
         }
+    }
+
+    pub(crate) fn current_muted_loopback(&self) -> bool {
+        self.local.as_ref().is_some_and(|bound| {
+            LocalBinding::read(self.client, self.server, self.room, true).as_ref() == Some(bound)
+        })
     }
 }
 
@@ -410,6 +421,23 @@ mod tests {
             r#type: i32::from(ClientType::Voice),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn muted_admission_requires_explicit_mute_on_the_expected_self_row() {
+        let mut me = row(PAIR[0]);
+        for mute in [None, Some(false), Some(true)] {
+            me.input_muted = mute;
+            assert_eq!(
+                confirms_self(&me, PAIR[0].0, ROOM, PAIR[0].1, true),
+                mute == Some(true)
+            );
+        }
+        assert!(!confirms_self(&me, PAIR[1].0, ROOM, PAIR[0].1, true));
+        assert!(!confirms_self(&me, PAIR[0].0, ROOM + 1, PAIR[0].1, true));
+        assert!(!confirms_self(&me, PAIR[0].0, ROOM, PAIR[1].1, true));
+        me.uid = None;
+        assert!(!confirms_self(&me, PAIR[0].0, ROOM, PAIR[0].1, true));
     }
 
     fn allows_speech(mode: Option<&str>, channel: &ChannelInfo, rows: &[ClientInfo]) -> bool {
