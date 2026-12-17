@@ -40,7 +40,7 @@ If Astra is unavailable, confirm that its writer has stopped or never started. P
 
 ## Upstream role overrides
 
-For Windows Session 3, use High for every implementation and independent review. Apply the role defaults below to other work.
+Both Windows teams use High for every implementation and independent review, including swarm assignments. This overrides the role defaults below for those tasks.
 
 This table overrides every row of PStack’s `plugins/pstack/models.json` for this repository. The Codex port’s `setup-pstack` ordinarily writes user-level instructions, so the repo instructions and native agent configuration carry the policy here.
 
