@@ -1,6 +1,8 @@
 //! SDK placement validation and read-only speech policy for the lab.
 
 use crate::connection::LocalRoute;
+#[cfg(feature = "lab-speech")]
+use std::num::NonZeroU16;
 use std::{net::SocketAddr, num::NonZeroU64};
 use tsclient_rs::{ChannelInfo, Client, ClientInfo, ClientStatus, ClientType, Codec, ViewStatus};
 use zeroize::Zeroizing;
@@ -14,6 +16,28 @@ pub struct Placement<'a> {
     server: &'a str,
     room: NonZeroU64,
     local: Option<LocalBinding>,
+    #[cfg(feature = "lab-speech")]
+    speech_owner: Option<SpeechOwner>,
+}
+
+// SDK 0.4.0 processes inbound view mutations on the runtime that connected
+// the client. Only the private local worker owns that runtime and client.
+#[cfg(feature = "lab-speech")]
+#[derive(PartialEq, Eq)]
+struct SpeechOwner(tokio::runtime::Id, std::thread::ThreadId);
+
+#[cfg(feature = "lab-speech")]
+impl SpeechOwner {
+    fn current() -> Option<Self> {
+        use tokio::runtime::{Handle, RuntimeFlavor};
+        let handle = Handle::try_current().ok()?;
+        (handle.runtime_flavor() == RuntimeFlavor::CurrentThread)
+            .then(|| Self(handle.id(), std::thread::current().id()))
+    }
+
+    fn owns_dispatch(&self) -> bool {
+        Self::current().as_ref() == Some(self)
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -124,6 +148,8 @@ impl<'a> Placement<'a> {
             server,
             room,
             local: None,
+            #[cfg(feature = "lab-speech")]
+            speech_owner: None,
         }
     }
 
@@ -135,10 +161,32 @@ impl<'a> Placement<'a> {
         room: NonZeroU64,
         peer: SocketAddr,
     ) -> Result<Self, &'static str> {
-        Self::local(client, server, room, LocalRoute::Loopback, peer).await
+        Self::validate_local(client, server, room, LocalRoute::Loopback, peer).await
     }
 
     pub(crate) async fn local(
+        client: &'a Client,
+        server: &'a str,
+        room: NonZeroU64,
+        route: LocalRoute,
+        peer: SocketAddr,
+    ) -> Result<Self, &'static str> {
+        let placement = Self::validate_local(client, server, room, route, peer).await?;
+        Ok(Self {
+            #[cfg(feature = "lab-speech")]
+            speech_owner: SpeechOwner::current(),
+            ..placement
+        })
+    }
+
+    #[cfg(feature = "lab-speech")]
+    pub(crate) fn owns_speech_dispatch(&self) -> bool {
+        self.speech_owner
+            .as_ref()
+            .is_some_and(SpeechOwner::owns_dispatch)
+    }
+
+    async fn validate_local(
         client: &'a Client,
         server: &'a str,
         room: NonZeroU64,
@@ -215,6 +263,75 @@ impl<'a> Placement<'a> {
                 == Some(bound)
         })
     }
+
+    /// Read one endpoint's policy for the independently approved pair. The
+    /// parent supplies the local effective permission from the admitted SDK
+    /// session and compares both endpoints' results before granting consent.
+    #[cfg(feature = "lab-speech")]
+    pub fn speech_policy(
+        &self,
+        room: NonZeroU64,
+        members: [(NonZeroU16, &str); 2],
+        effective_talk: (&str, i32),
+    ) -> Result<SpeechPolicy, &'static str> {
+        self.speech_policy_view(room, members, effective_talk)
+            .map(|(policy, _)| policy)
+    }
+
+    #[cfg(feature = "lab-speech")]
+    pub(crate) fn speech_policy_view(
+        &self,
+        room: NonZeroU64,
+        [local, peer]: [(NonZeroU16, &str); 2],
+        effective_talk: (&str, i32),
+    ) -> Result<(SpeechPolicy, Vec<ClientInfo>), &'static str> {
+        let client = self.client;
+        let revision = client.view_revision();
+        let bound = self.local.as_ref().ok_or("lab_voice_destination")?;
+        let local_slot = i32::from(local.0.get());
+        if self.room != room
+            || bound.slot != local_slot
+            || bound.uid.as_str() != local.1
+            || !self.current()
+        {
+            return Err("lab_voice_destination");
+        }
+        let rows = client.clients_in(room.get());
+        let members = [(local_slot, local.1), (i32::from(peer.0.get()), peer.1)];
+        if !matches_roster(&rows, room.get(), members) {
+            return Err("lab_voice_audience");
+        }
+        let policy = self.read_speech_policy(room, &rows)?;
+        if !policy.matches_effective_talk(local_slot, effective_talk)
+            || !in_room(client, room)
+            || client.session() != bound.session
+            || client.client_id() != bound.slot
+            || client.view_revision() != revision
+        {
+            return Err("lab_voice_policy");
+        }
+        Ok((policy, rows))
+    }
+
+    fn read_speech_policy(
+        &self,
+        room: NonZeroU64,
+        rows: &[ClientInfo],
+    ) -> Result<SpeechPolicy, &'static str> {
+        let current = self.client.server_info().ok_or("lab_voice_server")?;
+        let channel = self.client.channel(room.get()).ok_or("lab_voice_channel")?;
+        if channel.id != room.get()
+            || !self.accepts_cache(current.get_raw(SERVER_UID), &current.unique_identifier)
+        {
+            return Err("lab_voice_destination");
+        }
+        SpeechPolicy::read(
+            current.get_raw("virtualserver_codec_encryption_mode"),
+            &channel,
+            rows,
+        )
+        .ok_or("lab_voice_policy")
+    }
 }
 
 /// The caller binds authenticated app identities, SDK revisions and consent.
@@ -249,19 +366,7 @@ pub fn approve_placed(
         if !matches_roster(&rows, room.get(), members) {
             return Err("lab_voice_audience");
         }
-        let current = client.server_info().ok_or("lab_voice_server")?;
-        let channel = client.channel(room.get()).ok_or("lab_voice_channel")?;
-        if channel.id != room.get()
-            || !placement.accepts_cache(current.get_raw(SERVER_UID), &current.unique_identifier)
-        {
-            return Err("lab_voice_destination");
-        }
-        let policy = Policy::read(
-            current.get_raw("virtualserver_codec_encryption_mode"),
-            &channel,
-            &rows,
-        )
-        .ok_or("lab_voice_policy")?;
+        let policy = placement.read_speech_policy(room, &rows)?;
         if first
             .replace(policy)
             .is_some_and(|previous| previous != policy)
@@ -272,17 +377,24 @@ pub fn approve_placed(
     Ok(())
 }
 
-// Compare the actual observations. Two different room configurations can
-// independently authorize both speakers while a policy change propagates.
+/// Opaque policy observed by one endpoint. Compare observations for agreement
+/// because two different configurations can independently allow both speakers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Policy {
+pub struct SpeechPolicy {
     server_forced_off: bool,
     channel_plaintext: Option<bool>,
     needed: i32,
     grants: [(i32, i32); 2],
 }
 
-impl Policy {
+impl SpeechPolicy {
+    #[cfg(feature = "lab-speech")]
+    fn matches_effective_talk(&self, slot: i32, (name, power): (&str, i32)) -> bool {
+        name == "i_client_talk_power"
+            && power >= self.needed
+            && self.grants.contains(&(slot, power))
+    }
+
     fn read(mode: Option<&str>, channel: &ChannelInfo, rows: &[ClientInfo]) -> Option<Self> {
         // SDK 0.4.0 sends plaintext only. Never change the room settings.
         let server_forced_off = match mode {
@@ -326,6 +438,27 @@ fn matches_roster(rows: &[ClientInfo], room: u64, members: [(i32, &str); 2]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "lab-speech")]
+    #[test]
+    fn speech_cannot_leave_the_local_sdk_worker() {
+        use tokio::runtime::Builder;
+        let runtime = Builder::new_current_thread().build().unwrap();
+        let owner = runtime.block_on(async {
+            let owner = SpeechOwner::current().unwrap();
+            assert!(owner.owns_dispatch());
+            owner
+        });
+        assert!(!owner.owns_dispatch());
+        let other = Builder::new_current_thread().build().unwrap();
+        other.block_on(async { assert!(!owner.owns_dispatch()) });
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _entered = runtime.enter();
+                assert!(!owner.owns_dispatch());
+            });
+        });
+    }
 
     const ROOM: u64 = 3;
     const PAIR: [(i32, &str); 2] = [(7, "left"), (9, "right")];
@@ -479,7 +612,7 @@ mod tests {
     }
 
     fn allows_speech(mode: Option<&str>, channel: &ChannelInfo, rows: &[ClientInfo]) -> bool {
-        Policy::read(mode, channel, rows).is_some()
+        SpeechPolicy::read(mode, channel, rows).is_some()
     }
 
     #[test]
@@ -494,16 +627,35 @@ mod tests {
         let mut rows = PAIR.map(row);
         rows[0].talk_power = Some(7);
         rows[1].talk_power = Some(9);
-        let original = Policy::read(Some("0"), &channel, &rows).unwrap();
+        let original = SpeechPolicy::read(Some("0"), &channel, &rows).unwrap();
+        #[cfg(feature = "lab-speech")]
+        {
+            let local_slot = PAIR[0].0;
+            assert!(original.matches_effective_talk(local_slot, ("i_client_talk_power", 7)));
+            assert!(!original.matches_effective_talk(local_slot, ("i_client_talk_power", 9)));
+            assert!(!original.matches_effective_talk(local_slot, ("", 7)));
+        }
         rows.reverse();
-        assert_eq!(original, Policy::read(Some("0"), &channel, &rows).unwrap());
-        assert_ne!(original, Policy::read(Some("1"), &channel, &rows).unwrap());
+        assert_eq!(
+            original,
+            SpeechPolicy::read(Some("0"), &channel, &rows).unwrap()
+        );
+        assert_ne!(
+            original,
+            SpeechPolicy::read(Some("1"), &channel, &rows).unwrap()
+        );
         channel.needed_talk_power = Some(6);
-        assert_ne!(original, Policy::read(Some("0"), &channel, &rows).unwrap());
+        assert_ne!(
+            original,
+            SpeechPolicy::read(Some("0"), &channel, &rows).unwrap()
+        );
         channel.needed_talk_power = Some(5);
         rows[0].talk_power = Some(7);
         rows[1].talk_power = Some(9);
-        assert_ne!(original, Policy::read(Some("0"), &channel, &rows).unwrap());
+        assert_ne!(
+            original,
+            SpeechPolicy::read(Some("0"), &channel, &rows).unwrap()
+        );
     }
 
     #[test]
