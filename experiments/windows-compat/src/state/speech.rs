@@ -144,7 +144,8 @@ impl<'a> Leg<'a> {
             quit,
             outbox,
         };
-        let mut app = Control::ready(active.scope, active.room, active, port, source, clock)
+        let keys = LegacyKey(active);
+        let mut app = Control::ready(active.scope, active.room, &keys, port, source, clock)
             .map_err(|_| "speech_admission")?;
         let context = app.snapshot().context;
         app.replace_tree(context, 1, &view.rooms)
