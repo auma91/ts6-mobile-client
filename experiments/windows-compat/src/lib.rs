@@ -2,6 +2,8 @@
 #[cfg(any(windows, target_os = "android"))]
 pub mod admitted;
 #[cfg(any(windows, target_os = "android"))]
+pub mod connection;
+#[cfg(any(windows, target_os = "android"))]
 pub mod lab_policy;
 #[cfg(windows)]
 pub mod lab_text;

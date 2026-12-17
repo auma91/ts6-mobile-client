@@ -136,7 +136,7 @@ pub(super) async fn admit(
             // Updating a second time here could invalidate its view revision.
             if !client.self_client().is_some_and(|me|me.input_muted==Some(true)){return Err("mute_scope")}
         }else{
-            tokio::time::timeout_at(deadline,mute.observe(client,own,room)).await.map_err(|_|"deadline")??;
+            tokio::time::timeout_at(deadline,mute.observe(client,own,room,report)).await.map_err(|_|"deadline")??;
         }
         if app.snapshot()!=snap||client.channel_id()!=room.get()||client.client_id()!=own{return Err("session_changed")}
         if let Some(plan)=plan {
