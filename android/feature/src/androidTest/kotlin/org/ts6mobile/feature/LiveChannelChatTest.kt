@@ -21,6 +21,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.click
@@ -283,6 +284,45 @@ class LiveChannelChatTest {
         send.assertIsEnabled()
         compose.runOnIdle { height.value = 360.dp }
         input.assertIsFocused().assertTextContains(draft)
+    }
+
+    @Test
+    fun tooShortForTheComposerRestoresTheUnfocusedDraftWithoutSending() {
+        val height = mutableStateOf(128.dp)
+        val events = mutableListOf<LiveChannelChatEvent>()
+        compose.setContent {
+            Box(
+                Modifier.size(200.dp, height.value)
+                    .consumeWindowInsets(WindowInsets.safeDrawing.union(WindowInsets.ime))
+                    .clipToBounds(),
+            ) {
+                CompositionLocalProvider(
+                    LocalDensity provides Density(LocalDensity.current.density, 2f),
+                    LocalLayoutDirection provides LayoutDirection.Rtl,
+                ) {
+                    LiveChannelChat(ready(), { events.add(it) })
+                }
+            }
+        }
+
+        val input = field()
+        val send = compose.onNodeWithText("Send")
+        val stop = compose.onNodeWithContentDescription("Stop connection")
+        val draft = "Keep this draft"
+        input.performTextInput(draft)
+        input.assertIsFocused()
+        send.assertIsEnabled()
+
+        compose.runOnIdle { height.value = 96.dp }
+        input.assertDoesNotExist()
+        send.assertDoesNotExist()
+        stop.assertIsDisplayed().assertIsEnabled().assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
+        assertEquals(stop.getUnclippedBoundsInRoot(), stop.getBoundsInRoot())
+
+        compose.runOnIdle { height.value = 128.dp }
+        input.assertIsDisplayed().assertIsNotFocused().assertTextContains(draft)
+        send.assertIsDisplayed().assertIsEnabled()
+        assertTrue(compose.runOnIdle { events.isEmpty() })
     }
 
     private fun field() = compose.onNodeWithContentDescription("Channel message")

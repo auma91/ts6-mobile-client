@@ -30,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -105,6 +106,7 @@ private fun ChannelChatLayout(
 ) {
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
+    var composerPlaced by remember { mutableStateOf(false) }
     val dismissKeyboard = {
         keyboard?.hide()
         focus.clearFocus()
@@ -156,10 +158,10 @@ private fun ChannelChatLayout(
                     }
                 }
                 if (conversation == null) Spacer(Modifier) else ChatTranscript(conversation, compact)
-                Box {
+                Box(if (composerPlaced) Modifier else Modifier.clearAndSetSemantics {}) {
                     if (requestId != null) {
                         key(requestId) {
-                            ChatComposer(dismissKeyboard) { text ->
+                            ChatComposer(composerPlaced, dismissKeyboard) { text ->
                                 dismissKeyboard()
                                 send(text)
                             }
@@ -175,18 +177,23 @@ private fun ChannelChatLayout(
             val strip = controls.measure(loose)
             val belowStop = height - strip.height
             val besideStop = (width - strip.width - 4.dp.roundToPx()).coerceAtLeast(0)
-            // A stacked composer needs a 48 dp target plus its vertical padding.
-            val inlineComposer = compact &&
-                (belowStop < 56.dp.roundToPx() || besideStop >= composer.minIntrinsicWidth(height))
-            val editor = composer.measure(
-                if (inlineComposer) loose.copy(maxWidth = besideStop) else loose.copy(maxHeight = belowStop),
-            )
-            val occupied = if (inlineComposer) maxOf(strip.height, editor.height) else strip.height + editor.height
+            val minimumWidth = if (requestId == null) 0 else composer.minIntrinsicWidth(height)
+            val inlineComposer = compact && besideStop >= minimumWidth
+            val editorWidth = if (inlineComposer) besideStop else width
+            val editorHeight = if (inlineComposer) height else belowStop
+            // Measure the full row before placing it. Constraining its height can clip the actions.
+            val editor = if (requestId != null && editorWidth >= minimumWidth) {
+                composer.measure(loose.copy(maxWidth = editorWidth, maxHeight = Constraints.Infinity))
+                    .takeIf { it.height <= editorHeight }
+            } else null
+            composerPlaced = editor != null
+            val placedHeight = editor?.height ?: 0
+            val occupied = if (inlineComposer) maxOf(strip.height, placedHeight) else strip.height + placedHeight
             val feed = transcript.measure(Constraints.fixed(width, height - occupied))
             layout(width, height) {
                 strip.placeRelative(width - strip.width, 0)
                 feed.placeRelative(0, if (inlineComposer) occupied else strip.height)
-                editor.placeRelative(0, if (inlineComposer) (occupied - editor.height) / 2 else height - editor.height)
+                editor?.placeRelative(0, if (inlineComposer) (occupied - placedHeight) / 2 else height - placedHeight)
             }
         }
     }
@@ -238,11 +245,14 @@ private fun ChatTranscript(conversation: LiveChatConversation, compact: Boolean)
 }
 
 @Composable
-private fun ChatComposer(dismissKeyboard: () -> Unit, send: (String) -> Unit) {
+private fun ChatComposer(placed: Boolean, dismissKeyboard: () -> Unit, send: (String) -> Unit) {
     val p = LocalPalette.current
     val keyboard = LocalSoftwareKeyboardController.current
     var draft by remember { mutableStateOf("") }
     var editing by remember { mutableStateOf(false) }
+    LaunchedEffect(placed) {
+        if (!placed && editing) dismissKeyboard()
+    }
     DisposableEffect(keyboard) {
         onDispose { if (editing) keyboard?.hide() }
     }
@@ -253,7 +263,8 @@ private fun ChatComposer(dismissKeyboard: () -> Unit, send: (String) -> Unit) {
     ) {
         BasicTextField(
             value = draft,
-            onValueChange = { draft = it },
+            onValueChange = { if (placed) draft = it },
+            readOnly = !placed,
             // The width contributes to the row's intrinsic minimum. Weight fills the measured space.
             modifier = Modifier.weight(1f).width(48.dp)
                 .onFocusChanged { editing = it.isFocused }
@@ -285,8 +296,8 @@ private fun ChatComposer(dismissKeyboard: () -> Unit, send: (String) -> Unit) {
             },
         )
         Button(
-            onClick = { if (draft.isNotBlank()) send(draft) },
-            enabled = draft.isNotBlank(),
+            onClick = { if (placed && draft.isNotBlank()) send(draft) },
+            enabled = placed && draft.isNotBlank(),
             modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
             shape = corners,
