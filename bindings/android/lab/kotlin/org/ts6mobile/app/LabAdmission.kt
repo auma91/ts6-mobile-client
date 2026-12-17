@@ -7,7 +7,7 @@ import org.ts6mobile.feature.LiveSessionState
 import uniffi.windows_compat.AttemptInterface
 import uniffi.windows_compat.End
 import uniffi.windows_compat.MutedSnapshot
-import uniffi.windows_compat.openLocalMuted
+import uniffi.windows_compat.newLocalInput
 
 /** Use with one retained SerializedAdmission. The supplier transfers a fresh, owned array per open. */
 internal class LabAdmission private constructor(
@@ -16,7 +16,7 @@ internal class LabAdmission private constructor(
 ) : SerializedAdmission.Factory {
     constructor(recordForAttempt: () -> ByteArray?) : this(
         recordForAttempt,
-        { record -> openLocalMuted(record)?.let { Handle(it, it::destroy) } },
+        { record -> openNativeMuted(record) },
     )
 
     override fun openMuted(): SerializedAdmission.Attempt? {
@@ -32,6 +32,34 @@ internal class LabAdmission private constructor(
     internal class Handle(val attempt: AttemptInterface, val destroy: () -> Unit)
 
     companion object {
+        private fun openNativeMuted(record: ByteArray): Handle? {
+            val input = newLocalInput(record.size) ?: return null
+            var handle: Handle? = null
+            try {
+                for (index in record.indices) {
+                    if (!input.appendByte(index, record[index])) return null
+                }
+                handle = input.openMuted()?.let { Handle(it, it::destroy) }
+                return handle
+            } finally {
+                try {
+                    input.destroy()
+                } catch (failure: Throwable) {
+                    // The factory still owns any opened attempt. Wipe before waiting for it.
+                    record.fill(0)
+                    handle?.let {
+                        val attempt = LabAttempt(it)
+                        try {
+                            attempt.requestStop()
+                        } finally {
+                            attempt.awaitEnd()
+                        }
+                    }
+                    throw failure
+                }
+            }
+        }
+
         fun forTest(
             recordForAttempt: () -> ByteArray?,
             open: (ByteArray) -> Handle?,
