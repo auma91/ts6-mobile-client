@@ -1,0 +1,137 @@
+package org.ts6mobile.feature
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+
+class LiveSessionScreenTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    @Test
+    fun connectionActionsUseHoistedStateAndHideStaleData() {
+        val snapshot = mutableStateOf(LiveSessionState(LinkPhase.Disconnected))
+        var connectRequests = 0
+        var disconnectRequests = 0
+        compose.setContent {
+            LiveSessionScreen(snapshot.value, { connectRequests++ }, { disconnectRequests++ })
+        }
+
+        compose.onNodeWithText("Connect muted").performClick()
+        assertEquals(1, compose.runOnIdle { connectRequests })
+        compose.onNodeWithText("Disconnected").assertIsDisplayed()
+
+        compose.runOnIdle { snapshot.value = LiveSessionState(LinkPhase.Connecting, tree) }
+        assertTreeHidden()
+        compose.onNodeWithText("Connecting").assertIsDisplayed()
+        compose.onNodeWithText("Cancel connection").assertHeightIsAtLeast(48.dp).performClick()
+        assertEquals(1, compose.runOnIdle { disconnectRequests })
+        compose.onNodeWithText("Cancel connection").assertIsDisplayed()
+
+        compose.runOnIdle { snapshot.value = LiveSessionState(LinkPhase.Disconnecting, tree) }
+        compose.onNodeWithText("Disconnecting").assertIsDisplayed()
+        compose.onNodeWithText("Cancel connection").assertDoesNotExist()
+        compose.onNodeWithText("Connect muted").assertDoesNotExist()
+        assertTreeHidden()
+
+        compose.runOnIdle { snapshot.value = LiveSessionState(LinkPhase.Failed, tree) }
+        compose.onNodeWithText("Connection failed").assertIsDisplayed()
+        assertTreeHidden()
+        compose.onNodeWithText("Try again").performClick()
+        assertEquals(2, compose.runOnIdle { connectRequests })
+    }
+
+    @Test
+    fun shortWindowReservesStopBeforeMeasuringTheStatus() {
+        var stops = 0
+        compose.setContent {
+            Box(Modifier.size(260.dp, 120.dp)) {
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                    LiveSessionScreen(LiveSessionState(LinkPhase.Connected, tree, muted = true), {}, { stops++ })
+                }
+            }
+        }
+        val stop = compose.onNodeWithText("Stop connection").assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+        assertEquals(stop.getUnclippedBoundsInRoot(), stop.getBoundsInRoot())
+        stop.performClick()
+        assertEquals(1, compose.runOnIdle { stops })
+    }
+
+    @Test
+    fun mutedTreeShowsPlacementAndKeepsStopVisibleAtLargeType() {
+        val snapshot = mutableStateOf(LiveSessionState(LinkPhase.Connected, tree, muted = true))
+        var disconnectRequests = 0
+        compose.setContent {
+            Box(Modifier.size(320.dp, 400.dp)) {
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                    LiveSessionScreen(snapshot.value, {}, { disconnectRequests++ })
+                }
+            }
+        }
+
+        compose.onNodeWithText("Connected · Microphone muted").assertIsDisplayed()
+        compose.onNodeWithText("Atrium › Side room").assertIsDisplayed()
+        val list = compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex))
+        list.performScrollToIndex(2)
+        val parent = compose.onNodeWithText("Atrium").assertIsDisplayed()
+        val child = compose.onNode(
+            hasText("Side room") and hasText("Current channel") and
+                SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Inside Atrium"),
+        ).assertIsDisplayed()
+        assertTrue(child.getUnclippedBoundsInRoot().left > parent.getUnclippedBoundsInRoot().left)
+
+        val self = hasText("Sample listener") and hasText("You")
+        list.performScrollToNode(self)
+        compose.onNode(self).assertIsDisplayed()
+        list.performScrollToNode(hasText("Sample peer"))
+        compose.onNodeWithText("Sample peer").assertIsDisplayed()
+        val stop = compose.onNodeWithText("Stop connection").assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+        assertEquals(stop.getUnclippedBoundsInRoot(), stop.getBoundsInRoot())
+        stop.performClick()
+        assertEquals(1, compose.runOnIdle { disconnectRequests })
+
+        compose.runOnIdle { snapshot.value = LiveSessionState(LinkPhase.Connected, tree, muted = false) }
+        compose.onNodeWithText("Muted connection could not be verified").assertIsDisplayed()
+        compose.onNodeWithText("Connected · Microphone muted").assertDoesNotExist()
+        assertTreeHidden()
+        stop.performClick()
+        assertEquals(2, compose.runOnIdle { disconnectRequests })
+    }
+
+    private fun assertTreeHidden() {
+        for (text in listOf("Your location", "Channels", "Atrium", "Side room", "Sample listener", "Sample peer")) {
+            compose.onNodeWithText(text).assertDoesNotExist()
+        }
+    }
+
+    private val tree = listOf(
+        LiveChannel(1L, null, "Atrium", emptyList()),
+        LiveChannel(2L, null, "Courtyard", emptyList()),
+        LiveChannel(
+            3L, 1L, "Side room",
+            listOf(LiveMember(1L, "Sample listener", true), LiveMember(2L, "Sample peer", false)),
+        ),
+    )
+}
