@@ -36,6 +36,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -49,6 +50,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
+
+internal const val LiveSearchEditorTag = "live-search-editor"
 
 /** Renders a session snapshot and forwards connection actions to the caller. */
 @Composable
@@ -91,7 +94,7 @@ private fun LiveSearchControls(
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val compact = maxHeight < 240.dp
         val wide = maxWidth >= 480.dp
-        val beside = compact && (wide || (maxHeight < 112.dp && maxWidth >= 240.dp))
+        val beside = compact && (wide || (maxHeight < 96.dp && maxWidth >= 240.dp))
         Layout(content = {
             if (compact) {
                 CompactMutedControls(onDisconnect, wide)
@@ -99,13 +102,14 @@ private fun LiveSearchControls(
                 LiveConnectionControls(LinkPhase.Connected, true, onConnect, onDisconnect)
             }
             LiveChannelSearch(
-                query, onQueryChange, Modifier.padding(horizontal = if (beside) 8.dp else 16.dp),
+                query, onQueryChange, Modifier.padding(horizontal = if (beside) 4.dp else 16.dp),
             )
         }) { (connection, search), limits ->
             // Keep the editor mounted when the keyboard changes the arrangement.
             val width = limits.maxWidth
             val height = limits.maxHeight
-            val connectionWidth = if (beside) minOf(width * 2 / 3, 240.dp.roundToPx()) else width
+            // Reserve 48 dp each for the editor and Clear, plus 24 dp of padding.
+            val connectionWidth = if (beside) minOf(width - 120.dp.roundToPx(), 240.dp.roundToPx()) else width
             val searchWidth = if (beside) width - connectionWidth else width
             val stopHeight = if (compact) 48.dp.roundToPx() else 64.dp.roundToPx()
             val field = search.measure(
@@ -193,7 +197,11 @@ private fun LiveChannelSearch(query: String, onQueryChange: (String) -> Unit, mo
                 Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(Modifier.weight(1f).padding(start = 12.dp, end = if (query.isEmpty()) 12.dp else 4.dp)) {
+                Box(
+                    Modifier.weight(1f)
+                        .padding(start = 12.dp, end = if (query.isEmpty()) 12.dp else 4.dp)
+                        .testTag(LiveSearchEditorTag),
+                ) {
                     if (query.isEmpty()) {
                         Text(
                             "Search", Modifier.clearAndSetSemantics {},

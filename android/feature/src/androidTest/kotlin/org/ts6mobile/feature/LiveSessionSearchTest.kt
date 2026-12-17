@@ -13,6 +13,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasContentDescription
@@ -164,6 +165,44 @@ class LiveSessionSearchTest {
         assertInsideViewport(stop, viewport)
         field.performImeAction()
         field.assertIsNotFocused().assertTextContains("workshop")
+        stop.performClick()
+        assertEquals(1, compose.runOnIdle { stops })
+    }
+
+    @Test
+    fun narrowCompactSearchKeepsEditorVisibleBesideClear() {
+        var stops = 0
+        val height = mutableStateOf(96.dp)
+        compose.setContent {
+            TestViewport(240.dp, height.value, fontScale = 2f) {
+                LiveSessionScreen(connected, {}, { stops++ }, Modifier.testTag("live-search-viewport"))
+            }
+        }
+
+        val field = searchField()
+        field.performTextInput("Ro")
+
+        val viewport = compose.onNodeWithTag("live-search-viewport").fetchSemanticsNode().boundsInRoot
+        val editor = compose.onNodeWithTag(LiveSearchEditorTag, useUnmergedTree = true)
+        val clear = clearSearch().assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
+        val stop = compose.onNodeWithText("Stop connection").assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
+        assertInsideViewport(editor.assertWidthIsAtLeast(48.dp), viewport)
+        assertInsideViewport(clear, viewport)
+        assertInsideViewport(stop, viewport)
+        assertInsideViewport(compose.onNodeWithText("Muted"), viewport)
+
+        compose.runOnIdle { height.value = 64.dp }
+        val short = compose.onNodeWithTag("live-search-viewport").fetchSemanticsNode().boundsInRoot
+        assertInsideViewport(editor.assertWidthIsAtLeast(48.dp), short)
+        assertInsideViewport(clear, short)
+        assertInsideViewport(stop, short)
+        assertInsideViewport(compose.onNodeWithText("Muted"), short)
+        field.assertIsFocused().performTextInput("bin")
+        field.assertTextContains("Robin")
+        field.performImeAction()
+        field.assertIsNotFocused().assertTextContains("Robin")
+        clear.performClick()
+        clear.assertDoesNotExist()
         stop.performClick()
         assertEquals(1, compose.runOnIdle { stops })
     }
