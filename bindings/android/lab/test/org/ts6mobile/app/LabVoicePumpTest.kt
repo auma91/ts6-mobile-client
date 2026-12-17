@@ -154,6 +154,60 @@ class LabVoicePumpTest {
     }
 
     @Test
+    fun receiveCrossingTheDeadlineCannotAuthorizeTalk() {
+        val clock = FakeTime()
+        val port = FakePort(clock) { 1_000 }
+        port.onTake = { clock.now = TimeUnit.SECONDS.toNanos(12) }
+        val speech = speech(first(25), second(25))
+        val pump = LabVoicePump(true, speech, port, clock)
+
+        assertEquals(Result.TIMED_OUT, pump.run())
+        assertEquals(1, port.pollTimes.size)
+        assertFalse("begin" in port.events)
+        assertTrue(port.sendTimes.isEmpty())
+        assertFalse(port.gateOpen)
+        assertNull(speech.nextFrame())
+    }
+
+    @Test
+    fun laterFrameCannotBeHandedOffIfTheDeadlinePassesAfterTheGenerationCheck() {
+        val clock = FakeTime()
+        val port = FakePort(clock)
+        port.onTake = {
+            if (port.pollTimes.size == 2) {
+                clock.now = TimeUnit.SECONDS.toNanos(12) - 1
+                clock.advancePerRead = 1
+            }
+        }
+        val speech = speech(first(25), second(25))
+        val pump = LabVoicePump(true, speech, port, clock)
+
+        assertEquals(Result.TIMED_OUT, pump.run())
+        assertEquals(2, port.pollTimes.size)
+        assertEquals(listOf(0L), port.sendTimes)
+        assertEquals(1, port.releaseTimes.size)
+        assertFalse(port.gateOpen)
+        assertNull(speech.nextFrame())
+    }
+
+    @Test
+    fun malformedInboundFrameFailsAndReleasesTalk() {
+        val clock = FakeTime()
+        val peer = second(25)
+        val port = FakePort(clock, peer::getOrNull)
+        port.malformedPoll = 2
+        val speech = speech(first(25), peer)
+        val pump = LabVoicePump(true, speech, port, clock)
+
+        assertEquals(Result.FAILED, pump.run())
+        assertEquals(2, port.pollTimes.size)
+        assertEquals(listOf(0L), port.sendTimes)
+        assertEquals(1, port.releaseTimes.size)
+        assertFalse(port.gateOpen)
+        assertNull(speech.nextFrame())
+    }
+
+    @Test
     fun closesOnPortFailureWhileTalking() {
         val clock = FakeTime()
         val port = FakePort(clock)
@@ -246,10 +300,11 @@ class LabVoicePumpTest {
 
     private class FakeTime(private val waitQuantum: Long = 1L) : LabVoicePump.Time {
         var now = 0L
+        var advancePerRead = 0L
         var extraWait = 0L
         var onWait: (CountDownLatch) -> Unit = {}
 
-        override fun nowNanos(): Long = now
+        override fun nowNanos(): Long = now.also { now += advancePerRead }
 
         override fun awaitNanos(nanos: Long, stopped: CountDownLatch) {
             onWait(stopped)
@@ -272,6 +327,7 @@ class LabVoicePumpTest {
         val releaseTimes = mutableListOf<Long>()
         var allowBegin = true
         var refuseSend: Int? = null
+        var malformedPoll: Int? = null
         var onBegin: () -> Unit = {}
         var onTake: () -> Unit = {}
         var onEnd: () -> Unit = {}
@@ -282,6 +338,7 @@ class LabVoicePumpTest {
             val level = inbound(pollTimes.size)
             pollTimes += clock.now
             onTake()
+            if (pollTimes.size == malformedPoll) return shortArrayOf(1)
             return level?.let { sample -> ShortArray(FrameSamples) { sample.toShort() } }
         }
 
