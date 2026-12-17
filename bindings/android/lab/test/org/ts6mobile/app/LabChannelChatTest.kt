@@ -67,7 +67,12 @@ class LabChannelChatTest {
         assertEquals(LiveChatSendStatus.Pending, chat.sendStatus())
         assertNull(chat.state.conversation?.requestId)
         assertTrue(fixture.port.sent.isEmpty())
+        fixture.port.accept = {
+            fixture.view = fixture.view.copy(admission = admission.copy(requestId = null))
+            true
+        }
         fixture.worker.runNext()
+        chat.refresh()
         assertEquals(LiveChatSendStatus.Pending, chat.sendStatus())
         assertFalse(chat.poll())
         fixture.ui.runNext()
@@ -122,6 +127,35 @@ class LabChannelChatTest {
         assertTrue(fixture.worker.isEmpty())
         assertNull(chat.state.conversation?.requestId)
         assertEquals(0, fixture.retirements)
+    }
+
+    @Test
+    fun refreshFencesAQueuedSendWhenTheGrantIsRevokedOrReplaced() {
+        for (replacement in listOf(null, LiveChatRequestId(99))) {
+            val fixture = Fixture()
+            val chat = checkNotNull(fixture.open())
+            chat.onEvent(send)
+            assertEquals(LiveChatSendStatus.Pending, chat.sendStatus())
+
+            fixture.view = fixture.view.copy(admission = admission.copy(requestId = replacement))
+            chat.refresh()
+            if (replacement != null) chat.onEvent(send.copy(requestId = replacement))
+            fixture.view = current()
+            chat.refresh()
+            chat.onEvent(send)
+
+            fixture.worker.runNext()
+            fixture.ui.runNext()
+            assertTrue(fixture.port.sent.isEmpty())
+            assertEquals(LiveChatSendStatus.Failed, chat.sendStatus())
+            assertNull(chat.state.conversation?.requestId)
+            chat.onEvent(send)
+            assertFalse(chat.poll())
+            assertTrue(fixture.worker.isEmpty())
+
+            chat.onEvent(LiveChannelChatEvent.Stop(scope))
+            assertEquals(1, fixture.retirements)
+        }
     }
 
     @Test
