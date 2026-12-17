@@ -294,6 +294,14 @@ impl fmt::Debug for Attempt {
     }
 }
 
+/// Binds a single peer opt-in to its originating chat and placement.
+/// It carries no authority until a fresh membership reports the grant.
+pub struct PeerCheck {
+    token: Arc<()>,
+    scope: Scope,
+    peer: Id,
+}
+
 /// Chat projection. Call `sync` after processing Control updates or deadlines
 /// and before acknowledging chat receipts. Use `reconnect` to keep the
 /// projection across epochs of the same Control.
@@ -305,6 +313,7 @@ pub struct Chat {
     sequence: u64,
     local: Option<Id>,
     access: Option<Access>,
+    peer_check: Option<Arc<()>>,
     last_send: u64,
     drafts: BTreeMap<Id, Draft>,
     attempts: VecDeque<Attempt>,
@@ -342,6 +351,7 @@ impl Chat {
             sequence: 0,
             local: None,
             access: None,
+            peer_check: None,
             last_send: 0,
             drafts: BTreeMap::new(),
             attempts: VecDeque::new(),
@@ -504,6 +514,36 @@ impl Chat {
                 .is_some_and(|access| require_permission(access.send_channel).is_ok())
     }
 
+    /// Call after subscribing to revocations. Forget the old permission so
+    /// the next send needs a fresh snapshot. Supersede any previous opt-in.
+    pub fn begin_peer_check(&mut self, peer: Id) -> PeerCheck {
+        if let Some(entry) = self.access.as_mut().and_then(|a| a.peers.get_mut(&peer)) {
+            entry.send_private = Capability::Unknown;
+        }
+        let token = Arc::new(());
+        self.peer_check = Some(token.clone());
+        PeerCheck {
+            token,
+            scope: self.scope,
+            peer,
+        }
+    }
+
+    /// Call sync first. A check from a different owner or placement is stale.
+    pub fn can_send_peer(&self, check: &PeerCheck, peer: Id) -> bool {
+        self.scope == check.scope
+            && self.scope.channel.is_some()
+            && peer == check.peer
+            && self
+                .peer_check
+                .as_ref()
+                .is_some_and(|token| Arc::ptr_eq(token, &check.token))
+            && self
+                .access
+                .as_ref()
+                .is_some_and(|access| access.require_peer_send(peer).is_ok())
+    }
+
     /// Create a single-use draft with immutable text and target. The caller can
     /// read or discard a stale draft and must select a fresh scope to compose again.
     pub fn draft<T: Transport, A: AudioSource, C: Clock>(
@@ -573,18 +613,11 @@ impl Chat {
             return Err(control::Error::Busy.into());
         }
         let access = self.access.as_ref().ok_or(control::Error::Unverified)?;
-        let permission = match draft.target {
-            Target::Server => access.send_server,
-            Target::Channel(_) => access.send_channel,
-            Target::Peer(uid) => {
-                access
-                    .peers
-                    .get(&uid)
-                    .ok_or(control::Error::WrongTarget)?
-                    .send_private
-            }
-        };
-        require_permission(permission)?;
+        match draft.target {
+            Target::Server => require_permission(access.send_server)?,
+            Target::Channel(_) => require_permission(access.send_channel)?,
+            Target::Peer(uid) => access.require_peer_send(uid)?,
+        }
         let command = Command {
             schema: control::SCHEMA,
             context: self.cursor.context,
@@ -798,6 +831,11 @@ impl Chat {
 }
 
 impl Access {
+    fn require_peer_send(&self, uid: Id) -> Result<(), Error> {
+        let peer = self.peers.get(&uid).ok_or(control::Error::WrongTarget)?;
+        require_permission(peer.send_private)
+    }
+
     fn conversation(
         &self,
         channel: ChannelId,
