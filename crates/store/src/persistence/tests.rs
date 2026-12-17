@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::{Bookmark, ProfileState, Scope};
+use crate::ProfileState;
 
 use super::PersistenceError::{Commit, InvalidNativeState, Load, Metadata, Reserve, Retired};
 use super::*;
@@ -106,12 +106,13 @@ fn id(value: u64) -> NonZeroU64 {
 fn seeded_port() -> MemoryPort {
     let port = MemoryPort::default();
     let mut owner = CheckpointOwner::open(port.clone()).unwrap();
-    owner.store.register_profile(id(2), id(3)).unwrap();
+    let mut edit = owner.edit_metadata().unwrap();
+    edit.register_profile(id(2), id(3)).unwrap();
     let bookmark = Bookmark::new(id(4), "voice.example.test".into());
-    owner
-        .store
+    assert!(edit
         .put_bookmark(Scope::new(id(1), id(2)), bookmark)
-        .unwrap();
+        .unwrap()
+        .is_none());
     port.0.borrow_mut().inventory.push((id(2), id(3)));
     assert_eq!(owner.checkpoint(), Ok(id(1)));
     port
@@ -129,13 +130,13 @@ fn reopened_store_publishes_the_same_metadata_at_a_fresh_generation() {
     let port = seeded_port();
     let mut owner = CheckpointOwner::open(port.clone()).unwrap();
     assert_eq!(owner.checkpoint(), Ok(id(2)));
-    let reopened = CheckpointOwner::open(port).unwrap();
+    let mut reopened = CheckpointOwner::open(port).unwrap();
     assert_eq!(reopened.committed, Some(id(2)));
     let profile = reopened.store.profile(id(2)).unwrap();
     assert_eq!(profile.instance.handle(), id(3));
     assert!(matches!(profile.state, ProfileState::Locked));
-    let bookmark = reopened
-        .store
+    let edit = reopened.edit_metadata().unwrap();
+    let bookmark = edit
         .bookmark(Scope::new(id(1), id(2)), id(4))
         .unwrap()
         .unwrap();
@@ -143,17 +144,138 @@ fn reopened_store_publishes_the_same_metadata_at_a_fresh_generation() {
 }
 
 #[test]
-fn definite_failure_preserves_checkpoint_and_burns_the_reservation() {
+fn checkpoint_metadata_edits_keep_profiles_and_servers_isolated() {
     let port = MemoryPort::default();
     let mut owner = CheckpointOwner::open(port.clone()).unwrap();
+    let primary = Scope::new(id(1), id(2));
+    let other_profile = Scope::new(id(1), id(5));
+    let other_server = Scope::new(id(7), id(2));
+    let bookmark = id(4);
+    let original_pin = PeerFingerprint::new([7; 32]);
+    let other_profile_pin = PeerFingerprint::new([8; 32]);
+    let other_server_pin = PeerFingerprint::new([9; 32]);
+    let replacement_pin = PeerFingerprint::new([10; 32]);
+    let mut edit = owner.edit_metadata().unwrap();
+    assert_eq!(edit.check_profile_capacity(primary.identity), Ok(()));
+    port.0.borrow_mut().inventory = vec![(id(2), id(3)), (id(5), id(6))];
+    edit.register_profile(primary.identity, id(3)).unwrap();
+    assert_eq!(
+        edit.register_profile(other_profile.identity, id(3)),
+        Err(StoreError::DuplicateHandle)
+    );
+    edit.register_profile(other_profile.identity, id(6))
+        .unwrap();
+    assert_eq!(
+        edit.register_profile(primary.identity, id(8)),
+        Err(StoreError::DuplicateProfile)
+    );
+    for (scope, pin, endpoint) in [
+        (primary, original_pin, "primary.example.test"),
+        (other_profile, other_profile_pin, "profile.example.test"),
+        (other_server, other_server_pin, "server.example.test"),
+    ] {
+        let review = edit.prepare_peer(scope, pin).unwrap();
+        assert!(review.previous().is_none());
+        edit.confirm_peer(review).unwrap();
+        assert!(edit
+            .put_bookmark(scope, Bookmark::new(bookmark, endpoint.into()))
+            .unwrap()
+            .is_none());
+    }
     assert_eq!(owner.checkpoint(), Ok(id(1)));
+
+    let mut edit = owner.edit_metadata().unwrap();
+    let review = edit.prepare_peer(primary, replacement_pin).unwrap();
+    assert!(review.previous() == Some(original_pin));
+    edit.confirm_peer(review).unwrap();
+    let previous = edit
+        .put_bookmark(
+            primary,
+            Bookmark::new(bookmark, "updated.example.test".into()),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(previous.endpoint(), "primary.example.test");
+    let removed = edit
+        .remove_bookmark(other_server, bookmark)
+        .unwrap()
+        .unwrap();
+    assert_eq!(removed.endpoint(), "server.example.test");
+    assert_eq!(owner.checkpoint(), Ok(id(2)));
+
+    let mut reopened = CheckpointOwner::open(owner.into_port()).unwrap();
+    let edit = reopened.edit_metadata().unwrap();
+    for (scope, pin, endpoint) in [
+        (primary, replacement_pin, Some("updated.example.test")),
+        (
+            other_profile,
+            other_profile_pin,
+            Some("profile.example.test"),
+        ),
+        (other_server, other_server_pin, None),
+    ] {
+        assert!(edit.pinned_peer(scope) == Ok(Some(pin)));
+        assert_eq!(
+            edit.bookmark(scope, bookmark)
+                .unwrap()
+                .map(Bookmark::endpoint),
+            endpoint
+        );
+    }
+}
+
+#[test]
+fn peer_review_cannot_cross_owners_or_override_a_newer_decision() {
+    let port = seeded_port();
+    let mut owner = CheckpointOwner::open(port.clone()).unwrap();
+    let mut other = CheckpointOwner::open(port).unwrap();
+    let scope = Scope::new(id(1), id(2));
+    let original = PeerFingerprint::new([7; 32]);
+    let replacement = PeerFingerprint::new([8; 32]);
+    let foreign_review = owner
+        .edit_metadata()
+        .unwrap()
+        .prepare_peer(scope, original)
+        .unwrap();
+    let mut edit = other.edit_metadata().unwrap();
+    assert_eq!(
+        edit.confirm_peer(foreign_review),
+        Err(StoreError::TrustConflict)
+    );
+    assert!(edit.pinned_peer(scope) == Ok(None));
+
+    let initial = edit.prepare_peer(scope, original).unwrap();
+    edit.confirm_peer(initial).unwrap();
+    let stale = edit.prepare_peer(scope, replacement).unwrap();
+    let renewed = edit.prepare_peer(scope, original).unwrap();
+    edit.confirm_peer(renewed).unwrap();
+    assert_eq!(edit.confirm_peer(stale), Err(StoreError::TrustConflict));
+    assert!(edit.pinned_peer(scope) == Ok(Some(original)));
+}
+
+#[test]
+fn definite_failure_preserves_checkpoint_and_burns_the_reservation() {
+    let port = seeded_port();
+    let mut owner = CheckpointOwner::open(port.clone()).unwrap();
+    let scope = Scope::new(id(1), id(2));
+    assert!(owner
+        .edit_metadata()
+        .unwrap()
+        .remove_bookmark(scope, id(4))
+        .unwrap()
+        .is_some());
     let before = port.0.borrow().bytes.clone();
     port.0.borrow_mut().next_commit = Some(NextCommit::Fail);
     assert_eq!(owner.checkpoint(), Err(Commit(CommitError::Unavailable)));
     assert_eq!(port.0.borrow().committed, Some(id(1)));
     assert_eq!(port.0.borrow().bytes, before);
     assert_eq!(port.0.borrow().reserved, Some(id(2)));
+    let edit = owner.edit_metadata().unwrap();
+    assert!(edit.bookmark(scope, id(4)).unwrap().is_none());
     assert_eq!(owner.checkpoint(), Ok(id(3)));
+    let mut reopened = CheckpointOwner::open(owner.into_port()).unwrap();
+    let edit = reopened.edit_metadata().unwrap();
+    assert!(edit.bookmark(scope, id(4)).unwrap().is_none());
 }
 
 #[test]
@@ -164,6 +286,7 @@ fn indeterminate_publication_requires_recovery_for_either_outcome() {
         port.0.borrow_mut().next_commit = Some(NextCommit::LoseOutcome { publish });
         assert_eq!(owner.checkpoint(), Err(Commit(CommitError::Indeterminate)));
         assert_eq!(owner.checkpoint(), Err(Retired));
+        assert!(matches!(owner.edit_metadata(), Err(Retired)));
         assert_eq!(open_error(&port), Load(LoadError::RecoveryRequired));
         port.0.borrow_mut().recovery_pending = false;
         let mut recovered = CheckpointOwner::open(owner.into_port()).unwrap();
@@ -182,6 +305,7 @@ fn indeterminate_reservation_retires_before_publication() {
         Err(Reserve(ReserveError::Indeterminate))
     );
     assert_eq!(owner.checkpoint(), Err(Retired));
+    assert!(matches!(owner.edit_metadata(), Err(Retired)));
     assert_eq!(port.0.borrow().commit_attempts, 0);
     assert_eq!(open_error(&port), Load(LoadError::RecoveryRequired));
     port.0.borrow_mut().recovery_pending = false;
@@ -240,15 +364,26 @@ fn publication_rejects_stale_head_or_changed_inventory() {
     let port = seeded_port();
     let mut old = CheckpointOwner::open(port.clone()).unwrap();
     let mut current = CheckpointOwner::open(port.clone()).unwrap();
+    let scope = Scope::new(id(1), id(2));
+    assert!(old
+        .edit_metadata()
+        .unwrap()
+        .remove_bookmark(scope, id(4))
+        .unwrap()
+        .is_some());
     assert_eq!(current.checkpoint(), Ok(id(2)));
+    let before = port.0.borrow().bytes.clone();
     assert_eq!(old.checkpoint(), Err(Commit(CommitError::Stale)));
     assert_eq!(old.checkpoint(), Err(Retired));
+    assert!(matches!(old.edit_metadata(), Err(Retired)));
 
     port.0.borrow_mut().inventory = vec![(id(2), id(5))];
     assert_eq!(current.checkpoint(), Err(Commit(CommitError::Inventory)));
     assert_eq!(current.checkpoint(), Err(Retired));
+    assert!(matches!(current.edit_metadata(), Err(Retired)));
     assert_eq!(port.0.borrow().committed, Some(id(2)));
     assert_eq!(port.0.borrow().reserved, Some(id(4)));
+    assert_eq!(port.0.borrow().bytes, before);
 }
 
 #[test]
@@ -264,6 +399,7 @@ fn pending_recovery_blocks_publication_after_same_pair_replacement() {
         Err(Commit(CommitError::RecoveryRequired))
     );
     assert_eq!(owner.checkpoint(), Err(Retired));
+    assert!(matches!(owner.edit_metadata(), Err(Retired)));
     assert_eq!(open_error(&port), Load(LoadError::RecoveryRequired));
     let state = port.0.borrow();
     assert_eq!(state.committed, Some(id(1)));
@@ -279,5 +415,6 @@ fn reservation_must_exceed_the_loaded_high_water_mark() {
     port.0.borrow_mut().reserved = Some(id(2));
     assert_eq!(owner.checkpoint(), Err(InvalidNativeState));
     assert_eq!(owner.checkpoint(), Err(Retired));
+    assert!(matches!(owner.edit_metadata(), Err(Retired)));
     assert_eq!(port.0.borrow().commit_attempts, 0);
 }
