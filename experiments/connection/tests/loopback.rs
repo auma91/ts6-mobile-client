@@ -1,6 +1,14 @@
 //! Coordinator only. Both sockets bind ephemeral IPv4 loopback ports.
 #![forbid(unsafe_code)]
 
+#[cfg(windows)]
+#[path = "loopback/connect_live.rs"]
+mod connect_live;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "support/receipt.rs"]
+mod receipt;
+
 #[path = "support/resolver.rs"]
 mod resolver;
 mod support;
@@ -35,16 +43,20 @@ fn drive<T>(mut poll: impl FnMut() -> Poll<T>) -> T {
     }
 }
 
-fn packet(server: &UdpSocket, peer: SocketAddr) -> Poll<Vec<u8>> {
+fn receive(server: &UdpSocket) -> Poll<(Vec<u8>, SocketAddr)> {
     let mut bytes = [0; 600];
     match server.recv_from(&mut bytes) {
-        Ok((len, source)) => {
-            assert_eq!(source, peer);
-            Poll::Ready(bytes[..len].to_vec())
-        }
+        Ok((len, source)) => Poll::Ready((bytes[..len].to_vec(), source)),
         Err(err) if err.kind() == ErrorKind::WouldBlock => Poll::Pending,
         Err(_) => panic!("fixture receive failed"),
     }
+}
+
+fn packet(server: &UdpSocket, peer: SocketAddr) -> Poll<Vec<u8>> {
+    receive(server).map(|(bytes, source)| {
+        assert_eq!(source, peer);
+        bytes
+    })
 }
 
 fn send(server: &UdpSocket, peer: SocketAddr, bytes: &[u8]) {
