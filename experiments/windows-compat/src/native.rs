@@ -149,6 +149,22 @@ pub async fn serve(
     .await;
 
     // Even a failed admission or an elapsed deadline retires the owned session.
+    let result = retire(session, teardown).await;
+    drop(requests);
+    match close {
+        Ok((reply, checked)) => {
+            let result = result.and(checked);
+            let delivered = reply.send(result).map_err(|_| Error::ReplyDropped);
+            result.and(delivered)
+        }
+        Err(error) => result.and(Err(error)),
+    }
+}
+
+pub(crate) async fn retire(
+    session: Session<impl Transport, impl AudioSource, impl Clock>,
+    teardown: impl FnOnce() -> bool,
+) -> Result<(), Error> {
     let last = session.snapshot();
     let closed = session.close().await;
     let cleared = teardown()
@@ -164,19 +180,10 @@ pub async fn serve(
             session.roster_snapshot(last.cursor()),
             Err(roster::Error::Closed)
         );
-    let result = cleared.then_some(()).ok_or(Error::Teardown);
-    drop(requests);
-    match close {
-        Ok((reply, checked)) => {
-            let result = result.and(checked);
-            let delivered = reply.send(result).map_err(|_| Error::ReplyDropped);
-            result.and(delivered)
-        }
-        Err(error) => result.and(Err(error)),
-    }
+    cleared.then_some(()).ok_or(Error::Teardown)
 }
 
-fn read(
+pub(crate) fn read(
     session: &Session<impl Transport, impl AudioSource, impl Clock>,
     expected: ts6_bindings::Snapshot,
     local: roster::MemberId,

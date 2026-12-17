@@ -2,13 +2,16 @@
 //! The expected UID is checked after SDK authentication, never as a pre-login pin.
 
 use crate::{
-    admitted::{self, MutedSnapshot},
-    connection,
+    admitted::{
+        self, MutedSnapshot,
+        chat::{ChatCaller, ChatOwner, chat_control},
+    },
+    connection::{self, LocalRoute},
     lab_policy::Placement,
     native,
+    text::PairSide,
 };
 use std::{
-    net::{Ipv4Addr, SocketAddr},
     num::{NonZeroU16, NonZeroU64},
     sync::{
         Arc, Mutex,
@@ -24,6 +27,8 @@ use tokio::{
 };
 use tsclient_rs::{Client, ClientStatus};
 use zeroize::Zeroizing;
+
+mod chat;
 
 pub struct LocalProfile {
     pub port: NonZeroU16,
@@ -46,6 +51,7 @@ pub enum End {
 pub struct Attempt {
     stop: Mutex<Option<oneshot::Sender<()>>>,
     ready: Mutex<Option<oneshot::Receiver<MutedSnapshot>>>,
+    chat: Option<ChatCaller>,
     worker: Mutex<Option<JoinHandle<End>>>,
     retired: Arc<AtomicBool>,
 }
@@ -59,8 +65,21 @@ impl Drop for Lifetime {
     }
 }
 
+enum Owner {
+    Muted(oneshot::Sender<MutedSnapshot>),
+    Paired(ChatOwner, PairSide),
+}
+
 impl Attempt {
     pub fn open_muted(profile: LocalProfile) -> Option<Self> {
+        Self::open_on(LocalRoute::Loopback, profile)
+    }
+
+    fn open_on(route: LocalRoute, profile: LocalProfile) -> Option<Self> {
+        Self::spawn(route, profile, None)
+    }
+
+    fn spawn(route: LocalRoute, profile: LocalProfile, side: Option<PairSide>) -> Option<Self> {
         let uid = &profile.expected_server;
         if uid.is_empty()
             || uid.len() > 128
@@ -70,7 +89,16 @@ impl Attempt {
             return None;
         }
         let (stop, cancelled) = oneshot::channel();
-        let (publish, ready) = oneshot::channel();
+        let (owner, ready, chat) = match side {
+            Some(side) => {
+                let (caller, owner) = chat_control();
+                (Owner::Paired(owner, side), None, Some(caller))
+            }
+            None => {
+                let (publish, ready) = oneshot::channel();
+                (Owner::Muted(publish), Some(ready), None)
+            }
+        };
         let retired = Arc::new(AtomicBool::new(false));
         let lifetime = Lifetime(retired.clone());
         let worker = thread::Builder::new()
@@ -78,12 +106,13 @@ impl Attempt {
                 let Ok(runtime) = Builder::new_current_thread().enable_all().build() else {
                     return End::Failed;
                 };
-                runtime.block_on(run(profile, publish, cancelled, lifetime))
+                runtime.block_on(run(route, profile, owner, cancelled, lifetime))
             })
             .ok()?;
         Some(Self {
             stop: Mutex::new(Some(stop)),
-            ready: Mutex::new(Some(ready)),
+            ready: Mutex::new(ready),
+            chat,
             worker: Mutex::new(Some(worker)),
             retired,
         })
@@ -101,6 +130,9 @@ impl Attempt {
 
     pub fn request_stop(&self) {
         self.retired.store(true, Ordering::Release);
+        if let Some(chat) = &self.chat {
+            chat.request_stop();
+        }
         if let Ok(mut sender) = self.stop.lock()
             && let Some(stop) = sender.take()
         {
@@ -129,12 +161,21 @@ const MAX_RECORD: usize = 1280;
 impl LocalProfile {
     /// Private coordinator input, with no field for an alternate host.
     pub fn parse(input: &[u8]) -> Option<Self> {
+        Self::parse_for(LocalRoute::Loopback, input)
+    }
+
+    fn parse_for(route: LocalRoute, input: &[u8]) -> Option<Self> {
+        Self::parse_framed(route, "muted-native-owner-v1\n", input)
+    }
+
+    fn parse_framed(route: LocalRoute, frame: &str, input: &[u8]) -> Option<Self> {
         if input.len() > MAX_RECORD {
             return None;
         }
         let mut fields = std::str::from_utf8(input)
             .ok()?
-            .strip_prefix("loopback-only-v1\nmuted-native-owner-v1\n")?
+            .strip_prefix(route.header())?
+            .strip_prefix(frame)?
             .splitn(4, '\n');
         let expected_server = Zeroizing::new(fields.next()?.to_owned());
         let room = fields.next()?.parse().ok()?;
@@ -150,6 +191,15 @@ impl LocalProfile {
             room,
             password,
         })
+    }
+}
+
+impl LocalRoute {
+    fn header(self) -> &'static str {
+        match self {
+            Self::Loopback => "loopback-only-v1\n",
+            Self::EmulatorHost => "emulator-host-only-v1\n",
+        }
     }
 }
 
@@ -198,23 +248,26 @@ impl LocalInput {
         if input.len() != self.length {
             return None;
         }
-        let profile = LocalProfile::parse(&input)?;
+        let route = LocalRoute::FFI;
+        let profile = LocalProfile::parse_for(route, &input)?;
         drop(input);
-        Attempt::open_muted(profile).map(Arc::new)
+        Attempt::open_on(route, profile).map(Arc::new)
     }
 }
 
 async fn run(
+    route: LocalRoute,
     profile: LocalProfile,
-    ready: oneshot::Sender<MutedSnapshot>,
+    owner: Owner,
     mut stop: oneshot::Receiver<()>,
     lifetime: Lifetime,
 ) -> End {
     if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
         return End::Stopped;
     }
-    let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, profile.port.get()));
-    let Some((mut client, handle, mute)) = connection::disposable(endpoint, profile.password)
+    let endpoint = route.endpoint(profile.port);
+    let Some((mut client, handle, mute)) =
+        connection::disposable_local(route, endpoint, profile.password)
     else {
         return End::Failed;
     };
@@ -223,10 +276,16 @@ async fn run(
     let retirement = lifetime;
     let admission = async {
         connection::welcome(&mut client, |_| {}).await?;
-        let placement =
-            Placement::loopback(&client, &profile.expected_server, profile.room, endpoint).await?;
-        mute.observe(&client, client.client_id(), profile.room, |_| {})
-            .await?;
+        let placement = Placement::local(
+            &client,
+            &profile.expected_server,
+            profile.room,
+            route,
+            endpoint,
+        )
+        .await?;
+        let slot = placement.current_local_slot().ok_or("lab_destination")?;
+        mute.observe(&client, slot, profile.room, |_| {}).await?;
         Ok::<_, &'static str>(placement)
     };
     let result = tokio::select! {
@@ -235,10 +294,17 @@ async fn run(
         welcome = timeout(Duration::from_secs(20), admission) => match welcome {
             Ok(Ok(placement)) => {
                 let deadline = Instant::now() + Duration::from_secs(90);
-                match admitted::run_muted(&placement, handle, deadline, ready, stop).await {
-                    Ok(()) => End::Stopped,
-                    Err(native::Error::Teardown) => End::UnverifiedRelease,
-                    Err(_) => End::Failed,
+                match owner {
+                    Owner::Muted(ready) => {
+                        match admitted::run_muted(&placement, handle, deadline, ready, stop).await {
+                            Ok(()) => End::Stopped,
+                            Err(native::Error::Teardown) => End::UnverifiedRelease,
+                            Err(_) => End::Failed,
+                        }
+                    }
+                    Owner::Paired(owner, side) => {
+                        chat::run(&placement, handle, deadline, owner, side, stop, &retirement.0).await
+                    }
                 }
             }
             _ => End::Failed,
@@ -264,6 +330,53 @@ async fn finish(client: &Client, result: End) -> End {
 mod tests {
     use super::*;
 
+    #[test]
+    fn local_records_require_the_selected_header_and_a_canonical_port() {
+        let fields = "muted-native-owner-v1\nsynthetic\n1\n9987\nfixture";
+        let loopback = format!("loopback-only-v1\n{fields}");
+        let emulator = format!("emulator-host-only-v1\n{fields}");
+        assert!(LocalProfile::parse(loopback.as_bytes()).is_some());
+        assert!(LocalProfile::parse(emulator.as_bytes()).is_none());
+        assert_eq!(
+            LocalProfile::parse_for(LocalRoute::EmulatorHost, emulator.as_bytes())
+                .unwrap()
+                .port
+                .get(),
+            9987,
+        );
+        assert!(LocalProfile::parse_for(LocalRoute::EmulatorHost, loopback.as_bytes()).is_none());
+
+        let (accepted, rejected) = if cfg!(all(
+            feature = "local-ffi",
+            target_os = "android",
+            target_arch = "x86_64",
+            debug_assertions,
+        )) {
+            (&emulator, &loopback)
+        } else {
+            (&loopback, &emulator)
+        };
+        assert!(LocalProfile::parse_for(LocalRoute::FFI, accepted.as_bytes()).is_some());
+        assert!(LocalProfile::parse_for(LocalRoute::FFI, rejected.as_bytes()).is_none());
+
+        for route in [LocalRoute::Loopback, LocalRoute::EmulatorHost] {
+            for port in [
+                "127.0.0.1:9987",
+                "10.0.2.2:9987",
+                "09987",
+                "+9987",
+                "0",
+                "65536",
+            ] {
+                let input = format!(
+                    "{}muted-native-owner-v1\nsynthetic\n1\n{port}\nfixture",
+                    route.header(),
+                );
+                assert!(LocalProfile::parse_for(route, input.as_bytes()).is_none());
+            }
+        }
+    }
+
     #[cfg(feature = "local-ffi")]
     #[test]
     fn binding_rejects_an_address_or_incomplete_reference_before_opening() {
@@ -274,7 +387,10 @@ mod tests {
             "synthetic\n0\n9987\nsecret",
             "synthetic\n1\n9987\nsecret\nextra",
         ] {
-            let input = format!("loopback-only-v1\nmuted-native-owner-v1\n{fields}");
+            let input = format!(
+                "{}muted-native-owner-v1\n{fields}",
+                LocalRoute::FFI.header()
+            );
             let record = new_local_input(input.len() as i32).unwrap();
             for (index, byte) in input.bytes().enumerate() {
                 assert!(record.append_byte(index as i32, byte as i8));
@@ -312,6 +428,7 @@ mod tests {
         let attempt = Attempt {
             stop: Mutex::new(Some(stop)),
             ready: Mutex::new(Some(ready)),
+            chat: None,
             worker: Mutex::new(Some(worker)),
             retired,
         };
@@ -345,7 +462,14 @@ mod tests {
         let (publish, ready) = oneshot::channel();
         let retired = Arc::new(AtomicBool::new(false));
         drop(stop);
-        let result = run(profile, publish, cancelled, Lifetime(retired.clone())).await;
+        let result = run(
+            LocalRoute::Loopback,
+            profile,
+            Owner::Muted(publish),
+            cancelled,
+            Lifetime(retired.clone()),
+        )
+        .await;
         assert_eq!(result, End::Stopped);
         assert!(ready.await.is_err());
         assert!(retired.load(Ordering::Acquire));

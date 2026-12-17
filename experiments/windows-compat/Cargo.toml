@@ -11,9 +11,11 @@ incremental = false
 
 [features]
 local-ffi = ["dep:uniffi"]
+paired-ffi = ["local-ffi"]
 lab-speech = ["dep:ts6-codec-probe"]
 
 [dependencies]
+sha2 = "=0.10.9"
 uniffi = { version = "=0.30.0", default-features = false, optional = true }
 ts6-codec-probe = { path = "../opus", optional = true }
 tsclient-rs = { version = "=0.4.0", default-features = false }
