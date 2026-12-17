@@ -53,6 +53,7 @@ internal class InteractiveChannelChat private constructor(
     private var requestId: LiveChatRequestId? = LiveChatRequestId(1)
     private var sending: Work? = null
     private var polling: Work? = null
+    private var retired = false
 
     val conversation: LiveChatConversation?
         get() = synchronized(lock) {
@@ -67,7 +68,7 @@ internal class InteractiveChannelChat private constructor(
     fun onEvent(event: LiveChannelChatEvent): Boolean =
         event.scope == scope && when (event) {
             is LiveChannelChatEvent.Send -> submit(event)
-            is LiveChannelChatEvent.Stop -> expire()
+            is LiveChannelChatEvent.Stop -> retire()
         }
 
     /** Queue one independent read. The caller chooses when to poll again. */
@@ -79,29 +80,40 @@ internal class InteractiveChannelChat private constructor(
         return dispatch(work)
     }
 
-    /** Pass null on disconnect or authorization loss. A changed roster requires fresh admission. */
-    fun updateScope(currentScope: LiveChatScope?, confirmedMuted: Boolean, rosterChanged: Boolean) {
-        if (currentScope != scope || !confirmedMuted || rosterChanged) close()
+    /** Keep the session scope on chat revocation. Pass null on disconnect. Revocation is permanent for this epoch. */
+    fun updateScope(
+        currentScope: LiveChatScope?,
+        confirmedMuted: Boolean,
+        rosterChanged: Boolean,
+        chatAuthorized: Boolean = true,
+    ) {
+        when {
+            currentScope != scope || rosterChanged -> close()
+            !confirmedMuted || !chatAuthorized -> if (synchronized(lock) { revokeLocked() }) publish()
+        }
     }
 
-    override fun close() { expire() }
+    override fun close() { retire() }
 
-    private fun expire(): Boolean {
-        synchronized(lock) {
-            if (admittedConversation == null) return false
-            clearLocked()
+    private fun retire(): Boolean {
+        val changed = synchronized(lock) {
+            if (retired) return false
+            retired = true
+            revokeLocked()
         }
-        publish()
+        if (changed) publish()
         return true
     }
 
-    private fun clearLocked() {
+    private fun revokeLocked(): Boolean {
+        if (admittedConversation == null) return false
         admittedConversation = null
         port = null
         history.clear()
         requestId = null
         sending = null
         polling = null
+        return true
     }
 
     private fun submit(event: LiveChannelChatEvent.Send): Boolean {
@@ -119,6 +131,7 @@ internal class InteractiveChannelChat private constructor(
     }
 
     private fun dispatch(work: Work): Boolean {
+        if (!synchronized(lock) { isCurrentLocked(work) }) return false
         return try {
             serialWorker.execute { run(work) }
             true
@@ -163,10 +176,7 @@ internal class InteractiveChannelChat private constructor(
                 if (!isCurrentLocked(work)) return
                 port = null
             }
-            post(work, retiring = true) {
-                clearLocked()
-                true
-            }
+            post(work, allowRevoked = true, applyLocked = ::revokeLocked)
             return
         }
         post(work) {
@@ -176,15 +186,15 @@ internal class InteractiveChannelChat private constructor(
         }
     }
 
-    private fun post(work: Work, retiring: Boolean = false, applyLocked: () -> Boolean) {
-        if (!synchronized(lock) { isCurrentLocked(work, retiring) }) return
+    private fun post(work: Work, allowRevoked: Boolean = false, applyLocked: () -> Boolean) {
+        if (!synchronized(lock) { isCurrentLocked(work, allowRevoked) }) return
         try {
             ui.execute {
-                val changed = synchronized(lock) { isCurrentLocked(work, retiring) && applyLocked() }
+                val changed = synchronized(lock) { isCurrentLocked(work, allowRevoked) && applyLocked() }
                 if (changed) publish()
             }
         } catch (_: RejectedExecutionException) {
-            synchronized(lock) { if (isCurrentLocked(work, retiring)) clearLocked() }
+            synchronized(lock) { if (isCurrentLocked(work, allowRevoked)) revokeLocked() }
         }
     }
 
@@ -199,9 +209,17 @@ internal class InteractiveChannelChat private constructor(
         history.add(message)
     }
 
-    private fun publish() = onConversationChanged(conversation)
-    private fun isCurrentLocked(work: Work, retiring: Boolean = false) =
-        (retiring || port != null) && work === (if (work.send) sending else polling)
+    private fun publish() {
+        try {
+            onConversationChanged(conversation)
+        } catch (failure: Exception) {
+            // Observer failures cannot interrupt dispatch or the owner's Stop acknowledgement.
+            if (failure is InterruptedException) Thread.currentThread().interrupt()
+        }
+    }
+
+    private fun isCurrentLocked(work: Work, allowRevoked: Boolean = false) =
+        (allowRevoked || port != null) && work === (if (work.send) sending else polling)
     private fun pendingIndexLocked() = history.indexOfLast { it is Outgoing && it.status == LiveChatSendStatus.Pending }
 
     companion object {
