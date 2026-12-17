@@ -11,6 +11,10 @@ internal class MutedPlayback(
 ) : AutoCloseable {
     enum class TalkState { MUTED, STARTING, TALKING, STOPPING, CLOSED }
 
+    sealed interface FocusLossToken
+
+    private class FocusLoss : FocusLossToken
+
     private class Press(var authorized: Boolean = false)
 
     private enum class Receive { READY, UNFOCUSED, DISCARDING }
@@ -21,6 +25,7 @@ internal class MutedPlayback(
     private var currentPress: Press? = null
     private var playbackEpoch = 0L
     private var receive = Receive.READY
+    private var pendingFocusLoss: FocusLossToken? = null
     private var stopsInProgress = 0
     private var pumping = false
     private var closeRequested = false
@@ -47,11 +52,17 @@ internal class MutedPlayback(
 
     fun release() = stopTalk()
     fun cancel() = stopTalk(discardPlayback = true)
-    fun onFocusLost() = stopTalk(discardPlayback = true, loseFocus = true)
+    /** Stop voice and return the token for this loss. */
+    fun onFocusLost(): FocusLossToken {
+        val token = FocusLoss()
+        stopTalk(discardPlayback = true, focusLoss = token)
+        return token
+    }
 
-    /** Re-arm listening at the next fresh receive boundary. Talking requires a new press. */
-    fun onFocusGained(): Unit = synchronized(lock) {
-        if (closeRequested || receive != Receive.UNFOCUSED) return
+    /** A matching gain re-arms listening at the next fresh receive boundary. Talking requires a new press. */
+    fun onFocusGained(token: FocusLossToken): Unit = synchronized(lock) {
+        if (pendingFocusLoss !== token) return
+        pendingFocusLoss = null
         receive = Receive.DISCARDING
     }
 
@@ -128,13 +139,19 @@ internal class MutedPlayback(
         expected: Press? = null,
         discardPlayback: Boolean = false,
         closeSession: Boolean = false,
-        loseFocus: Boolean = false,
+        focusLoss: FocusLossToken? = null,
     ) {
         val nextEpoch = synchronized(lock) {
             if (expected == null || currentPress === expected) currentPress = null
             stopsInProgress++
-            if (closeSession) closeRequested = true
-            if (loseFocus) receive = Receive.UNFOCUSED
+            if (closeSession) {
+                closeRequested = true
+                pendingFocusLoss = null
+            }
+            if (focusLoss != null && !closeRequested) {
+                pendingFocusLoss = focusLoss
+                receive = Receive.UNFOCUSED
+            }
             if (discardPlayback) ++playbackEpoch else null
         }
         try {
