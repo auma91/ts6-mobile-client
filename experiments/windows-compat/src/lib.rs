@@ -13,7 +13,7 @@ pub mod lab_text;
 pub mod local;
 #[cfg(any(windows, target_os = "android"))]
 pub mod native;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "android"))]
 pub mod text;
 #[cfg(windows)]
 pub mod voice;
