@@ -5,15 +5,8 @@ import android.os.Looper
 import android.os.SystemClock.elapsedRealtime
 import java.nio.ByteBuffer
 import java.nio.ByteOrder.LITTLE_ENDIAN
-import java.nio.channels.FileChannel
-import java.nio.file.Files
-import java.nio.file.LinkOption.NOFOLLOW_LINKS
-import java.nio.file.Path
-import java.nio.file.StandardCopyOption.ATOMIC_MOVE
-import java.nio.file.StandardOpenOption.CREATE_NEW
-import java.nio.file.StandardOpenOption.READ
-import java.nio.file.StandardOpenOption.WRITE
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit.MILLISECONDS
@@ -24,21 +17,16 @@ import uniffi.windows_compat.Attempt
 import uniffi.windows_compat.End
 import uniffi.windows_compat.newLocalInput
 
-private const val OwnerSizeLimit = 1280
-private const val SpeechSize = 871_592
 private const val SpeechSha256 = "12d21d21d75c3b5726cc2bfafccbc191a5094d62b4389c1acc369491924f927e"
-private const val DigestSize = 32
-private const val ExternalWait = 25_000L
 private const val AttemptLimit = 90_000L
 private const val CleanupReserve = 5_000L
-private const val SignalPoll = 5L
 private const val PcmSize = MutedPlayback.FrameSamples * 2
 
 /** Entry point for one explicitly selected run in a disposable app process. */
 internal object PairedSpeechDriver {
     enum class Outcome {
         VERIFIED_AND_STOPPED,
-        WRONG_THREAD, ALREADY_USED, INPUT, OPEN, PROOF, POLICY, READY, GO, PUMP,
+        WRONG_THREAD, ALREADY_USED, INPUT, STARTUP, OPEN, PROOF, POLICY, READY, GO, PUMP,
         RELEASE, RESTORE, REPORT, FINISH, CLEANUP, TIMEOUT, INTERRUPTED,
     }
 
@@ -55,51 +43,81 @@ internal object PairedSpeechDriver {
         } catch (_: Exception) {
             return Outcome.INPUT
         }
-        if (Thread.currentThread().isInterrupted) files.cancel()
+        if (Thread.currentThread().isInterrupted) {
+            return if (files.cleanup()) Outcome.INTERRUPTED else Outcome.CLEANUP
+        }
+
         val run = SpeechRun(files)
         val task = FutureTask { run.drive() }
-        Thread(task, "paired-speech-worker").apply { isDaemon = true }.start()
-
-        var interrupted = false
-        try {
-            return task.get((activeUntil - elapsedRealtime()).coerceAtLeast(0), MILLISECONDS)
-        } catch (_: TimeoutException) {
-            // The observer can stop the attempt even while its consumer is blocked in Rust.
-        } catch (_: InterruptedException) {
-            interrupted = true
-        } catch (_: ExecutionException) {
-            return Outcome.CLEANUP
+        val wakeStopper = CountDownLatch(1)
+        // The latch publishes the cancellation decision to the already-started stopper.
+        var stopRequested = false
+        val stop = FutureTask {
+            wakeStopper.await()
+            !stopRequested || run.stopAndScrub()
         }
 
-        files.cancel()
-        val stop = FutureTask { run.stopAndScrub() }
-        Thread(stop, "paired-speech-stop").apply { isDaemon = true }.start()
+        // A failed start on either path leaves no worker able to open an attempt.
+        if (!startThread(stop, "paired-speech-stop")) return startupFailure(files)
         try {
-            // Both waits use the same deadline. The worker retains exclusive disposal ownership.
-            for (pending in listOf(task, stop)) {
-                while (true) {
-                    try {
-                        pending.get((deadline - elapsedRealtime()).coerceAtLeast(0), MILLISECONDS)
-                        break
-                    } catch (_: InterruptedException) {
-                        interrupted = true
+            if (!startThread(task, "paired-speech-worker")) return startupFailure(files)
+
+            var interrupted = false
+            try {
+                return task.get((activeUntil - elapsedRealtime()).coerceAtLeast(0), MILLISECONDS)
+            } catch (_: TimeoutException) {
+                // Stop remains available while the worker is blocked in Rust.
+            } catch (_: InterruptedException) {
+                interrupted = true
+            } catch (_: ExecutionException) {
+                return Outcome.CLEANUP
+            }
+
+            files.cancel()
+            stopRequested = true
+            wakeStopper.countDown()
+            try {
+                // Both waits use the same deadline. The worker retains exclusive disposal ownership.
+                for (pending in listOf(task, stop)) {
+                    while (true) {
+                        try {
+                            pending.get((deadline - elapsedRealtime()).coerceAtLeast(0), MILLISECONDS)
+                            break
+                        } catch (_: InterruptedException) {
+                            interrupted = true
+                        }
                     }
                 }
+                val outcome = task.get()
+                return when {
+                    !stop.get() || outcome == Outcome.CLEANUP -> Outcome.CLEANUP
+                    interrupted -> Outcome.INTERRUPTED
+                    outcome == Outcome.VERIFIED_AND_STOPPED -> outcome
+                    else -> Outcome.TIMEOUT
+                }
+            } catch (_: TimeoutException) {
+                return Outcome.CLEANUP
+            } catch (_: ExecutionException) {
+                return Outcome.CLEANUP
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt()
             }
-        } catch (_: TimeoutException) {
-            return Outcome.CLEANUP
-        } catch (_: ExecutionException) {
-            return Outcome.CLEANUP
         } finally {
-            if (interrupted) Thread.currentThread().interrupt()
+            // Release the unused stopper on normal completion or failed worker startup.
+            wakeStopper.countDown()
         }
-        val outcome = task.get()
-        return when {
-            !stop.get() || outcome == Outcome.CLEANUP -> Outcome.CLEANUP
-            interrupted -> Outcome.INTERRUPTED
-            outcome == Outcome.VERIFIED_AND_STOPPED -> outcome
-            else -> Outcome.TIMEOUT
-        }
+    }
+
+    private fun startupFailure(files: PairedSpeechFiles): Outcome =
+        if (files.cleanup()) Outcome.STARTUP else Outcome.CLEANUP
+
+    private fun startThread(task: Runnable, name: String): Boolean = try {
+        Thread(task, name).apply { isDaemon = true }.start()
+        true
+    } catch (_: RuntimeException) {
+        false
+    } catch (_: OutOfMemoryError) {
+        false
     }
 
     private class SpeechRun(private val files: PairedSpeechFiles) {
@@ -220,8 +238,13 @@ internal object PairedSpeechDriver {
         }
 
         fun stopAndScrub(): Boolean {
-            val stopped = stop()
-            return files.cleanup() && stopped
+            val scrubbed: Boolean
+            val stopped = try {
+                stop()
+            } finally {
+                scrubbed = files.cleanup()
+            }
+            return stopped && scrubbed
         }
 
         private fun stop(): Boolean = synchronized(stopGate) {
@@ -256,7 +279,7 @@ internal object PairedSpeechDriver {
 }
 
 internal fun hasStagedSpeechDigest(staged: ByteArray): Boolean {
-    if (staged.size != SpeechSize) return false
+    if (staged.size != PairedSpeechFiles.SpeechSize) return false
     val digest = MessageDigest.getInstance("SHA-256").digest(staged)
     return try {
         digest.indices.all { index ->
@@ -296,139 +319,4 @@ private inline fun cleanupCall(action: () -> Unit): Boolean = try {
     false
 } catch (_: LinkageError) {
     false
-}
-
-/** The host publishes replies atomically in the app's private no-backup directory. */
-internal class PairedSpeechFiles(private val root: Path, private val activeUntil: Long) {
-    enum class Exchange(val request: String, val reply: String, val size: Int) {
-        PROOF("proof.bin", "peer.bin", DigestSize),
-        POLICY("policy.bin", "agreed.bin", DigestSize),
-        GO("ready", "go", 0),
-        RESTORE("released", "restore", 0),
-        FINISH("received", "finish", 0),
-    }
-
-    private val owner = root.resolve("owner.bin")
-    private val speech = root.resolve("speech.bin")
-    private val staging = root.resolve(".paired-speech.tmp")
-    private val cancelled = AtomicBoolean()
-
-    fun cancel() { cancelled.set(true) }
-
-    fun checkActive() {
-        if (Thread.currentThread().isInterrupted) throw InterruptedException()
-        check(!cancelled.get() && elapsedRealtime() < activeUntil)
-    }
-
-    fun isFresh(): Boolean = Files.isDirectory(root, NOFOLLOW_LINKS) &&
-        Files.isRegularFile(owner, NOFOLLOW_LINKS) && Files.isRegularFile(speech, NOFOLLOW_LINKS) &&
-        Files.newDirectoryStream(root).use { entries ->
-            entries.all { it == owner || it == speech }
-        }
-
-    @Synchronized
-    fun takeOwner(): ByteArray = consume(owner, 1, OwnerSizeLimit, OwnerSizeLimit)
-
-    @Synchronized
-    fun takeSpeech(): ByteArray = consume(speech, SpeechSize, SpeechSize, SpeechSize)
-
-    fun exchange(exchange: Exchange, content: ByteArray = ByteArray(0)): ByteArray {
-        val until = minOf(activeUntil, elapsedRealtime() + ExternalWait)
-        publish(exchange, content)
-        while (true) {
-            checkActive()
-            val remaining = until - elapsedRealtime()
-            check(remaining > 0)
-            takeReply(exchange)?.let {
-                if (!cancelled.get() && elapsedRealtime() < until) return it
-                it.fill(0)
-                error("Paired wait expired")
-            }
-            Thread.sleep(minOf(SignalPoll, remaining))
-        }
-    }
-
-    @Synchronized
-    private fun publish(exchange: Exchange, content: ByteArray) {
-        checkActive()
-        check(content.size == exchange.size)
-        checkNoEarlyReplies(exchange.ordinal)
-        val request = root.resolve(exchange.request)
-        check(!Files.exists(request, NOFOLLOW_LINKS))
-        try {
-            Files.write(staging, content, CREATE_NEW, WRITE, NOFOLLOW_LINKS)
-            Files.move(staging, request, ATOMIC_MOVE)
-        } finally {
-            remove(staging)
-        }
-    }
-
-    @Synchronized
-    private fun takeReply(exchange: Exchange): ByteArray? {
-        checkActive()
-        checkNoEarlyReplies(exchange.ordinal + 1)
-        val reply = root.resolve(exchange.reply)
-        return if (Files.exists(reply, NOFOLLOW_LINKS)) consume(reply, exchange.size, exchange.size) else null
-    }
-
-    private fun checkNoEarlyReplies(start: Int) {
-        check(Exchange.entries.drop(start).none { Files.exists(root.resolve(it.reply), NOFOLLOW_LINKS) })
-    }
-
-    @Synchronized
-    fun cleanup(): Boolean {
-        cancel()
-        if (!Files.isDirectory(root, NOFOLLOW_LINKS)) return false
-        var clean = cleanupCall { remove(owner, OwnerSizeLimit) }
-        clean = cleanupCall { remove(speech, SpeechSize) } && clean
-        clean = cleanupCall { remove(staging) } && clean
-        for (exchange in Exchange.entries) {
-            clean = cleanupCall { remove(root.resolve(exchange.request)) } && clean
-            clean = cleanupCall { remove(root.resolve(exchange.reply)) } && clean
-        }
-        return clean
-    }
-
-    private fun consume(path: Path, minimum: Int, maximum: Int, wipe: Int = 0): ByteArray {
-        checkActive()
-        var bytes: ByteArray? = null
-        try {
-            try {
-                check(Files.isRegularFile(path, NOFOLLOW_LINKS))
-                FileChannel.open(path, READ, NOFOLLOW_LINKS).use { channel ->
-                    val size = channel.size()
-                    check(size in minimum.toLong()..maximum.toLong())
-                    val buffer = ByteBuffer.wrap(ByteArray(size.toInt()).also { bytes = it })
-                    while (buffer.hasRemaining()) check(channel.read(buffer) > 0)
-                    check(channel.size() == size)
-                }
-            } finally {
-                remove(path, wipe)
-            }
-            return checkNotNull(bytes)
-        } catch (failure: Exception) {
-            bytes?.fill(0)
-            throw failure
-        }
-    }
-
-    private fun remove(path: Path, wipe: Int = 0) {
-        check(!Files.isDirectory(path, NOFOLLOW_LINKS))
-        try {
-            if (wipe > 0 && Files.isRegularFile(path, NOFOLLOW_LINKS)) {
-                FileChannel.open(path, WRITE, NOFOLLOW_LINKS).use { channel ->
-                    var remaining = minOf(channel.size(), wipe.toLong()).toInt()
-                    val zeros = ByteBuffer.allocate(minOf(remaining, 8192))
-                    while (remaining > 0) {
-                        zeros.clear()
-                        zeros.limit(minOf(remaining, zeros.capacity()))
-                        while (zeros.hasRemaining()) check(channel.write(zeros) > 0)
-                        remaining -= zeros.limit()
-                    }
-                }
-            }
-        } finally {
-            Files.deleteIfExists(path)
-        }
-    }
 }
