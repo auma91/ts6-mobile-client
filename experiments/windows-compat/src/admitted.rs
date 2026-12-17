@@ -5,8 +5,12 @@ use crate::{
     native::{self, Error, Requests},
     projection::{Active, CaptureOff, Projection, project},
 };
-use std::{cell::Cell, collections::BTreeMap, num::NonZeroU64 as Id};
-use tokio::time::Instant;
+use std::{
+    cell::{Cell, OnceCell},
+    collections::BTreeMap,
+    num::NonZeroU64 as Id,
+};
+use tokio::{sync::oneshot, time::Instant};
 use ts6_bindings::{Cursor, Session, roster};
 use ts6_session::{
     control::{Command, Context, Control, Error as Denied},
@@ -15,13 +19,79 @@ use ts6_session::{
 };
 
 /// In-memory names for snapshots from this one admitted cursor.
-pub struct RoomNames {
+struct RoomNames {
     cursor: Cursor,
     names: BTreeMap<Id, roster::DisplayName>,
 }
 
+/// In-memory only. The cursor and identity handles never cross into the UI.
+#[cfg_attr(feature = "local-ffi", derive(uniffi::Record))]
+pub struct MutedSnapshot {
+    pub rooms: Vec<NamedRoom>,
+    pub members: Vec<VisibleMember>,
+    pub local: i64,
+    pub channel: i64,
+    pub muted: bool,
+}
+
+#[cfg_attr(feature = "local-ffi", derive(uniffi::Record))]
+pub struct NamedRoom {
+    pub id: i64,
+    pub parent: Option<i64>,
+    pub name: String,
+}
+
+#[cfg_attr(feature = "local-ffi", derive(uniffi::Record))]
+pub struct VisibleMember {
+    pub id: i64,
+    pub channel: i64,
+    pub name: String,
+}
+
+fn number(id: Id) -> Result<i64, Error> {
+    id.get().try_into().map_err(|_| Error::Scope)
+}
+
+fn named(
+    snapshot: native::Snapshot,
+    labels: &RoomNames,
+    mute: Option<bool>,
+) -> Result<MutedSnapshot, Error> {
+    let muted = mute.filter(|observed| *observed).ok_or(Error::Scope)?;
+    let names = labels.for_snapshot(&snapshot).ok_or(Error::Scope)?;
+    let rooms = snapshot
+        .rooms
+        .iter()
+        .map(|room| {
+            Ok(NamedRoom {
+                id: number(room.id)?,
+                parent: room.parent.map(number).transpose()?,
+                name: names.get(&room.id).ok_or(Error::Tree)?.as_str().to_owned(),
+            })
+        })
+        .collect::<Result<_, Error>>()?;
+    let members = snapshot
+        .members
+        .iter()
+        .map(|member| {
+            Ok(VisibleMember {
+                id: number(member.id.0)?,
+                channel: number(member.channel)?,
+                name: member.name.as_str().to_owned(),
+            })
+        })
+        .collect::<Result<_, Error>>()?;
+    Ok(MutedSnapshot {
+        rooms,
+        members,
+        local: number(snapshot.local.0)?,
+        channel: number(snapshot.channel)?,
+        muted,
+    })
+}
+
 impl RoomNames {
-    pub fn for_snapshot(
+    fn for_snapshot(
         &self,
         snapshot: &native::Snapshot,
     ) -> Option<&BTreeMap<Id, roster::DisplayName>> {
@@ -110,18 +180,59 @@ impl Transport for Port<'_> {
     }
 }
 
+/// Publish one verified muted view. Keep polling until teardown, even if
+/// cancellation races a native request. The parent still owns SDK disconnect.
+pub async fn run_muted(
+    placement: &Placement<'_>,
+    handle: Id,
+    deadline: Instant,
+    ready: oneshot::Sender<MutedSnapshot>,
+    mut stop: oneshot::Receiver<()>,
+) -> Result<(), Error> {
+    let revision = placement.client().view_revision();
+    let (mut caller, requests) = native::channel();
+    let names = OnceCell::new();
+    let owner = serve(placement, handle, requests, deadline, &names);
+    let publish = async {
+        let snapshot = caller.snapshot().await?;
+        let mute = placement
+            .client()
+            .self_client()
+            .and_then(|me| me.input_muted);
+        let view = named(snapshot, names.get().ok_or(Error::Tree)?, mute)?;
+        if !placement.current_muted_loopback() || placement.client().view_revision() != revision {
+            return Err(Error::Scope);
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Deadline);
+        }
+        if matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+            ready.send(view).map_err(|_| Error::ReplyDropped)?;
+            let _ = stop.await;
+        }
+        Ok(())
+    };
+    tokio::pin!(owner);
+    let result = tokio::select! {
+        biased;
+        outcome = &mut owner => return outcome,
+        result = publish => result,
+    };
+    let (retired, closed) = tokio::join!(owner, caller.close());
+    retired.and(closed).and(result)
+}
+
 /// Serve one validated loopback placement with the parent's handle for its
 /// authenticated SDK identity. Keep the SDK muted and poll this alongside the
 /// native caller. The parent owns SDK disconnect on every outcome.
 ///
-/// After installation, `on_names` receives the cursor-bound name mapping for
-/// the native caller. The callback runs synchronously and must return promptly.
-pub async fn serve(
+/// Install cursor-bound room names before serving the first request.
+async fn serve(
     placement: &Placement<'_>,
     handle: Id,
     requests: Requests,
     deadline: Instant,
-    on_names: impl FnOnce(RoomNames),
+    labels: &OnceCell<RoomNames>,
 ) -> Result<(), Error> {
     if Instant::now() >= deadline {
         return Err(Error::Deadline);
@@ -178,7 +289,7 @@ pub async fn serve(
     });
     drop((rooms, members));
     if installed.is_ok() && Instant::now() < deadline && scope.current() {
-        on_names(RoomNames {
+        let _ = labels.set(RoomNames {
             cursor: pinned.cursor(),
             names,
         });
@@ -198,5 +309,67 @@ pub async fn serve(
     match result {
         Err(Error::Scope) => installed.and(result),
         _ => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ts6_bindings::Room;
+
+    #[test]
+    fn native_view_requires_current_names_explicit_mute_and_signed_handles() {
+        let cursor = Cursor {
+            schema: 1,
+            context: Context::new(Id::MIN, Id::MIN, Id::MIN),
+            revision: 3,
+        };
+        let local = roster::MemberId(Id::MIN);
+        let snapshot = || native::Snapshot {
+            cursor,
+            channel: Id::MIN,
+            rooms: vec![Room {
+                id: Id::MIN,
+                parent: None,
+                locked: false,
+                visible: None,
+            }],
+            local,
+            members: vec![roster::Member {
+                id: local,
+                channel: Id::MIN,
+                name: roster::DisplayName::new("Self").unwrap(),
+                talk_power: roster::TalkPower::Unknown,
+            }],
+        };
+        let mut labels = RoomNames {
+            cursor,
+            names: BTreeMap::new(),
+        };
+        assert!(matches!(
+            named(snapshot(), &labels, Some(true)),
+            Err(Error::Tree)
+        ));
+        labels
+            .names
+            .insert(Id::MIN, roster::DisplayName::new("Lobby").unwrap());
+        for unconfirmed in [None, Some(false)] {
+            assert!(matches!(
+                named(snapshot(), &labels, unconfirmed),
+                Err(Error::Scope)
+            ));
+        }
+        let view = named(snapshot(), &labels, Some(true)).unwrap();
+        assert!(view.muted);
+        assert_eq!(view.rooms[0].name, "Lobby");
+        assert_eq!(view.members[0].id, view.local);
+        assert_eq!(view.members[0].channel, view.channel);
+        assert_eq!(view.members[0].name, "Self");
+        assert_eq!(number(Id::MAX), Err(Error::Scope));
+        labels.cursor.revision += 1;
+        assert!(matches!(
+            named(snapshot(), &labels, Some(true)),
+            Err(Error::Scope)
+        ));
     }
 }
