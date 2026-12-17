@@ -28,4 +28,5 @@ dependencies {
     debugImplementation(platform("androidx.compose:compose-bom:2026.09.00"))
     debugImplementation("androidx.activity:activity-compose:1.13.0")
     debugImplementation("androidx.compose.ui:ui")
+    testImplementation("junit:junit:4.13.2")
 }
