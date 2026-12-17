@@ -1,6 +1,6 @@
 # Verified delivery for Windows and Mac
 
-The owner authorized automatic integration of routine, reviewed project work. This is separate from publishing an app. Keep the current goal alive across review and CI waits. PStack supplies bounded implementation and review passes. The coordinator owns scheduling and merging under this repository policy.
+The owner authorized automatic integration of routine, reviewed project work. This is separate from publishing an app. Keep the current goal alive across review and CI waits. PStack supplies bounded implementation and review passes. On Windows, the Android coordinator schedules native app work within the [shared pool](pstack-routing.md#windows-worker-pool). Session 3 acts as integration coordinator for both teams and owns capacity, review scheduling and all merges. The merge procedure below is reserved for the integration coordinator.
 
 ## Scheduling loop
 
