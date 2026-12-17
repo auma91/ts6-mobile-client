@@ -259,6 +259,43 @@ class MutedPlaybackTest {
         assertEquals(1, voice.takes)
     }
 
+    @Test(timeout = 10000)
+    fun closedPlaybackIsEmptyEvenWhileEndTalkIsStalled() {
+        voice.incoming.add(pcm(100))
+        assertTrue(playback.press())
+        playback.pumpFrame { pcm(200) }
+        assertEquals(TalkState.TALKING, playback.talkState)
+
+        val enteredEnd = CountDownLatch(1)
+        val finishEnd = CountDownLatch(1)
+        voice.duringEnd = {
+            if (enteredEnd.count != 0L) {
+                enteredEnd.countDown()
+                check(finishEnd.await(5, SECONDS))
+            }
+        }
+        val closer = FutureTask<Unit> { playback.close() }
+        Thread(closer).apply { isDaemon = true }.start()
+
+        try {
+            assertTrue(enteredEnd.await(5, SECONDS))
+            assertEquals(TalkState.CLOSED, playback.talkState)
+            assertNull(sink.take())
+            assertFalse(playback.press())
+            playback.pumpFrame { error("Closed generation") }
+            assertEquals(1, voice.takes)
+
+            playback.cancel()
+            playback.close()
+            assertEquals(TalkState.CLOSED, playback.talkState)
+            assertNull(sink.take())
+        } finally {
+            finishEnd.countDown()
+        }
+        closer.get(5, SECONDS)
+        assertFalse(voice.open)
+    }
+
     @Test
     fun pumpFailureClosesTheGateAndFlushesPlayback() {
         voice.incoming.add(pcm(100))

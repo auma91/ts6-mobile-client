@@ -19,20 +19,26 @@ internal interface VoicePort {
     fun endTalk()
 }
 
-/** Bounded in-memory playout. Calls must be immediate, nonthrowing and free of callbacks. */
+/**
+ * Bounded in-memory playout for one attempt, starting at epoch zero.
+ * Calls must be thread-safe, immediate, nonthrowing and free of callbacks.
+ */
 internal interface PlaybackSink {
-    /** Accept ownership of one valid frame, subject to the sink's capacity. */
-    fun offer(pcm: ShortArray)
-    fun flush()
+    /** Accept ownership of one valid frame only if its epoch matches the sink's current epoch. */
+    fun offer(epoch: Long, pcm: ShortArray)
+
+    /** Atomically advance to a newer epoch and clear the buffer. Ignore older or equal epochs. */
+    fun flush(epoch: Long)
 }
 
 /** A lab sink with one slot. A new frame replaces an unconsumed frame. */
 internal class BufferedPlaybackSink : PlaybackSink {
     private var frame: ShortArray? = null
+    private var currentEpoch = 0L
 
     @Synchronized
-    override fun offer(pcm: ShortArray) {
-        frame = pcm
+    override fun offer(epoch: Long, pcm: ShortArray) {
+        if (epoch == currentEpoch) frame = pcm
     }
 
     @Synchronized
@@ -43,7 +49,9 @@ internal class BufferedPlaybackSink : PlaybackSink {
     }
 
     @Synchronized
-    override fun flush() {
+    override fun flush(epoch: Long) {
+        if (epoch <= currentEpoch) return
+        currentEpoch = epoch
         frame = null
     }
 }
@@ -68,6 +76,7 @@ internal class MutedPlayback(
     private var playbackEpoch = 0L
     private var stopsInProgress = 0
     private var pumping = false
+    private var closeRequested = false
     private var closed = false
 
     val talkState: TalkState
@@ -83,7 +92,7 @@ internal class MutedPlayback(
 
     /** Queue a fresh user press locally. The worker performs authorization. */
     fun press(): Boolean = synchronized(lock) {
-        if (closed || currentPress != null) return@synchronized false
+        if (closeRequested || currentPress != null) return@synchronized false
         currentPress = Press()
         true
     }
@@ -100,16 +109,14 @@ internal class MutedPlayback(
      */
     fun pumpFrame(generate: () -> ShortArray? = { null }) {
         val tick = synchronized(lock) {
-            if (closed || pumping || stopsInProgress != 0) return
+            if (closeRequested || pumping || stopsInProgress != 0) return
             pumping = true
             Tick(currentPress, playbackEpoch)
         }
         try {
             val received = voice.takeVoice()
             if (received != null && received.size == FrameSamples) {
-                synchronized(lock) {
-                    if (!closed && playbackEpoch == tick.playbackEpoch) playback.offer(received)
-                }
+                playback.offer(tick.playbackEpoch, received)
             }
             tick.press?.let { pumpTalk(it, generate) }
         } catch (failure: Throwable) {
@@ -152,18 +159,21 @@ internal class MutedPlayback(
         discardPlayback: Boolean = false,
         closeSession: Boolean = false,
     ) {
-        synchronized(lock) {
+        val nextEpoch = synchronized(lock) {
             if (expected == null || currentPress === expected) currentPress = null
             stopsInProgress++
-            if (discardPlayback) playbackEpoch++
-            if (closeSession) closed = true
+            if (closeSession) closeRequested = true
+            if (discardPlayback) ++playbackEpoch else null
         }
         try {
-            voice.endTalk()
+            // Fence late offers and clear buffered playout before publishing CLOSED.
+            if (nextEpoch != null) playback.flush(nextEpoch)
+            if (closeSession) synchronized(lock) { closed = true }
         } finally {
-            synchronized(lock) {
-                stopsInProgress--
-                if (discardPlayback) playback.flush()
+            try {
+                voice.endTalk()
+            } finally {
+                synchronized(lock) { stopsInProgress-- }
             }
         }
     }
