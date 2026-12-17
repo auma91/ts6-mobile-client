@@ -145,7 +145,7 @@ internal object PairedSpeechDriver {
                     val opened = try { open(owner, staged) } finally { owner.fill(0) }
                     synchronized(stopGate) {
                         files.checkActive()
-                        pump = LabVoicePump(true, prepared, NativeSpeechPort(opened))
+                        pump = LabVoicePump(true, prepared, NativeSpeechPort(opened, files))
                     }
                     opened
                 } finally {
@@ -166,8 +166,7 @@ internal object PairedSpeechDriver {
                 phase = Outcome.GO
                 files.exchange(Exchange.GO)
                 phase = Outcome.PUMP
-                files.checkActive()
-                check(current.authorizeVoice())
+                check(files.activeVoiceCall { current.authorizeVoice() })
                 check(preparedPump.run() == LabVoicePump.Result.PEER_MATCHED)
 
                 phase = Outcome.RELEASE
@@ -256,17 +255,24 @@ internal object PairedSpeechDriver {
         }
     }
 
-    private class NativeSpeechPort(private val attempt: Attempt) : VoicePort {
+    private class NativeSpeechPort(
+        private val attempt: Attempt,
+        private val files: PairedSpeechFiles,
+    ) : VoicePort {
         private val began = AtomicBoolean()
 
-        override fun beginTalk(): Boolean {
+        override fun beginTalk(): Boolean = files.activeVoiceCall {
             began.set(true)
-            return attempt.beginTalk()
+            attempt.beginTalk()
         }
 
         override fun sendVoice(pcm: ShortArray): Boolean {
             val bytes = encodeSpeechPcm(pcm)
-            return try { attempt.sendVoice(bytes) } finally { bytes.fill(0) }
+            return try {
+                files.activeVoiceCall { attempt.sendVoice(bytes) }
+            } finally {
+                bytes.fill(0)
+            }
         }
 
         override fun takeVoice(): ShortArray? = attempt.takeVoice()?.let(::decodeSpeechPcm)
@@ -276,6 +282,14 @@ internal object PairedSpeechDriver {
             if (began.get()) attempt.endTalk()
         }
     }
+}
+
+/** A blocked native call may outlive the driver deadline. Release must always remain available. */
+internal inline fun PairedSpeechFiles.activeVoiceCall(call: () -> Boolean): Boolean {
+    checkActive()
+    val result = call()
+    checkActive()
+    return result
 }
 
 internal fun hasStagedSpeechDigest(staged: ByteArray): Boolean {
