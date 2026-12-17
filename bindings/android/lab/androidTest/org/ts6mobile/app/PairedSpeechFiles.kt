@@ -22,7 +22,11 @@ private const val ExternalWait = 25_000L
 private const val SignalPoll = 5L
 
 /** The host creates the exchange directory once before launch and publishes replies inside it. */
-internal class PairedSpeechFiles(private val noBackup: Path, private val activeUntil: Long) {
+internal class PairedSpeechFiles(
+    private val noBackup: Path,
+    private val activeUntil: Long,
+    private val now: () -> Long = { elapsedRealtime() },
+) {
     companion object {
         const val SpeechSize = 871_592
     }
@@ -46,7 +50,7 @@ internal class PairedSpeechFiles(private val noBackup: Path, private val activeU
 
     fun checkActive() {
         if (Thread.currentThread().isInterrupted) throw InterruptedException()
-        check(!cancelled.get() && elapsedRealtime() < activeUntil)
+        check(!cancelled.get() && now() < activeUntil)
     }
 
     @Synchronized
@@ -63,14 +67,14 @@ internal class PairedSpeechFiles(private val noBackup: Path, private val activeU
     fun takeSpeech(): ByteArray = consume(speech, SpeechSize, SpeechSize, SpeechSize)
 
     fun exchange(exchange: Exchange, content: ByteArray = ByteArray(0)): ByteArray {
-        val until = minOf(activeUntil, elapsedRealtime() + ExternalWait)
+        val until = minOf(activeUntil, now() + ExternalWait)
         publish(exchange, content)
         while (true) {
             checkActive()
-            val remaining = until - elapsedRealtime()
+            val remaining = until - now()
             check(remaining > 0)
             takeReply(exchange)?.let {
-                if (!cancelled.get() && elapsedRealtime() < until) return it
+                if (!cancelled.get() && now() < until) return it
                 it.fill(0)
                 error("Paired wait expired")
             }
@@ -183,6 +187,7 @@ internal class PairedSpeechFiles(private val noBackup: Path, private val activeU
             } finally {
                 remove(path, wipe)
             }
+            checkActive()
             return checkNotNull(bytes)
         } catch (failure: Exception) {
             bytes?.fill(0)
