@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -167,21 +168,25 @@ private fun ChannelChatLayout(
                 }
             },
         ) { (controls, transcript, composer), constraints ->
-            // Keep the same field mounted when the IME moves it beside Stop.
+            // Keep the field mounted while the available space changes with the IME.
             val width = constraints.maxWidth
             val height = constraints.maxHeight
             val loose = constraints.copy(minWidth = 0, minHeight = 0)
             val strip = controls.measure(loose)
+            val belowStop = height - strip.height
+            val besideStop = (width - strip.width - 4.dp.roundToPx()).coerceAtLeast(0)
+            // A stacked composer needs a 48 dp target plus its vertical padding.
+            val inlineComposer = compact &&
+                (belowStop < 56.dp.roundToPx() || besideStop >= composer.minIntrinsicWidth(height))
             val editor = composer.measure(
-                if (compact) loose.copy(maxWidth = (width - strip.width - 4.dp.roundToPx()).coerceAtLeast(0))
-                else loose.copy(maxHeight = height - strip.height),
+                if (inlineComposer) loose.copy(maxWidth = besideStop) else loose.copy(maxHeight = belowStop),
             )
-            val occupied = if (compact) maxOf(strip.height, editor.height) else strip.height + editor.height
+            val occupied = if (inlineComposer) maxOf(strip.height, editor.height) else strip.height + editor.height
             val feed = transcript.measure(Constraints.fixed(width, height - occupied))
             layout(width, height) {
                 strip.placeRelative(width - strip.width, 0)
-                feed.placeRelative(0, if (compact) occupied else strip.height)
-                editor.placeRelative(0, if (compact) (occupied - editor.height) / 2 else height - editor.height)
+                feed.placeRelative(0, if (inlineComposer) occupied else strip.height)
+                editor.placeRelative(0, if (inlineComposer) (occupied - editor.height) / 2 else height - editor.height)
             }
         }
     }
@@ -249,7 +254,8 @@ private fun ChatComposer(dismissKeyboard: () -> Unit, send: (String) -> Unit) {
         BasicTextField(
             value = draft,
             onValueChange = { draft = it },
-            modifier = Modifier.weight(1f)
+            // The width contributes to the row's intrinsic minimum. Weight fills the measured space.
+            modifier = Modifier.weight(1f).width(48.dp)
                 .onFocusChanged { editing = it.isFocused }
                 .onPreviewKeyEvent {
                     if (it.key != Key.Escape || it.type != KeyEventType.KeyDown) false
