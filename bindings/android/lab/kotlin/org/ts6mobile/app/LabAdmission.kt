@@ -46,17 +46,25 @@ internal class LabAdmission private constructor(
             bindingCall { handle.attempt.awaitReady() }?.toLiveState()
 
         override fun awaitEnd(): CloseResult {
-            val end = try {
-                bindingCall { handle.attempt.awaitEnd() }
+            var result = CloseResult.UNVERIFIED_RELEASE
+            try {
+                val end: End? = bindingCall { handle.attempt.awaitEnd() }
+                result = when (end) {
+                    End.STOPPED -> CloseResult.STOPPED
+                    End.FAILED -> CloseResult.FAILED
+                    null, End.UNVERIFIED_RELEASE -> CloseResult.UNVERIFIED_RELEASE
+                }
+                return result
             } finally {
-                // Wait on the worker for any stop already in flight, then fence new stops.
-                stopGate.withLock { stopClosed = true }
-                bindingCall(handle.destroy)
-            }
-            return when (end) {
-                End.STOPPED -> CloseResult.STOPPED
-                End.FAILED -> CloseResult.FAILED
-                End.UNVERIFIED_RELEASE -> CloseResult.UNVERIFIED_RELEASE
+                try {
+                    // Wait on the worker for any in-flight stop, then fence new stops.
+                    stopGate.withLock {
+                        if (result == CloseResult.UNVERIFIED_RELEASE) requestStopLocked()
+                        stopClosed = true
+                    }
+                } finally {
+                    bindingCall(handle.destroy)
+                }
             }
         }
 
@@ -64,13 +72,19 @@ internal class LabAdmission private constructor(
             // Only a stop or retirement holds this gate. Neither native wait holds it.
             if (!stopGate.tryLock()) return
             try {
-                if (stopClosed) return
-                stopClosed = true
+                requestStopLocked()
+            } finally {
+                stopGate.unlock()
+            }
+        }
+
+        private fun requestStopLocked() {
+            if (stopClosed) return
+            stopClosed = true
+            try {
                 bindingCall { handle.attempt.requestStop() }
             } catch (_: Exception) {
                 // SerializedAdmission still requires the typed end and successful disposal.
-            } finally {
-                stopGate.unlock()
             }
         }
     }
