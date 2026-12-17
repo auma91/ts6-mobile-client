@@ -189,6 +189,7 @@ pub struct ChannelText<'a> {
     local_member: MemberId,
     peer_member: MemberId,
     projection: chat::Scope,
+    peer_check: Option<chat::PeerCheck>,
     inbox: Option<(Arc<Inbox>, oneshot::Receiver<Zeroizing<String>>)>,
     send_used: bool,
 }
@@ -283,14 +284,17 @@ impl<'a> ChannelText<'a> {
         }
         scope.check_members()?;
         scope.check_session()?;
-        if mode == Mode::Peer {
+        let peer_check = if mode == Mode::Peer {
             let revoke = Arc::downgrade(&scope.cancel);
             client.on_own_permissions_changed(Arc::new(move |_| {
                 if let Some(cancel) = revoke.upgrade() {
                     cancel.abort();
                 }
             }));
-        }
+            Some(chat.begin_peer_check(peer_member.0))
+        } else {
+            None
+        };
         // Subscribe before handing off a send so a fast reply cannot be lost.
         let (sender, receiver) = oneshot::channel();
         let inbox = Arc::new(Inbox {
@@ -321,6 +325,7 @@ impl<'a> ChannelText<'a> {
             local_member,
             peer_member,
             projection,
+            peer_check,
             inbox: Some((inbox, receiver)),
             send_used: false,
         })
@@ -379,7 +384,14 @@ impl<'a> ChannelText<'a> {
         };
         control.tick();
         if command.context != self.scope.consent.context
-            || !handoff_allowed(control, chat, self.projection, command, target)
+            || !handoff_allowed(
+                control,
+                chat,
+                self.projection,
+                command,
+                target,
+                self.peer_check.as_ref(),
+            )
         {
             return Err(SendError::InvalidPayload);
         }
@@ -399,7 +411,14 @@ impl<'a> ChannelText<'a> {
                 control.tick();
                 let allowed = match mode {
                     Mode::Channel => pending_message(control.snapshot(), command),
-                    Mode::Peer => handoff_allowed(control, chat, self.projection, command, target),
+                    Mode::Peer => handoff_allowed(
+                        control,
+                        chat,
+                        self.projection,
+                        command,
+                        target,
+                        self.peer_check.as_ref(),
+                    ),
                 };
                 if !allowed || self.scope.check().is_err() {
                     return Poll::Ready(Err(tsclient_rs::Error::NotConnected));
@@ -427,6 +446,7 @@ fn handoff_allowed(
     projection: chat::Scope,
     command: Command,
     target: Target,
+    check: Option<&chat::PeerCheck>,
 ) -> bool {
     let state = control.snapshot();
     command.schema == SCHEMA
@@ -436,7 +456,7 @@ fn handoff_allowed(
         && chat.sync(control) == Ok(projection)
         && match target {
             Target::Channel(_) => chat.can_send_channel(projection),
-            Target::Peer(peer) => chat.can_send_peer(projection, peer),
+            Target::Peer(peer) => check.is_some_and(|watch| chat.can_send_peer(watch, peer)),
             Target::Server => false,
         }
 }
@@ -647,12 +667,22 @@ mod tests {
             .unwrap();
         };
         access(&mut chat, &control, 1, allowed);
+        let old = chat.begin_peer_check(peer);
+        assert!(!chat.can_send_peer(&old, peer));
+        access(&mut chat, &control, 2, allowed);
+        assert!(chat.can_send_peer(&old, peer));
+        let watch = chat.begin_peer_check(peer);
+        assert!(!chat.can_send_peer(&watch, peer));
+        access(&mut chat, &control, 3, allowed);
+        assert!(!chat.can_send_peer(&old, peer));
+        assert!(!chat.can_send_peer(&watch, other));
         let target = Target::Peer(peer);
         let draft = chat.draft(&control, scope, target, "direct").unwrap();
         chat.send(&mut control, draft, id(1)).unwrap();
         let command = chat.attempts().next().unwrap().payload().command();
-        let current =
-            |control: &_, chat: &mut Chat| handoff_allowed(control, chat, scope, command, target);
+        let current = |control: &_, chat: &mut Chat| {
+            handoff_allowed(control, chat, scope, command, target, Some(&watch))
+        };
         assert!(current(&control, &mut chat));
         for wrong in [Target::Peer(other), Target::Channel(room)] {
             let intent = Intent::Send {
@@ -660,12 +690,26 @@ mod tests {
                 draft,
             };
             let changed = Command { intent, ..command };
-            assert!(!handoff_allowed(&control, &mut chat, scope, changed, wrong));
-            assert!(!handoff_allowed(&control, &mut chat, scope, command, wrong));
+            assert!(!handoff_allowed(
+                &control,
+                &mut chat,
+                scope,
+                changed,
+                wrong,
+                Some(&watch)
+            ));
+            assert!(!handoff_allowed(
+                &control,
+                &mut chat,
+                scope,
+                command,
+                wrong,
+                Some(&watch)
+            ));
         }
-        access(&mut chat, &control, 2, Capability::Unknown);
+        access(&mut chat, &control, 4, Capability::Unknown);
         assert!(!current(&control, &mut chat));
-        access(&mut chat, &control, 3, allowed);
+        access(&mut chat, &control, 5, allowed);
         assert!(current(&control, &mut chat));
         now.set(ACK_TIMEOUT_MS);
         control.tick();
