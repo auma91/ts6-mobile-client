@@ -94,7 +94,7 @@ private fun LiveSearchControls(
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val compact = maxHeight < 240.dp
         val wide = maxWidth >= 480.dp
-        val beside = compact && (wide || (maxHeight < 96.dp && maxWidth >= 240.dp))
+        val beside = compact && (wide || maxHeight < 96.dp)
         Layout(content = {
             if (compact) {
                 CompactMutedControls(onDisconnect, wide)
@@ -108,8 +108,11 @@ private fun LiveSearchControls(
             // Keep the editor mounted when the keyboard changes the arrangement.
             val width = limits.maxWidth
             val height = limits.maxHeight
-            // Reserve 48 dp each for the editor and Clear, plus 24 dp of padding.
-            val connectionWidth = if (beside) minOf(width - 120.dp.roundToPx(), 240.dp.roundToPx()) else width
+            // When two rows cannot fit, share the width. Leave 48 dp each for
+            // editing and Clear plus padding where possible, without squeezing Stop.
+            val connectionWidth = if (beside) {
+                (width - 120.dp.roundToPx()).coerceAtLeast(width / 2).coerceAtMost(240.dp.roundToPx())
+            } else width
             val searchWidth = if (beside) width - connectionWidth else width
             val stopHeight = if (compact) 48.dp.roundToPx() else 64.dp.roundToPx()
             val field = search.measure(
