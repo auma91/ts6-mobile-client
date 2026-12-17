@@ -36,7 +36,9 @@ use tsclient_rs::{
 use zeroize::Zeroizing;
 
 mod native_send;
+mod outbox;
 pub use native_send::{ChannelGrantSnapshot, ChannelSender};
+pub use outbox::Outbox;
 
 const ROOM_CHECK_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -232,7 +234,7 @@ pub struct ChannelReceiver<'a, T: Transport, A: AudioSource, C: Clock> {
     projection: chat::Scope,
     local: MemberId,
     peer: MemberId,
-    roster: ts6_bindings::roster::Stamp,
+    roster_sequence: NonZeroU64,
     delivery: Delivery,
 }
 
@@ -275,7 +277,7 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> ChannelReceiver<'a, T, A, C> {
             .and_then(|members| NonZeroU64::new(members.sequence))
             .ok_or(Stop::RoomChanged)?;
         let receiver = Self {
-            roster: ts6_bindings::roster::Stamp { cursor, sequence },
+            roster_sequence: sequence,
             delivery: scope.subscribe(),
             session,
             scope,
@@ -317,12 +319,14 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> ChannelReceiver<'a, T, A, C> {
     fn check_roster(&self) -> Result<(), Stop> {
         let roster = self
             .session
-            .roster_snapshot(self.roster.cursor)
+            // An outbound command advances the control cursor. Require the
+            // original room, chat scope and roster sequence across that send.
+            .roster_snapshot(self.session.snapshot().cursor())
             .map_err(|_| Stop::RoomChanged)?;
         check_room_roster(
             roster,
             &self.scope.consent,
-            self.roster.sequence,
+            self.roster_sequence,
             self.local,
             self.peer,
         )
