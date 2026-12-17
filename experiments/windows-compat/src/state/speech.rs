@@ -1,7 +1,7 @@
 //! Disposable, synthetic-only two-client voice. The SDK queues plaintext.
 //! This path never reads a device, changes the room, or decodes callback bytes.
 use super::*;
-use crate::lab::{Participant, Watch};
+use crate::lab::{Admitted, Watch};
 use std::num::NonZeroU16;
 use tokio::time::{Instant as Deadline, sleep, timeout_at};
 use ts6_audio::{
@@ -12,7 +12,7 @@ use ts6_codec_probe::track::Track;
 use ts6_session::control::{Capability, Evidence, Permissions, Update};
 use tsclient_rs::Codec;
 use windows_compat::{
-    lab_policy,
+    lab_policy::{self, Placement},
     voice::{PairGate, SpeakerConsent, VoiceBridge},
 };
 
@@ -23,7 +23,7 @@ struct Window<'a> {
     clients: [&'a Client; 2],
     sessions: [(u64, i32); 2],
     room: Id,
-    server: &'a str,
+    placements: [&'a Placement<'a>; 2],
     deadline: Instant,
     cancel: Arc<PairGate>,
 }
@@ -63,7 +63,7 @@ impl Window<'_> {
         if self.clients.map(|c| (c.session(), c.client_id())) != self.sessions {
             return Err("speech_scope");
         }
-        lab_policy::approve(self.clients, self.server, self.room)
+        lab_policy::approve_placed(self.placements, self.room)
     }
 
     async fn prepare(&self) -> Checked<[u64; 2]> {
@@ -337,29 +337,33 @@ async fn pump(window: &Window<'_>, handles: [Id; 2], mut tracks: [Track; 2]) -> 
 }
 
 pub(crate) async fn run(
-    sides: [&Participant; 2],
-    server: &str,
+    sides: [&Admitted<'_>; 2],
     room: Id,
     deadline: Deadline,
     tracks: Option<[Track; 2]>,
     watch: &Watch,
 ) -> Run {
     let tracks = tracks.ok_or("speech_source")?;
-    let clients = sides.map(|s| &s.0);
+    let placements = sides.map(|s| &s.placement);
+    let clients = placements.map(Placement::client);
     let window = Window {
         clients,
         room,
-        server,
+        placements,
         deadline: deadline.into_std(),
         sessions: clients.map(|c| (c.session(), c.client_id())),
         cancel: watch.gate.clone(),
     };
-    let result = timeout_at(deadline, pump(&window, sides.map(|s| s.1), tracks))
+    let result = timeout_at(deadline, pump(&window, sides.map(|s| s.handle), tracks))
         .await
         .unwrap_or(Err("speech_deadline"));
     // The project controls have closed, including on cancellation. Restore both
     // SDK mutes even on partial preparation, then use the common disconnect.
-    let restore = |i: usize| sides[i].2.observe(clients[i], window.sessions[i].1, room);
+    let restore = |i: usize| {
+        sides[i]
+            .mute
+            .observe(clients[i], window.sessions[i].1, room)
+    };
     let (left, right) = timeout(Duration::from_secs(4), async {
         tokio::join!(restore(0), restore(1))
     })

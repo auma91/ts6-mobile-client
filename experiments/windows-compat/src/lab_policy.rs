@@ -1,20 +1,200 @@
-//! Read-only checks for the two already admitted synthetic speech peers.
+//! Placement and read-only speech policy for the paired lab.
 
-use std::num::NonZeroU64;
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    num::NonZeroU64,
+};
 use tsclient_rs::{ChannelInfo, Client, ClientInfo, ClientStatus, ClientType, Codec, ViewStatus};
 use zeroize::Zeroizing;
 
+const SERVER_UID: &str = "virtualserver_unique_identifier";
+
+/// Placement belongs to the borrowed SDK client. Loopback additionally pins
+/// the session and its live self row across checks.
+pub struct Placement<'a> {
+    client: &'a Client,
+    server: &'a str,
+    room: NonZeroU64,
+    local: Option<LocalBinding>,
+}
+
+#[derive(PartialEq, Eq)]
+struct LocalBinding {
+    session: u64,
+    slot: i32,
+    room: u64,
+    uid: Zeroizing<String>,
+    cached_uid: bool,
+    welcome_uid: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Report<'a> {
+    server: &'a str,
+    port: u16,
+    status: &'a str,
+    slot: i32,
+    room: u64,
+    uid: &'a str,
+}
+
+// An explicitly empty field or an inconsistent cache cannot be filled in.
+fn cached_uid(expected: &str, field: Option<&str>, cached: &str) -> Option<bool> {
+    match field {
+        None if cached.is_empty() => Some(false),
+        Some(uid) if !expected.is_empty() && uid == expected && uid == cached => Some(true),
+        _ => None,
+    }
+}
+
+fn in_room(client: &Client, room: NonZeroU64) -> bool {
+    client.status() == ClientStatus::Connected
+        && client.view_status() == ViewStatus::Live
+        && client.channel_id() == room.get()
+}
+
+impl LocalBinding {
+    fn read(client: &Client, server: &str, room: NonZeroU64) -> Option<Self> {
+        let revision = client.view_revision();
+        let session = client.session();
+        let slot = client.client_id();
+        let uid = Zeroizing::new(client.uid());
+        if client.host() != "127.0.0.1"
+            || !in_room(client, room)
+            || session == 0
+            || slot <= 0
+            || uid.is_empty()
+        {
+            return None;
+        }
+        let me = client.self_client()?;
+        if me.id != slot
+            || me.channel_id != room.get()
+            || me.r#type != i32::from(ClientType::Voice)
+            || me.uid.as_deref() != Some(uid.as_str())
+        {
+            return None;
+        }
+        let info = client.server_info()?;
+        let cached_uid = cached_uid(server, info.get_raw(SERVER_UID), &info.unique_identifier)?;
+        let welcome = Zeroizing::new(client.server_capabilities().server_uid);
+        if (!welcome.is_empty() && welcome.as_str() != server)
+            || !in_room(client, room)
+            || client.session() != session
+            || client.client_id() != slot
+            || client.view_revision() != revision
+        {
+            return None;
+        }
+        Some(Self {
+            session,
+            slot,
+            room: room.get(),
+            uid,
+            cached_uid,
+            welcome_uid: !welcome.is_empty(),
+        })
+    }
+
+    fn confirms(&self, server: &str, port: u16, report: Report<'_>) -> bool {
+        !server.is_empty()
+            && report.server == server
+            && report.port == port
+            && report.status == "online"
+            && report.slot == self.slot
+            && report.room == self.room
+            && (report.uid.is_empty() || report.uid == self.uid.as_str())
+    }
+}
+
+impl<'a> Placement<'a> {
+    pub fn direct(client: &'a Client, server: &'a str, room: NonZeroU64) -> Self {
+        Self {
+            client,
+            server,
+            room,
+            local: None,
+        }
+    }
+
+    /// Use after welcome on the exact numeric loopback peer, inside the
+    /// caller's existing admission deadline.
+    pub async fn loopback(
+        client: &'a Client,
+        server: &'a str,
+        room: NonZeroU64,
+        peer: SocketAddr,
+    ) -> Result<Self, &'static str> {
+        if peer.ip() != Ipv4Addr::LOCALHOST || peer.port() == 0 || server.is_empty() {
+            return Err("lab_destination");
+        }
+        let local = LocalBinding::read(client, server, room).ok_or("lab_destination")?;
+        let reply = client.who_am_i().await.map_err(|_| "lab_whoami")?;
+        let server_uid = Zeroizing::new(reply.server_uid);
+        let own_uid = Zeroizing::new(reply.uid);
+        let report = Report {
+            server: &server_uid,
+            port: reply.server_port,
+            status: &reply.server_status,
+            slot: reply.client_id,
+            room: reply.channel_id,
+            uid: &own_uid,
+        };
+        if !local.confirms(server, peer.port(), report) {
+            return Err("lab_whoami");
+        }
+        let proof = Self {
+            local: Some(local),
+            ..Self::direct(client, server, room)
+        };
+        proof.current().then_some(proof).ok_or("lab_destination")
+    }
+
+    pub fn client(&self) -> &'a Client {
+        self.client
+    }
+
+    fn accepts_cache(&self, field: Option<&str>, cached: &str) -> bool {
+        match &self.local {
+            Some(bound) => cached_uid(self.server, field, cached) == Some(bound.cached_uid),
+            None => !self.server.is_empty() && cached == self.server,
+        }
+    }
+
+    pub fn current(&self) -> bool {
+        match &self.local {
+            Some(bound) => {
+                LocalBinding::read(self.client, self.server, self.room).as_ref() == Some(bound)
+            }
+            None => {
+                in_room(self.client, self.room)
+                    && self
+                        .client
+                        .server_info()
+                        .is_some_and(|info| self.accepts_cache(None, &info.unique_identifier))
+            }
+        }
+    }
+}
+
 /// The caller binds authenticated app identities, SDK revisions and consent.
 pub fn approve(clients: [&Client; 2], server: &str, room: NonZeroU64) -> Result<(), &'static str> {
-    for client in clients {
+    let placements = clients.map(|client| Placement::direct(client, server, room));
+    approve_placed(placements.each_ref(), room)
+}
+
+pub fn approve_placed(
+    placements: [&Placement<'_>; 2],
+    room: NonZeroU64,
+) -> Result<(), &'static str> {
+    let clients = placements.map(Placement::client);
+    for (placement, client) in placements.into_iter().zip(clients) {
         if client.status() != ClientStatus::Connected || client.view_status() != ViewStatus::Live {
             return Err("lab_voice_view");
         }
-        if server.is_empty()
-            || client.channel_id() != room.get()
-            || !client
-                .server_info()
-                .is_some_and(|info| info.unique_identifier == server)
+        if placement.room != room
+            || placement.server != placements[0].server
+            || !placement.current()
         {
             return Err("lab_voice_destination");
         }
@@ -24,14 +204,16 @@ pub fn approve(clients: [&Client; 2], server: &str, room: NonZeroU64) -> Result<
     let uids = clients.map(|client| Zeroizing::new(client.uid()));
     let members = [(slots[0], uids[0].as_str()), (slots[1], uids[1].as_str())];
     let mut first = None;
-    for client in clients {
+    for (placement, client) in placements.into_iter().zip(clients) {
         let rows = client.clients_in(room.get());
         if !matches_roster(&rows, room.get(), members) {
             return Err("lab_voice_audience");
         }
         let current = client.server_info().ok_or("lab_voice_server")?;
         let channel = client.channel(room.get()).ok_or("lab_voice_channel")?;
-        if channel.id != room.get() || current.unique_identifier != server {
+        if channel.id != room.get()
+            || !placement.accepts_cache(current.get_raw(SERVER_UID), &current.unique_identifier)
+        {
             return Err("lab_voice_destination");
         }
         let policy = Policy::read(
@@ -107,6 +289,118 @@ mod tests {
 
     const ROOM: u64 = 3;
     const PAIR: [(i32, &str); 2] = [(7, "left"), (9, "right")];
+
+    fn binding() -> LocalBinding {
+        LocalBinding {
+            session: 1,
+            slot: 7,
+            room: ROOM,
+            uid: Zeroizing::new("left".into()),
+            cached_uid: false,
+            welcome_uid: false,
+        }
+    }
+
+    #[test]
+    fn whoami_confirms_exact_placement_with_optional_own_uid() {
+        let report = Report {
+            server: "expected",
+            port: 9987,
+            status: "online",
+            slot: 7,
+            room: ROOM,
+            uid: "",
+        };
+        let bound = binding();
+        assert!(bound.confirms("expected", 9987, report));
+        let with_uid = Report {
+            uid: "left",
+            ..report
+        };
+        assert!(bound.confirms("expected", 9987, with_uid));
+        for wrong in [
+            Report {
+                server: "",
+                ..report
+            },
+            Report {
+                server: "different",
+                ..report
+            },
+            Report {
+                port: 9988,
+                ..report
+            },
+            Report {
+                status: "offline",
+                ..report
+            },
+            Report { slot: 0, ..report },
+            Report { slot: 9, ..report },
+            Report { room: 0, ..report },
+            Report {
+                room: ROOM + 1,
+                ..report
+            },
+            Report {
+                uid: "right",
+                ..report
+            },
+        ] {
+            assert!(!bound.confirms("expected", 9987, wrong));
+        }
+    }
+
+    #[test]
+    fn only_absent_cache_uid_can_use_whoami() {
+        assert_eq!(cached_uid("expected", None, ""), Some(false));
+        assert_eq!(
+            cached_uid("expected", Some("expected"), "expected"),
+            Some(true)
+        );
+        for (field, cached) in [
+            (None, "expected"),
+            (Some(""), ""),
+            (Some("expected"), ""),
+            (Some("other"), "expected"),
+            (Some("other"), "other"),
+        ] {
+            assert_eq!(cached_uid("expected", field, cached), None);
+        }
+    }
+
+    #[test]
+    fn proof_cannot_follow_a_changed_local_binding() {
+        let bound = binding();
+        for changed in [
+            LocalBinding {
+                session: 2,
+                ..binding()
+            },
+            LocalBinding {
+                slot: 9,
+                ..binding()
+            },
+            LocalBinding {
+                room: ROOM + 1,
+                ..binding()
+            },
+            LocalBinding {
+                uid: Zeroizing::new("right".into()),
+                ..binding()
+            },
+            LocalBinding {
+                cached_uid: true,
+                ..binding()
+            },
+            LocalBinding {
+                welcome_uid: true,
+                ..binding()
+            },
+        ] {
+            assert!(changed != bound);
+        }
+    }
 
     fn row((id, uid): (i32, &str)) -> ClientInfo {
         ClientInfo {
