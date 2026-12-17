@@ -7,7 +7,7 @@ Keep the overview short enough to scan on a phone. Start with local time and **C
 
 ## Check before writing
 
-1. Compare the previous digest with the active implementation chat's latest public updates, the checkout, and the latest milestone evidence. Read only. A desktop status alone cannot tell whether a CLI session stopped. Ignore older checkpoints superseded by new evidence.
+1. Compare the previous digest with both coordinators' public updates, worktrees and latest milestone evidence. Read only. A desktop status alone cannot tell whether a CLI session stopped. Ignore older checkpoints superseded by new evidence.
 2. Use [the project](https://github.com/users/auma91/projects/4) and linked issues, PRs and release evidence when accessible. Report the last verified state if one source is inaccessible. Never open secrets, run tests, change the board or steer the implementation session for a status check.
 3. Follow [the product scope](../../../docs/product.md) and [release criteria](../../../docs/verification.md) in the project. Treat an issue marked Done as evidence of its defined scope only. Local logic, a screen mockup, a green check or a merged change cannot establish real-world usability. Screen viewing and broadcasting need separate evidence. Keep TS3 compatibility distinct from TS6-only capabilities.
 4. Match active issues to recent coordinator updates, work in the corresponding checkouts and review results. Count each independent product outcome once. Two checkouts for the same Android preview are one workstream. A branch, an assignment or an unblocked issue alone does not prove work started.
@@ -31,10 +31,18 @@ Use ⚪ Planned for future work, 🟡 Building or Checking for active work or pa
 
 ## Parallel work
 
-Always add **Parallel work** after the snapshot. Use a second, compact table with the columns **Workstream**, **Now** and **Next or waiting on**. Give each independent effort underway, just completed or actively blocked one short row. Use plain feature names. Put a concrete result, open problem or action in the middle and the next observable milestone or prerequisite on the right. Show what can continue alongside a blocked item. Group related tasks if more than six rows would be needed.
+After the product snapshot, show the owner how work moves between teams. Use one row per team and split a row only for genuinely independent work. Keep it short enough for a phone.
 
-The detail must add information. For example, a Voice overview may say “🟡 Mic safety”. Its workstream row could say “Channel changes | Reproduced a delayed unmute | Check the mic stays off after moving”. Only report what the evidence supports. Separate design, sample-data previews, live-server behavior and actual device use. If only one effort is active, show it without implying others are running. If none can be verified, replace the second table with a short explanation. If nothing changed, say so once and keep the current snapshot.
+| Team | Verified change | Next or waiting on |
+| --- | --- | --- |
+| Rust | Latest engine behavior or fix | Next observable result or interface Android needs |
+| Android | Latest Kotlin, screen or device result | Next real client flow or missing dependency |
+| Shared review | Accepted, returned or merged work | Exact remaining fix or check |
 
-Close with **Next** for the next user-visible milestone or handoff that depends on these efforts. Include an owner request only if actionable. Link one useful source when it helps. Omit routine build logs, tools, workers, PR numbers and test totals. Explain technical problems only through their impact on users or delivery. Never include private server details.
+Name the issue or feature and what changed this interval. Distinguish local work, independent review, merged code and live proof. A screen backed by samples is a preview. Keep Apple checks pending until Mac. State when a team is waiting and what another team can do independently.
+
+For scheduled reports include a compact activity line. Verify each coordinator's state independently. Show active writers per team and shared reviewers by model, then distinct workers used in the last 30 minutes, merges to master and completed Windows sub-issues. Count a coding coordinator once. Exclude the reporting chat, completed workers, unused reservations and duplicate recovery PRs from live counts. Report unknowns honestly. Keep unchanged intervals to one paragraph covering both teams and their next action.
+
+Close with **Next** for the next user-visible milestone or handoff that depends on these efforts. Include an owner request only if actionable. Link one useful source when it helps. Omit routine logs and test totals. Keep staffing details in the activity line. Explain technical problems only through their impact on users or delivery. Never include private server details.
 
 At the end of Windows work, give one final summary with what is usable, preview or signed candidate status, unresolved limits, and whether to switch to Mac. The Session 3 scheduler stops there. Do not label an incomplete preview a release candidate.
