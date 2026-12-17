@@ -31,10 +31,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,8 +86,12 @@ fun LiveChannelChat(
                     conversation = admitted.conversation,
                     confirmedMuted = state.confirmedMuted,
                     requestId = requestId,
-                    stop = { onEvent(LiveChannelChatEvent.Stop(scope)) },
-                    send = { text ->
+                    stop = { dismissKeyboard ->
+                        dismissKeyboard()
+                        onEvent(LiveChannelChatEvent.Stop(scope))
+                    },
+                    send = { text, dismissKeyboard ->
+                        dismissKeyboard()
                         if (requestId != null && admitted.availableRequestId(submittedEpoch) == requestId) {
                             submittedEpoch = scope.epoch
                             onEvent(LiveChannelChatEvent.Send(scope, requestId, text))
@@ -96,13 +103,120 @@ fun LiveChannelChat(
     }
 }
 
+/**
+ * Shows the owner's interactive projection. Each available grant permits one explicit send.
+ * The owner revalidates events against its current admission, mute and grant on receipt.
+ */
+@Composable
+fun InteractiveChannelChat(
+    conversation: LiveChatConversation?,
+    admittedScope: LiveChatScope?,
+    confirmedMuted: Boolean,
+    onEvent: (LiveChannelChatEvent) -> Unit,
+    modifier: Modifier = Modifier,
+    dark: Boolean = isSystemInDarkTheme(),
+) {
+    val chat = rememberInteractiveChat(conversation, admittedScope, confirmedMuted, onEvent) ?: return
+    ClientTheme(dark) {
+        Surface(modifier, color = LocalPalette.current.canvas, contentColor = LocalPalette.current.ink) {
+            key(chat.scope) {
+                ChannelChatLayout(
+                    conversation = chat.conversation,
+                    confirmedMuted = confirmedMuted,
+                    requestId = chat.requestId,
+                    stop = chat.stop,
+                    send = chat.send,
+                )
+            }
+        }
+    }
+}
+
+internal class InteractiveChatPresentation(
+    val scope: LiveChatScope,
+    val conversation: LiveChatConversation?,
+    val requestId: LiveChatRequestId?,
+    val stop: (dismissKeyboard: () -> Unit) -> Unit,
+    val send: (text: String, dismissKeyboard: () -> Unit) -> Unit,
+)
+
+@Composable
+internal fun rememberInteractiveChat(
+    conversation: LiveChatConversation?,
+    admittedScope: LiveChatScope?,
+    confirmedMuted: Boolean,
+    onEvent: (LiveChannelChatEvent) -> Unit,
+): InteractiveChatPresentation? {
+    // Epochs advance on ownership or membership changes. Keep the newest scope even during gaps.
+    var latest by remember { mutableStateOf<InteractiveChatGrants?>(null) }
+    val previous = latest
+    val scope = admittedScope ?: return null
+    if (previous != null && scope != previous.scope && scope.epoch.value <= previous.scope.epoch.value) {
+        return null
+    }
+    val grants = remember(scope) { previous?.takeIf { it.scope == scope } ?: InteractiveChatGrants(scope) }
+    val dispatch by rememberUpdatedState(onEvent)
+    val disclosed = conversation?.takeIf { !grants.stopped && confirmedMuted && it.scope == scope }
+    val requestId = disclosed?.requestId?.takeIf(grants::canSend)
+    SideEffect {
+        latest = grants
+        if (requestId != null) grants.latestObserved = requestId.value
+    }
+
+    val admission = rememberChatAction(scope)
+    val editor = rememberChatAction(admission, requestId)
+    return InteractiveChatPresentation(
+        scope = scope,
+        conversation = disclosed,
+        requestId = requestId,
+        stop = { dismissKeyboard ->
+            if (admission.active && !grants.stopped) {
+                grants.stopped = true
+                dismissKeyboard()
+                dispatch(LiveChannelChatEvent.Stop(scope))
+            }
+        },
+        send = { text, dismissKeyboard ->
+            if (editor.active && requestId != null && grants.canSend(requestId)) {
+                grants.lastSubmitted = requestId.value
+                dismissKeyboard()
+                dispatch(LiveChannelChatEvent.Send(scope, requestId, text))
+            }
+        },
+    )
+}
+
+private class InteractiveChatGrants(val scope: LiveChatScope) {
+    var latestObserved by mutableLongStateOf(0L)
+    var lastSubmitted by mutableLongStateOf(0L)
+    var stopped by mutableStateOf(false)
+
+    fun canSend(requestId: LiveChatRequestId): Boolean =
+        !stopped && requestId.value >= latestObserved && requestId.value > lastSubmitted
+}
+
+private class ChatAction {
+    var active = false
+}
+
+// A retained callback expires with its control, even if the same unconsumed grant returns later.
+@Composable
+private fun rememberChatAction(key: Any, requestId: LiveChatRequestId? = null): ChatAction {
+    val action = remember(key, requestId) { ChatAction() }
+    DisposableEffect(action) {
+        action.active = true
+        onDispose { action.active = false }
+    }
+    return action
+}
+
 @Composable
 private fun ChannelChatLayout(
     conversation: LiveChatConversation?,
     confirmedMuted: Boolean,
     requestId: LiveChatRequestId?,
-    stop: () -> Unit,
-    send: (String) -> Unit,
+    stop: (dismissKeyboard: () -> Unit) -> Unit,
+    send: (text: String, dismissKeyboard: () -> Unit) -> Unit,
 ) {
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
@@ -142,10 +256,7 @@ private fun ChannelChatLayout(
                         }
                     }
                     TextButton(
-                        onClick = {
-                            dismissKeyboard()
-                            stop()
-                        },
+                        onClick = { stop(dismissKeyboard) },
                         modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
                         contentPadding = PaddingValues(horizontal = 8.dp),
                         shape = corners,
@@ -162,8 +273,7 @@ private fun ChannelChatLayout(
                     if (requestId != null) {
                         key(requestId) {
                             ChatComposer(composerPlaced, dismissKeyboard) { text ->
-                                dismissKeyboard()
-                                send(text)
+                                send(text, dismissKeyboard)
                             }
                         }
                     }
