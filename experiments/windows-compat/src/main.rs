@@ -252,7 +252,7 @@ async fn close(client: &mut Client) -> bool {
 }
 
 enum Invocation {
-    Discover(Profile),
+    Discover(discover::Mode),
     Paired(lab::Mode, Profile),
     Login { chat: bool },
 }
@@ -264,7 +264,13 @@ fn invocation(args: &[OsString]) -> Option<Invocation> {
         _ => return None,
     };
     match (profile, flag.to_str()?) {
-        (_, "--sdk-discover-default-once") => Some(Invocation::Discover(profile)),
+        (_, "--sdk-discover-default-once") => {
+            Some(Invocation::Discover(discover::Mode::Default(profile)))
+        }
+        (Profile::Direct, "--sdk-discover-whoami-once") => {
+            Some(Invocation::Discover(discover::Mode::WhoAmI))
+        }
+        (Profile::LoopbackOnly, "--sdk-discover-whoami-once") => None,
         (Profile::Direct, "--sdk-defaults-once") => Some(Invocation::Login { chat: false }),
         (Profile::Direct, "--sdk-channel-once") => Some(Invocation::Login { chat: true }),
         _ => lab::Mode::from_flag(flag).map(|mode| Invocation::Paired(mode, profile)),
@@ -279,8 +285,8 @@ async fn main() {
         std::process::exit(2)
     }
     let chat = match invocation(&args) {
-        Some(Invocation::Discover(profile)) => {
-            if let Err(stage) = discover::run(profile).await {
+        Some(Invocation::Discover(mode)) => {
+            if let Err(stage) = discover::run(mode).await {
                 println!("stop={stage}");
                 std::process::exit(6);
             }
@@ -338,14 +344,23 @@ mod tests {
             invocation(&args)
         };
         let local = "--sdk-loopback-only";
-        let discover = "--sdk-discover-default-once";
+        let default_discover = "--sdk-discover-default-once";
+        let whoami = "--sdk-discover-whoami-once";
         assert!(matches!(
-            parse(&[local, discover]),
-            Some(Invocation::Discover(Profile::LoopbackOnly))
+            parse(&[local, default_discover]),
+            Some(Invocation::Discover(discover::Mode::Default(
+                Profile::LoopbackOnly
+            )))
         ));
         assert!(matches!(
-            parse(&[discover]),
-            Some(Invocation::Discover(Profile::Direct))
+            parse(&[default_discover]),
+            Some(Invocation::Discover(discover::Mode::Default(
+                Profile::Direct
+            )))
+        ));
+        assert!(matches!(
+            parse(&[whoami]),
+            Some(Invocation::Discover(discover::Mode::WhoAmI))
         ));
         for flag in [
             "--sdk-lab-chat-once",
@@ -366,8 +381,10 @@ mod tests {
         }
         for args in [
             &[local][..],
-            &[discover, local],
-            &[local, discover, local],
+            &[default_discover, local],
+            &[local, default_discover, local],
+            &[local, whoami],
+            &[whoami, local],
             &[local, "--sdk-defaults-once"],
             &[local, "--sdk-channel-once"],
             #[cfg(not(feature = "lab-speech"))]
