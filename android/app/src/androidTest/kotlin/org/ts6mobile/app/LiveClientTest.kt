@@ -16,6 +16,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
+import org.ts6mobile.app.NativeSessionPort.CloseResult
 import org.ts6mobile.feature.LinkPhase
 import org.ts6mobile.feature.LiveChannel
 import org.ts6mobile.feature.LiveMember
@@ -72,7 +73,7 @@ class LiveClientTest {
         assertEquals(1, compose.runOnIdle { first.requests.size })
 
         val beforeStop = connect(first)
-        lateinit var acknowledgeClose: () -> Unit
+        lateinit var acknowledgeClose: (CloseResult) -> Unit
         val oldOwner = TestOwner { acknowledgeClose = it }
         beforeStop.events.connected(oldOwner, snapshot("Before stop"))
         compose.onNodeWithText("Before stop").assertIsDisplayed()
@@ -87,7 +88,7 @@ class LiveClientTest {
         compose.onNodeWithText("Connect muted").assertDoesNotExist()
         assertEquals(2, compose.runOnIdle { first.requests.size })
         compose.onNodeWithText("Queued before stop").assertDoesNotExist()
-        acknowledgeClose()
+        acknowledgeClose(CloseResult.STOPPED)
         compose.onNodeWithText("Disconnected").assertIsDisplayed()
 
         val replaced = connect(first)
@@ -150,14 +151,19 @@ class LiveClientTest {
             assertEquals(Looper.getMainLooper(), Looper.myLooper())
             cancels++
         }
+
+        override fun close(onClosed: (CloseResult) -> Unit) {
+            cancel()
+            onClosed(CloseResult.STOPPED)
+        }
     }
 
     private class TestOwner(
-        val acknowledge: (() -> Unit) -> Unit = { it() },
+        val acknowledge: ((CloseResult) -> Unit) -> Unit = { it(CloseResult.STOPPED) },
     ) : NativeSessionPort.Owner {
         val closes = AtomicInteger()
 
-        override fun close(onClosed: () -> Unit) {
+        override fun close(onClosed: (CloseResult) -> Unit) {
             closes.incrementAndGet()
             acknowledge(onClosed)
         }
