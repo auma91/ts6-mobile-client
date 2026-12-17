@@ -1,4 +1,4 @@
-use super::{Clock, Cursor, Error, Owner, Session, State, Transport};
+use super::{AudioSource, Clock, Cursor, Error, Owner, Session, State, Transport};
 use std::num::{NonZeroU16, NonZeroU64};
 use ts6_audio::wire::{
     self,
@@ -42,9 +42,9 @@ impl<D: Decoder> RoomPlayback<D> {
     }
 }
 
-impl<T: Transport, C: Clock> Session<T, CaptureSource, C> {
-    /// Capture the current room scope on the owner. Keep it with the original
-    /// work, and use separately authenticated evidence for each incoming packet.
+impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
+    /// Read the current room scope even when the owner has capture disabled.
+    /// Each incoming packet still needs separate authenticated evidence.
     pub fn room_scope(&self, local: LocalSlot) -> Result<Scope, wire::Error> {
         let mut state = self.lock();
         let State { owner, roster, .. } = &mut *state;
@@ -53,7 +53,9 @@ impl<T: Transport, C: Clock> Session<T, CaptureSource, C> {
         };
         Ok(current_room(control, roster.as_mut(), local, None)?.scope())
     }
+}
 
+impl<T: Transport, C: Clock> Session<T, CaptureSource, C> {
     /// Encode and synchronously send at most one frame from the original capture
     /// registration. Use its monotonic clock and the reserved parent packet ID.
     /// Encoder and send run under the session lock and must neither block nor
@@ -299,7 +301,7 @@ impl<T: Transport, C: Clock> Session<T, CaptureSource, C> {
 }
 
 fn current_room<'a>(
-    control: &'a Control<impl Transport, CaptureSource, impl Clock>,
+    control: &'a Control<impl Transport, impl AudioSource, impl Clock>,
     roster: Option<&'a mut Roster>,
     local: LocalSlot,
     stamp: Option<Stamp>,
