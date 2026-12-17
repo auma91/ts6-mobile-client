@@ -11,13 +11,9 @@ struct Request {
     password: Zeroizing<String>,
 }
 
-fn parse(input: impl Read) -> Option<Request> {
-    let mut record = Zeroizing::new(String::with_capacity(2305));
-    input.take(2305).read_to_string(&mut record).ok()?;
-    if record.len() > 2304 {
-        return None;
-    }
-    let mut fields = record.splitn(4, '\n');
+fn parse(input: impl Read, profile: Profile) -> Option<Request> {
+    let record = scoped_record(input, profile)?;
+    let mut fields = record.strip_prefix(profile.prefix())?.splitn(4, '\n');
     if fields.next()? != "muted-default-observation-v1" {
         return None;
     }
@@ -26,7 +22,7 @@ fn parse(input: impl Read) -> Option<Request> {
         return None;
     }
     let reply_mask = fields.next()?.parse().ok()?;
-    let (peer, password) = read(fields.next()?.as_bytes())?;
+    let (peer, password) = credentials(fields.next()?, profile)?;
     Some(Request {
         expected: Zeroizing::new(uid.to_owned()),
         reply_mask,
@@ -114,10 +110,10 @@ fn current(client: &Client, expected: &str, muted: bool) -> Result<NonZeroU64, &
     Ok(room)
 }
 
-pub(super) async fn run() -> Run {
+pub(super) async fn run(profile: Profile) -> Run {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(parse(io::stdin().lock()));
+        let _ = tx.send(parse(io::stdin().lock(), profile));
     });
     let Ok(Ok(Some(request))) = timeout(Duration::from_secs(3), rx).await else {
         return Err("discovery_input");
@@ -168,9 +164,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn loopback_discovery_cannot_fall_back_to_another_mode() {
+        let local =
+            b"loopback-only-v1\nmuted-default-observation-v1\nexpected\n9173\n9987\nexample";
+        let request = parse(&local[..], Profile::LoopbackOnly).unwrap();
+        assert_eq!(request.peer, SocketAddr::from((Ipv4Addr::LOCALHOST, 9987)));
+        assert_eq!(request.reply_mask.get(), 9173);
+        assert!(parse(&local[..], Profile::Direct).is_none());
+        for chat in [false, true] {
+            assert!(channel::input(&local[..], chat).is_none());
+        }
+        assert!(channel::input(&b"127.0.0.1:9987\nexample"[..], false).is_none());
+        let channel = b"1\npeer\nABCDEFGH\n127.0.0.1:9987\nexample";
+        assert!(channel::input(&channel[..], true).is_none());
+        for invalid in [
+            "muted-default-observation-v1\nexpected\n9173\n9987\nexample",
+            "loopback-only-v1\nrestricted-lab-v1\nexpected\n9173\n9987\nexample",
+            "loopback-only-v1\nmuted-default-observation-v1\nexpected\n9173\n127.0.0.1:9987\nexample",
+            "loopback-only-v1\nmuted-default-observation-v1\nexpected\n9173\n9987\n",
+        ] {
+            assert!(parse(invalid.as_bytes(), Profile::LoopbackOnly).is_none());
+        }
+    }
+
+    #[test]
     fn observation_is_separate_from_normal_and_paired_login() {
         let input = b"muted-default-observation-v1\nexpected\n9173\n192.0.2.2:9987\nexample";
-        assert!(parse(&input[..]).is_some());
+        assert!(parse(&input[..], Profile::Direct).is_some());
         assert!(read(&input[..]).is_none());
         assert!(
             lab::Mode::from_flag(std::ffi::OsStr::new("--sdk-discover-default-once")).is_none()
@@ -180,10 +200,11 @@ mod tests {
             "muted-default-observation-v1\nexpected\n0\n192.0.2.2:9987\nexample",
             "muted-default-observation-v1\nexpected\n192.0.2.2:9987\nexample",
             "muted-default-observation-v1\n\n9173\n192.0.2.2:9987\nexample",
+            "muted-default-observation-v1\nexpected\n9173\n127.0.0.1:9987\nexample",
             "restricted-lab-v1\nexpected\n1\n192.0.2.2:9987\nexample",
             "muted-default-observation-v1\nexpected\n9173\n192.0.2.2:9987\nexample\nextra",
         ] {
-            assert!(parse(invalid.as_bytes()).is_none());
+            assert!(parse(invalid.as_bytes(), Profile::Direct).is_none());
         }
     }
 
