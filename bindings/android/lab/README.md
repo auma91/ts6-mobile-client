@@ -16,7 +16,7 @@ Use the SDK, Gradle distribution and cached dependencies from the
    and tests.
 
    ```powershell
-   git archive --format=tar --output="$labStage/android.tar" 6d33245 android
+   git archive --format=tar --output="$labStage/android.tar" eb4181ff5a105806967487a6caed20a6bbc7ca76 android
    tar -xf "$labStage/android.tar" -C "$labStage"
    ```
 
