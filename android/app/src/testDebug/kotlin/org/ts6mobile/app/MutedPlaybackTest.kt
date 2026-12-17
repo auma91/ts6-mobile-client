@@ -83,8 +83,8 @@ class MutedPlaybackTest {
     }
 
     @Test
-    fun cancelFocusLossAndInterruptionDropSpeechAndFlushPlayout() {
-        val exits = listOf(MutedPlayback::cancel, MutedPlayback::onFocusLost, MutedPlayback::onInterrupted)
+    fun cancelAndInterruptionDropSpeechAndFlushPlayout() {
+        val exits = listOf(MutedPlayback::cancel, MutedPlayback::onInterrupted)
         for (exit in exits) {
             val previousEnds = voice.ends
             assertTrue(playback.press())
@@ -103,8 +103,6 @@ class MutedPlaybackTest {
             }
             playback.pumpFrame { error("Unexpected resume") }
             assertEquals(previousEnds + 1, voice.ends)
-            playback.onFocusGained()
-            playback.pumpFrame()
         }
         assertEquals(exits.size, voice.sends)
     }
@@ -113,7 +111,16 @@ class MutedPlaybackTest {
     fun focusGainDropsTheReceiveBacklogAndRequiresANewPress() {
         assertTrue(playback.press())
         playback.pumpFrame { pcm(100) }
-        playback.onFocusLost()
+        voice.incoming.add(pcm(150))
+        var loss: MutedPlayback.FocusLossToken? = null
+        playback.pumpFrame {
+            loss = playback.onFocusLost()
+            pcm(175)
+        }
+        assertEquals(TalkState.MUTED, playback.talkState)
+        assertEquals(1, voice.ends)
+        assertEquals(1, voice.sends)
+        assertNull(sink.take())
         assertFalse(voice.open)
         assertTrue(voice.outgoing.isEmpty())
         assertFalse(playback.press())
@@ -123,7 +130,7 @@ class MutedPlaybackTest {
         assertNull(sink.take())
         repeat(5) { voice.incoming.add(pcm(300 + it)) }
 
-        playback.onFocusGained()
+        playback.onFocusGained(checkNotNull(loss))
         playback.pumpFrame { error("Unexpected transmit after gain") }
         assertNull(sink.take())
         assertEquals(1, voice.incoming.size)
@@ -140,6 +147,62 @@ class MutedPlaybackTest {
         assertTrue(playback.press())
         playback.pumpFrame { pcm(600) }
         assertEquals(2, voice.sends)
+    }
+
+    @Test
+    fun staleGainAfterNewerLossLeavesListeningAndPressDisabled() {
+        val staleLoss = playback.onFocusLost()
+        val currentLoss = playback.onFocusLost()
+
+        playback.onFocusGained(staleLoss)
+        assertFalse(playback.press())
+        playback.pumpFrame()
+        voice.incoming.add(pcm(100))
+        playback.pumpFrame { error("Unfocused generation") }
+        assertNull(sink.take())
+
+        playback.onFocusGained(currentLoss)
+        playback.pumpFrame()
+        val fresh = pcm(200)
+        voice.incoming.add(fresh)
+        playback.pumpFrame { error("Unexpected transmit after gain") }
+        assertArrayEquals(fresh, sink.take())
+
+        assertTrue(playback.press())
+        playback.pumpFrame { fresh }
+        assertArrayEquals(fresh, voice.outgoing.single())
+    }
+
+    @Test
+    fun gainRejectsAnotherSessionsTokenAndConsumesItsOwnTokenOnce() {
+        val other = MutedPlayback(TestVoice(), BufferedPlaybackSink())
+        val foreignLoss = other.onFocusLost()
+        val loss = playback.onFocusLost()
+
+        playback.onFocusGained(foreignLoss)
+        assertFalse(playback.press())
+
+        playback.onFocusGained(loss)
+        playback.pumpFrame()
+        playback.onFocusGained(loss)
+
+        val fresh = pcm(100)
+        voice.incoming.add(fresh)
+        playback.pumpFrame { error("Unexpected transmit after gain") }
+        assertArrayEquals(fresh, sink.take())
+    }
+
+    @Test
+    fun gainAfterCloseLeavesPlaybackClosed() {
+        val loss = playback.onFocusLost()
+        playback.close()
+
+        playback.onFocusGained(loss)
+        assertEquals(TalkState.CLOSED, playback.talkState)
+        assertFalse(playback.press())
+        playback.pumpFrame { error("Closed generation") }
+        assertEquals(0, voice.takes)
+        assertNull(sink.take())
     }
 
     @Test
