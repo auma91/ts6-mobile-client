@@ -1,5 +1,10 @@
 //! Opt-in channel exchange on the admitted, capture-closed local session.
 
+mod control;
+pub use control::{
+    ChatCaller, ChatControlError, ChatOwner, ChatReady, ChatReception, chat_control,
+};
+
 use super::*;
 use crate::text::{Member, PairError, PairPlan, PairResult, PairSide, RoomConsent, Stop};
 use tsclient_rs::AbortSignal;
