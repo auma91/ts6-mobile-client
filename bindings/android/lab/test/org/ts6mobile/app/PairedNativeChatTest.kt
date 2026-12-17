@@ -1,6 +1,7 @@
 package org.ts6mobile.app
 
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicInteger
@@ -21,6 +22,47 @@ import uniffi.windows_compat.NamedRoom
 import uniffi.windows_compat.VisibleMember
 
 class PairedNativeChatTest {
+    @Test
+    fun failedWorkerStartupRetiresOnceWithoutOpeningNativeAttempt() {
+        for (failedLaunch in 1..2) {
+            val threads = mutableListOf<Thread>()
+            val retirements = CopyOnWriteArrayList<CloseResult>()
+            val recordReads = AtomicInteger()
+            val owner = PairedNativeChat.forTest(
+                Epoch, Request, { recordReads.incrementAndGet(); byteArrayOf(1) },
+                { _, _ -> error("unexpected exchange") },
+                { error("unexpected ready") },
+                { retirements.add(it) },
+                open = { _, _ -> error("unexpected native open") },
+                newThread = { task, name ->
+                    val launch = threads.size + 1
+                    object : Thread(task, name) {
+                        override fun start() {
+                            if (launch == 1 && failedLaunch == 1) throw SecurityException()
+                            super.start()
+                            if (launch == failedLaunch) throw OutOfMemoryError()
+                        }
+                    }.also { thread ->
+                        thread.isDaemon = true
+                        threads.add(thread)
+                    }
+                },
+            )
+            owner.start()
+            for (thread in threads) {
+                thread.join(SECONDS.toMillis(5))
+                assertFalse(thread.isAlive)
+            }
+            assertEquals(listOf(CloseResult.FAILED), retirements.toList())
+            owner.close()
+            owner.start()
+            assertEquals(failedLaunch, threads.size)
+            assertEquals(listOf(CloseResult.FAILED), retirements.toList())
+            assertEquals(0, recordReads.get())
+            assertNull(owner.current().admission)
+        }
+    }
+
     @Test
     fun waitsForBothReadyThenSendsAndTakesExactTextOnce() {
         val barrier = Gate()
