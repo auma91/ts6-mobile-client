@@ -2,10 +2,14 @@
 //! The expected UID is checked after SDK authentication, never as a pre-login pin.
 
 use crate::{
-    admitted::{self, MutedSnapshot},
+    admitted::{
+        self, MutedSnapshot,
+        chat::{ChatCaller, ChatOwner, chat_control},
+    },
     connection::{self, LocalRoute},
     lab_policy::Placement,
     native,
+    text::PairSide,
 };
 use std::{
     num::{NonZeroU16, NonZeroU64},
@@ -23,6 +27,8 @@ use tokio::{
 };
 use tsclient_rs::{Client, ClientStatus};
 use zeroize::Zeroizing;
+
+mod chat;
 
 pub struct LocalProfile {
     pub port: NonZeroU16,
@@ -45,6 +51,7 @@ pub enum End {
 pub struct Attempt {
     stop: Mutex<Option<oneshot::Sender<()>>>,
     ready: Mutex<Option<oneshot::Receiver<MutedSnapshot>>>,
+    chat: Option<ChatCaller>,
     worker: Mutex<Option<JoinHandle<End>>>,
     retired: Arc<AtomicBool>,
 }
@@ -58,12 +65,21 @@ impl Drop for Lifetime {
     }
 }
 
+enum Owner {
+    Muted(oneshot::Sender<MutedSnapshot>),
+    Paired(ChatOwner, PairSide),
+}
+
 impl Attempt {
     pub fn open_muted(profile: LocalProfile) -> Option<Self> {
         Self::open_on(LocalRoute::Loopback, profile)
     }
 
     fn open_on(route: LocalRoute, profile: LocalProfile) -> Option<Self> {
+        Self::spawn(route, profile, None)
+    }
+
+    fn spawn(route: LocalRoute, profile: LocalProfile, side: Option<PairSide>) -> Option<Self> {
         let uid = &profile.expected_server;
         if uid.is_empty()
             || uid.len() > 128
@@ -73,7 +89,16 @@ impl Attempt {
             return None;
         }
         let (stop, cancelled) = oneshot::channel();
-        let (publish, ready) = oneshot::channel();
+        let (owner, ready, chat) = match side {
+            Some(side) => {
+                let (caller, owner) = chat_control();
+                (Owner::Paired(owner, side), None, Some(caller))
+            }
+            None => {
+                let (publish, ready) = oneshot::channel();
+                (Owner::Muted(publish), Some(ready), None)
+            }
+        };
         let retired = Arc::new(AtomicBool::new(false));
         let lifetime = Lifetime(retired.clone());
         let worker = thread::Builder::new()
@@ -81,12 +106,13 @@ impl Attempt {
                 let Ok(runtime) = Builder::new_current_thread().enable_all().build() else {
                     return End::Failed;
                 };
-                runtime.block_on(run(route, profile, publish, cancelled, lifetime))
+                runtime.block_on(run(route, profile, owner, cancelled, lifetime))
             })
             .ok()?;
         Some(Self {
             stop: Mutex::new(Some(stop)),
-            ready: Mutex::new(Some(ready)),
+            ready: Mutex::new(ready),
+            chat,
             worker: Mutex::new(Some(worker)),
             retired,
         })
@@ -104,6 +130,9 @@ impl Attempt {
 
     pub fn request_stop(&self) {
         self.retired.store(true, Ordering::Release);
+        if let Some(chat) = &self.chat {
+            chat.request_stop();
+        }
         if let Ok(mut sender) = self.stop.lock()
             && let Some(stop) = sender.take()
         {
@@ -136,13 +165,17 @@ impl LocalProfile {
     }
 
     fn parse_for(route: LocalRoute, input: &[u8]) -> Option<Self> {
+        Self::parse_framed(route, "muted-native-owner-v1\n", input)
+    }
+
+    fn parse_framed(route: LocalRoute, frame: &str, input: &[u8]) -> Option<Self> {
         if input.len() > MAX_RECORD {
             return None;
         }
         let mut fields = std::str::from_utf8(input)
             .ok()?
             .strip_prefix(route.header())?
-            .strip_prefix("muted-native-owner-v1\n")?
+            .strip_prefix(frame)?
             .splitn(4, '\n');
         let expected_server = Zeroizing::new(fields.next()?.to_owned());
         let room = fields.next()?.parse().ok()?;
@@ -225,7 +258,7 @@ impl LocalInput {
 async fn run(
     route: LocalRoute,
     profile: LocalProfile,
-    ready: oneshot::Sender<MutedSnapshot>,
+    owner: Owner,
     mut stop: oneshot::Receiver<()>,
     lifetime: Lifetime,
 ) -> End {
@@ -261,10 +294,17 @@ async fn run(
         welcome = timeout(Duration::from_secs(20), admission) => match welcome {
             Ok(Ok(placement)) => {
                 let deadline = Instant::now() + Duration::from_secs(90);
-                match admitted::run_muted(&placement, handle, deadline, ready, stop).await {
-                    Ok(()) => End::Stopped,
-                    Err(native::Error::Teardown) => End::UnverifiedRelease,
-                    Err(_) => End::Failed,
+                match owner {
+                    Owner::Muted(ready) => {
+                        match admitted::run_muted(&placement, handle, deadline, ready, stop).await {
+                            Ok(()) => End::Stopped,
+                            Err(native::Error::Teardown) => End::UnverifiedRelease,
+                            Err(_) => End::Failed,
+                        }
+                    }
+                    Owner::Paired(owner, side) => {
+                        chat::run(&placement, handle, deadline, owner, side, stop, &retirement.0).await
+                    }
                 }
             }
             _ => End::Failed,
@@ -388,6 +428,7 @@ mod tests {
         let attempt = Attempt {
             stop: Mutex::new(Some(stop)),
             ready: Mutex::new(Some(ready)),
+            chat: None,
             worker: Mutex::new(Some(worker)),
             retired,
         };
@@ -424,7 +465,7 @@ mod tests {
         let result = run(
             LocalRoute::Loopback,
             profile,
-            publish,
+            Owner::Muted(publish),
             cancelled,
             Lifetime(retired.clone()),
         )
