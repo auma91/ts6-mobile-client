@@ -817,11 +817,14 @@ mod tests {
     fn idle_deadline_drops_queue_without_polling_or_another_callback() {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let state = Arc::new(Observation::new(tx, Arc::default()));
-        let _expiry = Expiry::start(&state, Instant::now() + Duration::from_millis(10)).unwrap();
+        let expiry = Expiry::start(&state, Instant::now() + Duration::from_millis(10)).unwrap();
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(3)),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
         );
+        // The sender drops while invalidate still holds the queue lock. Join
+        // only after proving the idle deadline itself disconnected the receiver.
+        drop(expiry);
         assert_eq!(state.poll(|_| Ok(())), Err(ObservationError::Invalidated));
     }
 
