@@ -317,6 +317,32 @@ class LabAdmissionTest {
     }
 
     @Test
+    fun uncertainEndRetriesFailedEarlyStopBeforeDisposal() {
+        val calls = mutableListOf<String>()
+        val native = FakeAttempt(
+            end = {
+                calls.add("end")
+                End.UNVERIFIED_RELEASE
+            },
+            stop = {
+                calls.add("stop")
+                if (calls.size == 1) throw UnsatisfiedLinkError()
+            },
+            destroy = { calls.add("destroy") },
+        )
+        val attempt = checkNotNull(factory(native).openMuted())
+
+        attempt.requestStop()
+        attempt.requestStop()
+        assertEquals(listOf("stop"), calls)
+        assertEquals(CloseResult.UNVERIFIED_RELEASE, attempt.awaitEnd())
+        attempt.requestStop()
+
+        assertEquals(listOf("stop", "end", "stop", "destroy"), calls)
+        assertEquals(1, native.disposals.get())
+    }
+
+    @Test
     fun uncertainEndStillDisposesWhenFinalStopThrows() {
         val native = FakeAttempt(
             end = { End.UNVERIFIED_RELEASE },
