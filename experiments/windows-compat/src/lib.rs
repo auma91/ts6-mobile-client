@@ -28,10 +28,16 @@ pub mod projection {
     use ts6_session::{
         control::{AudioCapture, Context, Error as Denied, Room},
         ports::AudioSource,
-        roster::{DisplayName, Member, MemberId, TalkPower},
+        roster::{DisplayName, MAX_MEMBERS, Member, MemberId, TalkPower},
     };
-    use tsclient_rs::{Client, ClientStatus, ViewStatus};
+    use tsclient_rs::{Client, ClientInfo, ClientStatus, ViewStatus};
     use zeroize::Zeroizing;
+
+    mod retained;
+    use retained::Refresh;
+    pub use retained::{RosterProjection, RosterProjector};
+
+    const MAX_UID_BYTES: usize = 128;
 
     pub struct CaptureOff;
     impl AudioSource for CaptureOff {
@@ -75,7 +81,16 @@ pub mod projection {
     }
 
     pub fn project(client: &Client, handle: Id) -> Result<Projection<'_>, &'static str> {
-        let rev = client.view_revision();
+        project_view(client, handle, client.view_revision(), None)
+    }
+
+    fn project_view<'a>(
+        client: &'a Client,
+        handle: Id,
+        revision: u64,
+        refresh: Option<&mut Refresh<'_>>,
+    ) -> Result<Projection<'a>, &'static str> {
+        let retained = refresh.is_some();
         let room = Id::new(client.channel_id()).ok_or("missing_room")?;
         let own = client.client_id();
         let epoch = Id::new(client.session()).ok_or("missing_session")?;
@@ -84,25 +99,29 @@ pub mod projection {
             client,
             scope,
             room,
-            revision: rev,
+            revision,
             own,
         };
         let channels = client.channels(); // server preorder
-        let rows = client.clients();
         if channels.is_empty() || channels.len() > 4096 || own <= 0 || !active.current() {
             return Err("unstable_view");
         }
+        let rows = client.clients();
         let mut names = BTreeMap::new();
         let mut rooms = Vec::with_capacity(channels.len());
         for c in channels {
             let id = Id::new(c.id).ok_or("channel_id")?;
+            let parent = Id::new(c.parent_id);
+            if retained && parent.is_some_and(|id| !names.contains_key(&id)) {
+                return Err("channel_parent");
+            }
             let name = DisplayName::new(&c.name).map_err(|_| "channel_name")?;
             if names.insert(id, name).is_some() {
                 return Err("duplicate_room");
             }
             rooms.push(Room {
                 id,
-                parent: Id::new(c.parent_id),
+                parent,
                 locked: c.password_protected.unwrap_or(true),
                 visible: None,
             });
@@ -115,43 +134,13 @@ pub mod projection {
         {
             return Err("sdk_self");
         }
-        let mut slots = HashSet::new();
-        let mut members = Vec::new();
-        let mut uids = BTreeMap::new();
-        let mut local = None;
-        let mut unavailable = 0usize;
-        let mut incomplete_room = false;
-        for c in rows.into_iter().filter(|c| c.r#type == 0) {
-            if c.id <= 0 || !slots.insert(c.id) {
-                return Err("client_slot");
-            }
-            let uid = match c.uid.filter(|s| !s.is_empty()) {
-                Some(uid) => uid,
-                None if c.id == own => self_uid.to_string(),
-                None => {
-                    unavailable += 1;
-                    incomplete_room |= c.channel_id == room.get();
-                    continue;
-                }
-            };
-            if (c.id == own) != (uid == self_uid.as_str()) {
-                return Err("self_uid");
-            }
-            let id = MemberId(Id::new(uids.len() as u64 + 1).ok_or("member_limit")?);
-            if uids.insert(uid, id).is_some() {
-                return Err("duplicate_uid");
-            }
-            if c.id == own {
-                local = Some(id)
-            }
-            members.push(Member {
-                id,
-                channel: Id::new(c.channel_id).ok_or("member_room")?,
-                name: DisplayName::new(&c.nickname).map_err(|_| "member_name")?,
-                talk_power: TalkPower::Unknown,
-            });
-        }
-        let local = local.ok_or("self_absent")?;
+        let ProjectedMembers {
+            members,
+            uids,
+            local,
+            unavailable,
+            incomplete_room,
+        } = project_members(rows, own, room, &self_uid, &names, refresh)?;
         if !active.current() {
             return Err("unstable_view");
         }
@@ -162,6 +151,93 @@ pub mod projection {
             members,
             uids,
             local,
+            unavailable,
+            incomplete_room,
+        })
+    }
+
+    struct ProjectedMembers {
+        members: Vec<Member>,
+        uids: BTreeMap<String, MemberId>,
+        local: MemberId,
+        unavailable: usize,
+        incomplete_room: bool,
+    }
+
+    fn project_members(
+        rows: Vec<ClientInfo>,
+        own: i32,
+        room: Id,
+        self_uid: &str,
+        names: &BTreeMap<Id, DisplayName>,
+        mut refresh: Option<&mut Refresh<'_>>,
+    ) -> Result<ProjectedMembers, &'static str> {
+        let retained = refresh.is_some();
+        if retained && rows.len() > MAX_MEMBERS {
+            return Err("member_limit");
+        }
+        let mut slots = HashSet::new();
+        let mut members = Vec::new();
+        let mut uids = BTreeMap::new();
+        let mut local = None;
+        let mut unavailable = 0usize;
+        let mut incomplete_room = false;
+        for c in rows.into_iter().filter(|c| retained || c.r#type == 0) {
+            if c.id <= 0 || !slots.insert(c.id) {
+                return Err("client_slot");
+            }
+            if c.r#type != 0 {
+                continue;
+            }
+            if retained
+                && c.id == own
+                && (c.channel_id != room.get()
+                    || c.uid.as_deref() != Some(self_uid)
+                    || c.input_muted != Some(true))
+            {
+                return Err("sdk_self");
+            }
+            let uid = match c.uid.filter(|s| !s.is_empty()) {
+                Some(uid) => uid,
+                None if c.id == own => self_uid.to_string(),
+                None => {
+                    unavailable += 1;
+                    incomplete_room |= c.channel_id == room.get();
+                    continue;
+                }
+            };
+            if (c.id == own) != (uid == self_uid) {
+                return Err("self_uid");
+            }
+            let id = if let Some(refresh) = refresh.as_deref_mut() {
+                if uid.len() > MAX_UID_BYTES {
+                    return Err("uid_limit");
+                }
+                refresh.member(c.id, &uid)?
+            } else {
+                MemberId(Id::new(uids.len() as u64 + 1).ok_or("member_limit")?)
+            };
+            if uids.insert(uid, id).is_some() {
+                return Err("duplicate_uid");
+            }
+            let channel = Id::new(c.channel_id).ok_or("member_room")?;
+            if retained && !names.contains_key(&channel) {
+                return Err("member_room");
+            }
+            if c.id == own {
+                local = Some(id)
+            }
+            members.push(Member {
+                id,
+                channel,
+                name: DisplayName::new(&c.nickname).map_err(|_| "member_name")?,
+                talk_power: TalkPower::Unknown,
+            });
+        }
+        Ok(ProjectedMembers {
+            members,
+            uids,
+            local: local.ok_or("self_absent")?,
             unavailable,
             incomplete_room,
         })
