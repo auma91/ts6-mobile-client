@@ -37,12 +37,15 @@ use zeroize::Zeroizing;
 
 mod native_send;
 mod outbox;
+mod pair;
 pub use native_send::{ChannelGrantSnapshot, ChannelSender};
 pub use outbox::Outbox;
+pub use pair::{PairError, PairPlan, PairResult, PairSide};
 
 const ROOM_CHECK_INTERVAL: Duration = Duration::from_millis(50);
 
 /// A separately verified UID and its current SDK client slot.
+#[derive(Clone, Copy)]
 pub struct Member<'a> {
     pub slot: i32,
     pub uid: &'a str,
@@ -51,6 +54,7 @@ pub struct Member<'a> {
 /// Explicit opt-in for one admitted connection and two known regular clients.
 /// The owner supplies the SDK session number from admission and the matching
 /// project Control context. Neither an event nor a nickname grants consent.
+#[derive(Clone, Copy)]
 pub struct RoomConsent<'a> {
     pub context: Context,
     /// The mapping built during the same admission that populated Roster.
@@ -287,13 +291,28 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> ChannelReceiver<'a, T, A, C> {
         };
         receiver.check_roster()?;
         receiver.scope.check_session()?;
-        publish_receive_membership(session, route, membership_sequence, local, peer)?;
+        publish_channel_membership(
+            session,
+            route,
+            membership_sequence,
+            local,
+            peer,
+            Capability::Unknown,
+        )?;
         Ok(receiver)
     }
 
     /// Accept only the first matching message delivered by this SDK client.
     /// The serialized owner supplies the original Chat feed sequence.
     pub async fn receive_once(mut self, sequence: NonZeroU64) -> Result<(), Stop> {
+        self.receive_if(sequence, |_| true).await.map(drop)
+    }
+
+    async fn receive_if(
+        &mut self,
+        sequence: NonZeroU64,
+        accepts: impl FnOnce(&str) -> bool,
+    ) -> Result<bool, Stop> {
         let text = self
             .scope
             .within(&mut self.delivery.1)
@@ -302,6 +321,9 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> ChannelReceiver<'a, T, A, C> {
         self.scope.check_members()?;
         self.check_roster()?;
         self.scope.check_session()?;
+        if !accepts(text.as_str()) {
+            return Ok(false);
+        }
         self.session
             .receive_chat(
                 self.projection,
@@ -313,7 +335,8 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> ChannelReceiver<'a, T, A, C> {
                     echo: None,
                 },
             )
-            .map_err(|_| Stop::Projection)
+            .map_err(|_| Stop::Projection)?;
+        Ok(true)
     }
 
     fn check_roster(&self) -> Result<(), Stop> {
@@ -357,12 +380,13 @@ fn check_room_roster(
     Ok(())
 }
 
-fn publish_receive_membership(
+fn publish_channel_membership(
     session: &Session<impl Transport, impl AudioSource, impl Clock>,
     route: ChannelRoute,
     sequence: NonZeroU64,
     local: MemberId,
     peer: MemberId,
+    send_channel: Capability,
 ) -> Result<(), Stop> {
     session
         .replace_chat_membership(
@@ -376,7 +400,7 @@ fn publish_receive_membership(
                     send_private: Capability::Unknown,
                 }],
                 send_server: Capability::Unknown,
-                send_channel: Capability::Unknown,
+                send_channel,
             },
         )
         .map_err(|_| Stop::Projection)
@@ -748,7 +772,8 @@ mod tests {
         };
         // Exercise normalized ingress without opening an SDK connection.
         let (local, peer) = consent.member_ids().unwrap();
-        publish_receive_membership(&session, route, id(1), local, peer).unwrap();
+        publish_channel_membership(&session, route, id(1), local, peer, Capability::Unknown)
+            .unwrap();
         assert!(!session.channel_text_route().unwrap().can_send());
 
         let row = |slot, uid: &str| ClientInfo {
