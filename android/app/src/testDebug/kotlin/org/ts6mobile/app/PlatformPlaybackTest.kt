@@ -1,6 +1,8 @@
 package org.ts6mobile.app
 
+import java.util.ArrayDeque
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit.SECONDS
 import org.junit.Assert.assertEquals
@@ -9,7 +11,8 @@ import org.junit.Test
 
 class PlatformPlaybackTest {
     private val output = TestOutput()
-    private val sink = PlatformPlayback { output }
+    private val inlineWorker = Executor { it.run() }
+    private val sink = PlatformPlayback(inlineWorker) { output }
 
     @Test
     fun retainsOnePendingFrameAndResumesPartialWritesAtTheSampleOffset() {
@@ -64,6 +67,8 @@ class PlatformPlaybackTest {
             output.events,
         )
 
+        playback.onFocusGained()
+        playback.pumpFrame()
         voice.incoming = pcm(500)
         playback.pumpFrame()
         sink.flush(1)
@@ -76,11 +81,55 @@ class PlatformPlaybackTest {
     }
 
     @Test
+    fun flushAndCloseWakeIdleWorkerWithoutAnotherDrain() {
+        val work = ArrayDeque<Runnable>()
+        val sink = PlatformPlayback(Executor { work.add(it) }) { output }
+        sink.offer(0, pcm(10))
+        sink.drain()
+        work.removeFirst().run()
+
+        sink.flush(1)
+        sink.offer(0, pcm(20))
+        sink.offer(1, pcm(30))
+        work.removeFirst().run()
+        assertEquals(listOf("play", "write:10:0:960", "discard"), output.events)
+        assertTrue(work.isEmpty())
+
+        sink.drain()
+        work.removeFirst().run()
+        val beforeClose = listOf("play", "write:10:0:960", "discard", "play", "write:30:0:960")
+        assertEquals(beforeClose, output.events)
+
+        sink.offer(1, pcm(40))
+        sink.close()
+        sink.close()
+        assertEquals(beforeClose, output.events)
+        work.removeFirst().run()
+        sink.drain()
+        sink.drain()
+        assertEquals(beforeClose + listOf("discard", "release"), output.events)
+        assertTrue(work.isEmpty())
+    }
+
+    @Test
+    fun flushDuringStartFencesTheFinalWrite() {
+        output.onPlay = { sink.flush(1) }
+        sink.offer(0, pcm(10))
+        sink.drain()
+
+        assertEquals(listOf("play", "discard"), output.events)
+    }
+
+    @Test
     fun negativeOrThrowingWritesRetireAndReleaseTheOutputExactlyOnce() {
         val failures = listOf<(Int) -> Int>({ -6 }, { error("Write failed") })
         for (failure in failures) {
-            val failed = TestOutput().apply { writeResult = failure }
-            val sink = PlatformPlayback { failed }
+            val failed = TestOutput()
+            val sink = PlatformPlayback(inlineWorker) { failed }
+            failed.writeResult = {
+                sink.flush(1)
+                failure(it)
+            }
             sink.offer(0, pcm(10))
             sink.drain()
 
@@ -114,7 +163,7 @@ class PlatformPlaybackTest {
     fun closeDuringTrackCreationDoesNotStartPlaybackAndReleasesOnlyOnTheWorker() {
         val opening = CountDownLatch(1)
         val finishOpening = CountDownLatch(1)
-        val sink = PlatformPlayback {
+        val sink = PlatformPlayback(inlineWorker) {
             opening.countDown()
             check(finishOpening.await(5, SECONDS))
             output
@@ -140,30 +189,17 @@ class PlatformPlaybackTest {
         assertEquals(listOf("release"), output.events)
     }
 
-    @Test
-    fun closingActivePlaybackDropsPendingAudioAndReleasesOnce() {
-        sink.offer(0, pcm(10))
-        sink.drain()
-        sink.offer(0, pcm(20))
-
-        sink.close()
-        sink.close()
-        assertEquals(listOf("play", "write:10:0:960"), output.events)
-        sink.drain()
-        sink.drain()
-
-        assertEquals(listOf("play", "write:10:0:960", "discard", "release"), output.events)
-    }
-
     private fun pcm(sample: Short) = ShortArray(MutedPlayback.FrameSamples) { sample }
 
     private class TestOutput : PlatformPlaybackOutput {
         val events = mutableListOf<String>()
         var writeResult: (Int) -> Int = { it }
+        var onPlay: () -> Unit = {}
         var onDiscard: () -> Unit = {}
 
         override fun play() {
             events.add("play")
+            onPlay()
         }
 
         override fun write(pcm: ShortArray, offset: Int, count: Int): Int {
