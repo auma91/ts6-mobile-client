@@ -1995,6 +1995,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ts6-bindings"
+version = "0.1.0"
+dependencies = [
+ "ts6-session",
+]
+
+[[package]]
 name = "ts6-codec-probe"
 version = "0.0.0"
 dependencies = [
@@ -2252,6 +2259,7 @@ dependencies = [
  "getrandom 0.2.17",
  "tokio",
  "ts6-audio",
+ "ts6-bindings",
  "ts6-codec-probe",
  "ts6-connection-probe",
  "ts6-session",
