@@ -1,5 +1,6 @@
 use super::{
-    Mode, RoomConsent, Scope, SendError, Stop, check_room_roster, pending_message, text_command,
+    Mode, PermissionWatch, RoomConsent, Scope, SendError, Stop, check_room_roster, pending_message,
+    text_command,
 };
 use std::future::{Future, poll_fn};
 use std::num::NonZeroU64;
@@ -9,7 +10,7 @@ use ts6_bindings::Session;
 use ts6_session::chat::{self, Payload, wire::ChannelRoute};
 use ts6_session::control::{Command, Intent, SCHEMA, Target};
 use ts6_session::ports::{AudioSource, Clock, Transport};
-use tsclient_rs::{AbortSignal, Client};
+use tsclient_rs::Client;
 use zeroize::Zeroizing;
 
 const CHANNEL_PERMISSION: &str = "b_client_channel_textmessage_send";
@@ -19,23 +20,14 @@ type PermissionListener = Arc<dyn Fn(tsclient_rs::Event) + Send + Sync>;
 // watching before the first poll of the permission query and keep watching
 // on the same cancellation signal through the handoff.
 async fn watch_permission(
-    cancel: &Arc<AbortSignal>,
+    cancel: &PermissionWatch,
     subscribe: impl FnOnce(PermissionListener),
     query: impl Future<Output = bool>,
 ) -> Result<(), Stop> {
-    let revoke = Arc::downgrade(cancel);
-    subscribe(Arc::new(move |_| {
-        if let Some(cancel) = revoke.upgrade() {
-            cancel.abort();
-        }
-    }));
-    if cancel.is_aborted() {
-        return Err(Stop::Cancelled);
-    }
+    subscribe(cancel.listener());
+    cancel.check()?;
     let allowed = query.await;
-    if cancel.is_aborted() {
-        return Err(Stop::Cancelled);
-    }
+    cancel.check()?;
     allowed.then_some(()).ok_or(Stop::Permission)
 }
 
@@ -71,7 +63,7 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> ChannelSender<'a, T, A, C> {
         revision: u64,
         roster_sequence: NonZeroU64,
         deadline: Instant,
-        cancel: Arc<AbortSignal>,
+        cancel: impl Into<PermissionWatch>,
     ) -> Result<Self, Stop> {
         let route = session.channel_text_route().ok_or(Stop::Projection)?;
         let sender = Self {
@@ -82,7 +74,7 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> ChannelSender<'a, T, A, C> {
                 mode: Mode::Channel,
                 revision,
                 deadline,
-                cancel,
+                cancel: cancel.into(),
             },
             projection: route.scope(),
             roster_sequence,
@@ -193,12 +185,10 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> ChannelSender<'a, T, A, C> {
 fn check_grant(
     expected: ChannelGrantSnapshot,
     active: Option<ChannelGrantSnapshot>,
-    cancel: &AbortSignal,
+    cancel: &PermissionWatch,
     now: Instant,
 ) -> Result<(), Stop> {
-    if cancel.is_aborted() {
-        return Err(Stop::Cancelled);
-    }
+    cancel.check()?;
     if now >= expected.expires_at {
         return Err(Stop::Deadline);
     }
@@ -233,10 +223,13 @@ mod tests {
     use ts6_session::chat::Payloads;
     use ts6_session::control::{Context, Control};
     use ts6_session::ports::mock::{FakeClock, MockAudio, MockKey, MockTransport};
+    use tsclient_rs::AbortSignal;
 
     #[test]
     fn permission_change_during_lookup_invalidates_even_a_positive_reply() {
-        let cancel = Arc::new(AbortSignal::new());
+        let stop = Arc::new(AbortSignal::new());
+        let cancel = PermissionWatch::from(stop.clone());
+        let receiver = cancel.clone();
         let listener = std::cell::OnceCell::new();
         let mut pending = true;
         let query = poll_fn(|_| {
@@ -255,9 +248,12 @@ mod tests {
         let mut cx = TaskContext::from_waker(Waker::noop());
         assert_eq!(request.as_mut().poll(&mut cx), Poll::Pending);
         listener.get().unwrap()(tsclient_rs::Event::OwnPermissionsChanged);
+        assert!(stop.is_aborted());
+        stop.abort();
+        assert_eq!(receiver.check(), Err(Stop::Permission));
         assert_eq!(
             request.as_mut().poll(&mut cx),
-            Poll::Ready(Err(Stop::Cancelled))
+            Poll::Ready(Err(Stop::Permission))
         );
     }
 
@@ -311,7 +307,7 @@ mod tests {
         ] {
             let active = Cell::new(Some(grant));
             let now = Cell::new(start);
-            let cancel = AbortSignal::new();
+            let cancel = PermissionWatch::from(Arc::new(AbortSignal::new()));
             let polls = Cell::new(0);
             let sdk = poll_fn(|_| {
                 polls.set(polls.get() + 1);
@@ -328,7 +324,7 @@ mod tests {
             active.set(current);
             now.set(at);
             if aborted {
-                cancel.abort();
+                cancel.signal.abort();
             }
             assert_eq!(send.as_mut().poll(&mut cx), Poll::Ready(expected));
             assert_eq!(polls.get(), if expected.is_ok() { 2 } else { 1 });
