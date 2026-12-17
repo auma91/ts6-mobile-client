@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -117,13 +118,61 @@ impl Mode {
     }
 }
 
+/// Track permission withdrawal separately from the caller's Stop signal.
+/// A later Stop cannot replace a withdrawal already observed by the SDK.
+#[derive(Clone)]
+pub struct PermissionWatch {
+    signal: Arc<AbortSignal>,
+    revoked: Arc<AtomicBool>,
+}
+
+impl From<Arc<AbortSignal>> for PermissionWatch {
+    fn from(signal: Arc<AbortSignal>) -> Self {
+        Self {
+            signal,
+            revoked: Arc::default(),
+        }
+    }
+}
+
+impl PermissionWatch {
+    fn listener(&self) -> Arc<dyn Fn(Event) + Send + Sync> {
+        let signal = Arc::downgrade(&self.signal);
+        let revoked = Arc::downgrade(&self.revoked);
+        Arc::new(move |_| {
+            if let (Some(signal), Some(revoked)) = (signal.upgrade(), revoked.upgrade()) {
+                revoked.store(true, Ordering::Release);
+                signal.abort();
+            }
+        })
+    }
+
+    fn cause(&self) -> Stop {
+        if self.revoked.load(Ordering::Acquire) {
+            Stop::Permission
+        } else {
+            Stop::Cancelled
+        }
+    }
+
+    fn check(&self) -> Result<(), Stop> {
+        if self.signal.is_aborted() {
+            return Err(self.cause());
+        }
+        if self.revoked.load(Ordering::Acquire) {
+            return Err(Stop::Permission);
+        }
+        Ok(())
+    }
+}
+
 struct Scope<'a> {
     client: &'a Client,
     consent: RoomConsent<'a>,
     mode: Mode,
     revision: u64,
     deadline: Instant,
-    cancel: Arc<AbortSignal>,
+    cancel: PermissionWatch,
 }
 
 type Delivery = (Arc<Inbox>, oneshot::Receiver<Zeroizing<String>>);
@@ -141,7 +190,7 @@ impl Scope<'_> {
         let (sender, receiver) = oneshot::channel();
         let inbox = Arc::new(Inbox {
             deadline: self.deadline,
-            cancel: self.cancel.as_ref().clone(),
+            cancel: self.cancel.signal.as_ref().clone(),
             peer_slot: peer.slot,
             peer_uid: Zeroizing::new(peer.uid.to_owned()),
             sender: Mutex::new(Some(sender)),
@@ -174,9 +223,7 @@ impl Scope<'_> {
     }
 
     fn check_session(&self) -> Result<(), Stop> {
-        if self.cancel.is_aborted() {
-            return Err(Stop::Cancelled);
-        }
+        self.cancel.check()?;
         if Instant::now() >= self.deadline {
             return Err(Stop::Deadline);
         }
@@ -210,7 +257,7 @@ impl Scope<'_> {
         loop {
             tokio::select! {
                 biased;
-                _ = self.cancel.wait_for_abort() => return Err(Stop::Cancelled),
+                _ = self.cancel.signal.wait_for_abort() => return Err(self.cancel.cause()),
                 _ = time::sleep_until(self.deadline) => return Err(Stop::Deadline),
                 _ = checks.tick() => self.check()?,
                 result = poll_fn(|cx| {
@@ -261,7 +308,7 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> ChannelReceiver<'a, T, A, C> {
             mode: Mode::Channel,
             revision,
             deadline,
-            cancel: Arc::new(cancel),
+            cancel: Arc::new(cancel).into(),
         };
         scope.check_session()?;
         if Zeroizing::new(client.uid()).as_str() != scope.consent.local.uid {
@@ -510,19 +557,14 @@ impl<'a> ChannelText<'a> {
             mode,
             revision: client.view_revision(),
             deadline,
-            cancel: Arc::new(cancel),
+            cancel: Arc::new(cancel).into(),
         };
         scope.check_session()?;
         let (local_member, peer_member) = scope.consent.member_ids()?;
         scope.check_members()?;
         scope.check_session()?;
         let peer_check = if mode == Mode::Peer {
-            let revoke = Arc::downgrade(&scope.cancel);
-            client.on_own_permissions_changed(Arc::new(move |_| {
-                if let Some(cancel) = revoke.upgrade() {
-                    cancel.abort();
-                }
-            }));
+            client.on_own_permissions_changed(scope.cancel.listener());
             Some(chat.begin_peer_check(peer_member.0))
         } else {
             None
