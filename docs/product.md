@@ -17,7 +17,7 @@ Measure these outcomes through [observed tasks](verification.md), without a trac
 
 ## Feature and compatibility matrix
 
-The isolated TS6 development lab demonstrated [two-way chat](https://github.com/auma91/ts6-mobile-client/issues/12#issuecomment-7797592706) and [generated voice](https://github.com/auma91/ts6-mobile-client/issues/13#issuecomment-7799065398) between an Android emulator and a Windows Rust peer. Stock peers, TS3, physical audio and release builds require separate evidence. **Core** marks the first integrated milestone. **Media** has independent watch and publish gates. **Parity** is required wherever feasible. **Conditional** requires an explicit test of service access, device support or peer behavior. These categories sequence engineering. They do not narrow the full release. Apply the [coverage review](compatibility.md) to every category.
+No implementation has passed interoperability tests. **Core** marks the first integrated milestone. **Media** has independent watch and publish gates. **Parity** is required wherever feasible. **Conditional** requires an explicit test of service access, device support or peer behavior. These categories sequence engineering. They do not narrow the full release. Apply the [coverage review](compatibility.md) to every category.
 
 | Workflow | TS3 server / legacy path | TS6 target | Free product treatment |
 | --- | --- | --- | --- |
