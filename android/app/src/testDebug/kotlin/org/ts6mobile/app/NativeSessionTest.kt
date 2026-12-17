@@ -5,6 +5,7 @@ import java.util.concurrent.Executor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Test
+import org.ts6mobile.app.NativeSessionPort.CloseResult
 import org.ts6mobile.feature.LinkPhase
 import org.ts6mobile.feature.LiveChannel
 import org.ts6mobile.feature.LiveMember
@@ -60,6 +61,8 @@ class NativeSessionTest {
         first.events.failed()
         session.disconnect()
         assertEquals(1, first.cancels)
+        assertPhase(LinkPhase.Disconnecting)
+        drain()
         assertPhase(LinkPhase.Disconnected)
         session.connect()
         val second = port.requests.last()
@@ -209,18 +212,22 @@ class NativeSessionTest {
         class Request(val events: NativeSessionPort.Events) : NativeSessionPort.Admission {
             var cancels = 0
             override fun cancel() { cancels++ }
+            override fun close(onClosed: (CloseResult) -> Unit) {
+                cancel()
+                onClosed(CloseResult.STOPPED)
+            }
         }
     }
 
     private class TestOwner : NativeSessionPort.Owner {
         var closes = 0
-        private var onClosed: (() -> Unit)? = null
+        private var onClosed: ((CloseResult) -> Unit)? = null
 
-        override fun close(onClosed: () -> Unit) {
+        override fun close(onClosed: (CloseResult) -> Unit) {
             closes++
             this.onClosed = onClosed
         }
 
-        fun finishClose() = checkNotNull(onClosed).invoke()
+        fun finishClose() = checkNotNull(onClosed).invoke(CloseResult.STOPPED)
     }
 }
