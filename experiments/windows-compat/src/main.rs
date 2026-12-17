@@ -68,6 +68,7 @@ fn describe(e: Error) -> &'static str {
     }
 }
 mod channel;
+mod discover;
 mod lab;
 mod state;
 use std::io::IsTerminal;
@@ -211,6 +212,13 @@ async fn main() {
         std::process::exit(2)
     }
     let chat = match args.as_slice() {
+        [flag] if flag == "--sdk-discover-default-once" => {
+            if let Err(stage) = discover::run().await {
+                println!("stop={stage}");
+                std::process::exit(6);
+            }
+            return;
+        }
         [flag] if let Some(mode) = lab::Mode::from_flag(flag) => {
             if let Err(stage) = lab::run(mode).await {
                 println!("stop={stage}");
