@@ -18,13 +18,17 @@ use tokio::sync::oneshot;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use ts6_bindings::Session;
 use ts6_session::ChannelId;
-use ts6_session::chat::{MAX_TEXT_BYTES, Membership, Payload, Peer, wire::ChannelRoute};
-use ts6_session::control::{Capability, Command, Context, Intent, SCHEMA, Snapshot, Target};
+use ts6_session::chat::{MAX_TEXT_BYTES, Membership, Peer, wire::ChannelRoute};
+use ts6_session::control::{Capability, Context, Target};
 use ts6_session::{
-    chat::{self, Chat, Incoming},
-    control::{Control, Outcome, Phase},
+    chat::{self, Incoming},
     ports::{AudioSource, Clock, Transport},
     roster::MemberId,
+};
+#[cfg(any(windows, test))]
+use ts6_session::{
+    chat::{Chat, Payload},
+    control::{Command, Control, Intent, Outcome, Phase, SCHEMA, Snapshot},
 };
 use tsclient_rs::{
     AbortSignal, Client, ClientInfo, ClientStatus, ClientType, Event, TextMessageTarget, ViewStatus,
@@ -380,6 +384,9 @@ impl Inbox {
     }
 }
 
+// The legacy SDK sender is only a Windows probe. Android admits receipt
+// through ChannelReceiver and has no access to this sender.
+#[cfg(windows)]
 pub struct ChannelText<'a> {
     scope: Scope<'a>,
     local_member: MemberId,
@@ -390,6 +397,7 @@ pub struct ChannelText<'a> {
     send_used: bool,
 }
 
+#[cfg(windows)]
 impl<'a> ChannelText<'a> {
     /// Open separately from login, with an absolute Tokio deadline. A change
     /// to the SDK view revision invalidates the entire opt-in.
@@ -588,6 +596,7 @@ impl<'a> ChannelText<'a> {
     }
 }
 
+#[cfg(any(windows, test))]
 fn pending_message(state: Snapshot, command: Command) -> bool {
     state
         .view
@@ -595,6 +604,7 @@ fn pending_message(state: Snapshot, command: Command) -> bool {
         .is_some_and(|receipt| receipt.command == command && receipt.outcome == Outcome::Pending)
 }
 
+#[cfg(any(windows, test))]
 fn handoff_allowed(
     control: &Control<impl Transport, impl AudioSource, impl Clock>,
     chat: &mut Chat,
@@ -647,6 +657,7 @@ fn matches_member(info: &ClientInfo, channel: u64, member: &Member<'_>) -> bool 
         && info.uid.as_deref() == Some(member.uid)
 }
 
+#[cfg(any(windows, test))]
 fn text_command(mode: Mode, peer_slot: i32, text: &str) -> Result<Zeroizing<String>, SendError> {
     if text.is_empty()
         || text.len() > MAX_TEXT_BYTES
