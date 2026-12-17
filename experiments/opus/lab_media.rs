@@ -1,4 +1,4 @@
-//! Local fixture encoding for the Windows experiment. Never inspect a network
+//! Local fixture encoding for the paired experiment. Never inspect a network
 //! packet with the reference codec. The paired observer compares bytes first.
 #![forbid(unsafe_code)]
 use audiopus::{coder::Encoder, packet, Application, Bitrate, Channels, SampleRate};
@@ -36,8 +36,8 @@ impl LocalEncoder {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "android"))]
 pub mod generated;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "android"))]
 pub mod track;
