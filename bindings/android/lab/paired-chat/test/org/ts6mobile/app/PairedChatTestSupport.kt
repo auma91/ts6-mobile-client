@@ -34,6 +34,7 @@ internal class PairedChatFakeAttempt(
     private val readProof: PairedChatFakeAttempt.() -> ByteArray? = { this.proof },
     private val bind: () -> Boolean = { true },
     private val ready: PairedChatFakeAttempt.() -> ChatReady? = { chatReady() },
+    private val grantCurrent: () -> Boolean = { true },
     private val send: PairedChatFakeAttempt.() -> Boolean = { true },
     private val receive: PairedChatFakeAttempt.() -> String? = { replyAfterSend() },
     private val end: PairedChatFakeAttempt.() -> End = { stopped.awaitSignal(); End.STOPPED },
@@ -74,6 +75,9 @@ internal class PairedChatFakeAttempt(
         readyReads.incrementAndGet()
         return ready()
     }
+
+    override fun chatGrantIsCurrent(): Boolean =
+        stopped.count != 0L && sends.get() == 0 && grantCurrent()
 
     override fun requestChat(text: String): Boolean {
         sends.incrementAndGet()
