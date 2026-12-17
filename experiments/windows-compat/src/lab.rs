@@ -203,7 +203,7 @@ async fn connect<'a>(
     if first && !alone(&placement, destination.room, false) {
         return Err("lab_audience");
     }
-    mute.observe(client, client.client_id(), destination.room)
+    mute.observe(client, client.client_id(), destination.room, report)
         .await?;
     Ok(Admitted {
         placement,
