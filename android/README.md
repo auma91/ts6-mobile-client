@@ -8,7 +8,7 @@ Use a JDK 21 shell with `ANDROID_HOME` pointing at an SDK containing `platforms;
 
 ```powershell
 (Get-FileHash gradle/wrapper/gradle-wrapper.jar -Algorithm SHA256).Hash
-.\gradlew.bat --dependency-verification strict :feature:testDebugUnitTest :feature:assembleDebugAndroidTest :app:assembleDebug :feature:lintDebug :app:lintDebug
+.\gradlew.bat --dependency-verification strict :feature:testDebugUnitTest :app:testDebugUnitTest :feature:assembleDebugAndroidTest :app:assembleDebug :feature:lintDebug :app:lintDebug
 ```
 
 The first build downloads tools and dependencies. For a cached clean rebuild, add `--offline clean` before the tasks. To run UI tests, use an isolated API 37 emulator with no personal accounts. Set `ANDROID_SERIAL` to its serial. The test package hosts the same composable as the app.
