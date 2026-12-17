@@ -8,15 +8,21 @@ the initial roster with confirmed mute and local placement.
 
 ## Stage the synthetic JVM test
 
-Start with a disposable copy of `android` and the SDK, Gradle distribution and
-cached dependencies from the [Android preview setup](../../../android/README.md).
+Use the SDK, Gradle distribution and cached dependencies from the
+[Android preview setup](../../../android/README.md).
 
-1. In the copy, stage `SerializedAdmission.kt` and `NativeSession.kt` from
-   `5dbe70d` and `MutedRoster.kt` from `f517af7` at their debug source paths.
-   Also use `NativeSessionTest.kt` from `5dbe70d` at its test source path.
-   Gradle compiles that test against the pinned close interface before filtering.
-2. Copy this lab's `kotlin/` and `test/` contents into `app/src/debug/kotlin/`
-   and `app/src/testDebug/kotlin/` respectively.
+1. Set `$labStage` to an empty disposable directory. Run these commands from the
+   repository checkout to export the full Android tree with matching sources
+   and tests.
+
+   ```powershell
+   git archive --format=tar --output="$labStage/android.tar" 6d33245 android
+   tar -xf "$labStage/android.tar" -C "$labStage"
+   ```
+
+2. In the extracted `android/`, copy the current #175 lab's `kotlin/` and
+   `test/` contents into `app/src/debug/kotlin/` and
+   `app/src/testDebug/kotlin/` respectively.
 3. Copy the locally verified `windows_compat.kt` into
    `app/src/debug/kotlin/uniffi/windows_compat/`.
 4. Verify the JNA 5.17.0 AAR against the SHA-256 in the

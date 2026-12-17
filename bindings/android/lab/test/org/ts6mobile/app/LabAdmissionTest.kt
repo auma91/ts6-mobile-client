@@ -1,5 +1,6 @@
 package org.ts6mobile.app
 
+import java.lang.reflect.Proxy
 import java.util.ArrayDeque
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -160,6 +161,47 @@ class LabAdmissionTest {
     }
 
     @Test
+    fun uncertainEndRequestsStopBeforeOneDisposalAndBlocksRetry() {
+        val uncertainEnds = listOf<() -> End?>(
+            { null },
+            { End.UNVERIFIED_RELEASE },
+            { error("synthetic end failure") },
+            { throw UnsatisfiedLinkError() },
+        )
+        for (readEnd in uncertainEnds) {
+            val calls = mutableListOf<String>()
+            val attemptType = AttemptInterface::class.java
+            // Model a missing return at the JVM boundary despite the generated non-null type.
+            val native = Proxy.newProxyInstance(attemptType.classLoader, arrayOf(attemptType)) { _, method, _ ->
+                when (method.name) {
+                    "awaitReady" -> snapshot()
+                    "awaitEnd" -> {
+                        calls.add("end")
+                        readEnd()
+                    }
+                    "requestStop" -> {
+                        calls.add("stop")
+                        null
+                    }
+                    else -> error("unexpected synthetic call")
+                }
+            } as AttemptInterface
+            val port = ManualPort(LabAdmission.forTest({ byteArrayOf(1) }) {
+                calls.add("open")
+                LabAdmission.Handle(native) { calls.add("destroy") }
+            })
+            val active = port.connect()
+            val queued = port.connect()
+            port.drain()
+
+            assertEquals(CloseResult.UNVERIFIED_RELEASE, active.completed())
+            assertEquals(CloseResult.UNVERIFIED_RELEASE, queued.completed())
+            assertEquals(CloseResult.UNVERIFIED_RELEASE, port.connect().completed())
+            assertEquals(listOf("open", "end", "stop", "destroy"), calls)
+        }
+    }
+
+    @Test
     fun cancelDuringOpenOrReadySuppressesLateSuccessAndSerializesNextAttempt() {
         for (cancelDuringOpen in listOf(true, false)) {
             val pending = Gate()
@@ -206,13 +248,18 @@ class LabAdmissionTest {
 
     @Test
     fun stopDuringEndKeepsHandleAliveUntilStopReturns() {
+        verifyStopDuringEnd(End.STOPPED, CloseResult.STOPPED)
+        verifyStopDuringEnd(End.UNVERIFIED_RELEASE, CloseResult.UNVERIFIED_RELEASE)
+    }
+
+    private fun verifyStopDuringEnd(nativeEnd: End, result: CloseResult) {
         val ending = Gate()
         val stopping = Gate()
         val stopFinished = AtomicBoolean()
         val native = FakeAttempt(
             end = {
                 ending.hold()
-                End.STOPPED
+                nativeEnd
             },
             stop = {
                 stopping.hold()
@@ -233,7 +280,7 @@ class LabAdmissionTest {
                 stopping.release()
 
                 stop.get(5, SECONDS)
-                assertEquals(CloseResult.STOPPED, end.get(5, SECONDS))
+                assertEquals(result, end.get(5, SECONDS))
                 assertEquals(1, native.stops.get())
                 assertEquals(1, native.disposals.get())
             }
@@ -265,6 +312,20 @@ class LabAdmissionTest {
         attempt.requestStop()
         attempt.requestStop()
         assertEquals(CloseResult.FAILED, attempt.awaitEnd())
+        assertEquals(1, native.stops.get())
+        assertEquals(1, native.disposals.get())
+    }
+
+    @Test
+    fun uncertainEndStillDisposesWhenFinalStopThrows() {
+        val native = FakeAttempt(
+            end = { End.UNVERIFIED_RELEASE },
+            stop = { throw UnsatisfiedLinkError() },
+        )
+        val attempt = checkNotNull(factory(native).openMuted())
+
+        assertEquals(CloseResult.UNVERIFIED_RELEASE, attempt.awaitEnd())
+        attempt.requestStop()
         assertEquals(1, native.stops.get())
         assertEquals(1, native.disposals.get())
     }
