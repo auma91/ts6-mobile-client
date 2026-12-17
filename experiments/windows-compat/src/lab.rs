@@ -9,6 +9,8 @@ use tokio::{
 use windows_compat::lab_policy::Placement;
 use windows_compat::lab_text::{ConfirmedAudience, Member, Pair};
 
+pub(crate) mod native;
+
 type Id = NonZeroU64;
 type Participant = (Client, Id, Mute);
 
@@ -99,9 +101,13 @@ impl Destination {
 // The expected virtual server ID checks placement after the SDK handshake.
 // It cannot replace a shipping pre-credential pin.
 fn parse(input: impl Read, mode: Mode, profile: Profile) -> Option<Request> {
+    parse_record(input, mode.header(), profile)
+}
+
+fn parse_record(input: impl Read, header: &str, profile: Profile) -> Option<Request> {
     let record = scoped_record(input, profile)?;
     let mut fields = record.strip_prefix(profile.prefix())?.splitn(4, '\n');
-    if fields.next()? != mode.header() {
+    if fields.next()? != header {
         return None;
     }
     let server = fields.next()?;

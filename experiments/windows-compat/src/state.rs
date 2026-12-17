@@ -205,6 +205,7 @@ fn project(client: &Client, handle: Id) -> Result<Projection<'_>, &'static str> 
     })
 }
 
+pub(crate) mod native;
 #[cfg(feature = "lab-speech")]
 pub(crate) mod speech;
 #[cfg(any(test, feature = "lab-speech"))]
