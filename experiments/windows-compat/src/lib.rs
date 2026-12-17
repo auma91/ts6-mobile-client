@@ -15,7 +15,7 @@ pub mod local;
 pub mod native;
 #[cfg(any(windows, target_os = "android"))]
 pub mod text;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "android"))]
 pub mod voice;
 
 #[cfg(any(windows, target_os = "android"))]
