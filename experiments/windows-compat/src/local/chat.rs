@@ -95,6 +95,11 @@ impl Attempt {
         self.chat_caller()?.await_ready().ok()
     }
 
+    pub fn chat_grant_is_current(&self) -> bool {
+        !self.retired.load(std::sync::atomic::Ordering::Acquire)
+            && self.chat_caller().is_some_and(ChatCaller::grant_is_current)
+    }
+
     pub fn request_chat(&self, text: String) -> bool {
         self.chat_caller()
             .is_some_and(|chat| chat.request_send(&text).is_ok())

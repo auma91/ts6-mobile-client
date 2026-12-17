@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 CRATE = ROOT / "experiments/windows-compat"
 KOTLIN = "ca9a75353f8b175d297d1bb5c3a376443728be8abac0f1cc464b28b2a51e0aae"
-CHAT_KOTLIN = "6e0f8ed408e4eced4e1d99460fabef6a501f664f508ae8a787ca6279200a88fa"
+CHAT_KOTLIN = "19bd7d18004f88ab963f26c9b6b9aef629021c18f52814a25d42dba7ed684272"
 
 
 def main():
