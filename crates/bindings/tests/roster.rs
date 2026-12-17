@@ -90,6 +90,64 @@ impl Wake for Wakes {
     }
 }
 
+#[cfg(feature = "native-audio")]
+#[test]
+fn muted_owner_reads_room_scope_without_enabling_capture() {
+    use std::num::NonZeroU16;
+    use ts6_audio::wire::{self, LocalSlot};
+
+    let session = open();
+    let context = session.snapshot().context;
+    session.replace_tree(context, 1, &ROOMS).unwrap();
+    let cursor = session.snapshot().cursor();
+    let local = LocalSlot {
+        context,
+        slot: NonZeroU16::new(7).unwrap(),
+        member: MemberId(id(7)),
+    };
+    assert_eq!(
+        session.room_scope(local),
+        Err(wire::Error::MembershipUnavailable)
+    );
+    session
+        .replace_roster(stamp(cursor, 1), local.member, &[member(7, 10)])
+        .unwrap();
+    let first = session.room_scope(local).unwrap();
+    // A repeated server, identity, epoch, roster and cursor still belong to a
+    // separately admitted control instance. Its callbacks cannot be substituted.
+    let second = open();
+    let other_context = second.snapshot().context;
+    second.replace_tree(other_context, 1, &ROOMS).unwrap();
+    second
+        .replace_roster(
+            stamp(second.snapshot().cursor(), 1),
+            local.member,
+            &[member(7, 10)],
+        )
+        .unwrap();
+    assert_eq!(second.room_scope(local), Err(wire::Error::StaleScope));
+    let other_local = LocalSlot {
+        context: other_context,
+        ..local
+    };
+    assert_ne!(second.room_scope(other_local).unwrap(), first);
+    session
+        .replace_roster(
+            stamp(cursor, 2),
+            local.member,
+            &[member(7, 10), member(8, 10)],
+        )
+        .unwrap();
+    assert_ne!(session.room_scope(local).unwrap(), first);
+    let other = LocalSlot {
+        member: MemberId(id(8)),
+        ..local
+    };
+    assert_eq!(session.room_scope(other), Err(wire::Error::LocalIdentity));
+    let view = session.snapshot().view;
+    assert!(!view.microphone_open && !view.mic_allowed);
+}
+
 #[test]
 fn owned_roster_reads_keep_control_batches_and_chat_authority_independent() {
     let session = open();
