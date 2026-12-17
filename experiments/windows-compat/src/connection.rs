@@ -5,7 +5,7 @@
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
-    num::NonZeroU64,
+    num::{NonZeroU16, NonZeroU64},
     sync::{
         Arc,
         atomic::{AtomicI32, Ordering},
@@ -72,6 +72,42 @@ fn allowed_peer(peer: SocketAddr) -> bool {
                 && valid_answer(peer.ip())))
 }
 
+const EMULATOR_HOST_ENABLED: bool = cfg!(all(
+    feature = "local-ffi",
+    target_os = "android",
+    target_arch = "x86_64",
+    debug_assertions,
+));
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalRoute {
+    Loopback,
+    EmulatorHost,
+}
+
+impl LocalRoute {
+    pub(crate) const FFI: Self = if EMULATOR_HOST_ENABLED {
+        Self::EmulatorHost
+    } else {
+        Self::Loopback
+    };
+
+    fn ip(self) -> Ipv4Addr {
+        match self {
+            Self::Loopback => Ipv4Addr::LOCALHOST,
+            Self::EmulatorHost => Ipv4Addr::new(10, 0, 2, 2),
+        }
+    }
+
+    pub(crate) fn endpoint(self, port: NonZeroU16) -> SocketAddr {
+        SocketAddr::from((self.ip(), port.get()))
+    }
+
+    pub(crate) fn allows(self, peer: SocketAddr) -> bool {
+        (self == Self::Loopback || self == Self::FFI) && peer.ip() == self.ip() && peer.port() != 0
+    }
+}
+
 /// Apply the private compatibility password bounds.
 pub fn valid_password(secret: &str) -> bool {
     !secret.is_empty() && secret.len() <= 1024 && !secret.chars().any(char::is_control)
@@ -82,9 +118,30 @@ pub fn valid_password(secret: &str) -> bool {
 /// profile. The caller supplies an approved peer and a private, disposable password.
 pub fn disposable(
     peer: SocketAddr,
+    secret: Zeroizing<String>,
+) -> Option<(Client, NonZeroU64, Mute)> {
+    if !allowed_peer(peer) {
+        return None;
+    }
+    disposable_at(peer, secret)
+}
+
+pub(crate) fn disposable_local(
+    route: LocalRoute,
+    peer: SocketAddr,
+    secret: Zeroizing<String>,
+) -> Option<(Client, NonZeroU64, Mute)> {
+    if !route.allows(peer) {
+        return None;
+    }
+    disposable_at(peer, secret)
+}
+
+fn disposable_at(
+    peer: SocketAddr,
     mut secret: Zeroizing<String>,
 ) -> Option<(Client, NonZeroU64, Mute)> {
-    if !allowed_peer(peer) || !valid_password(&secret) {
+    if !valid_password(&secret) {
         return None;
     }
     let mut bytes = [0u8; 11];
@@ -208,23 +265,61 @@ mod tests {
     #[tokio::test]
     async fn resolver_returns_only_the_original_numeric_peer() {
         let loopback = "127.0.0.1:9987";
+        let emulator = "10.0.2.2:9987";
         let direct = "192.0.2.2:9987";
-        for (original, alternate) in [(loopback, direct), (direct, loopback)] {
+        for (original, alternates) in [
+            (loopback, [emulator, direct]),
+            (emulator, [loopback, direct]),
+            (direct, [loopback, emulator]),
+        ] {
             let resolver = ExactPeer(original.to_owned());
             let matching = resolver.resolve(original, None).await.unwrap();
             assert_eq!(matching.len(), 1);
             assert_eq!(matching[0].addr, original);
-            for other in [
+            for other in alternates.into_iter().chain([
                 "",
-                alternate,
                 "9987",
                 "localhost:9987",
                 "127.0.0.1:9988",
                 "127.0.0.2:9987",
+                "10.0.2.2:9988",
+                "10.0.2.3:9987",
                 "192.0.2.2:9988",
                 "[::1]:9987",
-            ] {
+            ]) {
                 assert!(resolver.resolve(other, None).await.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn local_routes_require_their_own_numeric_host_and_a_nonzero_port() {
+        for (route, endpoint, enabled) in [
+            (LocalRoute::Loopback, "127.0.0.1:9987", true),
+            (
+                LocalRoute::EmulatorHost,
+                "10.0.2.2:9987",
+                EMULATOR_HOST_ENABLED,
+            ),
+        ] {
+            assert_eq!(
+                route.endpoint(NonZeroU16::new(9987).unwrap()),
+                endpoint.parse::<SocketAddr>().unwrap(),
+            );
+            for peer in [
+                "127.0.0.1:9987",
+                "10.0.2.2:9987",
+                "127.0.0.1:0",
+                "10.0.2.2:0",
+                "127.0.0.2:9987",
+                "10.0.2.3:9987",
+                "192.0.2.2:9987",
+                "[::ffff:10.0.2.2]:9987",
+            ] {
+                assert_eq!(
+                    route.allows(peer.parse().unwrap()),
+                    enabled && peer == endpoint,
+                );
             }
         }
     }
@@ -239,6 +334,8 @@ mod tests {
             "255.255.255.255:9987",
             "[::1]:9987",
             "[::ffff:127.0.0.1]:9987",
+            #[cfg(target_os = "android")]
+            "10.0.2.2:9987",
             #[cfg(target_os = "android")]
             "192.0.2.2:9987",
         ] {
