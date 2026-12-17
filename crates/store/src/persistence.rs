@@ -4,7 +4,7 @@
 
 use std::num::NonZeroU64;
 
-use crate::{MetadataError, Store};
+use crate::{Bookmark, MetadataError, PeerConfirmation, PeerFingerprint, Scope, Store, StoreError};
 
 #[cfg(test)]
 mod tests;
@@ -146,6 +146,81 @@ pub struct CheckpointOwner<P> {
     retired: bool,
 }
 
+/// Staged metadata for one checkpoint owner. Publish changes with
+/// [`CheckpointOwner::checkpoint`] after the edit borrow ends.
+///
+/// ```compile_fail
+/// use ts6_store::{persistence::MetadataEdit, Store};
+///
+/// fn raw_store<'a>(edit: &'a MetadataEdit<'_>) -> &'a Store {
+///     edit
+/// }
+/// ```
+pub struct MetadataEdit<'a>(&'a mut Store);
+
+impl MetadataEdit<'_> {
+    /// See [`Store::check_profile_capacity`].
+    pub fn check_profile_capacity(&self, identity: NonZeroU64) -> Result<(), StoreError> {
+        self.0.check_profile_capacity(identity)
+    }
+
+    /// Stage a registration by its local identity and inventory handle.
+    /// The native port checks the complete inventory at publication.
+    pub fn register_profile(
+        &mut self,
+        identity: NonZeroU64,
+        handle: NonZeroU64,
+    ) -> Result<(), StoreError> {
+        self.0.register_profile(identity, handle)
+    }
+
+    /// See [`Store::prepare_peer`].
+    pub fn prepare_peer(
+        &self,
+        scope: Scope,
+        verified: PeerFingerprint,
+    ) -> Result<PeerConfirmation, StoreError> {
+        self.0.prepare_peer(scope, verified)
+    }
+
+    /// See [`Store::confirm_peer`].
+    pub fn confirm_peer(&mut self, review: PeerConfirmation) -> Result<(), StoreError> {
+        self.0.confirm_peer(review)
+    }
+
+    /// See [`Store::pinned_peer`].
+    pub fn pinned_peer(&self, scope: Scope) -> Result<Option<PeerFingerprint>, StoreError> {
+        self.0.pinned_peer(scope)
+    }
+
+    /// See [`Store::put_bookmark`].
+    pub fn put_bookmark(
+        &mut self,
+        scope: Scope,
+        bookmark: Bookmark,
+    ) -> Result<Option<Bookmark>, StoreError> {
+        self.0.put_bookmark(scope, bookmark)
+    }
+
+    /// Return the staged bookmark for this profile and server, if present.
+    pub fn bookmark(
+        &self,
+        scope: Scope,
+        bookmark: NonZeroU64,
+    ) -> Result<Option<&Bookmark>, StoreError> {
+        self.0.bookmark(scope, bookmark)
+    }
+
+    /// Remove a bookmark within the specified profile and server.
+    pub fn remove_bookmark(
+        &mut self,
+        scope: Scope,
+        bookmark: NonZeroU64,
+    ) -> Result<Option<Bookmark>, StoreError> {
+        self.0.remove_bookmark(scope, bookmark)
+    }
+}
+
 impl<P: CheckpointPort> CheckpointOwner<P> {
     /// Open an empty native store or an authenticated checkpoint. After a conflict
     /// or uncertain result, open a fresh owner once the port supplies recovered state.
@@ -163,6 +238,15 @@ impl<P: CheckpointPort> CheckpointOwner<P> {
     /// Discard process-local state and return the port for native recovery.
     pub fn into_port(self) -> P {
         self.port
+    }
+
+    /// Borrow staged metadata while this owner is active.
+    /// After retirement, open a fresh owner with the recovered port state.
+    pub fn edit_metadata(&mut self) -> Result<MetadataEdit<'_>, PersistenceError> {
+        if self.retired {
+            return Err(PersistenceError::Retired);
+        }
+        Ok(MetadataEdit(&mut self.store))
     }
 
     /// Reserve a new generation and attempt publication once. A known storage
