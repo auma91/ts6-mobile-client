@@ -1,9 +1,13 @@
-//! Read-only native ownership of one already-muted loopback SDK view.
+//! Native ownership of one already-muted local SDK view.
+
+mod chat;
+pub use chat::{ChatError, ChatPair};
 
 use crate::{
     lab_policy::Placement,
     native::{self, Error, Requests},
     projection::{Active, CaptureOff, Projection, project},
+    text::Outbox,
 };
 use std::{
     cell::{Cell, OnceCell},
@@ -134,6 +138,7 @@ struct Port<'a> {
     scope: &'a Scope<'a>,
     bound: Option<Context>,
     quit: &'a Cell<bool>,
+    outbox: Option<&'a Outbox>,
 }
 
 impl Transport for Port<'_> {
@@ -165,8 +170,12 @@ impl Transport for Port<'_> {
         Ok(())
     }
 
-    fn enqueue(&mut self, _: Command) -> Result<(), Denied> {
-        Err(Denied::Unsupported)
+    fn enqueue(&mut self, command: Command) -> Result<(), Denied> {
+        let outbox = self.outbox.ok_or(Denied::Unsupported)?;
+        if self.bound != Some(command.context) || !self.scope.current() {
+            return Err(Denied::Stale);
+        }
+        outbox.accept(command)
     }
 
     fn complete(&mut self, _: Context, _: Id) {}
@@ -256,37 +265,9 @@ async fn serve(
         placement,
     };
     let quit = Cell::new(false);
-    let port = Port {
-        scope: &scope,
-        bound: None,
-        quit: &quit,
-    };
-    let control = Control::ready(
-        active.scope,
-        active.room,
-        &scope,
-        port,
-        CaptureOff,
-        Elapsed(std::time::Instant::now()),
-    )
-    .map_err(|_| Error::Scope)?;
-    let session = Session::open(control);
-    let tree = session
-        .replace_tree(session.snapshot().context, 1, &rooms)
-        .map_err(|_| Error::Tree);
+    let session = scope.open(&quit, None)?;
+    let installed = install(&session, &rooms, local, &members);
     let pinned = session.snapshot();
-    let installed = tree.and_then(|()| {
-        session
-            .replace_roster(
-                roster::Stamp {
-                    cursor: pinned.cursor(),
-                    sequence: Id::MIN,
-                },
-                local,
-                &members,
-            )
-            .map_err(|_| Error::Roster)
-    });
     drop((rooms, members));
     if installed.is_ok() && Instant::now() < deadline && scope.current() {
         let _ = labels.set(RoomNames {
@@ -310,6 +291,54 @@ async fn serve(
         Err(Error::Scope) => installed.and(result),
         _ => result,
     }
+}
+
+type MutedSession<'a> = Session<Port<'a>, CaptureOff, Elapsed>;
+
+impl Scope<'_> {
+    fn open<'a>(
+        &'a self,
+        quit: &'a Cell<bool>,
+        outbox: Option<&'a Outbox>,
+    ) -> Result<MutedSession<'a>, Error> {
+        let port = Port {
+            scope: self,
+            bound: None,
+            quit,
+            outbox,
+        };
+        Control::ready(
+            self.active.scope,
+            self.active.room,
+            self,
+            port,
+            CaptureOff,
+            Elapsed(std::time::Instant::now()),
+        )
+        .map(Session::open)
+        .map_err(|_| Error::Scope)
+    }
+}
+
+fn install(
+    session: &MutedSession<'_>,
+    rooms: &[ts6_bindings::Room],
+    local: roster::MemberId,
+    members: &[roster::Member],
+) -> Result<(), Error> {
+    session
+        .replace_tree(session.snapshot().context, 1, rooms)
+        .map_err(|_| Error::Tree)?;
+    session
+        .replace_roster(
+            roster::Stamp {
+                cursor: session.snapshot().cursor(),
+                sequence: Id::MIN,
+            },
+            local,
+            members,
+        )
+        .map_err(|_| Error::Roster)
 }
 
 #[cfg(test)]
