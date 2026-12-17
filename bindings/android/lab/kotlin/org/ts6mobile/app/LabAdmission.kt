@@ -41,6 +41,7 @@ internal class LabAdmission private constructor(
     private class LabAttempt(private val handle: Handle) : SerializedAdmission.Attempt {
         private val stopGate = ReentrantLock()
         private var stopClosed = false
+        private var stopCallSucceeded = false
 
         override fun awaitReady(): LiveSessionState? =
             bindingCall { handle.attempt.awaitReady() }?.toLiveState()
@@ -59,8 +60,10 @@ internal class LabAdmission private constructor(
                 try {
                     // Wait on the worker for any in-flight stop, then fence new stops.
                     stopGate.withLock {
-                        if (result == CloseResult.UNVERIFIED_RELEASE) requestStopLocked()
                         stopClosed = true
+                        if (result == CloseResult.UNVERIFIED_RELEASE && !stopCallSucceeded) {
+                            sendStopLocked()
+                        }
                     }
                 } finally {
                     bindingCall(handle.destroy)
@@ -72,17 +75,18 @@ internal class LabAdmission private constructor(
             // Only a stop or retirement holds this gate. Neither native wait holds it.
             if (!stopGate.tryLock()) return
             try {
-                requestStopLocked()
+                if (stopClosed) return
+                stopClosed = true
+                sendStopLocked()
             } finally {
                 stopGate.unlock()
             }
         }
 
-        private fun requestStopLocked() {
-            if (stopClosed) return
-            stopClosed = true
+        private fun sendStopLocked() {
             try {
                 bindingCall { handle.attempt.requestStop() }
+                stopCallSucceeded = true
             } catch (_: Exception) {
                 // SerializedAdmission still requires the typed end and successful disposal.
             }
