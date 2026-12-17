@@ -45,8 +45,8 @@ fn placement(
     if expected.is_empty() || expected != reported {
         return None;
     }
-    let [ch] = channels else { return None };
-    (ch.id == own && ch.is_default == Some(true)).then_some(id)
+    let mut defaults = channels.iter().filter(|c| c.is_default == Some(true));
+    (defaults.next()?.id == own && defaults.next().is_none()).then_some(id)
 }
 
 fn current(client: &Client, expected: &str, muted: bool) -> Result<NonZeroU64, &'static str> {
@@ -174,7 +174,15 @@ mod tests {
         assert!(placement("known", "known", 1, one).is_none());
         assert!(placement("known", "known", 0, one).is_none());
         assert!(placement("known", "known", 37, &[]).is_none());
-        assert!(placement("known", "known", 37, &[ch.clone(), ch.clone()]).is_none());
+        let mut other = ch.clone();
+        other.id = 51;
+        assert!(placement("known", "known", 37, &[ch.clone(), other.clone()]).is_none());
+        other.is_default = Some(false);
+        assert_eq!(
+            placement("known", "known", 37, &[other.clone(), ch.clone()]),
+            NonZeroU64::new(37)
+        );
+        assert!(placement("known", "known", 51, &[ch.clone(), other]).is_none());
         for flag in [None, Some(false)] {
             ch.is_default = flag;
             assert!(placement("known", "known", 37, std::slice::from_ref(&ch)).is_none());
