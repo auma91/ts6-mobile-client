@@ -15,7 +15,8 @@ use ts6_session::{
     roster::{MemberId, Roster},
 };
 use tsclient_rs::{
-    Client, ClientStatus, ClientType, Codec, Event, MAX_VOICE_FRAME_SIZE, ViewStatus, VoiceData,
+    Client, ClientInfo, ClientStatus, ClientType, Codec, Event, MAX_VOICE_FRAME_SIZE, ViewStatus,
+    VoiceData,
 };
 use zeroize::Zeroizing;
 
@@ -80,10 +81,33 @@ struct Speaker {
     uid: Zeroizing<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Channel,
+    Whisper,
+}
+
+impl Route {
+    fn accepts(
+        self,
+        whisper: bool,
+        client_id: i32,
+        slot: NonZeroU16,
+    ) -> Result<bool, ObservationError> {
+        let from_speaker = client_id == i32::from(slot.get());
+        match self {
+            Self::Channel => Ok(!whisper && from_speaker),
+            Self::Whisper if whisper && from_speaker => Ok(true),
+            Self::Whisper => Err(ObservationError::Dropped),
+        }
+    }
+}
+
 struct Active {
     scope: Scope,
     speaker: Speaker,
     local: LocalSlot,
+    whisper_local_uid: Option<Zeroizing<String>>,
     project: wire::Scope,
     started_at: Instant,
     pending: VecDeque<OpusPacket>,
@@ -95,6 +119,7 @@ impl Active {
         control: &Control<impl Transport, impl AudioSource, impl Clock>,
         roster: &mut Roster,
         grant: &SpeakerConsent<'_>,
+        route: Route,
     ) -> Option<Self> {
         let scope = Scope {
             session: grant.session,
@@ -108,8 +133,13 @@ impl Active {
             || grant.slot == grant.local.slot
             || grant.uid.is_empty()
             || grant.uid.len() > MAX_UID_BYTES
-            || grant.identities.get(&client.uid()) != Some(&grant.local.member)
-            || !matches_speaker(client, grant.room, grant.slot, grant.uid)
+        {
+            return None;
+        }
+        let local_uid = Zeroizing::new(client.uid());
+        if grant.identities.get(local_uid.as_str()) != Some(&grant.local.member)
+            || (route == Route::Channel
+                && !matches_speaker(client, grant.room, grant.slot, grant.uid))
         {
             return None;
         }
@@ -122,6 +152,25 @@ impl Active {
         {
             return None;
         }
+        if route == Route::Whisper
+            && (members.members.get(&grant.local.member)?.channel != grant.room
+                || members
+                    .members
+                    .values()
+                    .filter(|member| member.channel == grant.room)
+                    .count()
+                    != 2
+                || !matches_pair(
+                    &client.clients_in(grant.room.get()),
+                    grant.room,
+                    [
+                        (grant.local.slot, local_uid.as_str()),
+                        (grant.slot, grant.uid),
+                    ],
+                ))
+        {
+            return None;
+        }
         let project = Room::current(control, roster, grant.local).ok()?.scope();
         if !scope.is_current(client) {
             return None;
@@ -130,6 +179,7 @@ impl Active {
             scope,
             project,
             local: grant.local,
+            whisper_local_uid: (route == Route::Whisper).then_some(local_uid),
             speaker: Speaker {
                 slot: grant.slot,
                 uid: Zeroizing::new(grant.uid.to_owned()),
@@ -139,9 +189,32 @@ impl Active {
         })
     }
 
-    fn enqueue(&mut self, voice: VoiceData) -> Result<(), ObservationError> {
+    fn sdk_members_match(&self, client: &Client) -> bool {
+        let room = self.scope.room;
+        let speaker = &self.speaker;
+        match &self.whisper_local_uid {
+            Some(uid) => {
+                client.uid() == uid.as_str()
+                    && matches_pair(
+                        &client.clients_in(room.get()),
+                        room,
+                        [
+                            (self.local.slot, uid.as_str()),
+                            (speaker.slot, speaker.uid.as_str()),
+                        ],
+                    )
+            }
+            None => matches_speaker(client, room, speaker.slot, speaker.uid.as_str()),
+        }
+    }
+
+    fn whisper_gate_closed(&self, gate: &PairGate) -> bool {
+        self.whisper_local_uid.is_some() && gate.is_closed()
+    }
+
+    fn enqueue(&mut self, route: Route, voice: VoiceData) -> Result<(), ObservationError> {
         let slot = self.speaker.slot;
-        if voice.client_id != i32::from(slot.get()) {
+        if !route.accepts(voice.whisper, voice.client_id, slot)? {
             return Ok(());
         }
         if voice.session != self.scope.session
@@ -165,13 +238,30 @@ impl Active {
 }
 
 fn matches_speaker(client: &Client, room: ChannelId, slot: NonZeroU16, uid: &str) -> bool {
+    client
+        .client(i32::from(slot.get()))
+        .is_some_and(|row| matches_client(&row, room, slot, uid))
+}
+
+fn matches_client(row: &ClientInfo, room: ChannelId, slot: NonZeroU16, uid: &str) -> bool {
     let id = i32::from(slot.get());
-    client.client(id).is_some_and(|row| {
-        row.id == id
-            && row.r#type == ClientType::Voice as i32
-            && row.channel_id == room.get()
-            && row.uid.as_deref() == Some(uid)
-    })
+    row.id == id
+        && row.r#type == ClientType::Voice as i32
+        && row.channel_id == room.get()
+        && row.uid.as_deref() == Some(uid)
+}
+
+fn matches_pair(
+    rows: &[ClientInfo],
+    room: ChannelId,
+    [local, speaker]: [(NonZeroU16, &str); 2],
+) -> bool {
+    rows.len() == 2
+        && local.0 != speaker.0
+        && local.1 != speaker.1
+        && [local, speaker].into_iter().all(|(slot, uid)| {
+            !uid.is_empty() && rows.iter().any(|row| matches_client(row, room, slot, uid))
+        })
 }
 
 fn is_recent(received_at: Instant) -> bool {
@@ -383,6 +473,13 @@ impl PairGate {
             .is_ok()
     }
 
+    // A poll or callback already holds a reservation. Check only sticky flags.
+    fn is_closed(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+            & (Self::REVOKED | Self::WITHDRAWN | Self::REPLAY | Self::REENTERED)
+            != 0
+    }
+
     fn record(&self, observe: impl FnOnce() -> bool) {
         if self
             .0
@@ -428,7 +525,40 @@ impl<'client> VoiceBridge<'client> {
         grant: &SpeakerConsent<'_>,
         gate: Arc<PairGate>,
     ) -> Option<Self> {
-        let active = Active::new(client, control, roster, grant)?;
+        Self::start_for_route(client, control, roster, grant, gate, Route::Channel)
+    }
+
+    /// Observe only SDK-marked whispers from the consented peer in the two-client room.
+    /// Use `try_recv_checked` to revalidate the project roster and deafen state on delivery.
+    pub fn start_whisper_paired(
+        client: &'client Client,
+        control: &Control<impl Transport, impl AudioSource, impl Clock>,
+        roster: &mut Roster,
+        grant: &SpeakerConsent<'_>,
+        gate: Arc<PairGate>,
+    ) -> Option<Self> {
+        if gate.is_closed() {
+            return None;
+        }
+        let bridge =
+            Self::start_for_route(client, control, roster, grant, gate.clone(), Route::Whisper);
+        if bridge.is_none() {
+            gate.revoke();
+        }
+        let bridge = bridge?;
+        bridge.check_observation().ok()?;
+        Some(bridge)
+    }
+
+    fn start_for_route(
+        client: &'client Client,
+        control: &Control<impl Transport, impl AudioSource, impl Clock>,
+        roster: &mut Roster,
+        grant: &SpeakerConsent<'_>,
+        gate: Arc<PairGate>,
+        route: Route,
+    ) -> Option<Self> {
+        let active = Active::new(client, control, roster, grant, route)?;
         let state = Arc::new(Observation::new(active, gate));
         let expiry = Expiry::start(&state, grant.deadline)?;
         let weak_state = Arc::downgrade(&state);
@@ -436,7 +566,7 @@ impl<'client> VoiceBridge<'client> {
             let Event::VoiceData(voice) = event else {
                 return;
             };
-            if voice.whisper {
+            if route == Route::Channel && voice.whisper {
                 return;
             }
             let Some(state) = weak_state.upgrade() else {
@@ -449,7 +579,10 @@ impl<'client> VoiceBridge<'client> {
                 let Some(active) = guard.as_mut() else {
                     return false;
                 };
-                if Instant::now() >= active.scope.deadline || active.enqueue(voice).is_err() {
+                if Instant::now() >= active.scope.deadline
+                    || active.whisper_gate_closed(&state.gate)
+                    || active.enqueue(route, voice).is_err()
+                {
                     state.dropped.store(true, Ordering::Release);
                     *guard = None;
                     return false;
@@ -474,7 +607,13 @@ impl<'client> VoiceBridge<'client> {
     /// callbacks live and reject any intervening loss at SDK handoff.
     pub fn check_observation(&self) -> Result<(), ObservationError> {
         self.state.poll(|active| {
-            if Instant::now() >= active.scope.deadline {
+            if Instant::now() >= active.scope.deadline
+                || (active.whisper_local_uid.is_some()
+                    && (!active.scope.is_current(self.client)
+                        || !active.sdk_members_match(self.client)
+                        || !active.scope.is_current(self.client)
+                        || active.whisper_gate_closed(&self.state.gate)))
+            {
                 return Err(ObservationError::Invalidated);
             }
             Ok(())
@@ -500,14 +639,14 @@ impl<'client> VoiceBridge<'client> {
     ) -> Result<Option<OpusPacket>, ObservationError> {
         self.state.poll(|active| {
             let scope = active.scope;
-            let speaker = &active.speaker;
             if !scope.is_current(self.client)
                 || Room::current(control, roster, active.local)
                     .map(|r| r.scope())
                     .ok()
                     != Some(active.project)
-                || !matches_speaker(self.client, scope.room, speaker.slot, speaker.uid.as_str())
+                || !active.sdk_members_match(self.client)
                 || !scope.is_current(self.client)
+                || active.whisper_gate_closed(&self.state.gate)
             {
                 return Err(ObservationError::Invalidated);
             }
@@ -528,6 +667,75 @@ impl Drop for VoiceBridge<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_expected_route_and_speaker_can_queue_voice() {
+        let peer = NonZeroU16::new(9).unwrap();
+        assert_eq!(Route::Channel.accepts(false, 9, peer), Ok(true));
+        assert_eq!(Route::Channel.accepts(false, 7, peer), Ok(false));
+        assert_eq!(Route::Channel.accepts(true, 9, peer), Ok(false));
+        assert_eq!(Route::Whisper.accepts(true, 9, peer), Ok(true));
+
+        let rejected = Err(ObservationError::Dropped);
+        assert_eq!(Route::Whisper.accepts(false, 9, peer), rejected);
+        for slot in [0, 7, 11] {
+            assert_eq!(Route::Whisper.accepts(true, slot, peer), rejected);
+            assert_eq!(Route::Whisper.accepts(false, slot, peer), rejected);
+        }
+    }
+
+    #[test]
+    fn whisper_room_requires_exactly_the_two_expected_regular_clients() {
+        let room = ChannelId::MIN;
+        let local = NonZeroU16::new(7).unwrap();
+        let peer = NonZeroU16::new(9).unwrap();
+        let row = |slot: NonZeroU16, uid: &str| ClientInfo {
+            id: i32::from(slot.get()),
+            r#type: ClientType::Voice as i32,
+            channel_id: room.get(),
+            uid: Some(uid.into()),
+            ..Default::default()
+        };
+        let me = row(local, "listener");
+        let speaker = row(peer, "speaker");
+        let accepts = |rows: &[ClientInfo]| {
+            matches_pair(rows, room, [(local, "listener"), (peer, "speaker")])
+        };
+        assert!(accepts(&[me.clone(), speaker.clone()]));
+        assert!(accepts(&[speaker.clone(), me.clone()]));
+        assert!(!accepts(std::slice::from_ref(&speaker)));
+        assert!(!accepts(&[me.clone(), me.clone()]));
+        assert!(!accepts(&[
+            me.clone(),
+            speaker.clone(),
+            row(NonZeroU16::new(11).unwrap(), "extra"),
+        ]));
+
+        for wrong in [
+            ClientInfo {
+                uid: None,
+                ..me.clone()
+            },
+            row(local, "other"),
+            ClientInfo {
+                channel_id: 2,
+                ..me.clone()
+            },
+        ] {
+            assert!(!accepts(&[wrong, speaker.clone()]));
+        }
+        for wrong in [
+            row(peer, "other"),
+            row(NonZeroU16::new(11).unwrap(), "speaker"),
+            ClientInfo {
+                r#type: 1,
+                ..speaker.clone()
+            },
+        ] {
+            assert!(!accepts(&[me.clone(), wrong]));
+        }
+    }
+
     #[test]
     fn idle_deadline_drops_queue_without_polling_or_another_callback() {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -670,13 +878,16 @@ mod tests {
         let before = PairGate::default();
         assert!(before.admit());
         before.permissions_changed();
+        assert!(before.is_closed());
         assert!(!before.admit());
         before.revoke();
         assert!(!before.revoked_and_idle());
 
         let during = PairGate::default();
         during.record(|| {
+            assert!(!during.is_closed());
             during.revoke();
+            assert!(during.is_closed());
             assert!(!during.revoked_and_idle());
             true
         });
