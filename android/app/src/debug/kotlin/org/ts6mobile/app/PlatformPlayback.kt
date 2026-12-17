@@ -4,7 +4,10 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import java.util.concurrent.Executor
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit.MILLISECONDS
 
 internal interface PlatformPlaybackOutput {
     fun play()
@@ -26,16 +29,23 @@ internal class PlatformPlayback(
         var offset = 0
     }
 
-    private val ownedWorker = if (executor == null) Executors.newSingleThreadExecutor() else null
-    private val worker = executor ?: checkNotNull(ownedWorker)
+    private class Work(val recovery: Boolean = false) {
+        var claimed = false
+    }
+
+    private val ownedWorker = ThreadPoolExecutor(
+        1, 1, 0, MILLISECONDS, LinkedBlockingQueue(),
+        ThreadFactory { task -> Thread(task, "ts6-playback").apply { isDaemon = true } },
+    )
+    private val worker = executor ?: ownedWorker
     private val lock = Any()
     private var epoch = 0L
     private var pending: Frame? = null
     private var closed = false
-    private var workScheduled = false
+    private var scheduled: Work? = null
     private var drainRequested = false
 
-    // Only the scheduled worker touches these fields.
+    // The claimed worker owns these fields. Refusal can inspect output when no task has claimed it.
     private var output: PlatformPlaybackOutput? = null
     private var outputEpoch = 0L
     private var playing = false
@@ -67,12 +77,47 @@ internal class PlatformPlayback(
     }
 
     private inline fun requestWork(update: () -> Unit) {
-        synchronized(lock) {
+        val work = synchronized(lock) {
             update()
-            if (workScheduled) return
-            workScheduled = true
+            if (scheduled != null) return
+            Work().also { scheduled = it }
         }
-        worker.execute(::runWorker)
+        try {
+            worker.execute { runScheduled(work) }
+        } catch (_: RuntimeException) {
+            schedulingFailed()
+        }
+    }
+
+    private fun schedulingFailed() {
+        val cleanup = synchronized(lock) {
+            if (closed && scheduled == null) return
+            closed = true
+            pending = null
+            val current = scheduled
+            // A running task will observe closure. Replace a task that may only be queued.
+            if (current != null && (current.claimed || current.recovery)) return
+            if (output == null) {
+                scheduled = null
+                null
+            } else {
+                Work(recovery = true).also { scheduled = it }
+            }
+        }
+        if (cleanup == null) {
+            ownedWorker.shutdown()
+        } else {
+            // A live track already has an owned worker and its unbounded queue accepts cleanup.
+            ownedWorker.execute { runScheduled(cleanup) }
+        }
+    }
+
+    private fun runScheduled(work: Work) {
+        synchronized(lock) {
+            if (scheduled !== work || work.claimed) return
+            work.claimed = true
+        }
+        runWorker()
     }
 
     private fun runWorker() {
@@ -81,7 +126,7 @@ internal class PlatformPlayback(
                 if (closed) return@synchronized null
                 if (epoch != outputEpoch) return@synchronized epoch
                 if (!drainRequested) {
-                    workScheduled = false
+                    scheduled = null
                     return
                 }
                 drainRequested = false
@@ -90,7 +135,8 @@ internal class PlatformPlayback(
 
             if (requestedEpoch == null) {
                 releaseOutput()
-                ownedWorker?.shutdown()
+                synchronized(lock) { scheduled = null }
+                ownedWorker.shutdown()
                 return
             }
 
@@ -111,7 +157,11 @@ internal class PlatformPlayback(
             }
         } ?: return
 
-        val target = output ?: openOutput().also { output = it }
+        val target = output ?: run {
+            // Have independent cleanup available before opening a track on a supplied executor.
+            ownedWorker.prestartCoreThread()
+            openOutput().also { output = it }
+        }
         if (!playing) {
             if (synchronized(lock) { closed || epoch != frame.epoch }) return
             playing = true

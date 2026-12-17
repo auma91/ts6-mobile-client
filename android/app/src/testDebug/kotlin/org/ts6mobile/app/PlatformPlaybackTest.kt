@@ -4,8 +4,12 @@ import java.util.ArrayDeque
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.FutureTask
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.atomic.AtomicReference
+import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -13,6 +17,11 @@ class PlatformPlaybackTest {
     private val output = TestOutput()
     private val inlineWorker = Executor { it.run() }
     private val sink = PlatformPlayback(inlineWorker) { output }
+
+    @After
+    fun closePlayback() {
+        sink.close()
+    }
 
     @Test
     fun retainsOnePendingFrameAndResumesPartialWritesAtTheSampleOffset() {
@@ -111,6 +120,96 @@ class PlatformPlaybackTest {
         assertTrue(work.isEmpty())
     }
 
+    @Test(timeout = 10000)
+    fun rejectedFlushReleasesWithoutAnotherDrainAndInvalidatesAnyQueuedTask() {
+        for (queueBeforeRefusal in listOf(false, true)) {
+            val refused = TestOutput()
+            val caller = Thread.currentThread()
+            val discarding = CountDownLatch(1)
+            val finishDiscard = CountDownLatch(1)
+            val released = CountDownLatch(1)
+            refused.onDiscard = {
+                check(Thread.currentThread() !== caller)
+                discarding.countDown()
+                check(finishDiscard.await(5, SECONDS))
+            }
+            refused.onRelease = { released.countDown() }
+            val queued = ArrayDeque<Runnable>()
+            var submissions = 0
+            val sink = PlatformPlayback(Executor { task ->
+                if (++submissions == 1) {
+                    task.run()
+                } else {
+                    if (queueBeforeRefusal) queued.addLast(task)
+                    throw RejectedExecutionException("Flush refused")
+                }
+            }) { refused }
+
+            sink.offer(0, pcm(10))
+            sink.drain()
+            assertEquals(listOf("play", "write:10:0:960"), refused.events)
+            try {
+                sink.flush(1)
+                assertTrue(discarding.await(5, SECONDS))
+                queued.pollFirst()?.run()
+                sink.close()
+                sink.close()
+                sink.offer(1, pcm(20))
+                sink.flush(2)
+                sink.offer(2, pcm(30))
+            } finally {
+                finishDiscard.countDown()
+            }
+            assertTrue(released.await(5, SECONDS))
+            sink.drain()
+            assertEquals(listOf("play", "write:10:0:960", "discard", "release"), refused.events)
+            assertEquals(2, submissions)
+        }
+    }
+
+    @Test(timeout = 10000)
+    fun refusalAfterStartingFlushLetsTheRunningWorkerRelease() {
+        val discarding = CountDownLatch(1)
+        val finishDiscard = CountDownLatch(1)
+        val discarder = AtomicReference<Thread>()
+        val releaser = AtomicReference<Thread>()
+        output.onDiscard = {
+            discarder.set(Thread.currentThread())
+            discarding.countDown()
+            check(finishDiscard.await(5, SECONDS))
+        }
+        output.onRelease = { releaser.set(Thread.currentThread()) }
+        var submissions = 0
+        var flushTask: FutureTask<Unit>? = null
+        val sink = PlatformPlayback(Executor { task ->
+            if (++submissions == 1) {
+                task.run()
+            } else {
+                val started = FutureTask<Unit> { task.run() }
+                flushTask = started
+                Thread(started).apply { isDaemon = true }.start()
+                check(discarding.await(5, SECONDS))
+                throw RejectedExecutionException("Flush refused after starting")
+            }
+        }) { output }
+
+        sink.offer(0, pcm(10))
+        sink.drain()
+        try {
+            sink.flush(1)
+            sink.close()
+            sink.offer(1, pcm(20))
+            sink.drain()
+            assertEquals(listOf("play", "write:10:0:960", "discard"), output.events)
+        } finally {
+            finishDiscard.countDown()
+        }
+        checkNotNull(flushTask).get(5, SECONDS)
+        assertEquals(listOf("play", "write:10:0:960", "discard", "release"), output.events)
+        assertSame(discarder.get(), releaser.get())
+        assertEquals(2, submissions)
+    }
+
     @Test
     fun flushDuringStartFencesTheFinalWrite() {
         output.onPlay = { sink.flush(1) }
@@ -196,6 +295,7 @@ class PlatformPlaybackTest {
         var writeResult: (Int) -> Int = { it }
         var onPlay: () -> Unit = {}
         var onDiscard: () -> Unit = {}
+        var onRelease: () -> Unit = {}
 
         override fun play() {
             events.add("play")
@@ -214,6 +314,7 @@ class PlatformPlaybackTest {
 
         override fun release() {
             events.add("release")
+            onRelease()
         }
     }
 
