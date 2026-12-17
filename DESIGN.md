@@ -12,13 +12,25 @@ A person browsing a busy server should be able to tell where they are, who can h
 
 [Source reference index](docs/references/README.md) · [Feature availability](docs/product.md). These concepts assume a capable server and a verified media path. Never simulate a live capability. Names, artwork and colors are original samples, not a final brand.
 
+## Shared native design
+
+Design the task on iPhone first. Match the hierarchy, component shapes, density, labels, action positions and outcomes at equivalent widths on Android and iPad. Reuse native controls underneath custom styling. Respect safe areas, keyboard, system back gestures, accessibility settings, sharing, capture consent and system pickers. Return to the same draft and destination after a picker closes. Document material differences with the reason and comparable captures.
+
+[Shared tokens](design.tokens.json) define theme roles, type, spacing, radii, sizes, targets and motion. Use logical points or dp for geometry, scalable system styles or sp for text, numeric font weights and milliseconds for duration. Rows can grow. Reserve decorative lines for separation and use a labeled shape with sufficient contrast for essential state. Keep elevation flat except for transient sheets. Artwork can use illustration colors independently of the controls.
+
+Edit the JSON, run `python scripts/design_tokens.py --write`, then `python scripts/design_tokens.py`. Commit the generated Compose theme in the same change. Repository checks reject stale output, low-contrast text pairs and undersized targets. At Mac integration map the same roles to SwiftUI and UIKit and verify with matched captures. No Apple implementation on Windows.
+
+For any additional screen, present its ID, revision, entry, main action and return path. Record explicit owner approval on the linked issue before implementation. A journey vote covers navigation. Keep proposals, raw feedback and private captures outside Git. Existing approved components can receive routine fixes without reopening their design.
+
 ## Navigation and composition
 
-- Phone opens to recent conversations or the last server. First launch offers Connect by address and Create identity with a clear local-storage explanation. No account wall. After a restart show disconnected state. Never silently reopen microphone or capture.
+- Restore the last destination, including a channel conversation or private inbox, when still available. Fall back to recent conversations. First launch offers address or invite, nickname and an explained local identity default with an import option. Keep account setup optional. After a restart show disconnected state. Never silently reopen microphone or capture.
 - At the root, a 64-unit rail holds Messages, grouped bookmarks, current connection marker, unread counts and Add. A server opens its last location. Preserve independent selection, search and scroll per server. In the initial milestone with one foreground server, switching while connected offers Cancel or Disconnect and switch, with sharing and transfer consequences. With multi-server parity, switching preserves existing connections. The user deliberately selects one transmit target. Keep chat, sharing and voice scoped to the intended server.
 - Main pane has server name, search, collapsible actual hierarchy, server chat, channel names, lock/talk/occupancy hints and indented members. Preserve nested groups, order and meaningful spacers. Provide a breadcrumb and flatten excessive indentation after three levels. Distinguish selected from connected. A text-only group only appears when supported.
 - Tap a channel to inspect. Show its path, visible people or an honest empty, hidden or loading state, passwords and denial reasons. A sheet offers **Join muted**, a mic preference and available chat. Treat server auto-placement as joined for listeners. Indicate actual location even before the user moves. Leaving a channel may require moving to a default channel or disconnecting. Name the real action.
-- Chat pushes full width on phones. Show destination, members, search, chronological grouped messages, sender, time, unread divider, jump to latest and a keyboard-safe composer. Preserve scroll while reading. Long-press or the visible message menu opens Copy, local actions and supported server actions. Show pending, accepted, uncertain and failed sends. Never imply delivery or history the server cannot provide. A file picker names the destination and quota before upload.
+- Chat pushes full width on phones. Show destination, members, search, chronological grouped messages, sender, time, unread divider, jump to latest and a keyboard-safe composer. Preserve scroll while reading. Long-press or the visible message menu opens Copy, local actions and supported server actions. Show pending, accepted, uncertain and failed sends. Never imply delivery or history the server cannot provide. Open attachments from the composer. Keep removable previews, progress and retry with the draft or message. Name the destination and any known quota before upload. Distinguish a channel file from a message attachment.
+- Open server actions from its name and channel details from the chat header. Lead with visible members. Show files, media, links, pins or threads only with supported data and access. Keep direct invites separate from moderator actions. Use a native share sheet for valid invitations and never add credentials or invented expiration dates.
+- Recover in place after a connection drop. Keep drafts, mark stale state, cancel transmission, offer Cancel retry and verify the destination again. Disconnect is a direct action. Explain consequences before interrupting an active share or transfer. Reopening the app never restores capture.
 - Self opens a profile sheet. Banner, avatar, nickname, group and presence lead to Edit, Identities and Settings. Clearly separate server-visible changes from device-only choices. Settings search finds audio, voice mode, output, sharing, appearance, notifications, accessibility, storage, privacy and diagnostics. No store tabs. Activity, if enabled, shows only chosen local recents.
 - At regular iPad width keep the rail, resizable tree (target 280–340 pt) and conversation or stage side by side. A trailing inspector shows members or files when space permits. Collapse the inspector first, then the tree. In Split View use phone navigation if the conversation would fall below 340 pt. Preserve selection, composer and one active call across resizing. Support keyboard focus, Escape to dismiss, search shortcut and pointer menus.
 
@@ -40,7 +52,7 @@ Review the same active call full screen, minimized above a draft with the keyboa
 | --- | --- | --- |
 | Rail / canvas / raised | `#0F1119` / `#151821` / `#222732` | Flat lists, fine separators, elevation for transient sheets |
 | Primary / secondary text | `#F6F6FA` / `#AAB2C4` | Names and content / metadata |
-| Apricot | `#FFB590` | Primary action with rail-colored ink, selected row marker |
+| Apricot | `#FFB590` | Primary action with onAccent ink, selected row marker |
 | Mint | `#75E6C2` | Confirmed voice and speaking plus a shape and label |
 | Rose | `#FF9099` | Mic off and stop text on dark. White handset on `#BD3647` for leave |
 

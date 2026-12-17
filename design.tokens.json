@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "palette": {
+    "night": {
+      "rail": "#0F1119", "canvas": "#151821", "raised": "#222732", "field": "#1C202B",
+      "ink": "#F6F6FA", "secondary": "#AAB2C4", "line": "#363C4A",
+      "accent": "#FFB590", "onAccent": "#26160E", "live": "#75E6C2",
+      "danger": "#FF9099", "leave": "#BD3647", "onLeave": "#FFFFFF"
+    },
+    "day": {
+      "rail": "#EDEEF3", "canvas": "#FFFFFF", "raised": "#F5F3F6", "field": "#F0EFF3",
+      "ink": "#191D28", "secondary": "#535C70", "line": "#D8DBE4",
+      "accent": "#933D19", "onAccent": "#FFFFFF", "live": "#06654C",
+      "danger": "#A02237", "leave": "#BD3647", "onLeave": "#FFFFFF"
+    }
+  },
+  "type": {
+    "headlineSmall": {"size": 24, "line": 30, "weight": 600},
+    "titleLarge": {"size": 21, "line": 27, "weight": 600},
+    "titleMedium": {"size": 16, "line": 22, "weight": 600},
+    "bodyLarge": {"size": 16, "line": 23, "weight": 400},
+    "bodyMedium": {"size": 14, "line": 20, "weight": 400},
+    "labelLarge": {"size": 14, "line": 19, "weight": 600},
+    "labelMedium": {"size": 12, "line": 17, "weight": 600}
+  },
+  "space": {"unit": 4, "compact": 8, "related": 12, "margin": 16, "section": 24},
+  "radius": {"control": 14, "sheet": 28},
+  "size": {"rail": 64, "roomRow": 48, "inboxRow": 64, "icon": 22, "stroke": 2},
+  "target": {"android": 48, "apple": 44},
+  "motionMs": {"press": 120, "navigate": 200, "sheet": 260, "reduced": 0}
+}

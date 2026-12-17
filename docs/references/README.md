@@ -1,6 +1,6 @@
 # Reference library
 
-The owner supplied six images followed by three call screens. The nine unmodified JPEGs live in `docs/references/originals/` in the original Windows checkout. Git ignores them because the screenshots expose identities, conversation previews and server names. Never use the originals as test data, shipped graphics or public PR evidence. Transfer privately with the owner's files at handoff, verify SHA-256 against the Windows copies and preserve the ignore rule. A clean clone contains the index, original concept boards and [redrawn architecture](../architecture.md).
+The owner supplied six initial images, three call screens and three messaging references. The twelve unmodified JPEGs live in `docs/references/originals/` in the original Windows checkout. Git ignores them because the screenshots expose identities, conversation previews and server names. Never use the originals as test data, shipped graphics or public PR evidence. Transfer privately with the owner's files at handoff, verify SHA-256 against the Windows copies and preserve the ignore rule. A clean clone contains the index, original concept boards and [redrawn architecture](../architecture.md).
 
 | Local JPEG | Design information to preserve |
 | --- | --- |
@@ -13,6 +13,9 @@ The owner supplied six images followed by three call screens. The nine unmodifie
 | 07-join.jpg | Collapsible channel browser stays visible above an empty or populated join sheet |
 | 08-voice.jpg | Expanded speaker stage, route, invite, chat, camera, mic, share, reactions and leave |
 | 09-minimized.jpg | Live tile over navigation, inline member, mute state, call duration and persistent return path |
+| 10-attachments.jpg | Inline image and document previews, individual removal, picker below the composer |
+| 11-invite.jpg | Invite sheet with native sharing, copyable link and optional recipient search |
+| 12-details.jpg | Tap the channel name for grouped members and accessible content tabs |
 
 [Voice storyboard](voice.svg) · [Screen sharing storyboard](sharing.svg) · [Identity storyboard](identity.svg) · [Design decisions](../../DESIGN.md)
 
