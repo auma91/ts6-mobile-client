@@ -8,13 +8,15 @@ Run from the trusted primary checkout root with `scripts/run_pstack.py`. Check `
 
 ## Windows worker pool
 
-One coordinator owns the count across all worktrees. Include pending launches, active writers, independent reviewers and nested workers. A coordinator that writes counts as a writer. Recount at dispatch and completion, reserve before launching, and release only after confirming completion. No duplicate work or overlapping file ownership. Continue the current Windows session without a restart. The running CLI keeps its original per-session limit. Use existing independent worktree sessions within the shared allowance.
+Session 3 owns the global count across both teams and all worktrees. Include pending launches, active writers, independent reviewers and nested workers. A coordinator that writes counts as a writer. Recount at dispatch and completion, reserve before launching, and release only after confirming completion. No duplicate work or overlapping file ownership. Continue the current Windows session without a restart. The running CLI keeps its original per-session limit. Use existing independent worktree sessions within the shared allowance.
 
 Use the [capacity calculator](../scripts/worker_pool.py) on completion, blocker changes and before dispatch. Refill free slots immediately with independent work. Count only unassigned, unblocked tasks with distinct file ownership. Count one review per change, run it alongside CI and keep merging serially. Complex work is the eligible subset of ready coding. Count all running builds separately.
 
-Session 3 leads Rust and owns the shared queue. Assign a hands-on Android lead to the Kotlin adapter and app lifecycle. Agree on the smallest shared interface and one owner for each contract change before splitting work. Use PStack's architecture playbook for unresolved boundaries and swarm playbook for independent branches. Give each worker an issue, file scope, observable outcome and focused check. Both leads draw from the same pool. Only Session 3 admits workers and merges.
+Two GPT-6.3 Astra High coordinators run Windows delivery. Session 3 owns Rust, the shared binding contract, global capacity, independent reviews and protected merges. The Android coordinator owns Kotlin integration, Compose and device verification. It dispatches verified Sol High writers within its reservation and hands off tested draft PRs to Session 3. Keep one owner per interface. Use PStack architect for unresolved boundaries and swarm for independent branches. Give each writer an issue, file scope, observable outcome and focused check.
 
-Start with two Rust and two Android writers when ready. As capacity grows, aim for three on each side and two flexible review or verification slots. Reassign unused capacity to ready work and prioritize due reviews at any pool size. Keep Rust moving during Android builds. Serialize emulator use, batch related checks and release only agent-owned instances. Resample capacity afterwards.
+Session 3 reserves capacity before Android dispatch. Count a reserved slot once, including when filled. Hold the slot for that team, but count a live worker only after launch. Keep due reviews moving. With four slots aim for two writers per team if no reviews are due. At eight aim for three per team and two flexible review or verification slots. Return unused capacity promptly. Both teams observe the lower host and ramp limits. Reserve at most two heavy builds across teams and hand over the single emulator explicitly.
+
+Each coordinator updates only its own ignored note in the primary checkout, `.tools/windows-rust-lead.md` or `.tools/windows-android-lead.md`. Read the other note on assignment, build handover and completion. Record current reservations, owners, branches, next dependency and any ready draft with its head, base and checks. Confirm released slots before reuse. After an interruption reconcile actual workers, worktrees and PRs before reassigning anything. Keep durable outcomes on the relevant issue.
 
 Prepare native UI and adapters in parallel with the transport. Test a muted connection, real channels and members, disconnect and fresh reconnect together first. Keep preview, local two-client, stock-peer and device evidence distinct. Apply issue dependencies to final integration and record [handoff readiness](verification.md#shared-engine-handoff-readiness) on #2 before switching machines.
 
@@ -24,7 +26,7 @@ Avoid a standing workflow coordinator. If repeated delays are measurable, use at
 python scripts/worker_pool.py --writers 2 --reviewers 2 --ready 4 --reviews-due 0 --astra-writers 0 --complex-ready 1 --builds 1 --clean-batches 4 --failures 0 --verified --astra-verified
 ```
 
-Only set verification flags after confirming routing and sandbox. This reports admission limits. The coordinator dispatches the actual work. Prioritize reviews, then fill only useful independent slots. Start at four, allow six after two clean batches and eight after four. Count prior confirmed batches in the same session. On overload reset the clean count and wait for the reported backoff. Recheck routing before resuming. A failed guard or sandbox check stops new work.
+Only set verification flags after confirming routing and sandbox. This reports admission limits. Each coordinator dispatches within the shared allocation. Prioritize reviews, then fill only useful independent slots. Start at four, allow six after two clean batches and eight after four. Count prior confirmed batches in the same session. On overload reset the clean count and wait for the reported backoff. Recheck routing before resuming. A failed guard or sandbox check stops new work.
 
 Windows samples CPU, available RAM and free checkout space. At 60%, 75% and 90% CPU, or under 12, 8 and 4 GiB available RAM, reduce the ceiling to six, four and zero new admissions respectively. The same limits apply below 40, 20 and 10 GiB free disk. Use the lowest limit. Without host readings cap at four. Limit heavy local builds to two across all workers and never terminate running work to shrink the pool.
 
@@ -38,7 +40,7 @@ If Astra is unavailable, confirm that its writer has stopped or never started. P
 
 ## Upstream role overrides
 
-For Windows Session 3, use High for every implementation and independent review. Apply the role defaults below to other work.
+Both Windows teams use High for every implementation and independent review, including swarm assignments. This overrides the role defaults below for those tasks.
 
 This table overrides every row of PStack’s `plugins/pstack/models.json` for this repository. The Codex port’s `setup-pstack` ordinarily writes user-level instructions, so the repo instructions and native agent configuration carry the policy here.
 
