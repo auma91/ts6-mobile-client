@@ -21,7 +21,7 @@ On December 16, 2026, separate experimental Android builds on an API 37 x86_64 e
 
 - [Muted entry and reconnect](https://github.com/auma91/ts6-mobile-client/issues/10#issuecomment-7795667135) showed the current channel and own placement. Stop cleared the roster before a fresh connection.
 - [Two-way channel chat](https://github.com/auma91/ts6-mobile-client/issues/12#issuecomment-7797592706) delivered distinct messages in each direction between Android and a Windows Rust peer.
-- [Generated speech](https://github.com/auma91/ts6-mobile-client/issues/13#issuecomment-7799065398) passed in both directions. Windows consumed all 228 frames. Android recognized the phrase and confirmed at least 216 of 227 matches. Both sides released push-to-talk and restored mute.
+- [Generated speech](https://github.com/auma91/ts6-mobile-client/issues/13#issuecomment-7799065398) passed in both directions. Windows consumed all 228 frames. Android matched the expected phrase’s energy envelope and verified at least 216 of 227 expected frames. Both sides released push-to-talk and restored mute.
 
 These results apply to the individual test builds. Physical audio, stock-client interoperability, TS3 and release readiness require separate [verification](verification.md).
 
