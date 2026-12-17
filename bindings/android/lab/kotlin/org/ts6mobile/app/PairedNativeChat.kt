@@ -1,7 +1,6 @@
 package org.ts6mobile.app
 
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import org.ts6mobile.app.NativeSessionPort.CloseResult
@@ -54,10 +53,10 @@ internal class PairedNativeChat private constructor(
     internal class Handle(val attempt: AttemptInterface, val destroy: () -> Unit)
 
     private enum class Reply { Pending, Verified, Uncertain, Taken }
+    private enum class NativeOutcome { Ended, Verified, Unexpected }
 
     private val lock = Any()
     private val sendGate = ReentrantLock()
-    private val sendFinished = CountDownLatch(1)
     private val stopGate = ReentrantLock()
     private val startup = CompletableFuture<Boolean>()
     private val stopSignal = CompletableFuture<Unit>()
@@ -105,21 +104,18 @@ internal class PairedNativeChat private constructor(
                 projection = projection.copy(admission = admission.copy(requestId = null))
                 active.attempt
             }
-            try {
-                if (isCancelled()) return false
-                val sent = bindingResult { native.requestChat(AndroidChallenge) }
-                    ?: throw IllegalStateException("Paired chat send outcome uncertain")
-                synchronized(lock) { accepted = sent && !cancelled }
-                return sent
-            } finally {
-                sendFinished.countDown()
-            }
+            if (isCancelled()) return false
+            val sent = bindingResult { native.requestChat(AndroidChallenge) }
+                ?: throw IllegalStateException("Paired chat send outcome uncertain")
+            synchronized(lock) { accepted = sent && !cancelled }
+            return sent
         } finally {
             sendGate.unlock()
         }
     }
 
     override fun takeChannel(): String? = synchronized(lock) {
+        if (!accepted) return null
         when (reply) {
             Reply.Pending, Reply.Taken -> null
             Reply.Verified -> {
@@ -139,7 +135,6 @@ internal class PairedNativeChat private constructor(
             cancelled = true
             projection = disconnected()
             reply = Reply.Taken
-            sendFinished.countDown()
         }
         stopSignal.complete(Unit)
     }
@@ -175,9 +170,7 @@ internal class PairedNativeChat private constructor(
                 if (cancelled) return
                 projection = ready
             }
-            receive(active.attempt)
-            // Keep the admitted projection available for polling while the native attempt lives.
-            awaitNaturalEnd = true
+            awaitNaturalEnd = awaitOutcome(active.attempt)
         } catch (_: Exception) {
             // Retire any attached attempt even when a harness callback fails.
         } catch (_: LinkageError) {
@@ -236,12 +229,24 @@ internal class PairedNativeChat private constructor(
         return LabChannelChat.Current(session, true, LabChannelChat.Admission(placement, requestId))
     }
 
-    private fun receive(native: AttemptInterface) {
-        sendFinished.await()
-        if (!synchronized(lock) { accepted && !cancelled }) return
-        val verified = bindingResult { native.awaitVerifiedChat() } == WindowsReply
+    private fun awaitOutcome(native: AttemptInterface): Boolean {
+        // Native can end or revoke the grant before Kotlin starts a send.
+        val outcome = bindingResult {
+            when (native.awaitVerifiedChat()) {
+                null -> NativeOutcome.Ended
+                WindowsReply -> NativeOutcome.Verified
+                else -> NativeOutcome.Unexpected
+            }
+        }
         synchronized(lock) {
-            if (!cancelled) reply = if (verified) Reply.Verified else Reply.Uncertain
+            val admission = projection.admission ?: return true // Stop already signalled.
+            val sendClaimed = admission.requestId == null
+            val verified = outcome == NativeOutcome.Verified
+            if (!sendClaimed || !verified) projection = disconnected()
+            // The send may still be in flight. takeChannel also requires local acceptance.
+            if (sendClaimed) reply = if (verified) Reply.Verified else Reply.Uncertain
+            // An ended outcome needs only the native join. Invalid outcomes need Stop.
+            return outcome == NativeOutcome.Ended || (sendClaimed && verified)
         }
     }
 

@@ -120,8 +120,11 @@ class PairedNativeChatTest {
         val replies = listOf<FakeAttempt.() -> String?>(
             { null }, { Challenge }, { throw UnsatisfiedLinkError() },
         )
-        for (receive in replies) {
-            val native = FakeAttempt(receive = receive)
+        for (readReply in replies) {
+            val native = FakeAttempt(receive = {
+                replyAfterSend()
+                readReply(this)
+            })
             Fixture(native).use { fixture ->
                 fixture.admitted()
                 assertTrue(fixture.owner.sendChannel(Challenge))
@@ -135,7 +138,7 @@ class PairedNativeChatTest {
     }
 
     @Test
-    fun refusalAndUncertainSendBothConsumeTheGrantWithoutStartingAReplyWait() {
+    fun refusalAndUncertainSendBothConsumeTheGrantWithoutExposingAReply() {
         for (throws in listOf(false, true)) {
             val native = FakeAttempt(send = {
                 if (throws) throw UnsatisfiedLinkError()
@@ -149,11 +152,46 @@ class PairedNativeChatTest {
                     assertFalse(fixture.owner.sendChannel(Challenge))
                 }
                 native.waitingForEnd.awaitSignal()
-                assertNull(fixture.owner.current().admission?.requestId)
+                assertNull(fixture.owner.current().admission)
                 assertFalse(fixture.owner.sendChannel(Challenge))
                 assertNull(fixture.owner.takeChannel())
                 assertEquals(1, native.sends.get())
-                assertEquals(0, native.replyReads.get())
+                assertEquals(1, native.replyReads.get())
+            }
+        }
+    }
+
+    @Test
+    fun nativeOutcomeBeforeSendWithdrawsAdmissionAndRetiresWithoutUserStop() {
+        for (outcome in listOf(null, Reply)) {
+            val receiving = Gate()
+            val ending = Gate()
+            val native = FakeAttempt(
+                receive = { receiving.hold(); outcome },
+                end = { ending.hold(); End.FAILED },
+            )
+            Fixture(native).use { fixture ->
+                try {
+                    receiving.entered.awaitSignal()
+                    assertEquals(Request, fixture.owner.current().admission?.requestId)
+
+                    receiving.release.countDown()
+                    ending.entered.awaitSignal()
+                    assertNull(fixture.owner.current().admission)
+                    assertNull(fixture.owner.takeChannel())
+                    assertEquals(0, native.sends.get())
+                    assertEquals(if (outcome == null) 0 else 1, native.stops.get())
+                    assertEquals(0, native.disposals.get())
+
+                    ending.release.countDown()
+                    assertEquals(CloseResult.FAILED, fixture.retired.get(5, SECONDS))
+                    assertEquals(1, native.replyReads.get())
+                    assertEquals(1, native.endReads.get())
+                    assertEquals(1, native.disposals.get())
+                } finally {
+                    receiving.release.countDown()
+                    ending.release.countDown()
+                }
             }
         }
     }
@@ -283,7 +321,10 @@ class PairedNativeChatTest {
             val native = FakeAttempt(
                 readProof = { if (wait == "proof") holdUntilStop(entered); proof },
                 ready = { if (wait == "ready") holdUntilStop(entered); chatReady() },
-                receive = { if (wait == "reply") holdUntilStop(entered); Reply },
+                receive = {
+                    if (wait == "reply") holdUntilStop(entered)
+                    replyAfterSend()
+                },
                 end = { if (wait == "end") holdUntilStop(entered); End.STOPPED },
             )
             Fixture(native).use { fixture ->
@@ -309,10 +350,15 @@ class PairedNativeChatTest {
     @Test
     fun stopCanWakeAnInFlightSendAndCannotRaceDisposal() {
         val sending = CountDownLatch(1)
+        val sendFinishing = Gate()
         val stop = Gate()
         val disposing = Gate()
         val native = FakeAttempt(
-            send = { holdUntilStop(sending); true },
+            send = {
+                holdUntilStop(sending)
+                sendFinishing.hold()
+                true
+            },
             stop = { stop.hold() },
             destroy = { disposing.hold() },
         )
@@ -324,6 +370,10 @@ class PairedNativeChatTest {
                 sending.awaitSignal()
                 fixture.owner.close()
                 stop.entered.awaitSignal()
+                sendFinishing.entered.awaitSignal()
+                assertEquals(0, native.endReads.get())
+                assertEquals(0, native.disposals.get())
+                sendFinishing.release.countDown()
                 assertTrue(sent.get(5, SECONDS))
                 native.waitingForEnd.awaitSignal()
                 assertEquals(0, native.disposals.get())
@@ -331,11 +381,13 @@ class PairedNativeChatTest {
                 disposing.entered.awaitSignal()
                 fixture.owner.close()
                 assertEquals(1, native.stops.get())
-                assertEquals(0, native.replyReads.get())
+                assertEquals(1, native.replyReads.get())
+                assertNull(fixture.owner.takeChannel())
                 assertFalse(fixture.retired.isDone)
                 disposing.release.countDown()
                 assertEquals(CloseResult.STOPPED, fixture.retired.get(5, SECONDS))
             } finally {
+                sendFinishing.release.countDown()
                 stop.release.countDown()
                 disposing.release.countDown()
             }
@@ -447,13 +499,14 @@ class PairedNativeChatTest {
         private val bind: () -> Boolean = { true },
         private val ready: FakeAttempt.() -> ChatReady? = { chatReady() },
         private val send: FakeAttempt.() -> Boolean = { true },
-        private val receive: FakeAttempt.() -> String? = { Reply },
+        private val receive: FakeAttempt.() -> String? = { replyAfterSend() },
         private val end: FakeAttempt.() -> End = { stopped.awaitSignal(); End.STOPPED },
         private val stop: FakeAttempt.() -> Unit = {},
         private val destroy: FakeAttempt.() -> Unit = {},
         val proof: ByteArray = ByteArray(ProofBytes) { 3 },
     ) : AttemptInterface {
         val stopped = CountDownLatch(1)
+        private val sendResult = CompletableFuture<Boolean>()
         val waitingForEnd = CountDownLatch(1)
         val proofReads = AtomicInteger()
         val binds = AtomicInteger()
@@ -489,7 +542,11 @@ class PairedNativeChatTest {
         override fun requestChat(text: String): Boolean {
             sends.incrementAndGet()
             assertEquals(Challenge, text)
-            return send()
+            try {
+                return send().also { sendResult.complete(it) }
+            } finally {
+                sendResult.complete(false)
+            }
         }
 
         override fun awaitVerifiedChat(): String? {
@@ -500,6 +557,7 @@ class PairedNativeChatTest {
         override fun requestStop() {
             stops.incrementAndGet()
             stopped.countDown()
+            sendResult.complete(false)
             stop()
         }
 
@@ -508,6 +566,8 @@ class PairedNativeChatTest {
             waitingForEnd.countDown()
             return end()
         }
+
+        fun replyAfterSend(): String? = if (sendResult.get(5, SECONDS)) Reply else null
 
         fun holdUntilStop(entered: CountDownLatch) {
             entered.countDown()
