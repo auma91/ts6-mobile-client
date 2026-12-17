@@ -49,12 +49,12 @@ Run the following journeys against an official desktop peer. For any direct comp
 
 ### Shared engine handoff readiness
 
-Keep the Android limit in place until the shared Rust client is substantially complete and ready for the Mac phase. Record both outcomes on [the Windows milestone](https://github.com/auma91/ts6-mobile-client/issues/2).
+Run Android work throughout Windows development. Require both results below before switching to Mac. Record both outcomes on [the Windows milestone](https://github.com/auma91/ts6-mobile-client/issues/2).
 
 1. On the owner's authorized server, demonstrate truthful client identification, authenticated login, populated channels and members, a muted join, text and intelligible voice in both directions with a consenting stock peer, reconnect and clean disconnect. Redact secrets and identifying details. Record TS3 compatibility and TS6 features separately.
 2. Verify the reviewed Rust changes are integrated into protected master and reproducible from a clean checkout. Reconcile remaining Windows work against the product and release gates, then update the handoff with current evidence. Keep all unmet Android release gates open.
 
-When external access blocks a step, report the precise gap and continue independent Windows work. If no independent work remains, report the block and retain the cap. The earlier preview, a mock peer or a successful CI run alone cannot complete this handoff.
+When external access blocks a step, report the precise gap and continue independent Windows work. If no independent work remains, report the block and leave the handoff open. The earlier preview, a mock peer or a successful CI run alone cannot complete this handoff.
 
 **Handoff.** Record exact pushed SHA, clean worktree, issue and commit links, toolchain pins, lockfiles, fixture digests, generated-binding recipe, matrix, Android artifact hash, failures and next unblocked work. Transfer private originals separately with consent. No signing secrets or personal data in Git. A preview handoff preserves failed gates. On a fresh Mac clone repeat [bootstrap](macos-setup.md), routing check and locked Rust replay. Compare snapshot digests before Apple work.
 

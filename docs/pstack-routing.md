@@ -12,9 +12,11 @@ One coordinator owns the count across all worktrees. Include pending launches, a
 
 Use the [capacity calculator](../scripts/worker_pool.py) on completion, blocker changes and before dispatch. Refill free slots immediately with independent work. Count only unassigned, unblocked tasks with distinct file ownership. Count one review per change, run it alongside CI and keep merging serially. Complex work is the eligible subset of ready coding. Count all running builds separately.
 
-Pause Android frontend work across all worktrees. Allocate zero workers to UI development, demo polish, UI review and emulator layout testing until the Rust client meets every requirement in [step 1 of shared engine handoff readiness](verification.md#shared-engine-handoff-readiness), including truthful client identification on the authorized server. Record the redacted live proof on #2. Before that proof use at most one Android-specific worker, solely for essential shared engine validation. Routine automated CI remains required.
+Session 3 leads Rust and owns the shared queue. Assign a hands-on Android lead to the Kotlin adapter and app lifecycle. Agree on the smallest shared interface and one owner for each contract change before splitting work. Use PStack's architecture playbook for unresolved boundaries and swarm playbook for independent branches. Give each worker an issue, file scope, observable outcome and focused check. Both leads draw from the same pool. Only Session 3 admits workers and merges.
 
-After that proof resume native integration under the same one-worker cap, including reviews. Expand Android only once [shared engine handoff readiness](verification.md#shared-engine-handoff-readiness) is recorded on #2. Continue shared Rust work throughout. Keep emulator use serial even after the Android limit expands. Batch emulator tests and release only agent-owned emulator instances when the batch ends. Resample capacity afterwards.
+Start with two Rust and two Android writers when ready. As capacity grows, aim for three on each side and two flexible review or verification slots. Reassign unused capacity to ready work and prioritize due reviews at any pool size. Keep Rust moving during Android builds. Serialize emulator use, batch related checks and release only agent-owned instances. Resample capacity afterwards.
+
+Prepare native UI and adapters in parallel with the transport. Test a muted connection, real channels and members, disconnect and fresh reconnect together first. Keep preview, local two-client, stock-peer and device evidence distinct. Apply issue dependencies to final integration and record [handoff readiness](verification.md#shared-engine-handoff-readiness) on #2 before switching machines.
 
 Avoid a standing workflow coordinator. If repeated delays are measurable, use at most one otherwise free Sol slot for a bounded improvement. Measure the same workload before and after, preserve every check and return the slot to product work. Never delay a ready feature or review to tune scheduling.
 
@@ -24,7 +26,7 @@ python scripts/worker_pool.py --writers 2 --reviewers 2 --ready 4 --reviews-due 
 
 Only set verification flags after confirming routing and sandbox. This reports admission limits. The coordinator dispatches the actual work. Prioritize reviews, then fill only useful independent slots. Start at four, allow six after two clean batches and eight after four. Count prior confirmed batches in the same session. On overload reset the clean count and wait for the reported backoff. Recheck routing before resuming. A failed guard or sandbox check stops new work.
 
-Windows samples CPU, available RAM and free checkout space. At 60%, 75% and 90% CPU, or under 12, 8 and 4 GiB available RAM, reduce the ceiling to six, four and zero new admissions respectively. The same limits apply below 40, 20 and 10 GiB free disk. Use the lowest limit. Without host readings cap at four. Limit heavy local builds to two across all workers, count Android code, builds, emulator checks and review against the current Android limit, and never terminate running work to shrink the pool.
+Windows samples CPU, available RAM and free checkout space. At 60%, 75% and 90% CPU, or under 12, 8 and 4 GiB available RAM, reduce the ceiling to six, four and zero new admissions respectively. The same limits apply below 40, 20 and 10 GiB free disk. Use the lowest limit. Without host readings cap at four. Limit heavy local builds to two across all workers and never terminate running work to shrink the pool.
 
 ### Direct coding sessions
 
