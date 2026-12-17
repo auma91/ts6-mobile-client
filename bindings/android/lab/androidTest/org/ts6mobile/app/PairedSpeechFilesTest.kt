@@ -23,6 +23,17 @@ import org.ts6mobile.app.PairedSpeechFiles.Exchange
 @RunWith(AndroidJUnit4::class)
 class PairedSpeechFilesTest {
     @Test
+    fun expiryDuringWipeWithholdsTheInput() = fixture { root, _ ->
+        val owner = Files.write(root.resolve("owner.bin"), byteArrayOf(1, 2))
+        val files = PairedSpeechFiles(root.parent, 1L) { if (Files.exists(owner)) 0L else 1L }
+        Files.newInputStream(owner).use { input ->
+            assertTrue(runCatching { files.takeOwner() }.exceptionOrNull() is IllegalStateException)
+            assertArrayEquals(ByteArray(2), input.readBytes())
+        }
+        assertFalse(Files.exists(owner))
+    }
+
+    @Test
     fun consumesAndWipesBoundedInputs() = fixture { root, files ->
         val record = Files.write(root.resolve("owner.bin"), byteArrayOf(1, -2, 3))
         val staged = ByteArray(871_592) { 1 }
