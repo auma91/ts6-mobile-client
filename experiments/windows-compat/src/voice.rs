@@ -12,7 +12,7 @@ use ts6_session::ChannelId;
 use ts6_session::{
     control::Control,
     ports::{AudioSource, Clock, Transport},
-    roster::{MemberId, Roster},
+    roster::{MemberId, Membership, Roster},
 };
 use tsclient_rs::{
     Client, ClientInfo, ClientStatus, ClientType, Codec, Event, MAX_VOICE_FRAME_SIZE, ViewStatus,
@@ -77,6 +77,7 @@ impl Scope {
 }
 
 struct Speaker {
+    member: MemberId,
     slot: NonZeroU16,
     uid: Zeroizing<String>,
 }
@@ -153,13 +154,7 @@ impl Active {
             return None;
         }
         if route == Route::Whisper
-            && (members.members.get(&grant.local.member)?.channel != grant.room
-                || members
-                    .members
-                    .values()
-                    .filter(|member| member.channel == grant.room)
-                    .count()
-                    != 2
+            && (!project_pair(&members, grant.room, grant.local.member, peer)
                 || !matches_pair(
                     &client.clients_in(grant.room.get()),
                     grant.room,
@@ -181,6 +176,7 @@ impl Active {
             local: grant.local,
             whisper_local_uid: (route == Route::Whisper).then_some(local_uid),
             speaker: Speaker {
+                member: peer,
                 slot: grant.slot,
                 uid: Zeroizing::new(grant.uid.to_owned()),
             },
@@ -251,6 +247,22 @@ fn matches_client(row: &ClientInfo, room: ChannelId, slot: NonZeroU16, uid: &str
         && row.uid.as_deref() == Some(uid)
 }
 
+fn project_pair(view: &Membership<'_>, room: ChannelId, local: MemberId, peer: MemberId) -> bool {
+    view.local == local
+        && local != peer
+        && [local, peer].into_iter().all(|id| {
+            view.members
+                .get(&id)
+                .is_some_and(|row| row.id == id && row.channel == room)
+        })
+        && view
+            .members
+            .values()
+            .filter(|row| row.channel == room)
+            .count()
+            == 2
+}
+
 fn matches_pair(
     rows: &[ClientInfo],
     room: ChannelId,
@@ -259,8 +271,13 @@ fn matches_pair(
     rows.len() == 2
         && local.0 != speaker.0
         && local.1 != speaker.1
-        && [local, speaker].into_iter().all(|(slot, uid)| {
-            !uid.is_empty() && rows.iter().any(|row| matches_client(row, room, slot, uid))
+        && !local.1.is_empty()
+        && !speaker.1.is_empty()
+        && rows.iter().any(|row| {
+            matches_client(row, room, local.0, local.1) && row.output_muted == Some(false)
+        })
+        && rows.iter().any(|row| {
+            matches_client(row, room, speaker.0, speaker.1) && row.input_muted == Some(false)
         })
 }
 
@@ -644,6 +661,19 @@ impl<'client> VoiceBridge<'client> {
                     .map(|r| r.scope())
                     .ok()
                     != Some(active.project)
+                || (active.whisper_local_uid.is_some()
+                    && !roster
+                        .snapshot(control)
+                        .ok()
+                        .and_then(|view| view.membership)
+                        .is_some_and(|members| {
+                            project_pair(
+                                &members,
+                                scope.room,
+                                active.local.member,
+                                active.speaker.member,
+                            )
+                        }))
                 || !active.sdk_members_match(self.client)
                 || !scope.is_current(self.client)
                 || active.whisper_gate_closed(&self.state.gate)
@@ -694,6 +724,8 @@ mod tests {
             r#type: ClientType::Voice as i32,
             channel_id: room.get(),
             uid: Some(uid.into()),
+            input_muted: Some(false),
+            output_muted: Some(false),
             ..Default::default()
         };
         let me = row(local, "listener");
@@ -703,6 +735,14 @@ mod tests {
         };
         assert!(accepts(&[me.clone(), speaker.clone()]));
         assert!(accepts(&[speaker.clone(), me.clone()]));
+        for muted in [None, Some(true)] {
+            let mut listener = me.clone();
+            listener.output_muted = muted;
+            assert!(!accepts(&[listener, speaker.clone()]));
+            let mut source = speaker.clone();
+            source.input_muted = muted;
+            assert!(!accepts(&[me.clone(), source]));
+        }
         assert!(!accepts(std::slice::from_ref(&speaker)));
         assert!(!accepts(&[me.clone(), me.clone()]));
         assert!(!accepts(&[
@@ -734,6 +774,43 @@ mod tests {
         ] {
             assert!(!accepts(&[me.clone(), wrong]));
         }
+    }
+
+    #[test]
+    fn same_sequence_cannot_replace_the_consented_project_peer() {
+        use ts6_session::roster::{DisplayName, Member, TalkPower};
+        let [local, speaker, stranger] = [1, 2, 3].map(|n| MemberId(ChannelId::new(n).unwrap()));
+        let room = ChannelId::MIN;
+        let matches = |ids: &[MemberId]| {
+            let members = ids
+                .iter()
+                .map(|&id| {
+                    (
+                        id,
+                        Member {
+                            id,
+                            channel: room,
+                            name: DisplayName::new("member").unwrap(),
+                            talk_power: TalkPower::Unknown,
+                        },
+                    )
+                })
+                .collect();
+            project_pair(
+                &Membership {
+                    sequence: 9,
+                    local,
+                    members: &members,
+                },
+                room,
+                local,
+                speaker,
+            )
+        };
+        assert!(matches(&[local, speaker]));
+        assert!(!matches(&[local]));
+        assert!(!matches(&[local, stranger]));
+        assert!(!matches(&[local, speaker, stranger]));
     }
 
     #[test]
