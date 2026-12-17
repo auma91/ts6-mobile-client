@@ -39,9 +39,11 @@ use zeroize::Zeroizing;
 mod native_send;
 mod outbox;
 pub(crate) mod pair;
+mod retained;
 pub use native_send::{ChannelGrantSnapshot, ChannelSender};
 pub use outbox::Outbox;
 pub use pair::{PairError, PairPlan, PairResult, PairSide};
+pub use retained::RetainedChannelReceiver;
 
 const ROOM_CHECK_INTERVAL: Duration = Duration::from_millis(50);
 
