@@ -19,7 +19,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
@@ -40,53 +39,12 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.LayoutDirection
 
-internal data class Palette(
-    val rail: Color,
-    val canvas: Color,
-    val raised: Color,
-    val field: Color,
-    val ink: Color,
-    val secondary: Color,
-    val accent: Color,
-    val onAccent: Color,
-    val live: Color,
-    val danger: Color,
-    val line: Color,
-)
-
-private val night = Palette(
-    rail = Color(0xFF0F1119), canvas = Color(0xFF151821), raised = Color(0xFF222732),
-    field = Color(0xFF1C202B), ink = Color(0xFFF6F6FA), secondary = Color(0xFFAAB2C4),
-    accent = Color(0xFFFFB590), onAccent = Color(0xFF26160E), live = Color(0xFF75E6C2),
-    danger = Color(0xFFFF9099), line = Color(0xFF363C4A),
-)
-
-private val day = Palette(
-    rail = Color(0xFFEDEEF3), canvas = Color.White, raised = Color(0xFFF5F3F6),
-    field = Color(0xFFF0EFF3), ink = Color(0xFF191D28), secondary = Color(0xFF535C70),
-    accent = Color(0xFF933D19), onAccent = Color.White, live = Color(0xFF06654C),
-    danger = Color(0xFFA02237), line = Color(0xFFD8DBE4),
-)
-
 internal val LocalPalette = staticCompositionLocalOf { night }
-internal val corners = RoundedCornerShape(14.dp)
+internal val corners = RoundedCornerShape(DesignTokens.radiusControl)
 internal fun systemCanvas(dark: Boolean) = if (dark) night.canvas else day.canvas
-
-private val clientType = Typography(
-    headlineSmall = TextStyle(fontSize = 24.sp, lineHeight = 30.sp, fontWeight = FontWeight.SemiBold),
-    titleLarge = TextStyle(fontSize = 21.sp, lineHeight = 27.sp, fontWeight = FontWeight.SemiBold),
-    titleMedium = TextStyle(fontSize = 16.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold),
-    bodyLarge = TextStyle(fontSize = 16.sp, lineHeight = 23.sp),
-    bodyMedium = TextStyle(fontSize = 14.sp, lineHeight = 20.sp),
-    labelLarge = TextStyle(fontSize = 14.sp, lineHeight = 19.sp, fontWeight = FontWeight.SemiBold),
-    labelMedium = TextStyle(fontSize = 12.sp, lineHeight = 17.sp, fontWeight = FontWeight.SemiBold),
-)
 
 @Composable
 internal fun ClientTheme(dark: Boolean, content: @Composable () -> Unit) {
@@ -120,7 +78,7 @@ internal fun Symbol(
 ) {
     val mirror = LocalLayoutDirection.current == LayoutDirection.Rtl &&
         (glyph == Glyph.Back || glyph == Glyph.Chevron)
-    Canvas(modifier.size(22.dp)) {
+    Canvas(modifier.size(DesignTokens.sizeIcon)) {
         val unit = minOf(size.width, size.height) / 24f
         val origin = Offset((size.width - 24 * unit) / 2, (size.height - 24 * unit) / 2)
         val stroke = 1.7f * unit
@@ -267,7 +225,7 @@ internal fun GlyphButton(
     enabled: Boolean = true,
 ) {
     Box(
-        modifier = modifier.defaultMinSize(48.dp, 48.dp).clip(corners).background(fill)
+        modifier = modifier.defaultMinSize(DesignTokens.targetAndroid, DesignTokens.targetAndroid).clip(corners).background(fill)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
