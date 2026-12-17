@@ -8,6 +8,8 @@ Keep [research](docs/research.md) separate. Never publish private references, ca
 
 Keep comparison-only desktop research private. Never include the designated benchmark client's name, aliases, links or identifiers in files, branches, commit messages, issues or PRs. Cite the protocol or library directly. Preserve required notices and exclude any material that cannot meet both rules.
 
+Use `$ts6-mobile-design` for native UI. Share [tokens](design.tokens.json) and interaction patterns across platforms. Preserve native system behavior. Confirm each new screen revision with the owner before implementing it. Journey approval covers the flow only. Include sanitized visual evidence for visible changes. See [design workflow](DESIGN.md#shared-native-design).
+
 Use Conventional Commits (`type: subject` or `type(scope): subject`) and the `$conventional-commit-message` skill when available. Keep the full header to 72 characters or fewer. Start the subject with an imperative verb, skip the trailing period, and add a body only when it explains something the header cannot.
 
 Use `$ts6-project-workflow` for planning and tracking project work. [BACKLOG.md](BACKLOG.md) links to the GitHub Project and issue tracker.

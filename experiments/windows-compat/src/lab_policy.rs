@@ -1,16 +1,14 @@
-//! Placement and read-only speech policy for the paired lab.
+//! SDK placement validation and read-only speech policy for the lab.
 
-use std::{
-    net::{Ipv4Addr, SocketAddr},
-    num::NonZeroU64,
-};
+use crate::connection::LocalRoute;
+use std::{net::SocketAddr, num::NonZeroU64};
 use tsclient_rs::{ChannelInfo, Client, ClientInfo, ClientStatus, ClientType, Codec, ViewStatus};
 use zeroize::Zeroizing;
 
 const SERVER_UID: &str = "virtualserver_unique_identifier";
 
-/// Placement belongs to the borrowed SDK client. Loopback additionally pins
-/// the session and its live self row across checks.
+/// Placement belongs to the borrowed SDK client. Local placement additionally
+/// pins the peer, session and live self row across checks.
 pub struct Placement<'a> {
     client: &'a Client,
     server: &'a str,
@@ -20,6 +18,7 @@ pub struct Placement<'a> {
 
 #[derive(PartialEq, Eq)]
 struct LocalBinding {
+    peer: SocketAddr,
     session: u64,
     slot: i32,
     room: u64,
@@ -54,12 +53,18 @@ fn in_room(client: &Client, room: NonZeroU64) -> bool {
 }
 
 impl LocalBinding {
-    fn read(client: &Client, server: &str, room: NonZeroU64) -> Option<Self> {
+    fn read(
+        client: &Client,
+        server: &str,
+        room: NonZeroU64,
+        peer: SocketAddr,
+        require_muted: bool,
+    ) -> Option<Self> {
         let revision = client.view_revision();
         let session = client.session();
         let slot = client.client_id();
         let uid = Zeroizing::new(client.uid());
-        if client.host() != "127.0.0.1"
+        if client.host() != peer.ip().to_string()
             || !in_room(client, room)
             || session == 0
             || slot <= 0
@@ -68,11 +73,7 @@ impl LocalBinding {
             return None;
         }
         let me = client.self_client()?;
-        if me.id != slot
-            || me.channel_id != room.get()
-            || me.r#type != i32::from(ClientType::Voice)
-            || me.uid.as_deref() != Some(uid.as_str())
-        {
+        if !confirms_self(&me, slot, room.get(), &uid, require_muted) {
             return None;
         }
         let info = client.server_info()?;
@@ -87,6 +88,7 @@ impl LocalBinding {
             return None;
         }
         Some(Self {
+            peer,
             session,
             slot,
             room: room.get(),
@@ -96,15 +98,23 @@ impl LocalBinding {
         })
     }
 
-    fn confirms(&self, server: &str, port: u16, report: Report<'_>) -> bool {
+    fn confirms(&self, server: &str, report: Report<'_>) -> bool {
         !server.is_empty()
             && report.server == server
-            && report.port == port
+            && report.port == self.peer.port()
             && report.status == "online"
             && report.slot == self.slot
             && report.room == self.room
             && (report.uid.is_empty() || report.uid == self.uid.as_str())
     }
+}
+
+fn confirms_self(row: &ClientInfo, slot: i32, room: u64, uid: &str, require_muted: bool) -> bool {
+    row.id == slot
+        && row.channel_id == room
+        && row.r#type == i32::from(ClientType::Voice)
+        && row.uid.as_deref() == Some(uid)
+        && (!require_muted || row.input_muted == Some(true))
 }
 
 impl<'a> Placement<'a> {
@@ -125,10 +135,22 @@ impl<'a> Placement<'a> {
         room: NonZeroU64,
         peer: SocketAddr,
     ) -> Result<Self, &'static str> {
-        if peer.ip() != Ipv4Addr::LOCALHOST || peer.port() == 0 || server.is_empty() {
+        Self::local(client, server, room, LocalRoute::Loopback, peer).await
+    }
+
+    pub(crate) async fn local(
+        client: &'a Client,
+        server: &'a str,
+        room: NonZeroU64,
+        route: LocalRoute,
+        peer: SocketAddr,
+    ) -> Result<Self, &'static str> {
+        if !route.allows(peer) || server.is_empty() {
             return Err("lab_destination");
         }
-        let local = LocalBinding::read(client, server, room).ok_or("lab_destination")?;
+        let revision = client.view_revision();
+        let local =
+            LocalBinding::read(client, server, room, peer, false).ok_or("lab_destination")?;
         let reply = client.who_am_i().await.map_err(|_| "lab_whoami")?;
         let server_uid = Zeroizing::new(reply.server_uid);
         let own_uid = Zeroizing::new(reply.uid);
@@ -140,14 +162,19 @@ impl<'a> Placement<'a> {
             room: reply.channel_id,
             uid: &own_uid,
         };
-        if !local.confirms(server, peer.port(), report) {
+        if !local.confirms(server, report) {
             return Err("lab_whoami");
         }
         let proof = Self {
             local: Some(local),
             ..Self::direct(client, server, room)
         };
-        proof.current().then_some(proof).ok_or("lab_destination")
+        if !proof.current()
+            || (route == LocalRoute::EmulatorHost && client.view_revision() != revision)
+        {
+            return Err("lab_destination");
+        }
+        Ok(proof)
     }
 
     pub fn client(&self) -> &'a Client {
@@ -164,7 +191,8 @@ impl<'a> Placement<'a> {
     pub fn current(&self) -> bool {
         match &self.local {
             Some(bound) => {
-                LocalBinding::read(self.client, self.server, self.room).as_ref() == Some(bound)
+                LocalBinding::read(self.client, self.server, self.room, bound.peer, false).as_ref()
+                    == Some(bound)
             }
             None => {
                 in_room(self.client, self.room)
@@ -174,6 +202,18 @@ impl<'a> Placement<'a> {
                         .is_some_and(|info| self.accepts_cache(None, &info.unique_identifier))
             }
         }
+    }
+
+    pub(crate) fn current_local_slot(&self) -> Option<i32> {
+        let bound = self.local.as_ref()?;
+        self.current().then_some(bound.slot)
+    }
+
+    pub(crate) fn current_muted_loopback(&self) -> bool {
+        self.local.as_ref().is_some_and(|bound| {
+            LocalBinding::read(self.client, self.server, self.room, bound.peer, true).as_ref()
+                == Some(bound)
+        })
     }
 }
 
@@ -292,6 +332,7 @@ mod tests {
 
     fn binding() -> LocalBinding {
         LocalBinding {
+            peer: "127.0.0.1:9987".parse().unwrap(),
             session: 1,
             slot: 7,
             room: ROOM,
@@ -312,12 +353,12 @@ mod tests {
             uid: "",
         };
         let bound = binding();
-        assert!(bound.confirms("expected", 9987, report));
+        assert!(bound.confirms("expected", report));
         let with_uid = Report {
             uid: "left",
             ..report
         };
-        assert!(bound.confirms("expected", 9987, with_uid));
+        assert!(bound.confirms("expected", with_uid));
         for wrong in [
             Report {
                 server: "",
@@ -347,7 +388,7 @@ mod tests {
                 ..report
             },
         ] {
-            assert!(!bound.confirms("expected", 9987, wrong));
+            assert!(!bound.confirms("expected", wrong));
         }
     }
 
@@ -373,6 +414,14 @@ mod tests {
     fn proof_cannot_follow_a_changed_local_binding() {
         let bound = binding();
         for changed in [
+            LocalBinding {
+                peer: "10.0.2.2:9987".parse().unwrap(),
+                ..binding()
+            },
+            LocalBinding {
+                peer: "127.0.0.1:9988".parse().unwrap(),
+                ..binding()
+            },
             LocalBinding {
                 session: 2,
                 ..binding()
@@ -410,6 +459,23 @@ mod tests {
             r#type: i32::from(ClientType::Voice),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn muted_admission_requires_explicit_mute_on_the_expected_self_row() {
+        let mut me = row(PAIR[0]);
+        for mute in [None, Some(false), Some(true)] {
+            me.input_muted = mute;
+            assert_eq!(
+                confirms_self(&me, PAIR[0].0, ROOM, PAIR[0].1, true),
+                mute == Some(true)
+            );
+        }
+        assert!(!confirms_self(&me, PAIR[1].0, ROOM, PAIR[0].1, true));
+        assert!(!confirms_self(&me, PAIR[0].0, ROOM + 1, PAIR[0].1, true));
+        assert!(!confirms_self(&me, PAIR[0].0, ROOM, PAIR[1].1, true));
+        me.uid = None;
+        assert!(!confirms_self(&me, PAIR[0].0, ROOM, PAIR[0].1, true));
     }
 
     fn allows_speech(mode: Option<&str>, channel: &ChannelInfo, rows: &[ClientInfo]) -> bool {

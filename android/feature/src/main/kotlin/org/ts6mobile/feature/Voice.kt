@@ -363,7 +363,7 @@ internal fun Stage(
             )
             if (room.supportsShare && call.share == null) StageAction(Glyph.Share, "Share", share)
             StageAction(Glyph.More, "Details", more)
-            StageAction(Glyph.Leave, "Leave", leave, tint = Color.White, iconFill = Color(0xFFBD3647))
+            StageAction(Glyph.Leave, "Leave", leave, tint = p.onLeave, iconFill = p.leave)
         }
     }
 }

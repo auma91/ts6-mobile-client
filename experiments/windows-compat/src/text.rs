@@ -6,6 +6,7 @@
 //! automatic reconnect and serialize this probe with room-changing operations.
 //! Use one bridge per admitted client and abort it on any external scope loss.
 
+use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
 use std::sync::Arc;
 use std::task::Poll;
@@ -15,19 +16,27 @@ use std::num::NonZeroU64;
 use std::sync::Mutex;
 use tokio::sync::oneshot;
 use tokio::time::{self, Instant, MissedTickBehavior};
+use ts6_bindings::Session;
 use ts6_session::ChannelId;
-use ts6_session::chat::{MAX_TEXT_BYTES, Payload};
-use ts6_session::control::{Command, Context, Intent, SCHEMA, Snapshot, Target};
+use ts6_session::chat::{MAX_TEXT_BYTES, Membership, Peer, wire::ChannelRoute};
+use ts6_session::control::{Capability, Command, Context, Outcome, Snapshot, Target};
 use ts6_session::{
-    chat::{self, Chat, Incoming},
-    control::{Control, Outcome, Phase},
+    chat::{self, Incoming},
     ports::{AudioSource, Clock, Transport},
     roster::MemberId,
+};
+#[cfg(any(windows, test))]
+use ts6_session::{
+    chat::{Chat, Payload},
+    control::{Control, Intent, Phase, SCHEMA},
 };
 use tsclient_rs::{
     AbortSignal, Client, ClientInfo, ClientStatus, ClientType, Event, TextMessageTarget, ViewStatus,
 };
 use zeroize::Zeroizing;
+
+mod native_send;
+pub use native_send::{ChannelGrantSnapshot, ChannelSender};
 
 const ROOM_CHECK_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -43,17 +52,34 @@ pub struct Member<'a> {
 pub struct RoomConsent<'a> {
     pub context: Context,
     /// The mapping built during the same admission that populated Roster.
-    pub identities: &'a std::collections::BTreeMap<String, MemberId>,
+    pub identities: &'a BTreeMap<String, MemberId>,
     pub sdk_session: u64,
     pub channel: ChannelId,
     pub local: Member<'a>,
     pub peer: Member<'a>,
 }
 
+impl RoomConsent<'_> {
+    fn member_ids(&self) -> Result<(MemberId, MemberId), Stop> {
+        let local = *self
+            .identities
+            .get(self.local.uid)
+            .ok_or(Stop::RoomChanged)?;
+        let peer = *self
+            .identities
+            .get(self.peer.uid)
+            .ok_or(Stop::RoomChanged)?;
+        (local != peer)
+            .then_some((local, peer))
+            .ok_or(Stop::RoomChanged)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
     Cancelled,
     Deadline,
+    Permission,
     RoomChanged,
     ReceiveUsed,
     ReceiveClosed,
@@ -94,7 +120,44 @@ struct Scope<'a> {
     cancel: Arc<AbortSignal>,
 }
 
+type Delivery = (Arc<Inbox>, oneshot::Receiver<Zeroizing<String>>);
+
 impl Scope<'_> {
+    fn subscribe(&self) -> Delivery {
+        let mode = self.mode;
+        let RoomConsent {
+            channel,
+            local,
+            peer,
+            ..
+        } = &self.consent;
+        let channel = channel.get();
+        let (sender, receiver) = oneshot::channel();
+        let inbox = Arc::new(Inbox {
+            deadline: self.deadline,
+            cancel: self.cancel.as_ref().clone(),
+            peer_slot: peer.slot,
+            peer_uid: Zeroizing::new(peer.uid.to_owned()),
+            sender: Mutex::new(Some(sender)),
+        });
+        let weak_inbox = Arc::downgrade(&inbox);
+        let local_slot = local.slot;
+        self.client.on_text_message(Arc::new(move |event| {
+            let Event::TextMessage(message) = event else {
+                return;
+            };
+            let text = Zeroizing::new(message.message);
+            let Some(inbox) = weak_inbox.upgrade() else {
+                return;
+            };
+            if mode.matches_recipient(message.target_mode, message.target_id, channel, local_slot) {
+                inbox.offer(message.invoker_id, &message.invoker_uid, text);
+            }
+        }));
+
+        (inbox, receiver)
+    }
+
     fn check(&self) -> Result<(), Stop> {
         self.check_session()?;
         if self.mode == Mode::Peer {
@@ -159,6 +222,162 @@ impl Scope<'_> {
     }
 }
 
+/// Receive one SDK channel event into the admitted session's existing Chat.
+/// The serialized owner supplies the original SDK view revision and admission
+/// identity map, and opens this only after both room members explicitly opt in.
+/// Serialize with SDK and Session updates, including membership and revocation.
+pub struct ChannelReceiver<'a, T: Transport, A: AudioSource, C: Clock> {
+    session: &'a Session<T, A, C>,
+    scope: Scope<'a>,
+    projection: chat::Scope,
+    local: MemberId,
+    peer: MemberId,
+    roster: ts6_bindings::roster::Stamp,
+    delivery: Delivery,
+}
+
+impl<'a, T: Transport, A: AudioSource, C: Clock> ChannelReceiver<'a, T, A, C> {
+    /// Publish receive membership at the next Chat feed position. The caller
+    /// already owns a Chat-enabled session with the matching admitted roster.
+    /// The membership carries unknown send capabilities for every target.
+    pub fn open(
+        client: &'a Client,
+        session: &'a Session<T, A, C>,
+        consent: RoomConsent<'a>,
+        revision: u64,
+        membership_sequence: NonZeroU64,
+        deadline: Instant,
+        cancel: AbortSignal,
+    ) -> Result<Self, Stop> {
+        let scope = Scope {
+            client,
+            consent,
+            mode: Mode::Channel,
+            revision,
+            deadline,
+            cancel: Arc::new(cancel),
+        };
+        scope.check_session()?;
+        if Zeroizing::new(client.uid()).as_str() != scope.consent.local.uid {
+            return Err(Stop::RoomChanged);
+        }
+        let (local, peer) = scope.consent.member_ids()?;
+        scope.check_members()?;
+        let route = session.channel_text_route().ok_or(Stop::Projection)?;
+        if route.context() != scope.consent.context || route.channel() != scope.consent.channel {
+            return Err(Stop::RoomChanged);
+        }
+        let cursor = session.snapshot().cursor();
+        let sequence = session
+            .roster_snapshot(cursor)
+            .ok()
+            .and_then(|view| view.membership)
+            .and_then(|members| NonZeroU64::new(members.sequence))
+            .ok_or(Stop::RoomChanged)?;
+        let receiver = Self {
+            roster: ts6_bindings::roster::Stamp { cursor, sequence },
+            delivery: scope.subscribe(),
+            session,
+            scope,
+            projection: route.scope(),
+            local,
+            peer,
+        };
+        receiver.check_roster()?;
+        receiver.scope.check_session()?;
+        publish_receive_membership(session, route, membership_sequence, local, peer)?;
+        Ok(receiver)
+    }
+
+    /// Accept only the first matching message delivered by this SDK client.
+    /// The serialized owner supplies the original Chat feed sequence.
+    pub async fn receive_once(mut self, sequence: NonZeroU64) -> Result<(), Stop> {
+        let text = self
+            .scope
+            .within(&mut self.delivery.1)
+            .await?
+            .map_err(|_| Stop::ReceiveClosed)?;
+        self.scope.check_members()?;
+        self.check_roster()?;
+        self.scope.check_session()?;
+        self.session
+            .receive_chat(
+                self.projection,
+                sequence,
+                Incoming {
+                    sender: self.peer.0,
+                    recipient: Target::Channel(self.scope.consent.channel),
+                    text: text.as_str(),
+                    echo: None,
+                },
+            )
+            .map_err(|_| Stop::Projection)
+    }
+
+    fn check_roster(&self) -> Result<(), Stop> {
+        let roster = self
+            .session
+            .roster_snapshot(self.roster.cursor)
+            .map_err(|_| Stop::RoomChanged)?;
+        check_room_roster(
+            roster,
+            &self.scope.consent,
+            self.roster.sequence,
+            self.local,
+            self.peer,
+        )
+    }
+}
+
+fn check_room_roster(
+    roster: ts6_bindings::roster::Snapshot,
+    consent: &RoomConsent<'_>,
+    sequence: NonZeroU64,
+    local: MemberId,
+    peer: MemberId,
+) -> Result<(), Stop> {
+    let membership = roster.membership.ok_or(Stop::RoomChanged)?;
+    let mut in_room = membership
+        .members
+        .iter()
+        .filter(|member| member.channel == consent.channel);
+    if membership.sequence != sequence.get()
+        || roster.cursor.context != consent.context
+        || roster.channel != consent.channel
+        || membership.local != local
+        || in_room.clone().count() != 2
+        || !in_room.all(|member| member.id == local || member.id == peer)
+    {
+        return Err(Stop::RoomChanged);
+    }
+    Ok(())
+}
+
+fn publish_receive_membership(
+    session: &Session<impl Transport, impl AudioSource, impl Clock>,
+    route: ChannelRoute,
+    sequence: NonZeroU64,
+    local: MemberId,
+    peer: MemberId,
+) -> Result<(), Stop> {
+    session
+        .replace_chat_membership(
+            route.scope(),
+            sequence,
+            Membership {
+                local: local.0,
+                peers: &[Peer {
+                    uid: peer.0,
+                    channel: Some(route.channel()),
+                    send_private: Capability::Unknown,
+                }],
+                send_server: Capability::Unknown,
+                send_channel: Capability::Unknown,
+            },
+        )
+        .map_err(|_| Stop::Projection)
+}
+
 struct Inbox {
     deadline: Instant,
     cancel: AbortSignal,
@@ -184,16 +403,20 @@ impl Inbox {
     }
 }
 
+// Keep the legacy SDK sender on Windows. Android sends only through
+// the Session-bound ChannelSender with a current channel grant.
+#[cfg(windows)]
 pub struct ChannelText<'a> {
     scope: Scope<'a>,
     local_member: MemberId,
     peer_member: MemberId,
     projection: chat::Scope,
     peer_check: Option<chat::PeerCheck>,
-    inbox: Option<(Arc<Inbox>, oneshot::Receiver<Zeroizing<String>>)>,
+    inbox: Option<Delivery>,
     send_used: bool,
 }
 
+#[cfg(windows)]
 impl<'a> ChannelText<'a> {
     /// Open separately from login, with an absolute Tokio deadline. A change
     /// to the SDK view revision invalidates the entire opt-in.
@@ -262,26 +485,7 @@ impl<'a> ChannelText<'a> {
             cancel: Arc::new(cancel),
         };
         scope.check_session()?;
-        let RoomConsent {
-            channel,
-            local,
-            peer,
-            ..
-        } = &scope.consent;
-        let channel = channel.get();
-        let local_member = *scope
-            .consent
-            .identities
-            .get(local.uid)
-            .ok_or(Stop::RoomChanged)?;
-        let peer_member = *scope
-            .consent
-            .identities
-            .get(peer.uid)
-            .ok_or(Stop::RoomChanged)?;
-        if local_member == peer_member {
-            return Err(Stop::RoomChanged);
-        }
+        let (local_member, peer_member) = scope.consent.member_ids()?;
         scope.check_members()?;
         scope.check_session()?;
         let peer_check = if mode == Mode::Peer {
@@ -296,29 +500,7 @@ impl<'a> ChannelText<'a> {
             None
         };
         // Subscribe before handing off a send so a fast reply cannot be lost.
-        let (sender, receiver) = oneshot::channel();
-        let inbox = Arc::new(Inbox {
-            deadline,
-            cancel: scope.cancel.as_ref().clone(),
-            peer_slot: peer.slot,
-            peer_uid: Zeroizing::new(peer.uid.to_owned()),
-            sender: Mutex::new(Some(sender)),
-        });
-        let weak_inbox = Arc::downgrade(&inbox);
-        let local_slot = local.slot;
-        client.on_text_message(Arc::new(move |event| {
-            let Event::TextMessage(message) = event else {
-                return;
-            };
-            let text = Zeroizing::new(message.message);
-            let Some(inbox) = weak_inbox.upgrade() else {
-                return;
-            };
-            if mode.matches_recipient(message.target_mode, message.target_id, channel, local_slot) {
-                inbox.offer(message.invoker_id, &message.invoker_uid, text);
-            }
-        }));
-
+        let inbox = scope.subscribe();
         scope.check()?;
         Ok(Self {
             scope,
@@ -326,7 +508,7 @@ impl<'a> ChannelText<'a> {
             peer_member,
             projection,
             peer_check,
-            inbox: Some((inbox, receiver)),
+            inbox: Some(inbox),
             send_used: false,
         })
     }
@@ -440,6 +622,7 @@ fn pending_message(state: Snapshot, command: Command) -> bool {
         .is_some_and(|receipt| receipt.command == command && receipt.outcome == Outcome::Pending)
 }
 
+#[cfg(any(windows, test))]
 fn handoff_allowed(
     control: &Control<impl Transport, impl AudioSource, impl Clock>,
     chat: &mut Chat,
@@ -519,9 +702,100 @@ fn text_command(mode: Mode, peer_slot: i32, text: &str) -> Result<Zeroizing<Stri
 mod tests {
     use super::*;
     use std::cell::Cell;
-    use ts6_session::chat::{Membership, Payloads, Peer};
-    use ts6_session::control::{ACK_TIMEOUT_MS, Capability, Error, Evidence};
-    use ts6_session::ports::mock::{MockAudio, MockKey};
+    use ts6_session::chat::Payloads;
+    use ts6_session::control::{ACK_TIMEOUT_MS, Error, Evidence, Update};
+    use ts6_session::ports::mock::{FakeClock, MockAudio, MockKey, MockTransport};
+
+    #[test]
+    fn channel_ingress_requires_current_sender_and_original_chat_scope() {
+        let id = |n| NonZeroU64::new(n).unwrap();
+        let room = id(30);
+        let keys = MockKey {
+            server: id(1),
+            identity: id(2),
+            locked: false,
+        };
+        let session = Session::open(
+            Control::ready(
+                Context::new(keys.server, keys.identity, id(1)),
+                room,
+                &keys,
+                MockTransport::default(),
+                MockAudio::default(),
+                FakeClock::default(),
+            )
+            .unwrap(),
+        );
+        session.enable_chat(Payloads::default()).unwrap();
+        let route = session.channel_text_route().unwrap();
+        let context = route.context();
+        let identities = BTreeMap::from([
+            ("local".to_owned(), MemberId(id(10))),
+            ("peer".to_owned(), MemberId(id(11))),
+        ]);
+        let sdk_member = |slot, uid| Member { slot, uid };
+        let consent = RoomConsent {
+            context,
+            identities: &identities,
+            sdk_session: context.epoch.get(),
+            channel: room,
+            local: sdk_member(12, "local"),
+            peer: sdk_member(17, "peer"),
+        };
+        // Exercise normalized ingress without opening an SDK connection.
+        let (local, peer) = consent.member_ids().unwrap();
+        publish_receive_membership(&session, route, id(1), local, peer).unwrap();
+        assert!(!session.channel_text_route().unwrap().can_send());
+
+        let row = |slot, uid: &str| ClientInfo {
+            id: slot,
+            channel_id: room.get(),
+            r#type: i32::from(ClientType::Voice),
+            uid: Some(uid.into()),
+            ..Default::default()
+        };
+        let mode = i32::from(TextMessageTarget::Channel);
+        let rows = [row(12, "local"), row(17, "peer")];
+        let reused = [row(12, "local"), row(17, "replacement")];
+        assert!(matches_room(
+            &rows,
+            room.get(),
+            &consent.local,
+            &consent.peer
+        ));
+        assert!(!matches_room(
+            &reused,
+            room.get(),
+            &consent.local,
+            &consent.peer
+        ));
+        assert!(!Mode::Channel.matches_recipient(mode, 31, room.get(), consent.local.slot));
+        let valid = || Incoming {
+            sender: peer.0,
+            recipient: Target::Channel(room),
+            text: "synthetic",
+            echo: None,
+        };
+        session.receive_chat(route.scope(), id(2), valid()).unwrap();
+        assert_eq!(
+            session.receive_chat(route.scope(), id(2), valid()),
+            Err(Error::Duplicate.into())
+        );
+        session
+            .update(context, 1, Update::Placement(id(31)))
+            .unwrap();
+        session.update(context, 2, Update::Placement(room)).unwrap();
+        assert_eq!(
+            session.receive_chat(route.scope(), id(3), valid()),
+            Err(Error::Stale.into())
+        );
+        let view = session.chat_view(session.snapshot().cursor()).unwrap();
+        assert_eq!(view.messages.len(), 1);
+        let message = &view.messages[0];
+        assert_eq!(message.sender, peer.0);
+        assert_eq!(message.conversation, Target::Channel(room));
+        assert_eq!(message.text, "synthetic");
+    }
 
     #[test]
     fn inbox_accepts_only_one_current_message_from_the_bound_peer() {
