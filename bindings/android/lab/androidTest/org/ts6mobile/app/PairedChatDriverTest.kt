@@ -3,7 +3,10 @@ package org.ts6mobile.app
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -107,11 +110,56 @@ class PairedChatDriverTest {
         val unrelated = Files.createFile(root.resolve("unrelated"))
         try {
             assertFalse(files.isFresh())
-            assertTrue(files.cleanup())
+            assertFalse(files.cleanup())
             assertFalse(Files.exists(record))
             assertTrue(Files.exists(unrelated))
         } finally {
             Files.delete(unrelated)
+        }
+    }
+
+    @Test
+    fun cleanupBeforeStartupWipesInputAndClosesDestinationToLateReplies() = fixture { root, files ->
+        val owner = Files.write(root.resolve("owner.bin"), byteArrayOf(1, 2, 3))
+        Files.createFile(root.resolve("host.tmp"))
+        Files.createFile(root.resolve(".paired-chat.tmp"))
+        val late = Files.createFile(root.parent.resolve("late-reply"))
+        try {
+            Files.newInputStream(owner).use { beforeUnlink ->
+                Thread.currentThread().interrupt()
+                try {
+                    assertTrue(files.cleanup())
+                    assertTrue(Thread.currentThread().isInterrupted)
+                } finally {
+                    Thread.interrupted()
+                }
+                assertTrue(beforeUnlink.readBytes().contentEquals(ByteArray(3)))
+            }
+            assertFalse(Files.exists(root, NOFOLLOW_LINKS))
+            val rename = runCatching { Files.move(late, root.resolve("finish"), ATOMIC_MOVE) }
+            assertTrue(rename.exceptionOrNull() is NoSuchFileException)
+            assertTrue(Files.exists(late))
+        } finally {
+            Files.deleteIfExists(late)
+        }
+    }
+
+    @Test
+    fun refusesSymlinkExchangeDirectoryAndPreservesItsTarget() = fixture { root, files ->
+        val target = Files.createDirectory(root.parent.resolve("outside"))
+        val owner = Files.write(target.resolve("owner.bin"), byteArrayOf(1))
+        Files.delete(root)
+        try {
+            Files.createSymbolicLink(root, target)
+            assertFalse(files.isFresh())
+            assertNull(files.takeRecord())
+            assertFalse(files.cleanup())
+            assertTrue(Files.isSymbolicLink(root))
+            assertTrue(Files.readAllBytes(owner).contentEquals(byteArrayOf(1)))
+        } finally {
+            Files.deleteIfExists(root)
+            Files.delete(owner)
+            Files.delete(target)
         }
     }
 
@@ -128,14 +176,15 @@ class PairedChatDriverTest {
     }
 
     private fun fixture(check: (Path, PairedChatFiles) -> Unit) {
-        val root = Files.createTempDirectory(
+        val noBackup = Files.createTempDirectory(
             InstrumentationRegistry.getInstrumentation().targetContext.noBackupFilesDir.toPath(), "paired-fixture-",
         )
-        val files = PairedChatFiles(root, Long.MAX_VALUE)
+        val root = Files.createDirectory(noBackup.resolve("paired-chat"))
+        val files = PairedChatFiles(noBackup, Long.MAX_VALUE)
         try { check(root, files) } finally {
             assertTrue(files.cleanup())
-            Files.newDirectoryStream(root).use { assertFalse(it.iterator().hasNext()) }
-            Files.delete(root)
+            assertFalse(Files.exists(root, NOFOLLOW_LINKS))
+            Files.delete(noBackup)
         }
     }
 }

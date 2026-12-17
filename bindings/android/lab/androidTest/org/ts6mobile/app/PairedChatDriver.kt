@@ -5,14 +5,18 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock.elapsedRealtime
 import java.nio.ByteBuffer
+import java.nio.channels.ClosedByInterruptException
 import java.nio.channels.FileChannel
+import java.nio.file.DirectoryNotEmptyException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
-import java.nio.file.OpenOption
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
@@ -47,6 +51,31 @@ internal object PairedChatDriver {
         val activeUntil = deadline - CleanupReserve
         val files = try { PairedChatFiles(context.noBackupFilesDir.toPath(), activeUntil) }
         catch (_: Exception) { return Outcome.FAILED }
+        val cleaned: Boolean
+        val outcome = try {
+            if (files.isFresh()) runAttempt(files, epoch, request, deadline, activeUntil) else Outcome.FAILED
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            Outcome.FAILED
+        } catch (_: Exception) {
+            Outcome.FAILED
+        } finally {
+            // Cover setup, including failures before the owner or dispatch worker can start.
+            cleaned = files.cleanup()
+        }
+        if (outcome == Outcome.VERIFIED_AND_STOPPED &&
+            (!cleaned || Thread.currentThread().isInterrupted || elapsedRealtime() > deadline)
+        ) return Outcome.FAILED
+        return outcome
+    }
+
+    private fun runAttempt(
+        files: PairedChatFiles,
+        epoch: LiveChatEpoch,
+        request: LiveChatRequestId,
+        deadline: Long,
+        activeUntil: Long,
+    ): Outcome {
         val main = Handler(Looper.getMainLooper())
         val ui = Executor { if (!main.post(it)) throw RejectedExecutionException("Main queue unavailable") }
         val worker = Executors.newSingleThreadExecutor { Thread(it, "paired-chat-dispatch") }
@@ -97,14 +126,13 @@ internal object PairedChatDriver {
         var finished = false
         var interrupted = false
         var usedFallback = false
-        var cleaned: Boolean
         val stoppedOnMain = AtomicBoolean()
         fun fenceOwnerAndDispatch() {
-            try { if (started) owner.close() } finally { worker.shutdownNow() }
+            try { owner.close() } finally { worker.shutdownNow() }
         }
         try {
             if (Thread.currentThread().isInterrupted) throw InterruptedException()
-            if (files.isFresh() && elapsedRealtime() < activeUntil) {
+            if (elapsedRealtime() < activeUntil) {
                 owner.start()
                 started = true
                 finished = drive()
@@ -114,46 +142,45 @@ internal object PairedChatDriver {
         } catch (_: Exception) {
             // Return only a typed outcome from the private harness.
         } finally {
-            interrupted = Thread.interrupted() || interrupted
+            files.cancel()
+            if (interrupted) Thread.currentThread().interrupt()
             val cleanupStarted = elapsedRealtime()
             val cleanupUntil = minOf(deadline, cleanupStarted + CleanupReserve) - 500
-            if (projectionScheduled) {
-                val closeResult = closePairedProjection(
-                    postToMain = main::post,
-                    mainUntil = minOf(cleanupUntil, cleanupStarted + MainCleanupWait),
-                    closeProjection = {
-                        try {
-                            chat?.let { projection ->
-                                projection.refresh()
-                                projection.state.admittedScope?.let { scope ->
-                                    projection.onEvent(LiveChannelChatEvent.Stop(scope))
-                                    stoppedOnMain.set(true)
-                                }
-                            }
-                        } catch (_: Exception) {
-                            // An incomplete main-thread Stop cannot count as success.
-                        } finally {
+            try {
+                if (projectionScheduled) {
+                    val closeResult = closePairedProjection(
+                        postToMain = main::post,
+                        mainUntil = minOf(cleanupUntil, cleanupStarted + MainCleanupWait),
+                        closeProjection = {
                             try {
-                                chat?.close()
+                                chat?.let { projection ->
+                                    projection.refresh()
+                                    projection.state.admittedScope?.let { scope ->
+                                        projection.onEvent(LiveChannelChatEvent.Stop(scope))
+                                        stoppedOnMain.set(true)
+                                    }
+                                }
+                            } catch (_: Exception) {
+                                // An incomplete main-thread Stop cannot count as success.
                             } finally {
-                                chat = null
+                                try { chat?.close() } finally { chat = null }
                             }
-                        }
-                    },
-                    fenceOwnerAndDispatch = ::fenceOwnerAndDispatch,
-                )
-                interrupted = closeResult.interrupted || interrupted
-                usedFallback = closeResult.usedFallback
-            } else {
-                fenceOwnerAndDispatch()
+                        },
+                        fenceOwnerAndDispatch = ::fenceOwnerAndDispatch,
+                    )
+                    interrupted = closeResult.interrupted || interrupted
+                    usedFallback = closeResult.usedFallback
+                } else {
+                    fenceOwnerAndDispatch()
+                }
+                if (started) interrupted = awaitCleanup(retired, cleanupUntil) || interrupted
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt()
             }
-            if (started) interrupted = awaitCleanup(retired, cleanupUntil) || interrupted
-            cleaned = files.cleanup()
-            if (interrupted) Thread.currentThread().interrupt()
         }
         return when {
             started && (retired.count != 0L || end.get() == CloseResult.UNVERIFIED_RELEASE) -> Outcome.UNVERIFIED_RELEASE
-            finished && stoppedOnMain.get() && cleaned && !interrupted && !usedFallback &&
+            finished && stoppedOnMain.get() && !interrupted && !usedFallback &&
                 end.get() == CloseResult.STOPPED &&
                 elapsedRealtime() <= deadline -> Outcome.VERIFIED_AND_STOPPED
             else -> Outcome.FAILED
@@ -197,8 +224,9 @@ private fun LabChannelChat.pollForReply(): Boolean {
     return true
 }
 
-/** File protocol used only under the target app's private no-backup directory. */
-internal class PairedChatFiles(private val root: Path, private val activeUntil: Long) {
+/** The host creates this exchange directory once and never recreates it after cleanup. */
+internal class PairedChatFiles(private val noBackup: Path, private val activeUntil: Long) {
+    private val root = noBackup.resolve("paired-chat")
     private val record = root.resolve("owner.bin")
     private val proof = root.resolve("proof.bin")
     private val peer = root.resolve("peer.bin")
@@ -206,54 +234,63 @@ internal class PairedChatFiles(private val root: Path, private val activeUntil: 
     private val go = root.resolve("go")
     private val received = root.resolve("received")
     private val finish = root.resolve("finish")
-    private val markers = listOf(proof, peer, ready, go, received, finish)
-    private val temporary = mutableSetOf<Path>()
+    private val staging = root.resolve(".paired-chat.tmp")
+    private val hostStaging = root.resolve("host.tmp")
+    private val exchangeFiles = listOf(record, proof, peer, ready, go, received, finish, staging, hostStaging)
     private var recordTaken = false
-    private var closed = false
+    private val closed = AtomicBoolean()
 
-    fun isFresh(): Boolean = Files.isRegularFile(record, NOFOLLOW_LINKS) &&
-        Files.newDirectoryStream(root).use { entries -> entries.all { it.fileName == record.fileName } }
+    fun cancel() { closed.set(true) }
+
+    fun isFresh(): Boolean = isActive() && hasExchangeDirectory() && Files.isRegularFile(record, NOFOLLOW_LINKS) &&
+        Files.newDirectoryStream(root).use { entries -> entries.all { it == record } }
 
     @Synchronized
     fun takeRecord(): ByteArray? {
-        if (recordTaken || closed) return null
+        if (recordTaken || !isActive()) return null
         recordTaken = true
         return consume(record, 1, MaxRecord)
     }
 
     fun exchangeProof(local: ByteArray, cancelled: () -> Boolean): ByteArray? {
-        if (local.size != ProofSize || cancelled()) return null
+        if (local.size != ProofSize || cancelled() || !isActive()) return null
+        check(hasExchangeDirectory()) { "Paired directory unavailable" }
+        val until = externalDeadline(activeUntil)
         check(!exists(peer) && !exists(go) && !exists(finish)) { "Unexpected paired signal" }
         if (!publish(proof, local)) return null
+        var peerBytes: ByteArray? = null
         var transferred = false
         try {
-            if (!waitFor(externalDeadline(activeUntil), cancelled) { exists(peer) }) return null
+            if (!waitFor(until, { cancelled() || !isActive() }) { hasExchangeDirectory() && exists(peer) }) return null
             val bytes = consume(peer, ProofSize, ProofSize) ?: return null
-            if (cancelled()) {
-                bytes.fill(0)
-                return null
-            }
+            peerBytes = bytes
+            if (cancelled() || !isActive() || elapsedRealtime() >= until) return null
             transferred = true
             return bytes
         } finally {
             if (!transferred) {
-                try { deleteFile(peer) } finally { deleteFile(proof) }
+                peerBytes?.fill(0)
+                discardProof()
             }
         }
     }
 
     fun awaitGo(cancelled: () -> Boolean): Boolean {
-        if (cancelled()) return false
+        if (cancelled() || !isActive()) return false
+        check(hasExchangeDirectory()) { "Paired directory unavailable" }
+        val until = externalDeadline(activeUntil)
         check(!exists(go) && !exists(finish)) { "Unexpected paired signal" }
         if (!publish(ready, ByteArray(0))) return false
         // The host publishes go after both peers have reported readiness.
-        return waitFor(externalDeadline(activeUntil), cancelled) {
+        return waitFor(until, { cancelled() || !isActive() }) {
             requireNoEarlyFinish()
             consume(go, 0, 0) != null
         }
     }
 
-    fun requireNoEarlyFinish() = check(!exists(finish)) { "Unexpected paired signal" }
+    fun requireNoEarlyFinish() = check(isActive() && hasExchangeDirectory() && !exists(finish)) {
+        "Unexpected paired signal"
+    }
 
     fun publishReceived() {
         requireNoEarlyFinish()
@@ -262,72 +299,123 @@ internal class PairedChatFiles(private val root: Path, private val activeUntil: 
 
     fun takeFinish(): Boolean = consume(finish, 0, 0) != null
 
-    @Synchronized
     fun cleanup(): Boolean {
-        closed = true
-        var clean = true
-        for (path in markers + temporary.toList()) {
-            try { deleteFile(path) } catch (_: Exception) { clean = false }
+        cancel()
+        val interrupted = Thread.interrupted()
+        return try { removeExchangeDirectory() } finally {
+            if (interrupted) Thread.currentThread().interrupt()
         }
-        try { consume(record, 1, MaxRecord)?.fill(0) } catch (_: Exception) { clean = false }
-        return clean
+    }
+
+    @Synchronized
+    private fun removeExchangeDirectory(): Boolean {
+        var clean = true
+        repeat(3) {
+            try {
+                if (!Files.isDirectory(noBackup, NOFOLLOW_LINKS)) return false
+                if (!Files.readAttributes(root, BasicFileAttributes::class.java, NOFOLLOW_LINKS).isDirectory) {
+                    return false
+                }
+                for (path in exchangeFiles) {
+                    try { deleteFile(path) } catch (_: Exception) { clean = false }
+                }
+                Files.delete(root)
+                return clean
+            } catch (_: DirectoryNotEmptyException) {
+                // A host rename may have landed during the sweep. Retry known paths only.
+            } catch (_: NoSuchFileException) {
+                return clean
+            } catch (_: Exception) {
+                return false
+            }
+        }
+        return false
     }
 
     @Synchronized
     private fun publish(path: Path, content: ByteArray): Boolean {
-        if (closed) return false
+        if (!isActive()) return false
+        check(hasExchangeDirectory()) { "Paired directory unavailable" }
         check(!exists(path)) { "Unexpected paired signal" }
-        val staging = Files.createTempFile(root, ".paired-", null)
-        temporary.add(staging)
         try {
-            Files.write(staging, content)
+            Files.write(staging, content, WRITE, CREATE_NEW, NOFOLLOW_LINKS)
+            if (!isActive()) return false
             Files.move(staging, path, ATOMIC_MOVE)
         } finally {
-            Files.deleteIfExists(staging)
-            temporary.remove(staging)
+            deleteFile(staging)
         }
         return true
     }
 
     @Synchronized
     private fun consume(path: Path, minimum: Int, maximum: Int): ByteArray? {
-        if (!exists(path)) return null
+        if (!isActive() || !hasExchangeDirectory() || !exists(path)) return null
         var bytes: ByteArray? = null
+        var transferred = false
         try {
-            check(Files.isRegularFile(path, NOFOLLOW_LINKS)) { "Invalid paired input" }
-            val options: Set<OpenOption> =
-                if (path == record) setOf(READ, WRITE, NOFOLLOW_LINKS) else setOf(READ, NOFOLLOW_LINKS)
-            FileChannel.open(path, options).use { channel ->
-                val size = channel.size()
-                check(size in minimum.toLong()..maximum.toLong()) { "Invalid paired input" }
-                val content = ByteArray(size.toInt()).also { bytes = it }
-                val buffer = ByteBuffer.wrap(content)
-                try {
+            try {
+                check(Files.isRegularFile(path, NOFOLLOW_LINKS)) { "Invalid paired input" }
+                FileChannel.open(path, READ, NOFOLLOW_LINKS).use { channel ->
+                    val size = channel.size()
+                    check(size in minimum.toLong()..maximum.toLong()) { "Invalid paired input" }
+                    val buffer = ByteBuffer.wrap(ByteArray(size.toInt()).also { bytes = it })
                     while (buffer.hasRemaining()) check(channel.read(buffer) > 0) { "Incomplete paired read" }
                     check(channel.size() == size) { "Changed paired input" }
-                } finally {
-                    if (path == record) {
-                        channel.position(0)
-                        val zeros = ByteBuffer.allocate(content.size)
-                        while (zeros.hasRemaining()) check(channel.write(zeros) > 0) { "Incomplete paired wipe" }
-                        channel.force(true)
-                    }
                 }
+            } finally {
+                deleteFile(path)
             }
-            Files.delete(path)
+            if (!isActive()) return null
+            transferred = true
             return bytes
-        } catch (failure: Exception) {
-            bytes?.fill(0)
-            deleteFile(path)
-            throw failure
+        } finally {
+            if (!transferred) bytes?.fill(0)
         }
     }
+
+    @Synchronized
+    private fun discardProof() {
+        if (hasExchangeDirectory()) {
+            try { deleteFile(peer) } finally { deleteFile(proof) }
+        }
+    }
+
+    private fun isActive() = !closed.get() && !Thread.currentThread().isInterrupted && elapsedRealtime() < activeUntil
+
+    private fun hasExchangeDirectory() = Files.isDirectory(noBackup, NOFOLLOW_LINKS) &&
+        Files.isDirectory(root, NOFOLLOW_LINKS)
 
     private fun exists(path: Path) = Files.exists(path, NOFOLLOW_LINKS)
 
     private fun deleteFile(path: Path) {
         check(!Files.isDirectory(path, NOFOLLOW_LINKS)) { "Unexpected paired entry" }
-        Files.deleteIfExists(path)
+        try {
+            if (path == record && Files.isRegularFile(path, NOFOLLOW_LINKS)) wipeRecord(path)
+        } finally {
+            Files.deleteIfExists(path)
+        }
+    }
+
+    private fun wipeRecord(path: Path) {
+        var interrupted = Thread.interrupted()
+        try {
+            repeat(2) { attempt ->
+                try {
+                    FileChannel.open(path, WRITE, NOFOLLOW_LINKS).use { channel ->
+                        val zeros = ByteBuffer.allocate(minOf(channel.size(), MaxRecord.toLong()).toInt())
+                        while (zeros.hasRemaining()) check(channel.write(zeros) > 0) { "Incomplete paired wipe" }
+                        channel.force(true)
+                    }
+                    return
+                } catch (failure: ClosedByInterruptException) {
+                    interrupted = true
+                    Thread.interrupted()
+                    if (attempt == 1) throw failure
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
+        }
     }
 }
 
