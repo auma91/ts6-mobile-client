@@ -10,28 +10,9 @@ fn profile() -> Option<LocalProfile> {
     if io::stdin().is_terminal() || io::stdout().is_terminal() {
         return None;
     }
-    let mut input = Zeroizing::new(String::with_capacity(1281));
-    io::stdin().take(1281).read_to_string(&mut input).ok()?;
-    if input.len() > 1280 {
-        return None;
-    }
-    let mut fields = input
-        .strip_prefix("loopback-only-v1\nmuted-native-owner-v1\n")?
-        .splitn(4, '\n');
-    let expected_server = Zeroizing::new(fields.next()?.to_owned());
-    let room = fields.next()?.parse().ok()?;
-    let raw = fields.next()?;
-    let port = raw.parse::<std::num::NonZeroU16>().ok()?;
-    if raw != port.to_string() {
-        return None;
-    }
-    let password = Zeroizing::new(fields.next()?.to_owned());
-    Some(LocalProfile {
-        port,
-        expected_server,
-        room,
-        password,
-    })
+    let mut input = Zeroizing::new(Vec::with_capacity(1281));
+    io::stdin().take(1281).read_to_end(&mut input).ok()?;
+    LocalProfile::parse(&input)
 }
 
 #[test]
