@@ -1,5 +1,6 @@
 package org.ts6mobile.app
 
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -27,8 +28,9 @@ import uniffi.windows_compat.newLocalInput
  * and must return promptly when their cancellation predicate becomes true.
  *
  * ChannelChat calls sendChannel on its worker. The dedicated owner performs the native
- * waits; close fences publication immediately and signals native stop on another thread.
- * onRetired runs off UI after disposal. An unverified release forbids another attempt.
+ * waits. Close fences publication immediately and wakes a stop worker started before admission.
+ * onRetired runs off UI after disposal. If worker startup fails before native open, start
+ * reports FAILED on its caller. An unverified release forbids another attempt.
  */
 internal class PairedNativeChat private constructor(
     private val epoch: LiveChatEpoch,
@@ -38,6 +40,7 @@ internal class PairedNativeChat private constructor(
     private val awaitBothReady: (isCancelled: () -> Boolean) -> Boolean,
     private val onRetired: (CloseResult) -> Unit,
     private val open: (ByteArray, (Handle) -> Unit) -> Unit,
+    private val newThread: (Runnable, String) -> Thread = ::Thread,
 ) : ChannelTextPort, AutoCloseable {
     constructor(
         epoch: LiveChatEpoch,
@@ -56,6 +59,8 @@ internal class PairedNativeChat private constructor(
     private val sendGate = ReentrantLock()
     private val sendFinished = CountDownLatch(1)
     private val stopGate = ReentrantLock()
+    private val startup = CompletableFuture<Boolean>()
+    private val stopSignal = CompletableFuture<Unit>()
     private var started = false
     private var cancelled = false
     private var handle: Handle? = null
@@ -71,7 +76,21 @@ internal class PairedNativeChat private constructor(
             if (started) return
             started = true
         }
-        Thread(::runOwner, "paired-chat-owner").start()
+        // Commit startup only after both workers have launched.
+        val launched = try {
+            newThread(Runnable { waitForStop() }, "paired-chat-stop").start()
+            newThread(Runnable { if (startup.join()) runOwner() }, "paired-chat-owner").start()
+            true
+        } catch (_: RuntimeException) {
+            false
+        } catch (_: OutOfMemoryError) {
+            false
+        }
+        startup.complete(launched)
+        if (!launched) {
+            stopSignal.complete(Unit)
+            bindingResult { onRetired(CloseResult.FAILED) }
+        }
     }
 
     fun current(): LabChannelChat.Current = synchronized(lock) { projection }
@@ -115,15 +134,20 @@ internal class PairedNativeChat private constructor(
     }
 
     override fun close() {
-        val active = synchronized(lock) {
+        synchronized(lock) {
             if (cancelled) return
             cancelled = true
             projection = disconnected()
             reply = Reply.Taken
             sendFinished.countDown()
-            handle
         }
-        if (active != null) Thread({ requestNativeStop(active) }, "paired-chat-stop").start()
+        stopSignal.complete(Unit)
+    }
+
+    private fun waitForStop() {
+        stopSignal.join()
+        val active = synchronized(lock) { if (cancelled) handle else null }
+        if (active != null) requestNativeStop(active)
     }
 
     private fun isCancelled(): Boolean = synchronized(lock) { cancelled }
@@ -159,10 +183,14 @@ internal class PairedNativeChat private constructor(
         } catch (_: LinkageError) {
             // Treat missing bindings as an uncertain open or let the attached attempt retire.
         } finally {
-            val active = synchronized(lock) { handle }
-            if (active != null) {
-                if (!awaitNaturalEnd) requestNativeStop(active)
-                result = retire(active)
+            try {
+                val active = synchronized(lock) { handle }
+                if (active != null) {
+                    if (!awaitNaturalEnd) requestNativeStop(active)
+                    result = retire(active)
+                }
+            } finally {
+                stopSignal.complete(Unit)
             }
             bindingResult { onRetired(result) }
         }
@@ -279,7 +307,8 @@ internal class PairedNativeChat private constructor(
             awaitBothReady: (isCancelled: () -> Boolean) -> Boolean,
             onRetired: (CloseResult) -> Unit,
             open: (ByteArray, (Handle) -> Unit) -> Unit,
-        ) = PairedNativeChat(epoch, requestId, recordForAttempt, exchangePairProof, awaitBothReady, onRetired, open)
+            newThread: (Runnable, String) -> Thread = ::Thread,
+        ) = PairedNativeChat(epoch, requestId, recordForAttempt, exchangePairProof, awaitBothReady, onRetired, open, newThread)
     }
 }
 
