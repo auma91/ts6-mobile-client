@@ -1,6 +1,7 @@
 package org.ts6mobile.app
 
 import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicBoolean
 import org.ts6mobile.feature.LinkPhase
 import org.ts6mobile.feature.LiveChannelChatEvent
 import org.ts6mobile.feature.LiveChannelChatState
@@ -51,8 +52,14 @@ internal class LabChannelChat private constructor(
 
     private val scope = placement.scope
     private val issuedRequest = initial.requestId
+    // UI revocation and worker handoff compete for this one-use permit.
+    private val sendPermit = AtomicBoolean()
+    private val fencedPort = object : ChannelTextPort by port {
+        override fun sendChannel(text: String): Boolean =
+            sendPermit.compareAndSet(true, false) && port.sendChannel(text)
+    }
     private val controller = ChannelChat(
-        scope.epoch.value, scope.channel.value, true, port, worker, ui, ::onResult,
+        scope.epoch.value, scope.channel.value, true, fencedPort, worker, ui, ::onResult,
     )
 
     var state: LiveChannelChatState = initial.toState()
@@ -76,12 +83,14 @@ internal class LabChannelChat private constructor(
                     publish(chat)
                     return
                 }
+                sendPermit.set(true)
                 val queued = controller.submit(
                     scope.epoch.value, scope.channel.value, event.requestId.value, event.text,
                 )
                 val outgoing = if (queued) {
                     LiveChatMessage.Outgoing(event.text, LiveChatSendStatus.Pending)
                 } else {
+                    sendPermit.set(false)
                     // A refusal can include malformed or oversized input. Keep only its status.
                     LiveChatMessage.Outgoing("", LiveChatSendStatus.Failed)
                 }
@@ -100,6 +109,7 @@ internal class LabChannelChat private constructor(
 
     override fun close() {
         if (state.admittedScope == null) return
+        sendPermit.set(false)
         controller.close()
         receiveUncertain = false
         state = LiveChannelChatState()
@@ -147,6 +157,7 @@ internal class LabChannelChat private constructor(
             close()
             return null
         }
+        if (next.requestId != issuedRequest) sendPermit.set(false)
         return next.copy(
             requestId = previous.requestId?.takeIf { it == next.requestId },
             messages = previous.messages,
