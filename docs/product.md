@@ -15,9 +15,19 @@ Deliver a complete daily-use mobile client. Implement every feasible TeamSpeak d
 
 Measure these outcomes through [observed tasks](verification.md), without a tracking backend. See [design](../DESIGN.md) and [protocol evidence](research.md).
 
+## Android lab evidence
+
+On December 16, 2026, separate experimental Android builds on an API 37 x86_64 emulator used the Rust engine with an isolated local TS6 beta15 server. The ordinary preview uses sample data.
+
+- [Muted entry and reconnect](https://github.com/auma91/ts6-mobile-client/issues/10#issuecomment-7795667135) showed the current channel and own placement. Stop cleared the roster before a fresh connection.
+- [Two-way channel chat](https://github.com/auma91/ts6-mobile-client/issues/12#issuecomment-7797592706) delivered distinct messages in each direction between Android and a Windows Rust peer.
+- [Generated speech](https://github.com/auma91/ts6-mobile-client/issues/13#issuecomment-7799065398) passed in both directions. Windows consumed all 228 frames. Android recognized the phrase and confirmed at least 216 of 227 matches. Both sides released push-to-talk and restored mute.
+
+These results apply to the individual test builds. Physical audio, stock-client interoperability, TS3 and release readiness require separate [verification](verification.md).
+
 ## Feature and compatibility matrix
 
-No implementation has passed interoperability tests. **Core** marks the first integrated milestone. **Media** has independent watch and publish gates. **Parity** is required wherever feasible. **Conditional** requires an explicit test of service access, device support or peer behavior. These categories sequence engineering. They do not narrow the full release. Apply the [coverage review](compatibility.md) to every category.
+**Core** marks the first integrated milestone. **Media** has independent watch and publish gates. **Parity** is required wherever feasible. **Conditional** requires an explicit test of service access, device support or peer behavior. These categories sequence engineering. They do not narrow the full release. Apply the [coverage review](compatibility.md) to every category.
 
 | Workflow | TS3 server / legacy path | TS6 target | Free product treatment |
 | --- | --- | --- | --- |
