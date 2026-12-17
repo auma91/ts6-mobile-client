@@ -19,7 +19,7 @@ use tokio::time::{self, Instant, MissedTickBehavior};
 use ts6_bindings::Session;
 use ts6_session::ChannelId;
 use ts6_session::chat::{MAX_TEXT_BYTES, Membership, Peer, wire::ChannelRoute};
-use ts6_session::control::{Capability, Context, Target};
+use ts6_session::control::{Capability, Command, Context, Outcome, Snapshot, Target};
 use ts6_session::{
     chat::{self, Incoming},
     ports::{AudioSource, Clock, Transport},
@@ -28,12 +28,15 @@ use ts6_session::{
 #[cfg(any(windows, test))]
 use ts6_session::{
     chat::{Chat, Payload},
-    control::{Command, Control, Intent, Outcome, Phase, SCHEMA, Snapshot},
+    control::{Control, Intent, Phase, SCHEMA},
 };
 use tsclient_rs::{
     AbortSignal, Client, ClientInfo, ClientStatus, ClientType, Event, TextMessageTarget, ViewStatus,
 };
 use zeroize::Zeroizing;
+
+mod native_send;
+pub use native_send::{ChannelGrantSnapshot, ChannelSender};
 
 const ROOM_CHECK_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -76,6 +79,7 @@ impl RoomConsent<'_> {
 pub enum Stop {
     Cancelled,
     Deadline,
+    Permission,
     RoomChanged,
     ReceiveUsed,
     ReceiveClosed,
@@ -315,23 +319,38 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> ChannelReceiver<'a, T, A, C> {
             .session
             .roster_snapshot(self.roster.cursor)
             .map_err(|_| Stop::RoomChanged)?;
-        let consent = &self.scope.consent;
-        let membership = roster.membership.ok_or(Stop::RoomChanged)?;
-        let mut in_room = membership
-            .members
-            .iter()
-            .filter(|member| member.channel == consent.channel);
-        if membership.sequence != self.roster.sequence.get()
-            || roster.cursor.context != consent.context
-            || roster.channel != consent.channel
-            || membership.local != self.local
-            || in_room.clone().count() != 2
-            || !in_room.all(|member| member.id == self.local || member.id == self.peer)
-        {
-            return Err(Stop::RoomChanged);
-        }
-        Ok(())
+        check_room_roster(
+            roster,
+            &self.scope.consent,
+            self.roster.sequence,
+            self.local,
+            self.peer,
+        )
     }
+}
+
+fn check_room_roster(
+    roster: ts6_bindings::roster::Snapshot,
+    consent: &RoomConsent<'_>,
+    sequence: NonZeroU64,
+    local: MemberId,
+    peer: MemberId,
+) -> Result<(), Stop> {
+    let membership = roster.membership.ok_or(Stop::RoomChanged)?;
+    let mut in_room = membership
+        .members
+        .iter()
+        .filter(|member| member.channel == consent.channel);
+    if membership.sequence != sequence.get()
+        || roster.cursor.context != consent.context
+        || roster.channel != consent.channel
+        || membership.local != local
+        || in_room.clone().count() != 2
+        || !in_room.all(|member| member.id == local || member.id == peer)
+    {
+        return Err(Stop::RoomChanged);
+    }
+    Ok(())
 }
 
 fn publish_receive_membership(
@@ -384,8 +403,8 @@ impl Inbox {
     }
 }
 
-// The legacy SDK sender is only a Windows probe. Android admits receipt
-// through ChannelReceiver and has no access to this sender.
+// Keep the legacy SDK sender on Windows. Android sends only through
+// the Session-bound ChannelSender with a current channel grant.
 #[cfg(windows)]
 pub struct ChannelText<'a> {
     scope: Scope<'a>,
@@ -596,7 +615,6 @@ impl<'a> ChannelText<'a> {
     }
 }
 
-#[cfg(any(windows, test))]
 fn pending_message(state: Snapshot, command: Command) -> bool {
     state
         .view
@@ -657,7 +675,6 @@ fn matches_member(info: &ClientInfo, channel: u64, member: &Member<'_>) -> bool 
         && info.uid.as_deref() == Some(member.uid)
 }
 
-#[cfg(any(windows, test))]
 fn text_command(mode: Mode, peer_slot: i32, text: &str) -> Result<Zeroizing<String>, SendError> {
     if text.is_empty()
         || text.len() > MAX_TEXT_BYTES
