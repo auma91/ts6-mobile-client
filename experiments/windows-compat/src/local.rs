@@ -33,6 +33,7 @@ pub struct LocalProfile {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "local-ffi", derive(uniffi::Enum))]
 pub enum End {
     Stopped,
     Failed,
@@ -41,6 +42,7 @@ pub enum End {
 
 /// A single consumer waits for the first view, then joins the worker.
 /// Stop must remain available even while either wait is blocked.
+#[cfg_attr(feature = "local-ffi", derive(uniffi::Object))]
 pub struct Attempt {
     stop: Mutex<Option<oneshot::Sender<()>>>,
     ready: Mutex<Option<oneshot::Receiver<MutedSnapshot>>>,
@@ -86,7 +88,10 @@ impl Attempt {
             retired,
         })
     }
+}
 
+#[cfg_attr(feature = "local-ffi", uniffi::export)]
+impl Attempt {
     /// Call once off the UI thread and outside any async runtime.
     pub fn await_ready(&self) -> Option<MutedSnapshot> {
         let ready = self.ready.lock().ok()?.take()?;
@@ -116,6 +121,86 @@ impl Attempt {
 impl Drop for Attempt {
     fn drop(&mut self) {
         self.request_stop();
+    }
+}
+
+const MAX_RECORD: usize = 1280;
+
+impl LocalProfile {
+    /// Private coordinator input, with no field for an alternate host.
+    pub fn parse(input: &[u8]) -> Option<Self> {
+        if input.len() > MAX_RECORD {
+            return None;
+        }
+        let mut fields = std::str::from_utf8(input)
+            .ok()?
+            .strip_prefix("loopback-only-v1\nmuted-native-owner-v1\n")?
+            .splitn(4, '\n');
+        let expected_server = Zeroizing::new(fields.next()?.to_owned());
+        let room = fields.next()?.parse().ok()?;
+        let raw = fields.next()?;
+        let port = raw.parse::<NonZeroU16>().ok()?;
+        if raw != port.to_string() {
+            return None;
+        }
+        let password = Zeroizing::new(fields.next()?.to_owned());
+        Some(Self {
+            port,
+            expected_server,
+            room,
+            password,
+        })
+    }
+}
+
+// UniFFI lifts a byte vector by copying a serialized buffer before releasing
+// that buffer without wiping it. Use scalar arguments and one fixed allocation.
+#[cfg(feature = "local-ffi")]
+#[derive(uniffi::Object)]
+pub struct LocalInput {
+    length: usize,
+    bytes: Mutex<Option<Zeroizing<Vec<u8>>>>,
+}
+
+#[cfg(feature = "local-ffi")]
+#[uniffi::export]
+pub fn new_local_input(length: i32) -> Option<Arc<LocalInput>> {
+    let length = usize::try_from(length).ok()?;
+    (1..=MAX_RECORD).contains(&length).then(|| {
+        Arc::new(LocalInput {
+            length,
+            bytes: Mutex::new(Some(Zeroizing::new(Vec::with_capacity(length)))),
+        })
+    })
+}
+
+#[cfg(feature = "local-ffi")]
+#[uniffi::export]
+impl LocalInput {
+    pub fn append_byte(&self, index: i32, value: i8) -> bool {
+        let Ok(mut guard) = self.bytes.lock() else {
+            return false;
+        };
+        let Some(bytes) = guard.as_mut() else {
+            return false;
+        };
+        if bytes.len() >= self.length || usize::try_from(index) != Ok(bytes.len()) {
+            guard.take();
+            return false;
+        }
+        bytes.push(value as u8);
+        true
+    }
+
+    /// Consume once, including on rejection. The caller must wipe its own copy.
+    pub fn open_muted(&self) -> Option<Arc<Attempt>> {
+        let input = self.bytes.lock().ok()?.take()?;
+        if input.len() != self.length {
+            return None;
+        }
+        let profile = LocalProfile::parse(&input)?;
+        drop(input);
+        Attempt::open_muted(profile).map(Arc::new)
     }
 }
 
@@ -178,6 +263,41 @@ async fn finish(client: &Client, result: End) -> End {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "local-ffi")]
+    #[test]
+    fn binding_rejects_an_address_or_incomplete_reference_before_opening() {
+        for fields in [
+            "synthetic\n1\n127.0.0.1:9987\nsecret",
+            "synthetic\n1\n9987\n",
+            "\n1\n9987\nsecret",
+            "synthetic\n0\n9987\nsecret",
+            "synthetic\n1\n9987\nsecret\nextra",
+        ] {
+            let input = format!("loopback-only-v1\nmuted-native-owner-v1\n{fields}");
+            let record = new_local_input(input.len() as i32).unwrap();
+            for (index, byte) in input.bytes().enumerate() {
+                assert!(record.append_byte(index as i32, byte as i8));
+            }
+            assert!(record.open_muted().is_none());
+            assert!(record.bytes.lock().unwrap().is_none());
+        }
+    }
+
+    #[cfg(feature = "local-ffi")]
+    #[test]
+    fn incomplete_or_out_of_order_input_is_consumed_without_retry() {
+        for size in [-1, 0, 1281] {
+            assert!(new_local_input(size).is_none());
+        }
+        let record = new_local_input(2).unwrap();
+        assert!(record.append_byte(0, -1));
+        assert!(record.open_muted().is_none());
+        assert!(!record.append_byte(1, 42));
+        let record = new_local_input(2).unwrap();
+        assert!(!record.append_byte(1, 42));
+        assert!(!record.append_byte(0, 42));
+    }
 
     #[test]
     fn queued_view_is_suppressed_without_waiting_for_disconnect() {

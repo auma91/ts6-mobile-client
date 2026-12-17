@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+#[cfg(all(feature = "local-ffi", any(windows, target_os = "android")))]
+uniffi::setup_scaffolding!();
 #[cfg(any(windows, target_os = "android"))]
 pub mod admitted;
 #[cfg(any(windows, target_os = "android"))]
