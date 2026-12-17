@@ -21,7 +21,7 @@ ts6-codec-probe = { path = "../opus", optional = true }
 tsclient-rs = { version = "=0.4.0", default-features = false }
 ts6-connection-probe = { path = "../connection" }
 ts6-session = { path = "../../crates/session" }
-ts6-bindings = { path = "../../crates/bindings" }
+ts6-bindings = { path = "../../crates/bindings", features = ["native-audio"] }
 tokio = { version = "1", features = ["rt", "macros", "time", "net", "sync"] }
 async-trait = "0.1"
 getrandom = "=0.2.17"

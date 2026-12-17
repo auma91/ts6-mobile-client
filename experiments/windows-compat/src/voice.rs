@@ -1,4 +1,4 @@
-//! Explicitly scoped receive-only Opus voice for the Windows compatibility experiment.
+//! Explicitly scoped receive-only SDK Opus observations.
 
 #![forbid(unsafe_code)]
 
@@ -7,12 +7,16 @@ use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-use ts6_audio::wire::{self, LocalSlot, OpusFrame, Room, Speech};
+#[cfg(windows)]
+use ts6_audio::wire::Room;
+use ts6_audio::wire::{self, LocalSlot, OpusFrame, Speech};
+use ts6_bindings::Session;
 use ts6_session::ChannelId;
+#[cfg(windows)]
+use ts6_session::{control::Control, roster::Roster};
 use ts6_session::{
-    control::Control,
     ports::{AudioSource, Clock, Transport},
-    roster::{MemberId, Membership, Roster},
+    roster::{Member, MemberId},
 };
 use tsclient_rs::{
     Client, ClientInfo, ClientStatus, ClientType, Codec, Event, MAX_VOICE_FRAME_SIZE, ViewStatus,
@@ -77,14 +81,19 @@ impl Scope {
 }
 
 struct Speaker {
+    // Legacy Windows polling rechecks the raw roster. The native session
+    // pins its membership sequence in the admitted room scope instead.
+    #[cfg(windows)]
     member: MemberId,
     slot: NonZeroU16,
     uid: Zeroizing<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Route {
+pub enum Route {
+    /// Channel voice from the consented speaker.
     Channel,
+    /// Whisper voice from the consented speaker in an exact two-client room.
     Whisper,
 }
 
@@ -105,22 +114,40 @@ impl Route {
 }
 
 struct Active {
+    native_sequence: Option<NativeSequence>,
     scope: Scope,
     speaker: Speaker,
     local: LocalSlot,
-    whisper_local_uid: Option<Zeroizing<String>>,
+    local_uid: Zeroizing<String>,
+    route: Route,
     project: wire::Scope,
     started_at: Instant,
     pending: VecDeque<OpusPacket>,
 }
 
+// This observation path has no reorder buffer. Accept only forward progress
+// in the current 16-bit sequence space, including wrap from MAX to zero.
+#[derive(Default)]
+struct NativeSequence(Option<u16>);
+
+impl NativeSequence {
+    fn observe(&mut self, next: u16) -> Result<(), ObservationError> {
+        if let Some(last) = self.0
+            && !matches!(next.wrapping_sub(last), 1..=0x7fff)
+        {
+            return Err(ObservationError::Dropped);
+        }
+        self.0 = Some(next);
+        Ok(())
+    }
+}
+
 impl Active {
     fn new(
         client: &Client,
-        control: &Control<impl Transport, impl AudioSource, impl Clock>,
-        roster: &mut Roster,
         grant: &SpeakerConsent<'_>,
         route: Route,
+        project: impl FnOnce(MemberId) -> Option<wire::Scope>,
     ) -> Option<Self> {
         let scope = Scope {
             session: grant.session,
@@ -138,44 +165,32 @@ impl Active {
             return None;
         }
         let local_uid = Zeroizing::new(client.uid());
-        if grant.identities.get(local_uid.as_str()) != Some(&grant.local.member)
-            || (route == Route::Channel
-                && !matches_speaker(client, grant.room, grant.slot, grant.uid))
-        {
-            return None;
-        }
         let peer = *grant.identities.get(grant.uid)?;
-        let view = roster.snapshot(control).ok()?;
-        let members = view.membership?;
-        if peer == members.local
-            || view.channel != grant.room
-            || members.members.get(&peer)?.channel != grant.room
+        if local_uid.is_empty()
+            || grant.identities.get(local_uid.as_str()) != Some(&grant.local.member)
+            || !sdk_speaker_matches(
+                client,
+                scope,
+                route,
+                local_uid.as_str(),
+                (grant.slot, grant.uid),
+            )
         {
             return None;
         }
-        if route == Route::Whisper
-            && (!project_pair(&members, grant.room, grant.local.member, peer)
-                || !matches_pair(
-                    &client.clients_in(grant.room.get()),
-                    grant.room,
-                    [
-                        (grant.local.slot, local_uid.as_str()),
-                        (grant.slot, grant.uid),
-                    ],
-                ))
-        {
-            return None;
-        }
-        let project = Room::current(control, roster, grant.local).ok()?.scope();
+        let project = project(peer)?;
         if !scope.is_current(client) {
             return None;
         }
         Some(Self {
+            native_sequence: None,
             scope,
             project,
             local: grant.local,
-            whisper_local_uid: (route == Route::Whisper).then_some(local_uid),
+            local_uid,
+            route,
             speaker: Speaker {
+                #[cfg(windows)]
                 member: peer,
                 slot: grant.slot,
                 uid: Zeroizing::new(grant.uid.to_owned()),
@@ -186,31 +201,33 @@ impl Active {
     }
 
     fn sdk_members_match(&self, client: &Client) -> bool {
-        let room = self.scope.room;
-        let speaker = &self.speaker;
-        match &self.whisper_local_uid {
-            Some(uid) => {
-                client.uid() == uid.as_str()
-                    && matches_pair(
-                        &client.clients_in(room.get()),
-                        room,
-                        [
-                            (self.local.slot, uid.as_str()),
-                            (speaker.slot, speaker.uid.as_str()),
-                        ],
-                    )
-            }
-            None => matches_speaker(client, room, speaker.slot, speaker.uid.as_str()),
-        }
+        (self.route == Route::Channel || client.uid() == self.local_uid.as_str())
+            && sdk_speaker_matches(
+                client,
+                self.scope,
+                self.route,
+                self.local_uid.as_str(),
+                (self.speaker.slot, self.speaker.uid.as_str()),
+            )
     }
 
-    fn whisper_gate_closed(&self, gate: &PairGate) -> bool {
-        self.whisper_local_uid.is_some() && gate.is_closed()
+    fn sdk_listener_matches(&self, client: &Client) -> bool {
+        client.uid() == self.local_uid.as_str()
+            && client.self_client().is_some_and(|row| {
+                row.id == i32::from(self.local.slot.get())
+                    && row.channel_id == self.scope.room.get()
+                    && row.r#type == ClientType::Voice as i32
+                    && row.output_muted == Some(false)
+                    && row
+                        .uid
+                        .as_deref()
+                        .is_none_or(|uid| uid == self.local_uid.as_str())
+            })
     }
 
-    fn enqueue(&mut self, route: Route, voice: VoiceData) -> Result<(), ObservationError> {
+    fn enqueue(&mut self, voice: VoiceData) -> Result<(), ObservationError> {
         let slot = self.speaker.slot;
-        if !route.accepts(voice.whisper, voice.client_id, slot)? {
+        if !self.route.accepts(voice.whisper, voice.client_id, slot)? {
             return Ok(());
         }
         if voice.session != self.scope.session
@@ -223,6 +240,9 @@ impl Active {
         {
             return Err(ObservationError::Dropped);
         }
+        if let Some(sequence) = &mut self.native_sequence {
+            sequence.observe(voice.seq)?;
+        }
         self.pending.push_back(OpusPacket {
             slot,
             sequence: voice.seq,
@@ -233,10 +253,23 @@ impl Active {
     }
 }
 
-fn matches_speaker(client: &Client, room: ChannelId, slot: NonZeroU16, uid: &str) -> bool {
-    client
-        .client(i32::from(slot.get()))
-        .is_some_and(|row| matches_client(&row, room, slot, uid))
+fn sdk_speaker_matches(
+    client: &Client,
+    scope: Scope,
+    route: Route,
+    local_uid: &str,
+    speaker: (NonZeroU16, &str),
+) -> bool {
+    match route {
+        Route::Channel => client
+            .client(i32::from(speaker.0.get()))
+            .is_some_and(|row| matches_client(&row, scope.room, speaker.0, speaker.1)),
+        Route::Whisper => matches_pair(
+            &client.clients_in(scope.room.get()),
+            scope.room,
+            [(scope.local_slot, local_uid), speaker],
+        ),
+    }
 }
 
 fn matches_client(row: &ClientInfo, room: ChannelId, slot: NonZeroU16, uid: &str) -> bool {
@@ -247,20 +280,19 @@ fn matches_client(row: &ClientInfo, room: ChannelId, slot: NonZeroU16, uid: &str
         && row.uid.as_deref() == Some(uid)
 }
 
-fn project_pair(view: &Membership<'_>, room: ChannelId, local: MemberId, peer: MemberId) -> bool {
-    view.local == local
-        && local != peer
-        && [local, peer].into_iter().all(|id| {
-            view.members
-                .get(&id)
-                .is_some_and(|row| row.id == id && row.channel == room)
-        })
-        && view
-            .members
-            .values()
-            .filter(|row| row.channel == room)
-            .count()
-            == 2
+fn project_members<'a>(
+    members: impl Iterator<Item = &'a Member> + Clone,
+    room: ChannelId,
+    local: MemberId,
+    peer: MemberId,
+    route: Route,
+) -> bool {
+    let in_room = members.filter(|row| row.channel == room);
+    local != peer
+        && [local, peer]
+            .into_iter()
+            .all(|id| in_room.clone().any(|row| row.id == id))
+        && (route == Route::Channel || in_room.count() == 2)
 }
 
 fn matches_pair(
@@ -459,6 +491,7 @@ impl PairGate {
 
     // Enter before checking the sealed inbox. If it is closed, publish the
     // replay before releasing this reservation against speech and reentry.
+    #[cfg(any(windows, test))]
     pub(crate) fn check_text<T>(&self, enter: impl FnOnce() -> Option<T>) -> Option<T> {
         let mut active = None;
         self.record(|| {
@@ -520,11 +553,13 @@ impl PairGate {
 pub struct VoiceBridge<'client> {
     client: &'client Client,
     state: Arc<Observation<Active>>,
+    watch_gate: bool,
     _expiry: Expiry,
 }
 
 impl<'client> VoiceBridge<'client> {
     /// Register the callback after validating explicit consent against a live view.
+    #[cfg(windows)]
     pub fn start(
         client: &'client Client,
         control: &Control<impl Transport, impl AudioSource, impl Clock>,
@@ -535,6 +570,7 @@ impl<'client> VoiceBridge<'client> {
     }
 
     /// Share the same gate between both peers and their permission callbacks.
+    #[cfg(windows)]
     pub fn start_paired(
         client: &'client Client,
         control: &Control<impl Transport, impl AudioSource, impl Clock>,
@@ -547,6 +583,7 @@ impl<'client> VoiceBridge<'client> {
 
     /// Observe only SDK-marked whispers from the consented peer in the two-client room.
     /// Use `try_recv_checked` to revalidate the project roster and deafen state on delivery.
+    #[cfg(windows)]
     pub fn start_whisper_paired(
         client: &'client Client,
         control: &Control<impl Transport, impl AudioSource, impl Clock>,
@@ -567,6 +604,7 @@ impl<'client> VoiceBridge<'client> {
         Some(bridge)
     }
 
+    #[cfg(windows)]
     fn start_for_route(
         client: &'client Client,
         control: &Control<impl Transport, impl AudioSource, impl Clock>,
@@ -575,9 +613,36 @@ impl<'client> VoiceBridge<'client> {
         gate: Arc<PairGate>,
         route: Route,
     ) -> Option<Self> {
-        let active = Active::new(client, control, roster, grant, route)?;
+        let active = Active::new(client, grant, route, |peer| {
+            let view = roster.snapshot(control).ok()?;
+            let members = view.membership?;
+            if view.channel != grant.room
+                || members.local != grant.local.member
+                || !project_members(
+                    members.members.values(),
+                    grant.room,
+                    grant.local.member,
+                    peer,
+                    route,
+                )
+            {
+                return None;
+            }
+            Some(Room::current(control, roster, grant.local).ok()?.scope())
+        })?;
+        Self::register(client, active, gate, route == Route::Whisper)
+    }
+
+    fn register(
+        client: &'client Client,
+        active: Active,
+        gate: Arc<PairGate>,
+        watch_gate: bool,
+    ) -> Option<Self> {
+        let route = active.route;
+        let deadline = active.scope.deadline;
         let state = Arc::new(Observation::new(active, gate));
-        let expiry = Expiry::start(&state, grant.deadline)?;
+        let expiry = Expiry::start(&state, deadline)?;
         let weak_state = Arc::downgrade(&state);
         client.on_voice_data(Arc::new(move |event| {
             let Event::VoiceData(voice) = event else {
@@ -597,8 +662,8 @@ impl<'client> VoiceBridge<'client> {
                     return false;
                 };
                 if Instant::now() >= active.scope.deadline
-                    || active.whisper_gate_closed(&state.gate)
-                    || active.enqueue(route, voice).is_err()
+                    || (watch_gate && state.gate.is_closed())
+                    || active.enqueue(voice).is_err()
                 {
                     state.dropped.store(true, Ordering::Release);
                     *guard = None;
@@ -610,6 +675,7 @@ impl<'client> VoiceBridge<'client> {
         Some(Self {
             client,
             state,
+            watch_gate,
             _expiry: expiry,
         })
     }
@@ -622,14 +688,15 @@ impl<'client> VoiceBridge<'client> {
 
     /// Non-consuming observation check for the paired sender. Keep both
     /// callbacks live and reject any intervening loss at SDK handoff.
+    #[cfg(windows)]
     pub fn check_observation(&self) -> Result<(), ObservationError> {
         self.state.poll(|active| {
             if Instant::now() >= active.scope.deadline
-                || (active.whisper_local_uid.is_some()
+                || (active.route == Route::Whisper
                     && (!active.scope.is_current(self.client)
                         || !active.sdk_members_match(self.client)
                         || !active.scope.is_current(self.client)
-                        || active.whisper_gate_closed(&self.state.gate)))
+                        || self.state.gate.is_closed()))
             {
                 return Err(ObservationError::Invalidated);
             }
@@ -638,6 +705,7 @@ impl<'client> VoiceBridge<'client> {
     }
 
     /// Compatibility poll. Use `try_recv_checked` to distinguish errors from no packet.
+    #[cfg(windows)]
     pub fn try_recv(
         &self,
         control: &Control<impl Transport, impl AudioSource, impl Clock>,
@@ -649,34 +717,46 @@ impl<'client> VoiceBridge<'client> {
     /// Poll one SDK observation. `Ok(None)` means the checked queue was empty.
     /// The poll cannot establish silence, network packet loss, or packet provenance.
     /// An observed scope change or local drop ends the grant.
+    #[cfg(windows)]
     pub fn try_recv_checked(
         &self,
         control: &Control<impl Transport, impl AudioSource, impl Clock>,
         roster: &mut Roster,
     ) -> Result<Option<OpusPacket>, ObservationError> {
-        self.state.poll(|active| {
-            let scope = active.scope;
-            if !scope.is_current(self.client)
-                || Room::current(control, roster, active.local)
-                    .map(|r| r.scope())
-                    .ok()
-                    != Some(active.project)
-                || (active.whisper_local_uid.is_some()
-                    && !roster
+        self.poll_checked(|active| {
+            Room::current(control, roster, active.local)
+                .map(|r| r.scope())
+                .ok()
+                == Some(active.project)
+                && (active.route == Route::Channel
+                    || roster
                         .snapshot(control)
                         .ok()
                         .and_then(|view| view.membership)
                         .is_some_and(|members| {
-                            project_pair(
-                                &members,
-                                scope.room,
-                                active.local.member,
-                                active.speaker.member,
-                            )
+                            members.local == active.local.member
+                                && project_members(
+                                    members.members.values(),
+                                    active.scope.room,
+                                    active.local.member,
+                                    active.speaker.member,
+                                    active.route,
+                                )
                         }))
-                || !active.sdk_members_match(self.client)
-                || !scope.is_current(self.client)
-                || active.whisper_gate_closed(&self.state.gate)
+                && active.sdk_members_match(self.client)
+        })
+    }
+
+    fn poll_checked(
+        &self,
+        current: impl FnOnce(&Active) -> bool,
+    ) -> Result<Option<OpusPacket>, ObservationError> {
+        self.state.poll(|active| {
+            if (self.watch_gate && self.state.gate.is_closed())
+                || !active.scope.is_current(self.client)
+                || !current(active)
+                || !active.scope.is_current(self.client)
+                || (self.watch_gate && self.state.gate.is_closed())
             {
                 return Err(ObservationError::Invalidated);
             }
@@ -694,9 +774,103 @@ impl Drop for VoiceBridge<'_> {
         self.revoke();
     }
 }
+
+/// Receive-only SDK observation registered against a native Rust session.
+pub struct NativeVoiceBridge<'client>(VoiceBridge<'client>);
+
+impl<'client> NativeVoiceBridge<'client> {
+    /// Register once with explicit consent and confirmed Session membership.
+    /// Revoke the bridge or close its gate on withdrawal.
+    pub fn start(
+        client: &'client Client,
+        session: &Session<impl Transport, crate::projection::CaptureOff, impl Clock>,
+        grant: &SpeakerConsent<'_>,
+        route: Route,
+        gate: Arc<PairGate>,
+    ) -> Option<Self> {
+        if gate.is_closed() {
+            return None;
+        }
+        let bridge = Active::new(client, grant, route, |peer| {
+            if grant.local.context.epoch.get() != grant.session {
+                return None;
+            }
+            session_room_scope(session, grant.local, grant.room, peer, route)
+        })
+        .filter(|active| active.sdk_listener_matches(client) && active.scope.is_current(client))
+        .and_then(|mut active| {
+            active.native_sequence = Some(NativeSequence::default());
+            VoiceBridge::register(client, active, gate.clone(), true)
+        });
+        if bridge.is_none() && route == Route::Whisper {
+            gate.revoke();
+        }
+        let bridge = bridge?;
+        (!gate.is_closed()).then_some(Self(bridge))
+    }
+
+    /// Poll against the original Session scope, SDK view and consent.
+    /// A returned packet is an SDK observation only.
+    pub fn try_recv_checked(
+        &self,
+        session: &Session<impl Transport, impl AudioSource, impl Clock>,
+    ) -> Result<Option<OpusPacket>, ObservationError> {
+        let bridge = &self.0;
+        let packet = bridge.poll_checked(|active| {
+            // Room::current checks the private Control instance in active.local,
+            // even if a different session repeats every public counter.
+            active.sdk_listener_matches(bridge.client)
+                && active.sdk_members_match(bridge.client)
+                && session.room_scope(active.local).ok() == Some(active.project)
+        })?;
+        if bridge.state.gate.is_closed() {
+            self.revoke();
+            return Err(ObservationError::Invalidated);
+        }
+        Ok(packet)
+    }
+
+    /// Withdraw consent and synchronously clear buffered observations.
+    pub fn revoke(&self) {
+        self.0.revoke();
+    }
+}
+
+fn session_room_scope(
+    session: &Session<impl Transport, impl AudioSource, impl Clock>,
+    local: LocalSlot,
+    room: ChannelId,
+    peer: MemberId,
+    route: Route,
+) -> Option<wire::Scope> {
+    let cursor = session.snapshot().cursor();
+    let original = session.room_scope(local).ok()?;
+    let view = session.roster_snapshot(cursor).ok()?;
+    let members = view.membership?;
+    // The roster and scope reads use separate locks. Match the scope again
+    // to catch changes to either the control cursor or the roster sequence.
+    (view.channel == room
+        && members.local == local.member
+        && project_members(members.members.iter(), room, local.member, peer, route)
+        && session.room_scope(local).ok()? == original)
+        .then_some(original)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_sequence_rejects_duplicates_and_old_frames_across_wrap() {
+        let mut seen = NativeSequence::default();
+        for next in [65534, 65535, 0, 2] {
+            assert_eq!(seen.observe(next), Ok(()));
+        }
+        for stale in [2, 1, 0, 65535, 0x8002] {
+            assert_eq!(seen.observe(stale), Err(ObservationError::Dropped));
+        }
+        assert_eq!(seen.observe(3), Ok(()));
+    }
 
     #[test]
     fn only_the_expected_route_and_speaker_can_queue_voice() {
@@ -777,40 +951,83 @@ mod tests {
     }
 
     #[test]
-    fn same_sequence_cannot_replace_the_consented_project_peer() {
-        use ts6_session::roster::{DisplayName, Member, TalkPower};
+    fn native_scope_pins_confirmed_membership() {
+        use ts6_bindings::{Command, Context, Room, SCHEMA, roster::Stamp};
+        use ts6_session::{
+            control::{Control, Intent},
+            ports::mock::{FakeClock, MockKey, MockTransport},
+            roster::{DisplayName, TalkPower},
+        };
         let [local, speaker, stranger] = [1, 2, 3].map(|n| MemberId(ChannelId::new(n).unwrap()));
         let room = ChannelId::MIN;
-        let matches = |ids: &[MemberId]| {
-            let members = ids
+        let control = Control::ready(
+            Context::new(room, room, room),
+            room,
+            &MockKey {
+                server: room,
+                identity: room,
+                locked: false,
+            },
+            MockTransport::default(),
+            crate::projection::CaptureOff,
+            FakeClock::default(),
+        )
+        .unwrap();
+        let session = Session::open(control);
+        let local = LocalSlot {
+            context: session.snapshot().context,
+            slot: NonZeroU16::MIN,
+            member: local,
+        };
+        let rooms = [Room {
+            id: room,
+            parent: None,
+            locked: false,
+            visible: None,
+        }];
+        session.replace_tree(local.context, 1, &rooms).unwrap();
+        let install = |sequence, ids: &[MemberId]| {
+            let members: Vec<_> = ids
                 .iter()
-                .map(|&id| {
-                    (
-                        id,
-                        Member {
-                            id,
-                            channel: room,
-                            name: DisplayName::new("member").unwrap(),
-                            talk_power: TalkPower::Unknown,
-                        },
-                    )
+                .map(|&id| Member {
+                    id,
+                    channel: room,
+                    name: DisplayName::new("member").unwrap(),
+                    talk_power: TalkPower::Unknown,
                 })
                 .collect();
-            project_pair(
-                &Membership {
-                    sequence: 9,
-                    local,
-                    members: &members,
-                },
-                room,
-                local,
-                speaker,
-            )
+            let stamp = Stamp {
+                cursor: session.snapshot().cursor(),
+                sequence: ChannelId::new(sequence).unwrap(),
+            };
+            session.replace_roster(stamp, local.member, &members)
         };
-        assert!(matches(&[local, speaker]));
-        assert!(!matches(&[local]));
-        assert!(!matches(&[local, stranger]));
-        assert!(!matches(&[local, speaker, stranger]));
+        let scope = |route| session_room_scope(&session, local, room, speaker, route);
+        assert_eq!(scope(Route::Whisper), None);
+
+        install(1, &[local.member, speaker]).unwrap();
+        let original = scope(Route::Whisper).unwrap();
+        assert_eq!(
+            install(1, &[local.member, stranger]),
+            Err(ts6_bindings::roster::Error::Duplicate)
+        );
+        assert_eq!(scope(Route::Whisper), Some(original));
+        install(2, &[local.member, speaker, stranger]).unwrap();
+        assert_eq!(scope(Route::Whisper), None);
+        assert_ne!(scope(Route::Channel).unwrap(), original);
+
+        install(3, &[local.member, stranger]).unwrap();
+        assert_eq!(scope(Route::Channel), None);
+        install(4, &[local.member, speaker]).unwrap();
+        session
+            .submit(Command {
+                schema: SCHEMA,
+                context: local.context,
+                id: ChannelId::MIN,
+                intent: Intent::Deafen(true),
+            })
+            .unwrap();
+        assert_eq!(scope(Route::Channel), None);
     }
 
     #[test]
