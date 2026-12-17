@@ -2,6 +2,7 @@ package org.ts6mobile.app
 
 import java.util.Collections
 import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import org.ts6mobile.feature.LinkPhase
 import org.ts6mobile.feature.LiveSessionState
@@ -11,14 +12,21 @@ internal interface NativeSessionPort {
     /** Serialize new admission behind any cancelled worker. Return immediately. No automatic retry. */
     fun connectMuted(events: Events): Admission
 
-    fun interface Admission {
+    /** Close can verify retirement even before ownership reaches the UI. */
+    interface Admission : Owner {
         /** Abort pending Rust admission directly. Idempotent, nonblocking and nonthrowing. */
         fun cancel()
     }
 
     fun interface Owner {
-        /** Idempotent and nonthrowing on any thread. Return immediately, acknowledge after release. */
-        fun close(onClosed: () -> Unit)
+        /** Request stop and report retirement. Idempotent, nonblocking and nonthrowing. */
+        fun close(onClosed: (CloseResult) -> Unit)
+    }
+
+    enum class CloseResult {
+        STOPPED,
+        FAILED, // The attempt failed and both Rust and SDK work retired.
+        UNVERIFIED_RELEASE,
     }
 
     /** Deliver ordered callbacks with immutable snapshots. Drop the sink when the attempt ends. */
@@ -73,11 +81,12 @@ internal class NativeSession(
             return
         }
 
-        owner.close {
+        owner.close { result ->
+            val phase = if (result == NativeSessionPort.CloseResult.STOPPED) outcome else LinkPhase.Failed
             ui.execute {
                 if (current === attempt) {
                     current = null
-                    publish(LiveSessionState(outcome))
+                    publish(LiveSessionState(phase))
                 }
             }
         }
@@ -110,13 +119,16 @@ internal class NativeSession(
 
     private inner class Attempt : NativeSessionPort.Events {
         private val ownership = AtomicReference<Ownership>(Ownership.Pending)
+        private val ended = AtomicBoolean()
         var admission: NativeSessionPort.Admission? = null
 
         fun retire(): NativeSessionPort.Owner? {
             val previous = ownership.getAndSet(Ownership.Retired)
-            admission?.cancel()
+            val pending = admission
             admission = null
-            return (previous as? Ownership.Admitted)?.owner
+            val owner = (previous as? Ownership.Admitted)?.owner ?: return pending
+            pending?.cancel()
+            return owner
         }
 
         override fun connected(owner: NativeSessionPort.Owner, snapshot: LiveSessionState) {
@@ -132,6 +144,7 @@ internal class NativeSession(
         }
 
         override fun failed() {
+            ended.set(true)
             post { fail(this) }
         }
 
@@ -144,6 +157,7 @@ internal class NativeSession(
 
         private fun accept(snapshot: LiveSessionState, expected: LinkPhase) {
             val next = if (state.phase == expected) snapshot.validatedCopy() else null
+            if (ended.get()) return
             if (next == null) {
                 fail(this)
                 return
