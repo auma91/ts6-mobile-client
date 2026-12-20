@@ -171,8 +171,19 @@ fn open_microphone(session: &Endpoint, channel: NonZeroU64) {
 fn two_rust_sessions_exchange_pcm_only_from_their_own_capture() {
     let (a, mut ar) = endpoint();
     let (b, mut br) = endpoint();
-    let (mut ac, mut at) = ar.take().unwrap();
-    let (mut bc, mut bt) = br.take().unwrap();
+    let (before_a, before_b) = (a.snapshot(), b.snapshot());
+    assert_eq!(before_a.context.server, before_b.context.server);
+    assert_eq!(before_a.context.identity, before_b.context.identity);
+    assert_eq!(before_a.context.epoch, before_b.context.epoch);
+    assert_eq!(before_a.view.channel, before_b.view.channel);
+    assert!(before_a.view.microphone_open && before_b.view.microphone_open);
+    assert!(a.take_capture(&mut br).is_none());
+    assert_eq!(a.snapshot(), before_a);
+    assert_eq!(b.snapshot(), before_b);
+    let (mut ac, mut at) = a.take_capture(&mut ar).unwrap();
+    let (mut bc, mut bt) = b.take_capture(&mut br).unwrap();
+    assert!(a.take_capture(&mut ar).is_none());
+    assert!(b.take_capture(&mut br).is_none());
     let (mut aw, mut ao) = a.start_playback(a.snapshot().cursor()).unwrap();
     let (mut bw, mut bo) = b.start_playback(b.snapshot().cursor()).unwrap();
     let left = [213; FRAME_SAMPLES];
@@ -199,6 +210,19 @@ fn two_rust_sessions_exchange_pcm_only_from_their_own_capture() {
     assert!(aw.queue(&right));
     assert_eq!(ao.render(&mut out), out.len());
     assert_eq!(out, right);
+}
+
+#[test]
+fn muted_and_closed_sessions_cannot_claim_capture() {
+    let (a, mut ar) = endpoint();
+    let (b, mut br) = endpoint();
+    a.submit(command(a.snapshot().context, 2, Intent::Mute))
+        .unwrap();
+    assert!(a.take_capture(&mut ar).is_none());
+    assert!(a.take_capture(&mut br).is_none());
+    ready(a.close());
+    assert!(a.take_capture(&mut br).is_none());
+    assert!(b.take_capture(&mut br).is_some());
 }
 
 #[test]
