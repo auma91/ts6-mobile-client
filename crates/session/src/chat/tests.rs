@@ -1,5 +1,5 @@
 use super::*;
-use crate::control::{DenialReason, Evidence, Update, ACK_TIMEOUT_MS};
+use crate::control::{AudioCapture, DenialReason, Evidence, Permissions, Update, ACK_TIMEOUT_MS};
 use crate::ports::mock::{MockAudio, MockKey, MockTransport};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -113,9 +113,28 @@ impl Transport for Adapter {
     }
 }
 
+#[derive(Default)]
+struct AudioProbe {
+    device: MockAudio,
+    starts: u32,
+}
+
+impl AudioSource for Rc<RefCell<AudioProbe>> {
+    fn start(&mut self, capture: AudioCapture) -> Result<(), control::Error> {
+        let mut audio = self.borrow_mut();
+        audio.starts += 1;
+        audio.device.start(capture)
+    }
+
+    fn stop_and_purge(&mut self) {
+        self.borrow_mut().device.stop_and_purge();
+    }
+}
+
 struct Fixture {
     chat: Chat,
-    control: Control<Adapter, MockAudio, Time>,
+    control: Control<Adapter, Rc<RefCell<AudioProbe>>, Time>,
+    audio: Rc<RefCell<AudioProbe>>,
     keys: MockKey,
     clock: Time,
     seen: Rc<RefCell<Vec<Payload>>>,
@@ -139,6 +158,7 @@ impl Fixture {
         let seen = Rc::new(RefCell::new(Vec::new()));
         let fail = Rc::new(Cell::new(None));
         let clock = Time::default();
+        let audio = Rc::new(RefCell::new(AudioProbe::default()));
         let control = Control::ready(
             Context::new(keys.server, keys.identity, id(1)),
             ROOM,
@@ -149,7 +169,7 @@ impl Fixture {
                 fail: fail.clone(),
                 transport: MockTransport::default(),
             },
-            MockAudio::default(),
+            audio.clone(),
             clock.clone(),
         )
         .unwrap();
@@ -158,6 +178,7 @@ impl Fixture {
         Self {
             chat,
             control,
+            audio,
             keys,
             clock,
             seen,
@@ -198,6 +219,20 @@ impl Fixture {
         self.chat.send(&mut self.control, handle, id(request))
     }
 
+    fn submit(&mut self, request: u64, intent: Intent) -> Result<(), control::Error> {
+        self.control.submit(Command {
+            schema: control::SCHEMA,
+            context: self.control.snapshot().context,
+            id: id(request),
+            intent,
+        })
+    }
+
+    fn destination(&self, target: Target) -> Result<TextDestination, Error> {
+        self.chat
+            .text_destination(&self.control, self.scope, target)
+    }
+
     fn event(&mut self, update: Update) -> Result<(), control::Error> {
         self.control_sequence += 1;
         self.control.update(
@@ -231,6 +266,177 @@ impl Fixture {
     fn last(&self) -> &Attempt {
         self.chat.attempts.back().unwrap()
     }
+}
+
+#[test]
+fn text_destination_keeps_server_and_private_permissions_independent() {
+    let mut f = Fixture::new();
+    let room = Target::Channel(ROOM);
+    let side = Target::Channel(SIDE);
+    let peer = Target::Peer(OTHER);
+    assert_eq!(f.destination(room).unwrap().access, TextAccess::Unknown);
+    assert_eq!(f.destination(peer).unwrap().access, TextAccess::Unknown);
+    let peers = [Peer {
+        send_private: ALLOWED,
+        ..PEERS[1]
+    }];
+    f.access(1, ALLOWED, DENIED, &peers);
+    for (target, access) in [
+        (room, TextAccess::Denied),
+        (side, TextAccess::MembershipRequired),
+        (Target::Server, TextAccess::Allowed),
+        (peer, TextAccess::Allowed),
+    ] {
+        assert_eq!(
+            f.destination(target),
+            Ok(TextDestination {
+                target,
+                actual_channel: ROOM,
+                access,
+            })
+        );
+    }
+    assert_eq!(f.destination(Target::Peer(PEER)), Err(WRONG));
+    assert_eq!(f.destination(Target::Peer(LOCAL)), Err(WRONG));
+    assert_eq!(
+        f.chat
+            .draft(&f.control, f.scope, Target::Peer(LOCAL), "self"),
+        Err(WRONG)
+    );
+
+    let check = f.chat.begin_peer_check(OTHER);
+    assert_eq!(f.destination(peer).unwrap().access, TextAccess::Unknown);
+    assert!(!f.chat.can_send_peer(&check, OTHER));
+    f.access(2, DENIED, ALLOWED, &peers);
+    assert_eq!(f.destination(peer).unwrap().access, TextAccess::Allowed);
+    assert!(f.chat.can_send_peer(&check, OTHER));
+    assert_eq!(
+        f.destination(Target::Server).unwrap().access,
+        TextAccess::Denied
+    );
+}
+
+#[test]
+fn text_destination_permits_text_with_denied_microphone() {
+    let mut f = Fixture::new();
+    f.event(Update::MicPermission(false)).unwrap();
+    let before = f.control.snapshot();
+    assert_eq!(
+        f.submit(1, Intent::Press(before.view.capture_generation)),
+        Err(control::Error::MicDenied)
+    );
+    f.allow(1);
+    let target = Target::Channel(ROOM);
+    assert_eq!(f.destination(target).unwrap().access, TextAccess::Allowed);
+    let draft = f.draft(target, "synthetic text with mic denied");
+    let receipt = f.send(draft, 1).unwrap();
+    f.event(Update::Ack(receipt.request, true)).unwrap();
+    f.chat.sync(&f.control).unwrap();
+    assert_eq!(f.last().outcome(), Outcome::Accepted);
+    assert_eq!(f.seen.borrow()[0].text(), "synthetic text with mic denied");
+    let after = f.control.snapshot().view;
+    assert_eq!(after.channel, before.view.channel);
+    assert_eq!(after.capture_generation, before.view.capture_generation);
+    assert!(!after.mic_allowed && !after.microphone_open);
+    assert_eq!(f.audio.borrow().starts, 0);
+}
+
+#[test]
+fn text_destination_browsing_preserves_active_capture_and_mute() {
+    let mut f = Fixture::new();
+    f.event(Update::MicPermission(true)).unwrap();
+    f.event(Update::Permissions(
+        ROOM,
+        Permissions {
+            talk: ALLOWED,
+            ..Permissions::default()
+        },
+    ))
+    .unwrap();
+    let generation = f.control.snapshot().view.capture_generation;
+    f.submit(1, Intent::Press(generation)).unwrap();
+    f.allow(1);
+    let capture = f.audio.borrow().device.registration().unwrap();
+    assert!(f.audio.borrow_mut().device.capture(capture, 42));
+    for microphone_open in [true, false] {
+        if !microphone_open {
+            f.submit(2, Intent::Mute).unwrap();
+            assert_eq!(f.chat.sync(&f.control), Ok(f.scope));
+        }
+        let before = f.control.snapshot();
+        assert_eq!(before.view.microphone_open, microphone_open);
+        assert_eq!(
+            f.destination(Target::Channel(SIDE)).unwrap().access,
+            TextAccess::MembershipRequired
+        );
+        assert_eq!(f.destination(Target::Server).unwrap().actual_channel, ROOM);
+        assert_eq!(f.control.snapshot(), before);
+        assert_eq!(
+            f.audio.borrow().device.registration(),
+            microphone_open.then_some(capture)
+        );
+        assert_eq!(f.audio.borrow().starts, 1);
+        if microphone_open {
+            assert!(f.control.can_transmit_audio(capture));
+            assert_eq!(f.audio.borrow_mut().device.take(capture), Some(42));
+        }
+    }
+}
+
+#[test]
+fn text_destination_denial_and_movement_preserve_the_exact_draft() {
+    let mut f = Fixture::new();
+    let room = Target::Channel(ROOM);
+    let side = Target::Channel(SIDE);
+    f.allow(1);
+    assert_eq!(f.destination(room).unwrap().access, TextAccess::Allowed);
+    let draft = f.draft(room, "keep in original room");
+
+    f.access(2, ALLOWED, DENIED, PEERS);
+    assert_eq!(f.destination(room).unwrap().access, TextAccess::Denied);
+    assert_eq!(f.send(draft, 1), Err(control::Error::Denied.into()));
+    assert_eq!(f.chat.draft_text(draft), Some("keep in original room"));
+    assert_eq!(
+        f.chat.draft(&f.control, f.scope, side, "other room"),
+        Err(WRONG)
+    );
+
+    f.submit(1, Intent::Move(SIDE)).unwrap();
+    f.scope = f.chat.sync(&f.control).unwrap();
+    f.event(Update::Ack(id(1), false)).unwrap();
+    f.allow(3);
+    assert_eq!(f.destination(room).unwrap().actual_channel, ROOM);
+    assert_eq!(f.send(draft, 2), Err(STALE));
+    assert_eq!(f.chat.draft_text(draft), Some("keep in original room"));
+
+    let draft = f.draft(room, "keep after placement changes");
+    let room_scope = f.scope;
+    f.submit(2, Intent::Move(SIDE)).unwrap();
+    f.event(Update::Placement(SIDE)).unwrap();
+    assert_eq!(f.control.snapshot().view.channel, Some(SIDE));
+    assert_eq!(f.destination(side), Err(STALE));
+    f.scope = f.chat.sync(&f.control).unwrap();
+    for target in [side, Target::Server, Target::Peer(PEER)] {
+        assert_eq!(f.destination(target), Err(control::Error::NotReady.into()));
+    }
+    f.event(Update::Ack(id(2), true)).unwrap();
+    f.allow(4);
+    assert_eq!(
+        f.chat.text_destination(&f.control, room_scope, room),
+        Err(STALE)
+    );
+    assert_eq!(f.destination(side).unwrap().access, TextAccess::Allowed);
+    assert_eq!(
+        f.destination(room).unwrap().access,
+        TextAccess::MembershipRequired
+    );
+    assert_eq!(f.send(draft, 3), Err(STALE));
+    assert_eq!(
+        f.chat.draft_text(draft),
+        Some("keep after placement changes")
+    );
+    assert_eq!(f.chat.drafts[&draft].target, room);
+    assert!(f.seen.borrow().is_empty());
 }
 
 #[test]
