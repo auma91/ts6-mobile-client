@@ -1,14 +1,16 @@
 use super::{
-    Mode, PermissionWatch, RoomConsent, Scope, SendError, Stop, check_room_roster, pending_message,
-    text_command,
+    Mode, Outbox, PermissionWatch, RoomConsent, Scope, SendError, Stop, check_room_roster,
+    matches_room, pending_message, text_command,
 };
+use crate::lab_policy::Placement;
+use std::cell::Cell;
 use std::future::{Future, poll_fn};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use tokio::time::Instant;
-use ts6_bindings::Session;
-use ts6_session::chat::{self, Payload, wire::ChannelRoute};
-use ts6_session::control::{Command, Intent, SCHEMA, Target};
+use ts6_bindings::{ReceiptId, Session};
+use ts6_session::chat::{self, Payload};
+use ts6_session::control::{Capability, Command, Evidence, Intent, SCHEMA, Target};
 use ts6_session::ports::{AudioSource, Clock, Transport};
 use tsclient_rs::Client;
 use zeroize::Zeroizing;
@@ -45,6 +47,10 @@ pub struct ChannelGrantSnapshot {
 /// The owner verifies isolation and serializes SDK and Session updates with
 /// this handoff. Ordinary admission and receive-only setup grant no send access.
 pub struct ChannelSender<'a, T: Transport, A: AudioSource, C: Clock> {
+    channel: ChannelHandoff<'a, T, A, C>,
+}
+
+struct ChannelHandoff<'a, T: Transport, A: AudioSource, C: Clock> {
     session: &'a Session<T, A, C>,
     scope: Scope<'a>,
     projection: chat::Scope,
@@ -65,42 +71,22 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> ChannelSender<'a, T, A, C> {
         deadline: Instant,
         cancel: impl Into<PermissionWatch>,
     ) -> Result<Self, Stop> {
-        let route = session.channel_text_route().ok_or(Stop::Projection)?;
-        let sender = Self {
+        let channel = ChannelHandoff::bind(
+            client,
             session,
-            scope: Scope {
-                client,
-                consent,
-                mode: Mode::Channel,
-                revision,
-                deadline,
-                cancel: cancel.into(),
-            },
-            projection: route.scope(),
+            consent,
+            revision,
             roster_sequence,
-        };
-        sender.check_room()?;
-        sender.check_route(route, false)?;
-        sender
-            .scope
-            .within(watch_permission(
-                &sender.scope.cancel,
-                |listener| {
-                    client.on_own_permissions_changed(listener);
-                },
-                async {
-                    client
-                        .get_own_permission(CHANNEL_PERMISSION)
-                        .await
-                        .is_ok_and(|permission| {
-                            permission.name == CHANNEL_PERMISSION && permission.value == 1
-                        })
-                },
-            ))
-            .await??;
-        sender.check_room()?;
-        sender.check_route(session.channel_text_route().ok_or(Stop::Projection)?, false)?;
-        Ok(sender)
+            deadline,
+            cancel.into(),
+        )?;
+        channel
+            .verify_permission(|| {
+                channel.check_room(false)?;
+                channel.check_route(false)
+            })
+            .await?;
+        Ok(Self { channel })
     }
 
     /// Consume the exact payload and grant snapshot from synchronous enqueue.
@@ -114,50 +100,117 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> ChannelSender<'a, T, A, C> {
         grant: ChannelGrantSnapshot,
         active_grant: impl Fn() -> Option<ChannelGrantSnapshot>,
     ) -> Result<(), SendError> {
+        let channel = &mut self.channel;
         let command = payload.command();
         if command != grant.command
-            || grant.scope != self.projection
+            || grant.scope != channel.projection
             || command.schema != SCHEMA
-            || command.context != self.scope.consent.context
-            || !matches!(command.intent, Intent::Send { target: Target::Channel(channel), .. }
-                if channel == self.scope.consent.channel)
+            || command.context != channel.scope.consent.context
+            || !matches!(command.intent, Intent::Send { target: Target::Channel(room), .. }
+                if room == channel.scope.consent.channel)
         {
             return Err(SendError::InvalidPayload);
         }
 
-        self.scope.deadline = self.scope.deadline.min(grant.expires_at);
+        channel.scope.deadline = channel.scope.deadline.min(grant.expires_at);
         let check = || {
-            self.session.tick().map_err(|_| Stop::Projection)?;
-            self.check_room()?;
-            self.check_route(
-                self.session.channel_text_route().ok_or(Stop::Projection)?,
-                true,
-            )?;
-            if !pending_message(self.session.snapshot(), command) {
-                return Err(Stop::Projection);
-            }
+            channel.session.tick().map_err(|_| Stop::Projection)?;
+            channel.check_room(false)?;
+            channel.check_route(true)?;
+            channel.check_pending(command)?;
             let active = active_grant();
-            check_grant(grant, active, &self.scope.cancel, Instant::now())?;
-            self.scope.check_session()
+            check_grant(grant, active, &channel.scope.cancel, Instant::now())?;
+            channel.scope.check_session()
         };
         check().map_err(SendError::Stopped)?;
-        let line = text_command(Mode::Channel, self.scope.consent.peer.slot, payload.text())?;
+        let line = text_command(
+            Mode::Channel,
+            channel.scope.consent.peer.slot,
+            payload.text(),
+        )?;
         drop(payload);
 
-        let send = async { self.scope.client.send_command_no_wait(line.as_str()).await };
-        match self.scope.within(checked_send(check, send)).await {
+        let send = async {
+            channel
+                .scope
+                .client
+                .send_command_no_wait(line.as_str())
+                .await
+        };
+        match channel.scope.within(checked_send(check, send)).await {
             Ok(Ok(result)) => result.map_err(|_| SendError::Unconfirmed),
             _ => Err(SendError::Unconfirmed),
         }
     }
+}
 
-    fn check_room(&self) -> Result<(), Stop> {
+impl<'a, T: Transport, A: AudioSource, C: Clock> ChannelHandoff<'a, T, A, C> {
+    fn bind(
+        client: &'a Client,
+        session: &'a Session<T, A, C>,
+        consent: RoomConsent<'a>,
+        revision: u64,
+        roster_sequence: NonZeroU64,
+        deadline: Instant,
+        cancel: PermissionWatch,
+    ) -> Result<Self, Stop> {
+        let route = session.channel_text_route().ok_or(Stop::Projection)?;
+        Ok(Self {
+            session,
+            scope: Scope {
+                client,
+                consent,
+                mode: Mode::Channel,
+                revision,
+                deadline,
+                cancel,
+            },
+            projection: route.scope(),
+            roster_sequence,
+        })
+    }
+
+    async fn verify_permission(&self, check: impl Fn() -> Result<(), Stop>) -> Result<(), Stop> {
+        check()?;
+        let client = self.scope.client;
+        self.scope
+            .within(watch_permission(
+                &self.scope.cancel,
+                |listener| {
+                    client.on_own_permissions_changed(listener);
+                },
+                async {
+                    client
+                        .get_own_permission(CHANNEL_PERMISSION)
+                        .await
+                        .is_ok_and(|permission| {
+                            permission.name == CHANNEL_PERMISSION && permission.value == 1
+                        })
+                },
+            ))
+            .await??;
+        check()
+    }
+
+    fn check_room(&self, require_muted: bool) -> Result<(), Stop> {
         self.scope.check_session()?;
         let consent = &self.scope.consent;
         if Zeroizing::new(self.scope.client.uid()).as_str() != consent.local.uid {
             return Err(Stop::RoomChanged);
         }
-        self.scope.check_members()?;
+        let members = self.scope.client.clients_in(consent.channel.get());
+        if !matches_room(
+            &members,
+            consent.channel.get(),
+            &consent.local,
+            &consent.peer,
+        ) || (require_muted
+            && members
+                .iter()
+                .any(|member| member.input_muted != Some(true)))
+        {
+            return Err(Stop::RoomChanged);
+        }
         let (local, peer) = consent.member_ids()?;
         // Enqueue changes the Control cursor. The roster observation must
         // still have the original sequence and placement.
@@ -169,7 +222,8 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> ChannelSender<'a, T, A, C> {
         self.scope.check_session()
     }
 
-    fn check_route(&self, route: ChannelRoute, published: bool) -> Result<(), Stop> {
+    fn check_route(&self, published: bool) -> Result<(), Stop> {
+        let route = self.session.channel_text_route().ok_or(Stop::Projection)?;
         if route.context() != self.scope.consent.context
             || route.channel() != self.scope.consent.channel
             || route.scope() != self.projection
@@ -180,6 +234,195 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> ChannelSender<'a, T, A, C> {
             .then_some(())
             .ok_or(Stop::Projection)
     }
+
+    fn check_pending(&self, command: Command) -> Result<(), Stop> {
+        pending_message(self.session.snapshot(), command)
+            .then_some(())
+            .ok_or(Stop::Projection)
+    }
+}
+
+/// The owner's approval for one explicit send under its current Chat membership.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct InteractiveChannelGrant {
+    pub scope: chat::Scope,
+    pub roster_sequence: NonZeroU64,
+    pub sdk_revision: u64,
+    pub membership_sequence: NonZeroU64,
+    pub capability: Capability,
+    pub request: NonZeroU64,
+    pub expires_at: Instant,
+}
+
+/// Serial channel sends on one admitted muted placement. The owner retains
+/// the original Session, Outbox and Chat feed, and retires grants on scope loss.
+pub struct InteractiveChannelSender<'a, T: Transport, A: AudioSource, C: Clock> {
+    channel: ChannelHandoff<'a, T, A, C>,
+    placement: &'a Placement<'a>,
+    outbox: &'a Outbox,
+    last_request: Option<NonZeroU64>,
+}
+
+impl<'a, T: Transport, A: AudioSource, C: Clock> InteractiveChannelSender<'a, T, A, C> {
+    /// Open once for this admitted placement from receive-only Chat. Pass the
+    /// exact Session context in `consent` and the original `(SDK revision,
+    /// roster sequence)` from admission. Publish verified send membership only
+    /// after this returns. Require the installed inbox and its dispatch watch.
+    pub async fn open(
+        placement: &'a Placement<'a>,
+        session: &'a Session<T, A, C>,
+        outbox: &'a Outbox,
+        consent: RoomConsent<'a>,
+        (revision, roster_sequence): (u64, NonZeroU64),
+        deadline: Instant,
+        inbox: &super::RetainedChannelReceiver<'a, T, A, C>,
+    ) -> Result<Self, Stop> {
+        let cancel = inbox.sender_watch(placement.client(), session)?;
+        if !placement.current_muted_loopback() || !placement.claim_sender() {
+            return Err(Stop::RoomChanged);
+        }
+        let sender = Self {
+            channel: ChannelHandoff::bind(
+                placement.client(),
+                session,
+                consent,
+                revision,
+                roster_sequence,
+                deadline,
+                cancel,
+            )?,
+            placement,
+            outbox,
+            last_request: None,
+        };
+        sender
+            .channel
+            .verify_permission(|| check_muted_channel(&sender.channel, placement, false))
+            .await?;
+        Ok(sender)
+    }
+
+    /// Submit one fresh, increasing request ID. `active_grant` reads the
+    /// owner's current per-request approval, including the sequence of the
+    /// current verified membership publication. Clear approval on revocation,
+    /// replacement, cancellation or loss of consent. Serialize these changes
+    /// with dispatch and call outside Session and transport callbacks.
+    /// The receipt identifies SDK handoff only. Control owns acknowledgement
+    /// and holds its message slot while the receipt is pending. An attempted
+    /// enqueue consumes its request ID even if Control rejects admission.
+    pub async fn send(
+        &mut self,
+        approval: InteractiveChannelGrant,
+        text: &str,
+        active_grant: impl Fn() -> Option<InteractiveChannelGrant>,
+    ) -> Result<ReceiptId, SendError> {
+        let channel = &self.channel;
+        let scope = Scope {
+            deadline: channel.scope.deadline.min(approval.expires_at),
+            cancel: channel.scope.cancel.clone(),
+            ..channel.scope
+        };
+        if approval.scope != channel.projection
+            || approval.roster_sequence != channel.roster_sequence
+            || approval.sdk_revision != scope.revision
+        {
+            return Err(SendError::Stopped(Stop::Projection));
+        }
+        let current_grant = || {
+            check_interactive_grant(channel.session, approval, active_grant(), &scope.cancel)?;
+            scope.check_session()
+        };
+        check_muted_channel(channel, self.placement, true).map_err(SendError::Stopped)?;
+        current_grant().map_err(SendError::Stopped)?;
+        let (line, grant) = enqueue_interactive(
+            self.outbox,
+            channel.session,
+            &mut self.last_request,
+            approval,
+            text,
+        )?;
+        let check = || {
+            channel.session.tick().map_err(|_| Stop::Projection)?;
+            check_muted_channel(channel, self.placement, true)?;
+            channel.check_pending(grant.command)?;
+            current_grant()
+        };
+        let polled = Cell::new(false);
+        let send = async {
+            polled.set(true);
+            scope.client.send_command_no_wait(line.as_str()).await
+        };
+        match scope.within(checked_send(check, send)).await {
+            Ok(Ok(Ok(()))) => Ok(ReceiptId {
+                context: grant.command.context,
+                request: grant.command.id,
+            }),
+            Ok(Err(stop)) | Err(stop) if !polled.get() => Err(SendError::Stopped(stop)),
+            _ => Err(SendError::Unconfirmed),
+        }
+    }
+}
+
+fn check_muted_channel(
+    channel: &ChannelHandoff<'_, impl Transport, impl AudioSource, impl Clock>,
+    placement: &Placement<'_>,
+    published: bool,
+) -> Result<(), Stop> {
+    channel.scope.check_session()?;
+    if !placement.current_muted_loopback() || channel.session.snapshot().view.microphone_open {
+        return Err(Stop::RoomChanged);
+    }
+    channel.check_room(true)?;
+    channel.check_route(published)
+}
+
+fn enqueue_interactive(
+    outbox: &Outbox,
+    session: &Session<impl Transport, impl AudioSource, impl Clock>,
+    last_request: &mut Option<NonZeroU64>,
+    approval: InteractiveChannelGrant,
+    text: &str,
+) -> Result<(Zeroizing<String>, ChannelGrantSnapshot), SendError> {
+    if Some(approval.request) <= *last_request {
+        return Err(SendError::SendUsed);
+    }
+    *last_request = Some(approval.request);
+    let line = text_command(Mode::Channel, 0, text)?;
+    let (payload, grant) = outbox
+        .enqueue_native(
+            session,
+            approval.scope,
+            approval.membership_sequence,
+            approval.request,
+            approval.expires_at,
+            text,
+        )
+        .map_err(SendError::Stopped)?;
+    // Outbox matches the staged payload to this text and admitted command.
+    drop(payload);
+    Ok((line, grant))
+}
+
+fn check_interactive_grant(
+    session: &Session<impl Transport, impl AudioSource, impl Clock>,
+    expected: InteractiveChannelGrant,
+    active: Option<InteractiveChannelGrant>,
+    cancel: &PermissionWatch,
+) -> Result<(), Stop> {
+    cancel.check()?;
+    if Instant::now() >= expected.expires_at {
+        return Err(Stop::Deadline);
+    }
+    if expected.capability != Capability::Available(Evidence::ServerPermissions) {
+        return Err(Stop::Permission);
+    }
+    let route = session.channel_text_route().ok_or(Stop::Projection)?;
+    (active == Some(expected)
+        && route.scope() == expected.scope
+        && route.can_send()
+        && route.membership_sequence() == Some(expected.membership_sequence))
+    .then_some(())
+    .ok_or(Stop::Projection)
 }
 
 fn check_grant(
@@ -212,6 +455,9 @@ async fn checked_send<T>(
     })
     .await
 }
+
+#[cfg(test)]
+mod interactive_tests;
 
 #[cfg(test)]
 mod tests {

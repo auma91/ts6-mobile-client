@@ -77,6 +77,18 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> RetainedChannelReceiver<'a, T, 
         })
     }
 
+    pub(super) fn sender_watch(
+        &self,
+        client: &tsclient_rs::Client,
+        session: &Session<T, A, C>,
+    ) -> Result<PermissionWatch, Stop> {
+        if !std::ptr::eq(client, self.active.client) || !std::ptr::eq(session, self.session) {
+            return Err(Stop::Projection);
+        }
+        self.inbox.as_ref().map_err(|stop| *stop)?.ingress.check()?;
+        Ok(self.cancel.clone())
+    }
+
     /// Deliver at most one message at the owner's next Chat feed position.
     /// Advance `sequence` on `Ok(true)` and retain it on `Ok(false)`.
     /// An error retires the inbox and drops all queued text. `ReceiveClosed`
