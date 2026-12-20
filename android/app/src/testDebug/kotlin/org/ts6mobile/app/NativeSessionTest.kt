@@ -55,6 +55,26 @@ class NativeSessionTest {
     }
 
     @Test
+    fun pausedUiCoalescesBurstAndDeliversInitialBeforeLatest() {
+        session.connect()
+        val events = port.requests.single().events
+        events.connected(TestOwner(), connected)
+        repeat(500) { revision ->
+            events.snapshot(connected.copy(channels = listOf(root, child.copy(name = "snapshot $revision"))))
+        }
+        assertEquals(1, tasks.size)
+        val latest = connected.copy(channels = listOf(root, child.copy(name = "snapshot 499")))
+        tasks.addLast(Runnable {
+            assertEquals(connected, session.state)
+            assertEquals(1, tasks.size)
+        })
+
+        drain()
+
+        assertEquals(listOf(LiveSessionState(LinkPhase.Connecting), connected, latest), delivered)
+    }
+
+    @Test
     fun cancelsPendingAdmissionImmediatelyAndDisposesLateSuccessAcrossAttempts() {
         session.connect()
         val first = port.requests.single()
@@ -84,10 +104,13 @@ class NativeSessionTest {
         val request = port.requests.single()
         val owner = TestOwner()
         request.events.connected(owner, connected)
+        request.events.snapshot(connected.copy(channels = listOf(root, child.copy(name = "pending"))))
         session.disconnect()
         assertEquals(1, request.cancels)
         assertEquals(1, owner.closes)
         assertPhase(LinkPhase.Disconnecting)
+        request.events.snapshot(connected)
+        assertEquals(1, tasks.size)
         owner.finishClose()
         drain()
         assertPhase(LinkPhase.Disconnected)
@@ -170,6 +193,53 @@ class NativeSessionTest {
         drain()
         assertEquals(LiveSessionState(LinkPhase.Failed), session.state)
         assertFalse(delivered.any { it.phase == LinkPhase.Connected && !it.muted })
+    }
+
+    @Test
+    fun malformedMiddleUpdateCannotBeHiddenWhileUiIsPaused() {
+        session.connect()
+        val owner = TestOwner()
+        val events = port.requests.single().events
+        events.connected(owner, connected)
+        events.snapshot(connected)
+        events.snapshot(connected.copy(channels = listOf(root, child.copy(members = emptyList()))))
+        events.snapshot(connected)
+        assertEquals(1, tasks.size)
+
+        drain()
+
+        assertEquals(1, owner.closes)
+        assertEquals(listOf(LinkPhase.Connecting, LinkPhase.Disconnecting), delivered.map { it.phase })
+        owner.finishClose()
+        drain()
+        assertEquals(LiveSessionState(LinkPhase.Failed), session.state)
+    }
+
+    @Test
+    fun failureDropsQueuedSnapshotsAndLateUpdatesAcrossReconnect() {
+        session.connect()
+        val owner = TestOwner()
+        val events = port.requests.single().events
+        events.connected(owner, connected)
+        events.snapshot(connected)
+        events.failed()
+        events.snapshot(connected)
+        assertEquals(1, tasks.size)
+        drain()
+        assertEquals(1, owner.closes)
+        assertFalse(delivered.any { it.phase == LinkPhase.Connected })
+        owner.finishClose()
+        drain()
+        assertPhase(LinkPhase.Failed)
+
+        session.connect()
+        val fresh = connected.copy(channels = listOf(root, child.copy(name = "fresh")))
+        port.requests.last().events.connected(TestOwner(), fresh)
+        events.snapshot(connected)
+        events.failed()
+        assertEquals(1, tasks.size)
+        drain()
+        assertEquals(fresh, session.state)
     }
 
     @Test
