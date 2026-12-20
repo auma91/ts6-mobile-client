@@ -15,6 +15,9 @@ use ts6_session::{
 use tsclient_rs::{ClientInfo, Codec};
 use zeroize::Zeroizing;
 
+#[cfg(test)]
+mod capture;
+
 /// Terminal failure of the scoped lab send. The pair must be retired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpeechSendError {
