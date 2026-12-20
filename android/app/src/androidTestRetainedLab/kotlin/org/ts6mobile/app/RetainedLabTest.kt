@@ -1,9 +1,12 @@
 package org.ts6mobile.app
 
 import android.app.Application
+import android.os.Bundle
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.test.core.app.ApplicationProvider
+import androidx.test.platform.app.InstrumentationRegistry
 import java.util.concurrent.atomic.AtomicReference
+import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import uniffi.windows_compat.End
@@ -19,11 +22,13 @@ class RetainedLabTest {
 
     @Test
     fun mutedReconnect() {
+        val nonce = assumeRetainedLabRunSelected(InstrumentationRegistry.getArguments())
         val files = retainedPhase("Prepare retained lab input") {
             val target = ApplicationProvider.getApplicationContext<Application>()
-            RetainedLabFiles(target.noBackupFilesDir.toPath())
+            checkNotNull(RetainedLabFiles.claim(target.noBackupFilesDir.toPath(), nonce))
         }
         AutoCloseable { retainedPhase("Remove retained lab input", files::close) }.use {
+            retainedPhase("Prepare retained lab input") { check(!Thread.currentThread().isInterrupted) }
             val phases = AtomicReference(LabAttemptPhases())
             val adapter = RetainedAdmission(
                 recordForAttempt = { phases.get().opening.call(files::takeRecord) },
@@ -39,6 +44,16 @@ class RetainedLabTest {
             )
         }
     }
+}
+
+internal fun assumeRetainedLabRunSelected(arguments: Bundle): String {
+    assumeTrue(
+        "Retained lab requires explicit method selection",
+        arguments.getString("class") == "org.ts6mobile.app.RetainedLabTest#mutedReconnect",
+    )
+    val nonce = arguments.getString("ts6RetainedRun")
+    assumeTrue("Retained lab requires a valid run nonce", isRetainedLabRunNonce(nonce))
+    return checkNotNull(nonce)
 }
 
 private class LabAttemptPhases {
