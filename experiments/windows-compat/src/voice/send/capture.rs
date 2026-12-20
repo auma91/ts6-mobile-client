@@ -66,6 +66,17 @@ pub(super) async fn until_expiry<T>(
     }
 }
 
+// The gate is permanently retired with its first capture. A later attempt
+// must never acquire a revocation handle to that same gate.
+struct CaptureClaim(Arc<PairGate>);
+
+impl CaptureClaim {
+    fn take(gate: Arc<PairGate>) -> Result<Self, SpeechSendError> {
+        gate.1.set(()).map_err(|_| SpeechSendError::Scope)?;
+        Ok(Self(gate))
+    }
+}
+
 fn press_command(snapshot: Snapshot, id: RequestId) -> Command {
     Command {
         schema: SCHEMA,
@@ -105,7 +116,7 @@ impl<'session, T: Transport, C: Clock> PttCapture<'session, T, C> {
         registrations: &mut CaptureRegistrations,
         before: Snapshot,
         (press_id, release_id): (RequestId, RequestId),
-        gate: Arc<PairGate>,
+        CaptureClaim(gate): CaptureClaim,
         deadline: Instant,
     ) -> Result<Self, SpeechSendError> {
         if Instant::now() >= deadline || !gate.admit() || session.snapshot().view.microphone_open {
@@ -252,13 +263,48 @@ mod tests {
             registrations,
             before,
             (ID, SECOND),
-            Arc::default(),
+            CaptureClaim::take(Arc::default())?,
             deadline,
         )
     }
 
     fn forward(session: &Endpoint, sender: &mut CaptureSender) -> Option<PcmFrame> {
         session.transmit_next(sender, 0, |pcm, _| *pcm)
+    }
+
+    #[test]
+    fn two_sessions_cannot_share_a_capture_gate() {
+        let (mut first, mut a) = endpoint();
+        let (mut second, mut b) = endpoint();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let gate = Arc::new(PairGate::default());
+        fn claim<'a>(
+            session: &'a mut Endpoint,
+            registrations: &mut CaptureRegistrations,
+            before: Snapshot,
+            gate: Arc<PairGate>,
+            deadline: Instant,
+        ) -> Result<PttCapture<'a, MockTransport, FakeClock>, SpeechSendError> {
+            PttCapture::press(
+                session,
+                registrations,
+                before,
+                (ID, SECOND),
+                CaptureClaim::take(gate)?,
+                deadline,
+            )
+        }
+        let before = first.snapshot();
+        let mut active = claim(&mut first, &mut a, before, gate.clone(), deadline).unwrap();
+        let other = second.snapshot();
+        assert!(claim(&mut second, &mut b, other, gate.clone(), deadline).is_err());
+        assert!(active.check_current().is_ok());
+        assert_eq!(active.revocation.capture(&CONTROL, 0), 1);
+        assert_eq!(forward(active.session, &mut active.sender), Some(CONTROL));
+        drop(active);
+        assert_eq!(second.snapshot(), other);
+        assert!(b.take().is_none());
+        assert!(CaptureClaim::take(gate).is_err());
     }
 
     #[test]
