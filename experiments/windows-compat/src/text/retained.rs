@@ -408,44 +408,24 @@ impl Inbox {
             Err(mpsc::error::TryRecvError::Empty) => return Ok(None),
             Err(mpsc::error::TryRecvError::Disconnected) => return Err(Stop::ReceiveClosed),
         };
-        check_owner()?;
-        self.ingress.check()?;
         if peer.is_some_and(|peer| peer != sender) {
             return Err(Stop::RoomChanged);
         }
-        session
-            .receive_chat(
-                route.scope(),
-                sequence,
-                Incoming {
-                    sender: sender.0,
-                    recipient: Target::Channel(route.channel()),
-                    text: text.as_str(),
-                    echo: None,
-                },
-            )
-            .map_err(|_| Stop::Projection)?;
-        if peer.is_none() {
-            return Ok(Some(text));
-        }
-        let mut view = session
-            .chat_view(session.snapshot().cursor())
-            .map_err(|_| Stop::Projection)?;
-        let event = view.messages.pop().ok_or(Stop::Projection)?;
-        let projected = Zeroizing::new(event.text);
-        if view.scope != route.scope()
-            || event.context != route.context()
-            || event.sequence != sequence
-            || event.sender != sender.0
-            || event.conversation != Target::Channel(route.channel())
-            || event.echo.is_some()
-            || projected.as_str() != text.as_str()
-        {
-            return Err(Stop::Projection);
-        }
+        let incoming = Incoming {
+            sender: sender.0,
+            recipient: Target::Channel(route.channel()),
+            text: text.as_str(),
+            echo: None,
+        };
+        // This serialized handoff is the last cancellation point. A successful
+        // receive commits this exact text and consumes the sequence. Do not
+        // turn a committed receive into an error or clone the whole history.
         check_owner()?;
         self.ingress.check()?;
-        Ok(Some(projected))
+        session
+            .receive_chat(route.scope(), sequence, incoming)
+            .map_err(|_| Stop::Projection)?;
+        Ok(Some(text))
     }
 }
 
@@ -662,6 +642,67 @@ mod tests {
         let view = session.chat_view(session.snapshot().cursor()).unwrap();
         assert_eq!(view.messages.len(), 2);
         assert_eq!(view.messages[1].sequence, THIRD);
+    }
+
+    #[test]
+    fn cancellation_before_handoff_leaves_the_chat_position_unused() {
+        let (session, inbox) = fixture();
+        let scope = inbox.ingress.route.scope();
+        inbox.ingress.observe(&text(2, "peer", "withdrawn"));
+        let mut inbox = Ok(inbox);
+        let first_check = std::cell::Cell::new(true);
+        let result = Inbox::receive(&mut inbox, &session, Some(PEER), SECOND, || {
+            if first_check.replace(false) {
+                Ok(())
+            } else {
+                Err(Stop::RoomChanged)
+            }
+        });
+        assert!(matches!(result, Err(Stop::RoomChanged)));
+        assert!(inbox.is_err());
+        assert!(
+            session
+                .chat_view(session.snapshot().cursor())
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+        session
+            .receive_chat(
+                scope,
+                SECOND,
+                Incoming {
+                    sender: PEER.0,
+                    recipient: Target::Channel(FIRST),
+                    text: "current",
+                    echo: None,
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn cancellation_after_handoff_cannot_turn_a_commit_into_failure() {
+        let (session, inbox) = fixture();
+        inbox.ingress.observe(&text(2, "peer", "committed"));
+        let mut inbox = Ok(inbox);
+        let result = Inbox::receive(&mut inbox, &session, Some(PEER), SECOND, || {
+            if session
+                .chat_view(session.snapshot().cursor())
+                .unwrap()
+                .messages
+                .is_empty()
+            {
+                Ok(())
+            } else {
+                Err(Stop::RoomChanged)
+            }
+        });
+        assert_eq!(result.unwrap().unwrap().as_str(), "committed");
+        let view = session.chat_view(session.snapshot().cursor()).unwrap();
+        assert_eq!(view.messages.len(), 1);
+        assert_eq!(view.messages[0].sequence, SECOND);
+        assert_eq!(view.messages[0].text, "committed");
     }
 
     #[test]
