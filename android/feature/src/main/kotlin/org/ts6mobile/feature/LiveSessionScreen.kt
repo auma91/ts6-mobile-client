@@ -61,15 +61,20 @@ fun LiveSessionScreen(
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
     modifier: Modifier = Modifier,
-) = LiveSessionScreen(state, onConnect, onDisconnect, modifier, selectableChannel = null, onChannelSelected = {})
+) = LiveSessionScreen(state, onConnect, onDisconnect, modifier, selectableChannel = { null }, onChannelSelected = {})
 
+/**
+ * [selectableChannel] must read current session authority and return the eligible channel ID or null.
+ * It is read during composition and again when a row is activated. Use observable state so eligibility
+ * changes also update the rendered rows.
+ */
 @Composable
 fun LiveSessionScreen(
     state: LiveSessionState,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
     modifier: Modifier,
-    selectableChannel: Long?,
+    selectableChannel: () -> Long?,
     onChannelSelected: (Long) -> Unit,
 ) {
     ClientTheme(isSystemInDarkTheme()) {
@@ -286,10 +291,11 @@ private fun LiveChannelTree(
     channels: List<LiveChannel>,
     term: String,
     modifier: Modifier,
-    selectableChannel: Long?,
+    selectableChannel: () -> Long?,
     onChannelSelected: (Long) -> Unit,
 ) {
     val palette = LocalPalette.current
+    val renderedSelectableChannel = selectableChannel()
     val byId = remember(channels) { channels.associateBy(LiveChannel::id) }
     val rows = remember(channels) { channelRows(channels) }
     val matches = remember(rows, term) { if (term.isEmpty()) null else searchTree(rows, term) }
@@ -306,7 +312,7 @@ private fun LiveChannelTree(
     LazyColumn(modifier.fillMaxWidth(), state = list, contentPadding = PaddingValues(vertical = 8.dp)) {
         if (current != null) {
             item(key = "location") {
-                val locationModifier = if (selectableChannel == null) Modifier else Modifier.testTag("live-location")
+                val locationModifier = if (renderedSelectableChannel == null) Modifier else Modifier.testTag("live-location")
                 Column(locationModifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
                     Text("Your location", color = palette.secondary, style = MaterialTheme.typography.labelLarge)
                     Text(location, style = MaterialTheme.typography.bodyLarge)
@@ -338,8 +344,10 @@ private fun LiveChannelTree(
             val parentName = channel.parent?.let(byId::get)?.name
             val indent = minOf(depth, MaxChannelIndent) * 12
             item(key = "channel:${channel.id}", contentType = "channel") {
-                val selection = if (channel.id == selectableChannel) {
-                    Modifier.testTag("live-selectable-channel").clickable { onChannelSelected(channel.id) }
+                val selection = if (channel.id == renderedSelectableChannel) {
+                    Modifier.testTag("live-selectable-channel").clickable {
+                        if (selectableChannel() == channel.id) onChannelSelected(channel.id)
+                    }
                 } else Modifier
                 Column(
                     Modifier.fillMaxWidth()
@@ -373,7 +381,7 @@ private fun LiveChannelTree(
                 }
             }
             items(members, key = { "member:${channel.id}:${it.id}" }, contentType = { "member" }) { member ->
-                val marker = if (selectableChannel != null && member.self) Modifier.testTag("live-self") else Modifier
+                val marker = if (renderedSelectableChannel != null && member.self) Modifier.testTag("live-self") else Modifier
                 LiveMemberRow(member, marker.padding(start = memberIndent, end = 16.dp, top = 4.dp, bottom = 4.dp))
             }
         }

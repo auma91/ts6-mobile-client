@@ -128,6 +128,7 @@ class LiveSessionScreenTest {
     @Test
     fun optInChannelSelectionRequiresATapAndKeepsStopUsable() {
         val eligible = tree.first()
+        val decoyChannel = tree[1]
         val selectableChannel = mutableStateOf<Long?>(eligible.id)
         val selectedChannels = mutableListOf<Long>()
         var connectRequests = 0
@@ -139,13 +140,13 @@ class LiveSessionScreenTest {
                 onConnect = { connectRequests++ },
                 onDisconnect = { stopRequests++ },
                 modifier = Modifier,
-                selectableChannel = selectableChannel.value,
+                selectableChannel = { selectableChannel.value },
                 onChannelSelected = { selectedChannels.add(it) },
             )
         }
 
         val list = compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex))
-        val decoy = hasText("Courtyard")
+        val decoy = hasText(decoyChannel.name)
         list.performScrollToNode(decoy)
         compose.onNode(decoy).assertIsDisplayed().assertHasNoClickAction().performTouchInput { click() }
 
@@ -169,7 +170,18 @@ class LiveSessionScreenTest {
         assertEquals(0, compose.runOnIdle { stopRequests })
         compose.onNodeWithText("Stop connection").assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
 
-        compose.runOnIdle { selectableChannel.value = null }
+        list.performScrollToNode(action)
+        val staleClick = checkNotNull(eligibleRow.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+        compose.runOnIdle {
+            selectableChannel.value = null
+            staleClick()
+            assertEquals(listOf(eligible.id), selectedChannels)
+
+            selectableChannel.value = decoyChannel.id
+            staleClick()
+            assertEquals(listOf(eligible.id), selectedChannels)
+            selectableChannel.value = null
+        }
         val revoked = hasText(eligible.name)
         list.performScrollToNode(revoked)
         compose.onNode(revoked).assertIsDisplayed().assertHasNoClickAction().performTouchInput { click() }
