@@ -59,6 +59,8 @@ class SerializedAdmissionTest {
             assertEquals(2, harness.opens.get())
             assertEquals(1, first.ready.calls.get())
             assertEquals(1, first.end.calls.get())
+            assertEquals(1, fresh.ready.calls.get())
+            assertEquals(1, fresh.end.calls.get())
         }
     }
 
