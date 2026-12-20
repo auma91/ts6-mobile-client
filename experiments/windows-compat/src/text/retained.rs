@@ -1,6 +1,6 @@
 //! Receive-only SDK ingress for a retained, admitted Session.
 
-use super::{MAX_TEXT_BYTES, Mode, Stop, valid_slot};
+use super::{MAX_TEXT_BYTES, Mode, PermissionWatch, Stop, valid_slot};
 use crate::projection::Active;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
@@ -11,7 +11,7 @@ use ts6_bindings::{Context, Session, roster};
 use ts6_session::chat::{Incoming, wire::ChannelRoute};
 use ts6_session::control::Target;
 use ts6_session::ports::{AudioSource, Clock, Transport};
-use tsclient_rs::{AbortSignal, ClientType, Event, EventMiddleware, TextMessage};
+use tsclient_rs::{ClientType, Event, EventMiddleware, TextMessage};
 use zeroize::Zeroizing;
 
 const CAPACITY: usize = 16;
@@ -24,7 +24,7 @@ const INGRESS_OPEN: u8 = u8::MAX;
 pub struct RetainedChannelReceiver<'a, T: Transport, A: AudioSource, C: Clock> {
     active: &'a Active<'a>,
     session: &'a Session<T, A, C>,
-    cancel: AbortSignal,
+    cancel: PermissionWatch,
     inbox: Result<Inbox, Stop>,
 }
 
@@ -40,8 +40,9 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> RetainedChannelReceiver<'a, T, 
         admitted: Context,
         identities: &BTreeMap<String, roster::MemberId>,
         roster_sequence: NonZeroU64,
-        cancel: AbortSignal,
+        cancel: impl Into<PermissionWatch>,
     ) -> Result<Self, Stop> {
+        let cancel = cancel.into();
         check_owner(active, &cancel)?;
         let route = session.channel_text_route().ok_or(Stop::Projection)?;
         if !matches_admission(route, admitted, active.scope) || route.channel() != active.room {
@@ -67,13 +68,25 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> RetainedChannelReceiver<'a, T, 
         );
         active
             .client
-            .use_event_middleware(vec![Box::new(Hook(Arc::downgrade(&inbox.ingress)))]);
+            .use_event_middleware(vec![Box::new(Hook::new(&inbox.ingress))]);
         Ok(Self {
             active,
             session,
             cancel,
             inbox: Ok(inbox),
         })
+    }
+
+    pub(super) fn sender_watch(
+        &self,
+        client: &tsclient_rs::Client,
+        session: &Session<T, A, C>,
+    ) -> Result<PermissionWatch, Stop> {
+        if !std::ptr::eq(client, self.active.client) || !std::ptr::eq(session, self.session) {
+            return Err(Stop::Projection);
+        }
+        self.inbox.as_ref().map_err(|stop| *stop)?.ingress.check()?;
+        Ok(self.cancel.clone())
     }
 
     /// Deliver at most one message at the owner's next Chat feed position.
@@ -97,10 +110,8 @@ fn matches_admission(route: ChannelRoute, admitted: Context, candidate: Context)
         && Context::new(admitted.server, admitted.identity, admitted.epoch) == candidate
 }
 
-fn check_owner(active: &Active<'_>, cancel: &AbortSignal) -> Result<(), Stop> {
-    if cancel.is_aborted() {
-        return Err(Stop::Cancelled);
-    }
+fn check_owner(active: &Active<'_>, cancel: &PermissionWatch) -> Result<(), Stop> {
+    cancel.check()?;
     active.current().then_some(()).ok_or(Stop::RoomChanged)
 }
 
@@ -175,7 +186,7 @@ fn bind_members(
 type Notice = (roster::MemberId, Zeroizing<String>);
 
 struct Ingress {
-    cancel: AbortSignal,
+    cancel: PermissionWatch,
     route: ChannelRoute,
     revision: u64,
     local_slot: i32,
@@ -186,13 +197,10 @@ struct Ingress {
 
 impl Ingress {
     fn check(&self) -> Result<(), Stop> {
-        if self.cancel.is_aborted() {
-            return Err(Stop::Cancelled);
-        }
+        self.cancel.check()?;
         match self.state.load(Ordering::Acquire) {
             INGRESS_OPEN => Ok(()),
             state if state == Stop::RoomChanged as u8 => Err(Stop::RoomChanged),
-            state if state == Stop::Permission as u8 => Err(Stop::Permission),
             _ => Err(Stop::ReceiveClosed),
         }
     }
@@ -209,7 +217,6 @@ impl Ingress {
     fn observe(&self, event: &Event) {
         match event {
             Event::TextMessage(message) => self.offer(message),
-            Event::OwnPermissionsChanged => self.stop(Stop::Permission),
             Event::ViewChanged(view) if view.revision != self.revision => {
                 self.stop(Stop::RoomChanged);
             }
@@ -254,7 +261,20 @@ impl Ingress {
     }
 }
 
-struct Hook(Weak<Ingress>);
+struct Hook {
+    ingress: Weak<Ingress>,
+    withdraw: Handler,
+}
+
+impl Hook {
+    fn new(ingress: &Arc<Ingress>) -> Self {
+        Self {
+            ingress: Arc::downgrade(ingress),
+            withdraw: ingress.cancel.listener(),
+        }
+    }
+}
+
 type Handler = Arc<dyn Fn(Event) + Send + Sync>;
 
 impl EventMiddleware for Hook {
@@ -262,9 +282,14 @@ impl EventMiddleware for Hook {
         // SDK text and permission handlers run in separate spawned tasks. The
         // event middleware sees both in dispatch order without calling SDK or
         // Session methods from the hook.
-        let ingress = self.0.clone();
+        let ingress = self.ingress.clone();
+        // The inbox can retire before a pending send. Watch permission
+        // withdrawal independently, using only weak grant references.
+        let withdraw = self.withdraw.clone();
         Arc::new(move |event| {
-            if let Some(ingress) = ingress.upgrade() {
+            if matches!(event, Event::OwnPermissionsChanged) {
+                withdraw(Event::OwnPermissionsChanged);
+            } else if let Some(ingress) = ingress.upgrade() {
                 ingress.observe(&event);
             }
             next(event);
@@ -285,7 +310,7 @@ impl Inbox {
         revision: u64,
         local_slot: i32,
         bindings: BTreeMap<i32, Binding>,
-        cancel: AbortSignal,
+        cancel: PermissionWatch,
     ) -> Self {
         let (sender, receiver) = mpsc::channel(CAPACITY);
         Self {
@@ -417,7 +442,14 @@ mod tests {
         let bindings = BTreeMap::from([(1, binding("local", LOCAL)), (2, binding("peer", PEER))]);
         (
             session,
-            Inbox::new(route, FIRST, 1, 1, bindings, AbortSignal::new()),
+            Inbox::new(
+                route,
+                FIRST,
+                1,
+                1,
+                bindings,
+                tsclient_rs::AbortSignal::new().into(),
+            ),
         )
     }
 
@@ -455,9 +487,39 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_revokes_the_shared_sender_before_the_sdk_listener_runs() {
+        let (_session, inbox) = fixture();
+        let sender = inbox.ingress.cancel.clone();
+        let hook = Hook::new(&inbox.ingress).wrap(Arc::new(move |_| {
+            assert_eq!(sender.check(), Err(Stop::Permission));
+        }));
+        assert_eq!(inbox.ingress.check(), Ok(()));
+        hook(Event::OwnPermissionsChanged);
+        assert_eq!(inbox.ingress.check(), Err(Stop::Permission));
+    }
+
+    #[test]
+    fn withdrawal_after_overflow_still_precedes_sender_dispatch() {
+        let (_session, inbox) = fixture();
+        let sender = inbox.ingress.cancel.clone();
+        let hook = Hook::new(&inbox.ingress);
+        for _ in 0..=CAPACITY {
+            inbox.ingress.observe(&text(2, "peer", "queued"));
+        }
+        assert_eq!(inbox.ingress.check(), Err(Stop::ReceiveClosed));
+        drop(inbox);
+        assert!(hook.ingress.upgrade().is_none());
+        assert_eq!(sender.check(), Ok(()));
+        let dispatch = hook.wrap(Arc::new(move |_| {
+            assert_eq!(sender.check(), Err(Stop::Permission));
+        }));
+        dispatch(Event::OwnPermissionsChanged);
+    }
+
+    #[test]
     fn cancelled_hook_rejects_new_text_without_a_consumer_poll() {
         let (_session, mut inbox) = fixture();
-        inbox.ingress.cancel.abort();
+        inbox.ingress.cancel.signal.abort();
         inbox.ingress.observe(&text(2, "peer", "late"));
         assert!(matches!(
             inbox.receiver.try_recv(),
@@ -468,7 +530,7 @@ mod tests {
     #[test]
     fn delivers_two_distinct_messages_through_one_hook() {
         let (session, mut inbox) = fixture();
-        let hook = Hook(Arc::downgrade(&inbox.ingress)).wrap(Arc::new(drop));
+        let hook = Hook::new(&inbox.ingress).wrap(Arc::new(drop));
         hook(text(1, "local", "echo"));
         hook(text(2, "peer", "first"));
         assert_eq!(inbox.project(&session, SECOND, || Ok(())), Ok(true));
@@ -500,7 +562,7 @@ mod tests {
     fn invalidation_rejects_queued_delivery() {
         for stop in [Stop::RoomChanged, Stop::Permission, Stop::ReceiveClosed] {
             let (session, mut inbox) = fixture();
-            let hook = Hook(Arc::downgrade(&inbox.ingress)).wrap(Arc::new(drop));
+            let hook = Hook::new(&inbox.ingress).wrap(Arc::new(drop));
             hook(text(2, "peer", "queued"));
             match stop {
                 Stop::RoomChanged => install_roster(&session, SECOND),
