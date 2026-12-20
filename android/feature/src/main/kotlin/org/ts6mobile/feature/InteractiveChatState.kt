@@ -21,7 +21,9 @@ data class LiveChatTextDestination(
         admittedScope: LiveChatScope?,
         conversation: LiveChatConversation?,
     ): InteractiveChatAccess? {
-        val verified = conversation?.takeIf { it.scope == admittedScope && matches(it.scope) } ?: return null
+        val verified = conversation?.takeIf {
+            it.session === session && it.scope == admittedScope && matches(it.scope)
+        } ?: return null
         return InteractiveChatAccess(
             disclosed = verified.takeIf { readAccess == LiveChatTextAccess.Allowed },
             offeredRequest = verified.requestId,

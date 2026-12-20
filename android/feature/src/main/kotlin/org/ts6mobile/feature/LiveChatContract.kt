@@ -43,6 +43,8 @@ data class LiveChatConversation(
     val requestId: LiveChatRequestId? = null,
     /** Current-attempt messages in observation order, with names verified by the owner. */
     val messages: List<LiveChatMessage> = emptyList(),
+    /** Set to the issuing session at creation and retain it on updates. Legacy paired chat may omit it. */
+    val session: LiveChatSession? = null,
 ) {
     override fun toString() = "LiveChatConversation(redacted)"
 }

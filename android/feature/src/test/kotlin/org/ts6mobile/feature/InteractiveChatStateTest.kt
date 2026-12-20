@@ -2,6 +2,7 @@ package org.ts6mobile.feature
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Test
 
 class InteractiveChatStateTest {
@@ -9,9 +10,10 @@ class InteractiveChatStateTest {
     private val other = LiveChatChannel(8)
     private val scope = LiveChatScope(LiveChatEpoch(1), target)
     private val request = LiveChatRequestId(7)
-    private val conversation = LiveChatConversation(scope, "Atrium", "Listener", "Peer", request)
+    private val session = LiveChatSession()
+    private val conversation = LiveChatConversation(scope, "Atrium", "Listener", "Peer", request, session = session)
     private val destination = LiveChatTextDestination(
-        session = LiveChatSession(),
+        session = session,
         selectedChannel = target,
         actualSettledChannel = other,
         readAccess = LiveChatTextAccess.Allowed,
@@ -50,6 +52,28 @@ class InteractiveChatStateTest {
         assertNull(destination.copy(authorizedScope = null).project(scope, conversation))
         assertNull(destination.copy(selectedChannel = other).project(scope, conversation))
         assertNull(destination.copy(actualSettledChannel = null).project(scope, conversation))
+    }
+
+    @Test
+    fun replacementSessionRejectsOldAndUnboundConversationsWithReusedIds() {
+        val previous = conversation.copy(messages = listOf(LiveChatMessage.VerifiedRemote("Previous session")))
+        assertSame(session, previous.session)
+        val unbound = LiveChatConversation(scope, "Atrium", "Listener", "Peer", request, previous.messages)
+        val replacementSession = LiveChatSession()
+        val replacement = destination.copy(session = replacementSession)
+
+        assertNull(replacement.project(scope, previous))
+        assertNull(replacement.project(scope, unbound))
+
+        val fresh = LiveChatConversation(
+            scope, "Atrium", "Listener", "Peer", request,
+            messages = listOf(LiveChatMessage.VerifiedRemote("Replacement session")),
+            session = replacementSession,
+        )
+        val allowed = requireNotNull(replacement.project(scope, fresh))
+        assertSame(fresh, allowed.disclosed)
+        assertEquals(request, allowed.offeredRequest)
+        assertEquals(request, allowed.sendGrant)
     }
 
     @Test
