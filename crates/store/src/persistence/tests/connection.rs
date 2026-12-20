@@ -1,11 +1,11 @@
 use std::net::SocketAddr;
 use std::task::Poll;
 
-use ts6_session::control::{Command, Context};
-use ts6_session::ports::{mock::FakeClock, KeyPort};
+use ts6_session::control::{Command, Context, Phase, Update, View};
+use ts6_session::ports::mock::{FakeClock, MockAudio};
 use ts6_session::transport::{
-    Attempt, AuthenticatedPeer, Authentication, Backend, Driver, Event, Failure, FailureOrigin,
-    Frame, Incoming, KeyRequest, KeyUse, Phase as DriverPhase, SetupToken, VerifiedPeer,
+    Attempt, AuthenticatedPeer, Authentication, Backend, Driver, Event, FailureOrigin, Frame,
+    Incoming, Phase as DriverPhase,
 };
 
 use super::*;
@@ -136,13 +136,22 @@ fn wire(peer: PeerFingerprint) -> Wire {
     }
 }
 
+fn pinned_owner() -> (CheckpointOwner<MemoryPort>, MemoryPort) {
+    let port = seeded_port();
+    let mut owner = CheckpointOwner::open(port.clone()).unwrap();
+    set_pin(&mut owner, scope(), pin());
+    owner.checkpoint().unwrap();
+    port.0.borrow_mut().unlock_result = Some((scope(), Ok(id(3))));
+    (owner, port)
+}
+
 fn verified(wire: &Wire, candidate: Context) -> (Driver<&Wire, FakeClock>, VerifiedPeer) {
     let mut driver = Driver::new(wire, FakeClock::default());
     let evidence = verify(&mut driver, candidate);
     (driver, evidence)
 }
 
-fn verify(driver: &mut Driver<&Wire, FakeClock>, candidate: Context) -> VerifiedPeer {
+fn verify(driver: &mut Driver<&Wire, impl Clock>, candidate: Context) -> VerifiedPeer {
     driver.start(candidate, None).unwrap();
     assert!(matches!(driver.poll(), Some((_, Event::Resolved(_)))));
     driver.approve(candidate, endpoint()).unwrap();
@@ -192,4 +201,263 @@ fn equal_numeric_candidates_keep_distinct_setup_owners() {
     assert!(!first.borrow().matches_verified_peer(&foreign));
     assert_eq!(first.borrow().phase(), DriverPhase::AwaitingControl);
     assert_eq!(other.phase(), DriverPhase::Verified);
+}
+
+fn admit(
+    driver: &RefCell<Driver<&Wire, FakeClock>>,
+    login: &mut CheckpointLogin<'_, MemoryPort>,
+) -> Result<View, KeyError> {
+    login
+        .ready(driver, MockAudio::default(), FakeClock::default())
+        .map(|control| control.snapshot().view)
+}
+
+#[test]
+fn a_competing_pin_publication_is_blocked_through_authentication_and_admission() {
+    let (mut owner, port) = pinned_owner();
+    owner.unlock_profile(scope(), pin()).unwrap();
+    let mut writer = CheckpointOwner::open(port.clone()).unwrap();
+    set_pin(&mut writer, scope(), PeerFingerprint::new([8; 32]));
+    let candidate = Context::new(scope().server, scope().identity, id(1));
+    let first = Wire {
+        contender: Some(RefCell::new(writer)),
+        ..wire(pin())
+    };
+    let second = wire(pin());
+    let (mut driver, evidence) = verified(&first, candidate);
+    let (mut foreign, _) = verified(&second, candidate);
+    let mut login = owner.connection_login(evidence);
+    assert_eq!(login.authenticate(&mut foreign), Err(Failure::Stale));
+    assert_eq!(second.authentications.get(), 0);
+    assert_eq!(port.0.borrow().lookups.get(), 1);
+
+    login.authenticate(&mut driver).unwrap();
+    assert_eq!(login.authenticate(&mut driver), Err(Failure::InvalidState));
+    assert_eq!(first.authentications.get(), 1);
+    assert_eq!(port.0.borrow().lookups.get(), 2);
+    let driver = synchronized(driver);
+    let view = admit(&driver, &mut login).unwrap();
+    assert_eq!(view.phase, Phase::Ready);
+    assert!(!view.microphone_open);
+    assert_eq!(port.0.borrow().lookups.get(), 3);
+    assert_eq!(
+        first.contender.as_ref().unwrap().borrow_mut().checkpoint(),
+        Ok(id(3))
+    );
+}
+
+#[test]
+fn login_cannot_expire_a_foreign_driver_with_the_same_context() {
+    struct SetupClock<'a>(&'a Cell<u64>);
+    impl Clock for SetupClock<'_> {
+        fn now_ms(&self) -> u64 {
+            self.0.get()
+        }
+    }
+
+    let (mut owner, port) = pinned_owner();
+    owner.unlock_profile(scope(), pin()).unwrap();
+    let wire = wire(pin());
+    let candidate = Context::new(scope().server, scope().identity, id(1));
+    let (mut driver, peer) = verified(&wire, candidate);
+    let now = Cell::new(0);
+    let mut foreign = Driver::new(&wire, SetupClock(&now));
+    let foreign_peer = verify(&mut foreign, candidate);
+    now.set(ts6_session::transport::SETUP_TIMEOUT_MS);
+
+    let mut login = owner.connection_login(peer);
+    assert_eq!(login.authenticate(&mut foreign), Err(Failure::Stale));
+    assert_eq!(foreign.phase(), DriverPhase::Verified);
+    assert_eq!(port.0.borrow().lookups.get(), 1);
+    login.authenticate(&mut driver).unwrap();
+    assert_eq!(wire.authentications.get(), 1);
+
+    let mut own_login = owner.connection_login(foreign_peer);
+    assert_eq!(own_login.authenticate(&mut foreign), Err(Failure::Timeout));
+    assert_eq!(foreign.phase(), DriverPhase::Closed);
+    assert_eq!(port.0.borrow().lookups.get(), 2);
+}
+
+#[test]
+fn ready_rejects_external_authentication_and_leaves_a_matching_candidate_untouched() {
+    let (mut owner, port) = pinned_owner();
+    owner.unlock_profile(scope(), pin()).unwrap();
+    let wire = wire(pin());
+    let candidate = Context::new(scope().server, scope().identity, id(1));
+    let (mut foreign, foreign_peer) = verified(&wire, candidate);
+    foreign
+        .authenticate(candidate, &ExternalKeys(&foreign_peer))
+        .unwrap();
+    let foreign = synchronized(foreign);
+    {
+        let mut login = owner.connection_login(foreign_peer);
+        assert_eq!(
+            admit(&foreign, &mut login).err(),
+            Some(KeyError::Unverified)
+        );
+        assert_eq!(foreign.borrow().phase(), DriverPhase::AwaitingControl);
+        assert_eq!(port.0.borrow().lookups.get(), 1);
+    }
+
+    let (mut driver, peer) = verified(&wire, candidate);
+    let mut login = owner.connection_login(peer);
+    login.authenticate(&mut driver).unwrap();
+    let driver = synchronized(driver);
+    assert_eq!(admit(&foreign, &mut login).err(), Some(KeyError::Stale));
+    assert_eq!(foreign.borrow().phase(), DriverPhase::AwaitingControl);
+    assert_eq!(port.0.borrow().lookups.get(), 2);
+    assert_eq!(admit(&driver, &mut login).unwrap().phase, Phase::Ready);
+    assert_eq!(port.0.borrow().lookups.get(), 3);
+}
+
+#[test]
+fn reconnect_rejects_external_authentication_and_a_login_for_another_driver() {
+    let (mut owner, port) = pinned_owner();
+    owner.unlock_profile(scope(), pin()).unwrap();
+    let wire = wire(pin());
+    let initial = Context::new(scope().server, scope().identity, id(1));
+    let (mut driver, peer) = verified(&wire, initial);
+    let mut login = owner.connection_login(peer);
+    login.authenticate(&mut driver).unwrap();
+    let driver = synchronized(driver);
+    let mut control = login
+        .ready(&driver, MockAudio::default(), FakeClock::default())
+        .unwrap();
+    let old = control.snapshot().context;
+    control.update(old, 1, Update::Lost).unwrap();
+    assert!(driver.borrow_mut().poll().is_none());
+    let reconnecting = control.snapshot();
+    assert_eq!(reconnecting.view.phase, Phase::Reconnecting);
+
+    let candidate = Context::new(scope().server, scope().identity, id(2));
+    let peer = {
+        let mut driver = driver.borrow_mut();
+        let peer = verify(&mut driver, candidate);
+        driver
+            .authenticate(candidate, &ExternalKeys(&peer))
+            .unwrap();
+        synchronize(&mut driver);
+        peer
+    };
+    {
+        let mut login = owner.connection_login(peer);
+        assert_eq!(
+            login.reconnect(&driver, &mut control),
+            Err(KeyError::Unverified)
+        );
+        assert_eq!(driver.borrow().phase(), DriverPhase::AwaitingControl);
+        assert_eq!(control.snapshot(), reconnecting);
+        assert_eq!(port.0.borrow().lookups.get(), 3);
+    }
+
+    let (mut foreign, peer) = verified(&wire, candidate);
+    let mut login = owner.connection_login(peer);
+    login.authenticate(&mut foreign).unwrap();
+    let _foreign = synchronized(foreign);
+    assert_eq!(login.reconnect(&driver, &mut control), Err(KeyError::Stale));
+    assert_eq!(driver.borrow().phase(), DriverPhase::AwaitingControl);
+    assert_eq!(control.snapshot(), reconnecting);
+    assert_eq!(port.0.borrow().lookups.get(), 4);
+}
+
+#[test]
+fn newer_checkpoint_refuses_authentication_or_admission_before_lookup() {
+    for stage in [KeyUse::Authentication, KeyUse::Admission] {
+        let (mut owner, port) = pinned_owner();
+        owner.unlock_profile(scope(), pin()).unwrap();
+        let mut writer = CheckpointOwner::open(port.clone()).unwrap();
+        let candidate = Context::new(scope().server, scope().identity, id(1));
+        let wire = wire(pin());
+        let (mut driver, evidence) = verified(&wire, candidate);
+        let mut login = owner.connection_login(evidence);
+
+        if stage == KeyUse::Authentication {
+            writer.checkpoint().unwrap();
+            assert_eq!(
+                login.authenticate(&mut driver),
+                Err(Failure::Authentication)
+            );
+            assert_eq!(wire.authentications.get(), 0);
+            assert_eq!(port.0.borrow().lookups.get(), 1);
+        } else {
+            login.authenticate(&mut driver).unwrap();
+            let driver = synchronized(driver);
+            writer.checkpoint().unwrap();
+            assert_eq!(
+                admit(&driver, &mut login).err(),
+                Some(KeyError::KeyUnavailable)
+            );
+            assert_eq!(port.0.borrow().lookups.get(), 2);
+        }
+
+        assert_eq!(owner.checkpoint(), Err(Retired));
+    }
+}
+
+#[test]
+fn staged_pin_change_refuses_both_the_old_and_uncommitted_peer() {
+    let (mut owner, port) = pinned_owner();
+    owner.unlock_profile(scope(), pin()).unwrap();
+    let replacement = PeerFingerprint::new([8; 32]);
+    set_pin(&mut owner, scope(), replacement);
+
+    let candidate = Context::new(scope().server, scope().identity, id(1));
+    for (fingerprint, reason) in [
+        (pin(), Failure::TrustChanged),
+        (replacement, Failure::Authentication),
+    ] {
+        let wire = wire(fingerprint);
+        let (mut driver, evidence) = verified(&wire, candidate);
+        let mut login = owner.connection_login(evidence);
+        assert_eq!(login.authenticate(&mut driver), Err(reason));
+        assert_eq!(wire.authentications.get(), 0);
+        assert_eq!(port.0.borrow().lookups.get(), 1);
+    }
+    assert!(owner.edit_metadata().is_ok());
+}
+
+#[test]
+fn unlocking_one_profile_leaves_the_other_locked() {
+    let (mut owner, port) = pinned_owner();
+    let other = Scope::new(scope().server, id(6));
+    owner
+        .edit_metadata()
+        .unwrap()
+        .register_profile(other.identity, id(7))
+        .unwrap();
+    port.0.borrow_mut().inventory.push((other.identity, id(7)));
+    set_pin(&mut owner, other, pin());
+    owner.checkpoint().unwrap();
+    owner.unlock_profile(scope(), pin()).unwrap();
+
+    let candidate = Context::new(other.server, other.identity, id(1));
+    let wire = wire(pin());
+    let (mut driver, evidence) = verified(&wire, candidate);
+    let mut login = owner.connection_login(evidence);
+    assert_eq!(
+        login.authenticate(&mut driver),
+        Err(Failure::Authentication)
+    );
+    assert_eq!(wire.authentications.get(), 0);
+    assert_eq!(port.0.borrow().lookups.get(), 1);
+}
+
+#[test]
+fn admission_refuses_a_changed_registration_before_lookup() {
+    let (mut owner, port) = pinned_owner();
+    owner.unlock_profile(scope(), pin()).unwrap();
+    let candidate = Context::new(scope().server, scope().identity, id(1));
+    let wire = wire(pin());
+    let (mut driver, evidence) = verified(&wire, candidate);
+    let mut login = owner.connection_login(evidence);
+    login.authenticate(&mut driver).unwrap();
+    let driver = synchronized(driver);
+
+    port.0.borrow_mut().inventory[0].1 = id(4);
+    assert_eq!(
+        admit(&driver, &mut login).err(),
+        Some(KeyError::KeyUnavailable)
+    );
+    assert_eq!(port.0.borrow().lookups.get(), 2);
+    assert_eq!(owner.checkpoint(), Err(Retired));
 }
