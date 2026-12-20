@@ -25,9 +25,13 @@ use tsclient_rs::{
 use zeroize::Zeroizing;
 
 #[cfg(feature = "lab-speech")]
+mod receive;
+#[cfg(feature = "lab-speech")]
 mod send;
 #[cfg(feature = "lab-speech")]
-pub use send::{NativeSpeechSender, PairedSpeechConsent, SpeechSendError};
+pub use send::{
+    CaptureRevocation, GeneratedPtt, NativeSpeechSender, PairedSpeechConsent, SpeechSendError,
+};
 
 const MAX_UID_BYTES: usize = 128;
 const QUEUE_CAPACITY: usize = 32;
@@ -458,7 +462,7 @@ impl Drop for Expiry {
 #[derive(Default)]
 pub struct PairGate(
     AtomicUsize,
-    #[cfg(all(feature = "lab-speech", test))] std::sync::OnceLock<()>,
+    #[cfg(feature = "lab-speech")] std::sync::OnceLock<()>,
 );
 
 impl PairGate {
@@ -791,6 +795,16 @@ impl<'client> NativeVoiceBridge<'client> {
     pub fn start(
         client: &'client Client,
         session: &Session<impl Transport, crate::projection::CaptureOff, impl Clock>,
+        grant: &SpeakerConsent<'_>,
+        route: Route,
+        gate: Arc<PairGate>,
+    ) -> Option<Self> {
+        Self::register_scoped(client, session, grant, route, gate)
+    }
+
+    fn register_scoped(
+        client: &'client Client,
+        session: &Session<impl Transport, impl AudioSource, impl Clock>,
         grant: &SpeakerConsent<'_>,
         route: Route,
         gate: Arc<PairGate>,
