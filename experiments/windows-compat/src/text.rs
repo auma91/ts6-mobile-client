@@ -36,11 +36,13 @@ use tsclient_rs::{
 };
 use zeroize::Zeroizing;
 
+mod interactive;
 mod native_send;
 mod outbox;
 pub(crate) mod pair;
 mod receipt;
 mod retained;
+pub use interactive::{InteractiveChannel, InteractiveChannelPlan};
 pub use native_send::{
     ChannelGrantSnapshot, ChannelSender, InteractiveChannelGrant, InteractiveChannelSender,
 };
