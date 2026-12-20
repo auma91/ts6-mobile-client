@@ -27,8 +27,8 @@ use ts6_session::ports::{AudioSource, Clock, Transport};
 use ts6_session::roster::Roster;
 
 pub use ts6_session::chat::{
-    Error, Incoming, Membership, Payloads, Peer, Scope, MAX_ATTEMPTS, MAX_DRAFTS, MAX_HISTORY,
-    MAX_PEERS, MAX_TEXT_BYTES,
+    Error, Incoming, Membership, Payloads, Peer, Scope, TextAccess, TextDestination, MAX_ATTEMPTS,
+    MAX_DRAFTS, MAX_HISTORY, MAX_PEERS, MAX_TEXT_BYTES,
 };
 pub use wire::{
     AuthenticatedNotification, ChannelRoute, Error as ChannelTextError, RosterChannelNotification,
@@ -160,6 +160,17 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
                 accepted_without_echo: chat.accepted_without_echo().map(Attempt::from).collect(),
             })
         })
+    }
+
+    /// Sample classic text access in the supplied chat scope. Keep the exact
+    /// selection and scope when composing. Send admission checks them again.
+    pub fn text_destination(&self, scope: Scope, target: Target) -> Result<TextDestination, Error> {
+        let state = self.lock();
+        let Owner::Open(control) = &state.owner else {
+            return Err(ControlError::Closed.into());
+        };
+        let chat = state.chat.as_deref().ok_or(ControlError::Unsupported)?;
+        chat.text_destination(control, scope, target)
     }
 
     pub fn replace_chat_membership(
