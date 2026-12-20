@@ -43,7 +43,8 @@ class RetainedLabFilesTest {
             Files.write(first, record("late"))
             assertNull(files.takeRecord())
         }
-        assertGone(first, rejoin)
+        assertTrue(Files.exists(first, NOFOLLOW_LINKS))
+        assertTrue(Files.notExists(rejoin, NOFOLLOW_LINKS))
     }
 
     @Test
@@ -147,7 +148,8 @@ class RetainedLabFilesTest {
             Files.write(first, record("late"))
             assertNull(files.takeRecord())
         }
-        assertGone(first, rejoin)
+        assertTrue(Files.exists(first, NOFOLLOW_LINKS))
+        assertTrue(Files.notExists(rejoin, NOFOLLOW_LINKS))
     }
 
     private fun record(label: String) = "emulator-host-only-v1\nmuted-native-owner-v1\n$label\n1\n9987\nfixture"

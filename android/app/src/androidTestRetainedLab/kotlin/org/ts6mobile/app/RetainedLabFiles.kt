@@ -2,21 +2,16 @@ package org.ts6mobile.app
 
 import android.system.ErrnoException
 import android.system.Os
-import android.system.OsConstants.O_CLOEXEC
 import android.system.OsConstants.O_CREAT
 import android.system.OsConstants.O_EXCL
-import android.system.OsConstants.O_NOFOLLOW
-import android.system.OsConstants.O_NONBLOCK
 import android.system.OsConstants.O_RDONLY
 import android.system.OsConstants.O_WRONLY
 import android.system.OsConstants.S_IRUSR
-import android.system.OsConstants.S_ISDIR
 import android.system.OsConstants.S_ISREG
 import android.system.OsConstants.S_IWUSR
+import android.system.StructStat
 import java.io.IOException
 import java.io.InterruptedIOException
-import java.nio.file.Files
-import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 
 private const val MaxRecord = 1280
@@ -27,60 +22,71 @@ internal fun isRetainedLabRunNonce(nonce: String?): Boolean =
 
 /** Each admission gets one chance to consume its own file. The caller owns any returned array. */
 internal class RetainedLabFiles private constructor(
-    private val directory: Path,
-    private val matchesDirectory: () -> Boolean,
-    private val removeDirectoryOnClose: Boolean,
+    private val directory: PinnedLabDirectory?,
+    private val root: PinnedLabDirectory?,
+    private val beforeOperation: (InputOperation) -> Unit,
+    private val syntheticExtraLinkAt: ((LinkCountCheck) -> Boolean)? = null,
 ) : AutoCloseable {
-    private val inputs = listOf(directory.resolve("retained-first.bin"), directory.resolve("retained-rejoin.bin"))
+    internal enum class InputOperation { OPEN, CONSUME, CLEANUP }
+    internal enum class LinkCountCheck { ENTRY, OPEN, BEFORE_UNLINK, AFTER_UNLINK }
+
+    private val inputs = listOf("retained-first.bin", "retained-rejoin.bin")
     private var next = 0
-    private var ownershipEnded = false
+    private var closed = false
 
     companion object {
-        fun forSyntheticFixture(directory: Path) = RetainedLabFiles(
-            directory,
-            { Files.isDirectory(directory, NOFOLLOW_LINKS) },
-            removeDirectoryOnClose = false,
-        )
+        fun forSyntheticFixture(
+            directory: Path,
+            extraLinkAt: ((LinkCountCheck) -> Boolean)? = null,
+            beforeOperation: (InputOperation) -> Unit = {},
+        ) = RetainedLabFiles(pinRoot(directory), null, beforeOperation, extraLinkAt)
 
         fun claim(
             noBackup: Path,
             nonce: String?,
+            beforeOperation: (InputOperation) -> Unit = {},
             cancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
         ): RetainedLabFiles? {
             if (!isRetainedLabRunNonce(nonce) || cancelled()) return null
-            val parent = directoryIdentity(noBackup) ?: return null
-            val directory = noBackup.resolve("retained-$nonce")
-            val run = directoryIdentity(directory) ?: return null
-            val matchesDirectory = { directoryIdentity(noBackup) == parent && directoryIdentity(directory) == run }
-            val files = RetainedLabFiles(directory, matchesDirectory, removeDirectoryOnClose = true)
-            if (!matchesDirectory()) return null
-            val marker = try {
-                // Keep the reservation even when the claimed directory is removed or replaced.
-                Os.open(
-                    noBackup.resolve(".retained-$nonce.claimed").toString(),
-                    O_WRONLY or O_CREAT or O_EXCL or O_NOFOLLOW or O_CLOEXEC,
-                    S_IRUSR or S_IWUSR,
-                )
-            } catch (_: ErrnoException) {
-                return null
-            }
-
+            val root = pinRoot(noBackup) ?: return null
+            var run: PinnedLabDirectory? = null
+            var owner: RetainedLabFiles? = null
             var handedOff = false
             try {
+                val directory = root.openDirectory("retained-$nonce") ?: return null
+                run = directory
+                val files = RetainedLabFiles(directory, root, beforeOperation)
+                if (!files.hasDirectory()) return null
+                // Keep the reservation in the pinned root for the life of this install.
+                val marker = root.openFile(".retained-$nonce.claimed", O_WRONLY or O_CREAT or O_EXCL, S_IRUSR or S_IWUSR)
+                owner = files
                 Os.close(marker)
                 if (cancelled() || !files.hasDirectory()) return null
                 handedOff = true
                 return files
+            } catch (_: IOException) {
+                return null
             } catch (_: ErrnoException) {
                 return null
             } finally {
-                if (!handedOff) files.close()
+                if (!handedOff) {
+                    if (owner != null) {
+                        owner.close()
+                    } else {
+                        try {
+                            run?.close()
+                        } finally {
+                            root.close()
+                        }
+                    }
+                }
             }
         }
 
-        private fun directoryIdentity(path: Path): Pair<Long, Long>? = try {
-            val stat = Os.lstat(path.toString())
-            if (S_ISDIR(stat.st_mode)) stat.st_dev to stat.st_ino else null
+        private fun pinRoot(path: Path): PinnedLabDirectory? = try {
+            PinnedLabDirectory.pin(path)
+        } catch (_: IOException) {
+            null
         } catch (_: ErrnoException) {
             null
         }
@@ -89,18 +95,22 @@ internal class RetainedLabFiles private constructor(
     @Synchronized
     fun takeRecord(): ByteArray? {
         if (next == inputs.size) return null
-        val path = inputs[next++]
+        val name = inputs[next++]
         var record: ByteArray? = null
         var transferred = false
         try {
+            val directory = directory ?: return null
             if (Thread.currentThread().isInterrupted || !hasDirectory()) return null
-            if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) return null
+            val entry = directory.entry(name) ?: return null
+            if (!entry.isRecord(LinkCountCheck.ENTRY)) return null
 
-            // A replaced entry must not cause a blocking open or follow a symlink.
-            val fd = Os.open(path.toString(), O_RDONLY or O_CLOEXEC or O_NOFOLLOW or O_NONBLOCK, 0)
+            beforeOperation(InputOperation.OPEN)
+            val fd = directory.openFile(name, O_RDONLY)
             try {
                 val opened = Os.fstat(fd)
-                if (!S_ISREG(opened.st_mode) || opened.st_size !in 1L..MaxRecord.toLong()) return null
+                if (!opened.isRecord(LinkCountCheck.OPEN) || !entry.sameLabEntry(opened) ||
+                    entry.st_size != opened.st_size
+                ) return null
                 val bytes = ByteArray(opened.st_size.toInt()).also { record = it }
                 var offset = 0
                 while (offset < bytes.size) {
@@ -113,11 +123,16 @@ internal class RetainedLabFiles private constructor(
                     return null
                 }
                 if (!hasDirectory()) return null
-                val current = Os.lstat(path.toString())
-                if (current.st_dev != opened.st_dev || current.st_ino != opened.st_ino ||
+                val current = directory.entry(name) ?: return null
+                if (!current.isRecord(LinkCountCheck.BEFORE_UNLINK) || !opened.sameLabEntry(current) ||
                     current.st_size != opened.st_size
                 ) return null
-                Files.delete(path)
+                if (!directory.deleteIfExists(name) { beforeOperation(InputOperation.CONSUME) }) return null
+                // A link created after the entry check still prevents transfer.
+                val consumed = Os.fstat(fd)
+                if (!consumed.hasLinkCount(0L, LinkCountCheck.AFTER_UNLINK) || consumed.st_size != opened.st_size ||
+                    !hasDirectory()
+                ) return null
             } finally {
                 Os.close(fd)
             }
@@ -141,35 +156,41 @@ internal class RetainedLabFiles private constructor(
 
     @Synchronized
     override fun close() {
+        if (closed) return
+        closed = true
         next = inputs.size
         val interrupted = Thread.interrupted()
         try {
             var clean = true
-            for (path in inputs) {
-                if (!hasDirectory()) break
-                if (!remove(path)) clean = false
-            }
-            if (removeDirectoryOnClose && hasDirectory()) {
-                ownershipEnded = remove(directory)
-                if (!ownershipEnded) clean = false
+            if (directory != null) {
+                for (name in inputs) {
+                    try {
+                        directory.deleteIfExists(name) { beforeOperation(InputOperation.CLEANUP) }
+                    } catch (_: IOException) {
+                        clean = false
+                    }
+                }
             }
             check(clean) { "Retained lab input cleanup failed" }
         } finally {
-            if (interrupted) Thread.currentThread().interrupt()
+            try {
+                try {
+                    directory?.close()
+                } finally {
+                    root?.close()
+                }
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt()
+            }
         }
     }
 
-    private fun hasDirectory(): Boolean {
-        if (ownershipEnded) return false
-        if (matchesDirectory()) return true
-        ownershipEnded = removeDirectoryOnClose
-        return false
-    }
+    private fun hasDirectory(): Boolean = root?.isStillNamed() != false && directory?.isStillNamed() == true
 
-    private fun remove(path: Path): Boolean = try {
-        Files.deleteIfExists(path)
-        true
-    } catch (_: Exception) {
-        false
-    }
+    private fun StructStat.isRecord(check: LinkCountCheck): Boolean =
+        S_ISREG(st_mode) && st_size in 1L..MaxRecord.toLong() && hasLinkCount(1L, check)
+
+    // The fixture can model an extra link only after the real count matches.
+    private fun StructStat.hasLinkCount(expected: Long, check: LinkCountCheck): Boolean =
+        st_nlink == expected && syntheticExtraLinkAt?.invoke(check) != true
 }
