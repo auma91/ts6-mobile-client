@@ -55,11 +55,8 @@ impl RetainedAttempt {
 }
 
 #[cfg(feature = "retained-ffi")]
-#[uniffi::export]
 impl RetainedAttempt {
-    /// Call serially on a foreign worker thread outside any Tokio runtime.
-    /// On `None`, clear the displayed view and await the end.
-    pub fn await_next(&self) -> Option<RetainedUpdate> {
+    fn read_update(&self) -> Option<RetainedUpdate> {
         use tokio::runtime::{Builder, Handle};
 
         if Handle::try_current().is_ok() {
@@ -69,9 +66,23 @@ impl RetainedAttempt {
         let view = runtime.block_on(self.next_snapshot())?;
         let update = RetainedUpdate {
             revision: view.revision(),
-            snapshot: view.view().clone(),
+            snapshot: view.copy_current()?,
         };
         self.attempt.current_view(update)
+    }
+}
+
+#[cfg(feature = "retained-ffi")]
+#[uniffi::export]
+impl RetainedAttempt {
+    /// Call serially on a foreign worker thread outside any Tokio runtime.
+    /// On `None`, clear the displayed view and await the end.
+    pub fn await_next(&self) -> Option<RetainedUpdate> {
+        let update = self.read_update();
+        if update.is_none() {
+            self.request_stop();
+        }
+        update
     }
 }
 
@@ -150,13 +161,11 @@ mod tests {
 
     #[cfg(feature = "retained-ffi")]
     #[tokio::test]
-    async fn binding_read_rejects_nested_runtime() {
+    async fn binding_read_rejects_nested_runtime_and_stops_the_owner() {
         let (attempt, _owner, mut cancelled) = pending_attempt();
         assert!(attempt.await_next().is_none());
-        assert!(matches!(
-            cancelled.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ));
+        assert!(cancelled.try_recv().is_ok());
+        assert!(attempt.next_snapshot().await.is_none());
     }
 
     #[tokio::test]
