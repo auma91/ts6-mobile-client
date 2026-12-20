@@ -5,6 +5,7 @@ use crate::{
     admitted::{
         self, MutedSnapshot,
         chat::{ChatCaller, ChatOwner, chat_control},
+        updates,
     },
     connection::{self, LocalRoute},
     lab_policy::Placement,
@@ -29,6 +30,10 @@ use tsclient_rs::{Client, ClientStatus};
 use zeroize::Zeroizing;
 
 mod chat;
+mod retained;
+pub use retained::RetainedAttempt;
+#[cfg(feature = "retained-ffi")]
+pub use retained::RetainedUpdate;
 
 pub struct LocalProfile {
     pub port: NonZeroU16,
@@ -67,6 +72,7 @@ impl Drop for Lifetime {
 
 enum Owner {
     Muted(oneshot::Sender<MutedSnapshot>),
+    Retained(updates::Owner),
     Paired(ChatOwner, PairSide),
 }
 
@@ -80,15 +86,6 @@ impl Attempt {
     }
 
     fn spawn(route: LocalRoute, profile: LocalProfile, side: Option<PairSide>) -> Option<Self> {
-        let uid = &profile.expected_server;
-        if uid.is_empty()
-            || uid.len() > 128
-            || !uid.bytes().all(|b| b.is_ascii_graphic())
-            || !connection::valid_password(&profile.password)
-        {
-            return None;
-        }
-        let (stop, cancelled) = oneshot::channel();
         let (owner, ready, chat) = match side {
             Some(side) => {
                 let (caller, owner) = chat_control();
@@ -99,6 +96,25 @@ impl Attempt {
                 (Owner::Muted(publish), Some(ready), None)
             }
         };
+        Self::spawn_owner(route, profile, owner, ready, chat)
+    }
+
+    fn spawn_owner(
+        route: LocalRoute,
+        profile: LocalProfile,
+        owner: Owner,
+        ready: Option<oneshot::Receiver<MutedSnapshot>>,
+        chat: Option<ChatCaller>,
+    ) -> Option<Self> {
+        let uid = &profile.expected_server;
+        if uid.is_empty()
+            || uid.len() > 128
+            || !uid.bytes().all(|b| b.is_ascii_graphic())
+            || !connection::valid_password(&profile.password)
+        {
+            return None;
+        }
+        let (stop, cancelled) = oneshot::channel();
         let retired = Arc::new(AtomicBool::new(false));
         let lifetime = Lifetime(retired.clone());
         let worker = thread::Builder::new()
@@ -117,6 +133,10 @@ impl Attempt {
             retired,
         })
     }
+
+    fn current_view<T>(&self, view: T) -> Option<T> {
+        (!self.retired.load(Ordering::Acquire)).then_some(view)
+    }
 }
 
 #[cfg_attr(feature = "local-ffi", uniffi::export)]
@@ -124,8 +144,7 @@ impl Attempt {
     /// Call once off the UI thread and outside any async runtime.
     pub fn await_ready(&self) -> Option<MutedSnapshot> {
         let ready = self.ready.lock().ok()?.take()?;
-        let view = ready.blocking_recv().ok()?;
-        (!self.retired.load(Ordering::Acquire)).then_some(view)
+        self.current_view(ready.blocking_recv().ok()?)
     }
 
     pub fn request_stop(&self) {
@@ -244,14 +263,27 @@ impl LocalInput {
 
     /// Consume once, including on rejection. The caller must wipe its own copy.
     pub fn open_muted(&self) -> Option<Arc<Attempt>> {
+        Attempt::open_on(LocalRoute::FFI, self.consume_profile()?).map(Arc::new)
+    }
+}
+
+#[cfg(feature = "retained-ffi")]
+#[uniffi::export]
+impl LocalInput {
+    /// Consume once, including on rejection. The caller must wipe its own copy.
+    pub fn open_retained(&self) -> Option<Arc<RetainedAttempt>> {
+        RetainedAttempt::open_on(LocalRoute::FFI, self.consume_profile()?).map(Arc::new)
+    }
+}
+
+#[cfg(feature = "local-ffi")]
+impl LocalInput {
+    fn consume_profile(&self) -> Option<LocalProfile> {
         let input = self.bytes.lock().ok()?.take()?;
         if input.len() != self.length {
             return None;
         }
-        let route = LocalRoute::FFI;
-        let profile = LocalProfile::parse_for(route, &input)?;
-        drop(input);
-        Attempt::open_on(route, profile).map(Arc::new)
+        LocalProfile::parse_for(LocalRoute::FFI, &input)
     }
 }
 
@@ -271,9 +303,9 @@ async fn run(
     else {
         return End::Failed;
     };
-    // Locals drop in reverse order. Retire queued readiness before the SDK
-    // client is dropped, including when the admitted worker unwinds.
-    let retirement = lifetime;
+    // Locals drop in reverse order. Retire the feed and queued readiness before
+    // the SDK client is dropped, including when the admitted worker unwinds.
+    let (retirement, owner) = (lifetime, owner);
     let admission = async {
         connection::welcome(&mut client, |_| {}).await?;
         let placement = Placement::local(
@@ -286,39 +318,74 @@ async fn run(
         .await?;
         let slot = placement.current_local_slot().ok_or("lab_destination")?;
         mute.observe(&client, slot, profile.room, |_| {}).await?;
-        Ok::<_, &'static str>(placement)
+        // This SDK owner runs on one thread. Stamp the confirmed mute before
+        // yielding to any later roster update.
+        Ok::<_, &'static str>((placement, client.view_revision()))
     };
-    let result = tokio::select! {
+    let admitted = tokio::select! {
         biased;
-        _ = &mut stop => End::Stopped,
+        _ = &mut stop => Err(End::Stopped),
         welcome = timeout(Duration::from_secs(20), admission) => match welcome {
-            Ok(Ok(placement)) => {
-                let deadline = Instant::now() + Duration::from_secs(90);
-                match owner {
-                    Owner::Muted(ready) => {
-                        match admitted::run_muted(&placement, handle, deadline, ready, stop).await {
-                            Ok(()) => End::Stopped,
-                            Err(native::Error::Teardown) => End::UnverifiedRelease,
-                            Err(_) => End::Failed,
-                        }
-                    }
-                    Owner::Paired(owner, side) => {
-                        chat::run(&placement, handle, deadline, owner, side, stop, &retirement.0).await
-                    }
+            Ok(Ok(placement)) => Ok(placement),
+            _ => Err(End::Failed),
+        }
+    };
+    let result = match admitted {
+        Ok((placement, admission_revision)) => {
+            let deadline = Instant::now() + Duration::from_secs(90);
+            match owner {
+                Owner::Muted(ready) => {
+                    muted_end(admitted::run_muted(&placement, handle, deadline, ready, stop).await)
+                }
+                Owner::Retained(owner) => muted_end(
+                    owner
+                        .run(&placement, handle, admission_revision, deadline)
+                        .await,
+                ),
+                Owner::Paired(owner, side) => {
+                    chat::run(
+                        &placement,
+                        handle,
+                        deadline,
+                        owner,
+                        side,
+                        stop,
+                        &retirement.0,
+                    )
+                    .await
                 }
             }
-            _ => End::Failed,
+        }
+        Err(end) => {
+            drop(owner);
+            end
         }
     };
     drop(retirement);
     finish(&client, result).await
 }
 
+fn muted_end(result: Result<(), native::Error>) -> End {
+    match result {
+        Ok(()) => End::Stopped,
+        Err(native::Error::Teardown) => End::UnverifiedRelease,
+        Err(_) => End::Failed,
+    }
+}
+
 async fn finish(client: &Client, result: End) -> End {
+    verify_shutdown(result, client.disconnect(), || client.status()).await
+}
+
+async fn verify_shutdown(
+    result: End,
+    disconnect: impl Future<Output = Result<(), tsclient_rs::Error>>,
+    status: impl FnOnce() -> ClientStatus,
+) -> End {
     if matches!(
-        timeout(Duration::from_secs(3), client.disconnect()).await,
+        timeout(Duration::from_secs(3), disconnect).await,
         Ok(Ok(()))
-    ) && client.status() == ClientStatus::Disconnected
+    ) && status() == ClientStatus::Disconnected
     {
         result
     } else {
@@ -413,6 +480,47 @@ mod tests {
         let record = new_local_input(2).unwrap();
         assert!(!record.append_byte(1, 42));
         assert!(!record.append_byte(0, 42));
+    }
+
+    #[cfg(feature = "retained-ffi")]
+    #[test]
+    fn binding_open_methods_share_single_consumption() {
+        let record = |fields: &str| {
+            let input = format!(
+                "{}muted-native-owner-v1\n{fields}",
+                LocalRoute::FFI.header()
+            );
+            let record = new_local_input(input.len() as i32).unwrap();
+            for (index, byte) in input.bytes().enumerate() {
+                assert!(record.append_byte(index as i32, byte as i8));
+            }
+            record
+        };
+
+        // Exercise the successful parse without handing the profile to the SDK.
+        let valid = record("synthetic\n1\n9987\nfixture");
+        assert_eq!(valid.consume_profile().unwrap().port.get(), 9987);
+        assert!(valid.open_muted().is_none());
+        assert!(valid.open_retained().is_none());
+
+        // The address fails parsing. The empty password fails owner validation.
+        for fields in [
+            "synthetic\n1\n127.0.0.1:9987\nfixture",
+            "synthetic\n1\n9987\n",
+        ] {
+            for retained_first in [false, true] {
+                let input = record(fields);
+                if retained_first {
+                    assert!(input.open_retained().is_none());
+                } else {
+                    assert!(input.open_muted().is_none());
+                }
+                assert!(input.bytes.lock().unwrap().is_none());
+                assert!(!input.append_byte(0, 0));
+                assert!(input.open_muted().is_none());
+                assert!(input.open_retained().is_none());
+            }
+        }
     }
 
     #[test]

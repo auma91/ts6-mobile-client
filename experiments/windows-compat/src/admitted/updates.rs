@@ -33,6 +33,13 @@ impl VerifiedSnapshot {
     pub fn view(&self) -> &MutedSnapshot {
         &self.view
     }
+
+    #[cfg(feature = "retained-ffi")]
+    pub(crate) fn copy_current(&self) -> Option<MutedSnapshot> {
+        // Copying a large roster can outlast the owner's absolute deadline.
+        let copy = self.view.clone();
+        (Instant::now() < self.deadline).then_some(copy)
+    }
 }
 
 enum State {
@@ -321,6 +328,19 @@ mod tests {
             .await;
         assert_eq!(result, Err(Error::Scope));
         assert!(caller.next().await.is_none());
+    }
+
+    #[cfg(feature = "retained-ffi")]
+    #[test]
+    fn binding_copy_rejects_a_view_that_expired_after_read() {
+        let mut snapshot = VerifiedSnapshot {
+            revision: 1,
+            deadline: Instant::now() + LIMIT,
+            view: view(2),
+        };
+        assert_eq!(snapshot.copy_current().unwrap().members.len(), 2);
+        snapshot.deadline = Instant::now();
+        assert!(snapshot.copy_current().is_none());
     }
 
     #[tokio::test]
