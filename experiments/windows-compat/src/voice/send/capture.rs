@@ -1,7 +1,7 @@
 use super::{
     NativeSpeechSender, PairedSpeechConsent, SpeechSendError, admit_scope, session_room_scope,
 };
-use crate::voice::PairGate;
+use crate::voice::{ObservationError, PairGate};
 use std::ptr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
@@ -37,12 +37,24 @@ impl CaptureRevocation {
         drop(input);
     }
 
-    pub(super) fn capture(&self, pcm: &PcmFrame, now_ms: u64) -> usize {
+    fn capture(&self, pcm: &PcmFrame, now_ms: u64) -> usize {
         self.input
             .lock()
             .ok()
             .and_then(|mut input| input.as_mut().map(|input| input.capture(pcm, now_ms)))
             .unwrap_or(0)
+    }
+
+    pub(super) fn capture_fixture(
+        &self,
+        supplied: &PcmFrame,
+        expected: &PcmFrame,
+        now_ms: u64,
+    ) -> Result<(), SpeechSendError> {
+        if supplied != expected || self.capture(supplied, now_ms) != 1 {
+            return Err(SpeechSendError::Capture);
+        }
+        Ok(())
     }
 }
 
@@ -74,7 +86,7 @@ fn interrupt_capture(
 #[must_use]
 pub struct GeneratedPtt<'session, T: Transport, C: Clock, K: Clock> {
     pub(super) capture: PttCapture<'session, T, C>,
-    pub(super) project: wire::Scope,
+    pub(in crate::voice) project: wire::Scope,
     pub(super) clock: &'session K,
     pub(super) track: Sender,
     control: Zeroizing<PcmFrame>,
@@ -162,6 +174,28 @@ impl NativeSpeechSender<'_, '_> {
 }
 
 impl<T: Transport, C: Clock, K: Clock> GeneratedPtt<'_, T, C, K> {
+    /// Check whether the phrase has another frame before requesting native PCM.
+    pub fn has_next_frame(&self) -> bool {
+        self.track.next_frame().is_some()
+    }
+
+    pub(in crate::voice) fn gate(&self) -> &Arc<PairGate> {
+        &self.capture.revocation.gate
+    }
+
+    pub(in crate::voice) fn session_for_receive(
+        &self,
+        gate: &PairGate,
+    ) -> Result<&Session<T, CaptureSource, C>, ObservationError> {
+        if !ptr::eq(self.gate().as_ref(), gate) {
+            return Err(ObservationError::Invalidated);
+        }
+        self.capture
+            .check_current()
+            .map_err(|_| ObservationError::Invalidated)?;
+        Ok(self.capture.session)
+    }
+
     /// Install this handle in the parent's local cancellation path.
     pub fn revocation(&self) -> CaptureRevocation {
         self.capture.revocation.clone()
@@ -332,6 +366,25 @@ mod tests {
 
     fn forward(session: &Endpoint, sender: &mut CaptureSender) -> Option<PcmFrame> {
         session.transmit_next(sender, 0, |pcm, _| *pcm)
+    }
+
+    #[test]
+    fn wrong_native_pcm_stays_out_of_capture() {
+        let (mut session, mut registrations) = endpoint();
+        let before = session.snapshot();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut ptt = pressed(&mut session, &mut registrations, before, deadline).unwrap();
+        let mut wrong = CONTROL;
+        wrong[FRAME_SAMPLES - 1] -= 1;
+        assert_eq!(
+            ptt.revocation.capture_fixture(&wrong, &CONTROL, 0),
+            Err(SpeechSendError::Capture)
+        );
+        assert_eq!(forward(ptt.session, &mut ptt.sender), None);
+        ptt.revocation
+            .capture_fixture(&CONTROL, &CONTROL, 0)
+            .unwrap();
+        assert_eq!(forward(ptt.session, &mut ptt.sender), Some(CONTROL));
     }
 
     #[test]

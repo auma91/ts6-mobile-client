@@ -25,6 +25,8 @@ use tsclient_rs::{
 use zeroize::Zeroizing;
 
 #[cfg(feature = "lab-speech")]
+mod receive;
+#[cfg(feature = "lab-speech")]
 mod send;
 #[cfg(feature = "lab-speech")]
 pub use send::{

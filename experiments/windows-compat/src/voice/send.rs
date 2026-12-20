@@ -5,11 +5,11 @@ use super::{
 use crate::lab_policy::{Placement, SpeechPolicy};
 use std::ptr;
 use std::time::Instant;
-use ts6_audio::{CaptureSource, CaptureStats, FRAME_MS, wire};
+use ts6_audio::{CaptureSource, CaptureStats, FRAME_MS, PcmFrame, wire};
 use ts6_bindings::Session;
 use ts6_session::{
     control::{Capability, Evidence, Phase},
-    ports::{Clock, Transport},
+    ports::{AudioSource, Clock, Transport},
 };
 use tsclient_rs::{ClientInfo, Codec};
 use zeroize::Zeroizing;
@@ -54,41 +54,6 @@ impl PairedSpeechConsent<'_> {
     }
 }
 
-impl<'client> NativeVoiceBridge<'client> {
-    /// Bind observations to this generated press, including its private
-    /// Session instance, post-press scope and revocation gate.
-    pub fn register_generated(
-        placement: &Placement<'client>,
-        ptt: &GeneratedPtt<'_, impl Transport, impl Clock, impl Clock>,
-        consent: &PairedSpeechConsent<'_>,
-    ) -> Result<Self, SpeechSendError> {
-        let capture = &ptt.capture;
-        (|| {
-            let gate = &capture.revocation.gate;
-            if !ptr::eq(gate.as_ref(), consent.gate)
-                || !placement.owns_speech_dispatch()
-                || !gate.admit()
-            {
-                return Err(SpeechSendError::Scope);
-            }
-            capture.check_current()?;
-            let bridge = Self::register_scoped(
-                placement.client(),
-                capture.session,
-                consent.speaker,
-                Route::Channel,
-                gate.clone(),
-            )
-            .ok_or(SpeechSendError::Scope)?;
-            NativeSpeechSender::new(&bridge, placement, consent)
-                .ok_or(SpeechSendError::Scope)?
-                .check(capture.session, ptt.project)?;
-            Ok(bridge)
-        })()
-        .inspect_err(|_| consent.gate.revoke())
-    }
-}
-
 /// One direction of a parent-approved private, isolated, two-person speech lab.
 pub struct NativeSpeechSender<'a, 'client> {
     receiver: &'a NativeVoiceBridge<'client>,
@@ -120,14 +85,15 @@ impl<'a, 'client> NativeSpeechSender<'a, 'client> {
         })
     }
 
-    /// Submit the next staged fixture frame through the local Session. `None`
-    /// means the staged phrase is exhausted. Returned bytes describe the local
-    /// SDK enqueue for comparison with SDK observations. They provide no
-    /// authenticated packet provenance.
+    /// Submit one native PCM frame if it exactly matches the next staged
+    /// fixture frame. Returned bytes describe the local SDK enqueue for
+    /// comparison with SDK observations. They provide no authenticated packet
+    /// provenance.
     pub fn send_frame(
         &self,
         ptt: &mut GeneratedPtt<'_, impl Transport, impl Clock, impl Clock>,
-    ) -> Result<Option<Zeroizing<Vec<u8>>>, SpeechSendError> {
+        supplied: &PcmFrame,
+    ) -> Result<Zeroizing<Vec<u8>>, SpeechSendError> {
         let client = self.receiver.0.client;
         let gate = self.consent.gate;
         let capture = &mut ptt.capture;
@@ -143,12 +109,10 @@ impl<'a, 'client> NativeSpeechSender<'a, 'client> {
             if capture.sender.is_closed() {
                 return Err(SpeechSendError::Capture);
             }
-            let Some(expected) = ptt.track.next_frame() else {
-                return Ok(None);
-            };
-            if capture.revocation.capture(expected, captured_ms) != 1 {
-                return Err(SpeechSendError::Capture);
-            }
+            let expected = ptt.track.next_frame().ok_or(SpeechSendError::Capture)?;
+            capture
+                .revocation
+                .capture_fixture(supplied, expected, captured_ms)?;
             let admitted_ms = ptt.clock.now_ms();
             if !capture_is_fresh(captured_ms, admitted_ms, admitted_ms) {
                 return Err(SpeechSendError::Capture);
@@ -161,7 +125,7 @@ impl<'a, 'client> NativeSpeechSender<'a, 'client> {
             let pcm = capture
                 .session
                 .transmit_next(&mut capture.sender, admitted_ms, |frame, timestamp| {
-                    (timestamp == captured_ms && frame == expected).then(|| Zeroizing::new(*frame))
+                    (timestamp == captured_ms && frame == supplied).then(|| Zeroizing::new(*frame))
                 })
                 .flatten()
                 .ok_or(SpeechSendError::Capture)?;
@@ -193,7 +157,7 @@ impl<'a, 'client> NativeSpeechSender<'a, 'client> {
             client
                 .send_voice(packet, Codec::OpusVoice as i32)
                 .map_err(|_| SpeechSendError::Enqueue)?;
-            Ok(Some(bytes))
+            Ok(bytes)
         })();
         if result.is_err() {
             gate.revoke();
@@ -216,55 +180,71 @@ impl<'a, 'client> NativeSpeechSender<'a, 'client> {
         {
             return Err(SpeechSendError::Scope);
         }
-        let bridge = &self.receiver.0;
-        let client = bridge.client;
-        bridge
-            .state
-            .poll(|active| {
-                let scope = active.scope;
-                if self.consent.gate.is_closed()
-                    || active.route != Route::Channel
-                    || !self.consent.matches(active)
-                    || active.project != original
-                    || !scope.is_current(client)
-                    || session_room_scope(
-                        session,
-                        active.local,
-                        scope.room,
-                        active.speaker.member,
-                        true,
-                    ) != Some(active.project)
-                {
-                    return Err(ObservationError::Invalidated);
-                }
-                let members = [
-                    (active.local.slot, active.local_uid.as_str()),
-                    (active.speaker.slot, active.speaker.uid.as_str()),
-                ];
-                let (policy, rows) = self
-                    .placement
-                    .speech_policy_view(scope.room, members, self.consent.effective_talk)
-                    .map_err(|_| ObservationError::Invalidated)?;
-                if !client.self_client().is_some_and(|row| {
-                    matches_client(&row, scope.room, active.local.slot, &active.local_uid)
-                        && speech_online(&row)
-                }) || !matches_pair(&rows, scope.room, members)
-                    || !rows.iter().all(speech_online)
-                    || policy != self.consent.agreed_policy
-                    || !scope.is_current(client)
-                {
-                    return Err(ObservationError::Invalidated);
-                }
-                if active
-                    .pending
-                    .iter()
-                    .any(|packet| !is_recent(packet.received_at))
-                {
-                    return Err(ObservationError::Dropped);
-                }
-                Ok(())
-            })
+        self.receiver
+            .check_speech_scope(session, self.placement, self.consent, original)
             .map_err(|_| SpeechSendError::Scope)
+    }
+}
+
+impl NativeVoiceBridge<'_> {
+    pub(super) fn check_speech_scope(
+        &self,
+        session: &Session<impl Transport, impl AudioSource, impl Clock>,
+        placement: &Placement<'_>,
+        consent: &PairedSpeechConsent<'_>,
+        original: wire::Scope,
+    ) -> Result<(), ObservationError> {
+        let bridge = &self.0;
+        let client = bridge.client;
+        if !ptr::eq(bridge.state.gate.as_ref(), consent.gate)
+            || !ptr::eq(client, placement.client())
+            || !placement.owns_speech_dispatch()
+        {
+            return Err(ObservationError::Invalidated);
+        }
+        bridge.state.poll(|active| {
+            let scope = active.scope;
+            if consent.gate.is_closed()
+                || active.route != Route::Channel
+                || !consent.matches(active)
+                || active.project != original
+                || !scope.is_current(client)
+                || session_room_scope(
+                    session,
+                    active.local,
+                    scope.room,
+                    active.speaker.member,
+                    true,
+                ) != Some(active.project)
+            {
+                return Err(ObservationError::Invalidated);
+            }
+            let members = [
+                (active.local.slot, active.local_uid.as_str()),
+                (active.speaker.slot, active.speaker.uid.as_str()),
+            ];
+            let (policy, rows) = placement
+                .speech_policy_view(scope.room, members, consent.effective_talk)
+                .map_err(|_| ObservationError::Invalidated)?;
+            if !client.self_client().is_some_and(|row| {
+                matches_client(&row, scope.room, active.local.slot, &active.local_uid)
+                    && speech_online(&row)
+            }) || !matches_pair(&rows, scope.room, members)
+                || !rows.iter().all(speech_online)
+                || policy != consent.agreed_policy
+                || !scope.is_current(client)
+            {
+                return Err(ObservationError::Invalidated);
+            }
+            if active
+                .pending
+                .iter()
+                .any(|packet| !is_recent(packet.received_at))
+            {
+                return Err(ObservationError::Dropped);
+            }
+            Ok(())
+        })
     }
 }
 
