@@ -57,15 +57,24 @@ fn fixture(
         request: id(4),
         expires_at: Instant::now() + Duration::from_secs(30),
     };
+    publish(&session, grant, id(1));
+    (session, grant)
+}
+
+fn publish(
+    session: &Session<Port<'_>, MockAudio, FakeClock>,
+    grant: InteractiveChannelGrant,
+    seq: NonZeroU64,
+) {
     session
         .replace_chat_membership(
             grant.scope,
-            grant.membership_sequence,
+            seq,
             Membership {
                 local: id(1),
                 peers: &[Peer {
                     uid: id(2),
-                    channel: Some(room),
+                    channel: Some(id(3)),
                     send_private: Capability::Unknown,
                 }],
                 send_channel: grant.capability,
@@ -73,7 +82,6 @@ fn fixture(
             },
         )
         .unwrap();
-    (session, grant)
 }
 
 #[test]
@@ -130,17 +138,16 @@ fn explicit_submissions_share_control_but_never_queue_or_replay() {
 
 #[test]
 fn replacing_membership_or_revoking_permission_prevents_another_sdk_poll() {
-    let outbox = Outbox::default();
-    let (_, approval) = fixture(&outbox);
     for permission_revoked in [false, true] {
+        let outbox = Outbox::default();
+        let (session, approval) = fixture(&outbox);
         let cancel = PermissionWatch::from(Arc::new(AbortSignal::new()));
-        let active = Cell::new(Some(approval));
         let polls = Cell::new(0);
         let sdk = poll_fn(|_| {
             polls.set(polls.get() + 1);
             Poll::<()>::Pending
         });
-        let check = || check_interactive_grant(approval, active.get(), &cancel, Instant::now());
+        let check = || check_interactive_grant(&session, approval, Some(approval), &cancel);
         let mut send = pin!(checked_send(check, sdk));
         let mut cx = TaskContext::from_waker(Waker::noop());
         assert_eq!(send.as_mut().poll(&mut cx), Poll::Pending);
@@ -148,10 +155,8 @@ fn replacing_membership_or_revoking_permission_prevents_another_sdk_poll() {
             cancel.listener()(Event::OwnPermissionsChanged);
             Stop::Permission
         } else {
-            active.set(Some(InteractiveChannelGrant {
-                membership_sequence: id(2),
-                ..approval
-            }));
+            publish(&session, approval, id(2));
+            assert!(session.channel_text_route().unwrap().can_send());
             Stop::Projection
         };
         assert_eq!(send.as_mut().poll(&mut cx), Poll::Ready(Err(expected)));

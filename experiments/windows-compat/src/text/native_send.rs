@@ -267,7 +267,7 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> InteractiveChannelSender<'a, T,
     /// Open once for this admitted placement from receive-only Chat. Pass the
     /// exact Session context in `consent` and the original `(SDK revision,
     /// roster sequence)` from admission. Publish verified send membership only
-    /// after this returns. Use the same cancellation watch as the retained inbox.
+    /// after this returns. Require the installed inbox and its dispatch watch.
     pub async fn open(
         placement: &'a Placement<'a>,
         session: &'a Session<T, A, C>,
@@ -275,8 +275,9 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> InteractiveChannelSender<'a, T,
         consent: RoomConsent<'a>,
         (revision, roster_sequence): (u64, NonZeroU64),
         deadline: Instant,
-        cancel: PermissionWatch,
+        inbox: &super::RetainedChannelReceiver<'a, T, A, C>,
     ) -> Result<Self, Stop> {
+        let cancel = inbox.sender_watch(placement.client(), session)?;
         if !placement.current_muted_loopback() || !placement.claim_sender() {
             return Err(Stop::RoomChanged);
         }
@@ -328,7 +329,7 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> InteractiveChannelSender<'a, T,
             return Err(SendError::Stopped(Stop::Projection));
         }
         let current_grant = || {
-            check_interactive_grant(approval, active_grant(), &scope.cancel, Instant::now())?;
+            check_interactive_grant(channel.session, approval, active_grant(), &scope.cancel)?;
             scope.check_session()
         };
         check_muted_channel(channel, self.placement, true).map_err(SendError::Stopped)?;
@@ -403,21 +404,25 @@ fn enqueue_interactive(
 }
 
 fn check_interactive_grant(
+    session: &Session<impl Transport, impl AudioSource, impl Clock>,
     expected: InteractiveChannelGrant,
     active: Option<InteractiveChannelGrant>,
     cancel: &PermissionWatch,
-    now: Instant,
 ) -> Result<(), Stop> {
     cancel.check()?;
-    if now >= expected.expires_at {
+    if Instant::now() >= expected.expires_at {
         return Err(Stop::Deadline);
     }
     if expected.capability != Capability::Available(Evidence::ServerPermissions) {
         return Err(Stop::Permission);
     }
-    (active == Some(expected))
-        .then_some(())
-        .ok_or(Stop::Projection)
+    let route = session.channel_text_route().ok_or(Stop::Projection)?;
+    (active == Some(expected)
+        && route.scope() == expected.scope
+        && route.can_send()
+        && route.membership_sequence() == Some(expected.membership_sequence))
+    .then_some(())
+    .ok_or(Stop::Projection)
 }
 
 fn check_grant(
