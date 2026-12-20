@@ -12,6 +12,7 @@ incremental = false
 [features]
 local-ffi = ["dep:uniffi"]
 paired-ffi = ["local-ffi"]
+retained-ffi = ["local-ffi"]
 lab-speech = ["dep:ts6-codec-probe"]
 
 [dependencies]
