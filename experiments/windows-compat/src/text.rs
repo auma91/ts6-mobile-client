@@ -39,6 +39,7 @@ use zeroize::Zeroizing;
 mod native_send;
 mod outbox;
 pub(crate) mod pair;
+mod receipt;
 mod retained;
 pub use native_send::{
     ChannelGrantSnapshot, ChannelSender, InteractiveChannelGrant, InteractiveChannelSender,

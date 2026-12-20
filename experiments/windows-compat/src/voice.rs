@@ -460,7 +460,10 @@ impl Drop for Expiry {
 /// withdrawal and one reentry. The low four bits are sticky. The upper
 /// bits count callbacks inspecting a queue. Never lock across SDK calls.
 #[derive(Default)]
-pub struct PairGate(AtomicUsize);
+pub struct PairGate(
+    AtomicUsize,
+    #[cfg(feature = "lab-speech")] std::sync::OnceLock<()>,
+);
 
 impl PairGate {
     const REVOKED: usize = 1;
