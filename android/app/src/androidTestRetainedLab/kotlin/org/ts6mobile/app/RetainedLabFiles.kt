@@ -53,6 +53,7 @@ internal class RetainedLabFiles private constructor(
             var run: PinnedLabDirectory? = null
             var owner: RetainedLabFiles? = null
             var handedOff = false
+            var claimFailure: Throwable? = null
             try {
                 val directory = root.openDirectory("retained-$nonce") ?: return null
                 run = directory
@@ -69,17 +70,23 @@ internal class RetainedLabFiles private constructor(
                 return null
             } catch (_: ErrnoException) {
                 return null
+            } catch (failure: Throwable) {
+                claimFailure = failure
+                throw failure
             } finally {
                 if (!handedOff) {
-                    if (owner != null) {
-                        owner.close()
+                    var cleanupFailure = claimFailure
+                    val claimedOwner = owner
+                    if (claimedOwner != null) {
+                        cleanupFailure = claimedOwner.closeKeepingFailure(claimFailure)
                     } else {
                         try {
-                            run?.close()
+                            cleanupFailure = captureCleanupFailure(cleanupFailure) { run?.close() }
                         } finally {
-                            root.close()
+                            cleanupFailure = captureCleanupFailure(cleanupFailure) { root.close() }
                         }
                     }
+                    if (claimFailure == null && cleanupFailure != null) throw cleanupFailure
                 }
             }
         }
@@ -99,6 +106,7 @@ internal class RetainedLabFiles private constructor(
         val name = inputs[next++]
         var record: ByteArray? = null
         var transferred = false
+        var demandFailure: Throwable? = null
         try {
             val directory = directory ?: return null
             if (isCancelled() || !hasDirectory()) return null
@@ -108,6 +116,7 @@ internal class RetainedLabFiles private constructor(
             beforeOperation(InputOperation.OPEN)
             if (isCancelled()) return null
             val fd = directory.openFile(name, O_RDONLY)
+            var readFailure: Throwable? = null
             try {
                 val opened = Os.fstat(fd)
                 if (!opened.isRecord(LinkCountCheck.OPEN) || !entry.sameLabEntry(opened) ||
@@ -139,8 +148,13 @@ internal class RetainedLabFiles private constructor(
                 if (!consumed.hasLinkCount(0L, LinkCountCheck.AFTER_UNLINK) || consumed.st_size != opened.st_size ||
                     !hasDirectory()
                 ) return null
+            } catch (failure: Throwable) {
+                readFailure = failure
+                throw failure
             } finally {
-                Os.close(fd)
+                val primary = readFailure
+                if (primary == null) Os.close(fd)
+                else captureCleanupFailure(primary) { Os.close(fd) }
             }
             if (isCancelled()) return null
             transferred = true
@@ -152,34 +166,32 @@ internal class RetainedLabFiles private constructor(
             return null
         } catch (_: ErrnoException) {
             return null
+        } catch (failure: Throwable) {
+            demandFailure = failure
+            throw failure
         } finally {
             if (!transferred) {
                 record?.fill(0)
-                close()
+                val cleanupFailure = closeKeepingFailure(demandFailure)
+                if (demandFailure == null && cleanupFailure != null) throw cleanupFailure
             }
         }
     }
 
-    @Synchronized
     override fun close() {
-        if (closed) return
+        closeKeepingFailure(null)?.let { throw it }
+    }
+
+    @Synchronized
+    private fun closeKeepingFailure(primary: Throwable?): Throwable? {
+        if (closed) return primary
         closed = true
         next = inputs.size
         val interrupted = Thread.interrupted()
-        var firstFailure: Throwable? = null
+        var firstFailure = primary
 
         fun attempt(operation: () -> Unit) {
-            try {
-                operation()
-            } catch (failure: Throwable) {
-                val reported = when (failure) {
-                    is IOException, is ErrnoException -> IllegalStateException("Retained lab input cleanup failed")
-                    else -> failure
-                }
-                val first = firstFailure
-                if (first == null) firstFailure = reported
-                else if (first !== reported) first.addSuppressed(reported)
-            }
+            firstFailure = captureCleanupFailure(firstFailure, operation)
         }
 
         try {
@@ -200,7 +212,7 @@ internal class RetainedLabFiles private constructor(
                 if (interrupted) Thread.currentThread().interrupt()
             }
         }
-        firstFailure?.let { throw it }
+        return firstFailure
     }
 
     private fun isCancelled(): Boolean = cancelled() || Thread.currentThread().isInterrupted
@@ -213,4 +225,19 @@ internal class RetainedLabFiles private constructor(
     // The fixture can model an extra link only after the real count matches.
     private fun StructStat.hasLinkCount(expected: Long, check: LinkCountCheck): Boolean =
         st_nlink == expected && syntheticExtraLinkAt?.invoke(check) != true
+}
+
+private inline fun captureCleanupFailure(first: Throwable?, operation: () -> Unit): Throwable? {
+    try {
+        operation()
+    } catch (failure: Throwable) {
+        if (first === failure) return first
+        val reported = when (failure) {
+            is IOException, is ErrnoException -> IllegalStateException("Retained lab input cleanup failed")
+            else -> failure
+        }
+        if (first == null) return reported
+        first.addSuppressed(reported)
+    }
+    return first
 }

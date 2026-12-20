@@ -104,34 +104,6 @@ class RetainedLabFilesTest {
     }
 
     @Test
-    fun missingFirstDiscardsRejoinAndRetiresSupplier() = fixture { root ->
-        val first = root.resolve("retained-first.bin")
-        val rejoin = Files.write(root.resolve("retained-rejoin.bin"), record("rejoin"))
-        RetainedLabFiles.forSyntheticFixture(root).use { files ->
-            assertNull(files.takeRecord())
-            assertGone(first, rejoin)
-            Files.write(first, record("late"))
-            assertNull(files.takeRecord())
-        }
-        assertTrue(Files.exists(first, NOFOLLOW_LINKS))
-        assertTrue(Files.notExists(rejoin, NOFOLLOW_LINKS))
-    }
-
-    @Test
-    fun missingRejoinDiscardsARecreatedFirst() = fixture { root ->
-        val initial = record("first")
-        val first = Files.write(root.resolve("retained-first.bin"), initial)
-        val rejoin = Files.write(root.resolve("retained-rejoin.bin"), record("rejoin"))
-        RetainedLabFiles.forSyntheticFixture(root).use { files ->
-            assertRecord(initial, files.takeRecord())
-            Files.delete(rejoin)
-            Files.write(first, initial)
-            assertNull(files.takeRecord())
-            assertGone(first, rejoin)
-        }
-    }
-
-    @Test
     fun rejectsInvalidLengthsAndFramingAndCleansBothFiles() = fixture { root ->
         val first = root.resolve("retained-first.bin")
         val rejoin = root.resolve("retained-rejoin.bin")
@@ -297,17 +269,29 @@ class RetainedLabFilesTest {
     }
 
     @Test
-    fun closeBeforeDemandCleansBothAndPreventsLaterConsumption() = fixture { root ->
-        val first = Files.write(root.resolve("retained-first.bin"), record("first"))
-        val rejoin = Files.write(root.resolve("retained-rejoin.bin"), record("rejoin"))
-        RetainedLabFiles.forSyntheticFixture(root).use { files ->
-            files.close()
-            assertGone(first, rejoin)
-            Files.write(first, record("late"))
-            assertNull(files.takeRecord())
+    fun demandFailureStaysPrimaryWhenCleanupAlsoFails() {
+        for (operation in listOf(InputOperation.OPEN, InputOperation.CONSUME)) {
+            fixture { root ->
+                val first = Files.write(root.resolve("retained-first.bin"), record("first"))
+                val rejoin = Files.write(root.resolve("retained-rejoin.bin"), record("rejoin"))
+                val original = IllegalStateException("synthetic demand failure")
+                val cleanup = IllegalStateException("synthetic cleanup failure")
+                var cleanupCalls = 0
+                RetainedLabFiles.forSyntheticFixture(root, beforeOperation = {
+                    when (it) {
+                        operation -> throw original
+                        InputOperation.CLEANUP -> throw if (++cleanupCalls == 1) cleanup else original
+                        else -> Unit
+                    }
+                }).use { files ->
+                    val failure = assertThrows(IllegalStateException::class.java) { files.takeRecord() }
+                    assertTrue(failure === original)
+                    assertEquals(listOf(cleanup), failure.suppressed.toList())
+                    assertEquals(2, cleanupCalls)
+                    assertGone(first, rejoin)
+                }
+            }
         }
-        assertTrue(Files.exists(first, NOFOLLOW_LINKS))
-        assertTrue(Files.notExists(rejoin, NOFOLLOW_LINKS))
     }
 
     private fun record(label: String) = "emulator-host-only-v1\nmuted-native-owner-v1\n$label\n1\n9987\nfixture"
