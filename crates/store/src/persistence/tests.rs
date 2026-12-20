@@ -53,7 +53,10 @@ impl CheckpointPort for MemoryPort {
     }
 
     fn reserve_generation(&mut self) -> Result<Generation, ReserveError> {
-        let mut state = self.0.borrow_mut();
+        let mut state = self
+            .0
+            .try_borrow_mut()
+            .map_err(|_| ReserveError::Unavailable)?;
         let generation = state
             .reserved
             .map_or(0, Generation::get)
