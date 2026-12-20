@@ -2,13 +2,18 @@
 //! The native host provides authentication, encryption and rollback-resistant
 //! storage. This module provides no platform storage or cryptography.
 
+use std::cell::{Cell, RefCell};
 use std::num::NonZeroU64;
 
-use ts6_session::control::Error as KeyError;
+use ts6_session::control::{Context, Control, Error as KeyError};
+use ts6_session::ports::{AudioSource, Clock};
+use ts6_session::transport::{
+    Backend, Driver, Failure, KeyRequest, KeyUse, SetupToken, VerifiedPeer,
+};
 
 use crate::{
-    Bookmark, MetadataError, PeerConfirmation, PeerFingerprint, Profile, ProfileState, Scope,
-    Store, StoreError,
+    Bookmark, KeyPort, MetadataError, PeerConfirmation, PeerFingerprint, Profile, ProfileState,
+    Scope, Store, StoreError,
 };
 
 #[cfg(test)]
@@ -132,7 +137,7 @@ pub trait CheckpointPort {
     ) -> Result<(), CommitError>;
 }
 
-/// Native support for a serialized local profile unlock.
+/// Native support for serialized local unlock and connection key lookup.
 pub trait CheckpointUnlockPort: CheckpointPort {
     /// Serialize across all ports for this store with checkpoint publication,
     /// native inventory changes and recovery. Hold that boundary while loading
@@ -405,6 +410,18 @@ impl<P: CheckpointPort> CheckpointOwner<P> {
 }
 
 impl<P: CheckpointUnlockPort> CheckpointOwner<P> {
+    /// Bind login to one driver's verified peer and an already unlocked profile.
+    /// Use the login for authentication, then for admission after synchronization.
+    pub fn connection_login(&mut self, peer: VerifiedPeer) -> CheckpointLogin<'_, P> {
+        CheckpointLogin {
+            owner: self,
+            peer,
+            authentication_used: Cell::new(false),
+            authenticated: false,
+            admission_used: Cell::new(false),
+        }
+    }
+
     /// Unlock one local profile using the committed registration and scoped pin.
     /// Failed unlocks leave an available profile locked. Native revalidation
     /// failures retire the owner. Authentication and admission require their
@@ -418,6 +435,32 @@ impl<P: CheckpointUnlockPort> CheckpointOwner<P> {
             return Err(LoginError::Persistence(PersistenceError::Retired));
         }
         let locked = self.store.lock_profile(scope.identity);
+        self.with_revalidated_checkpoint(scope, |store, committed, lookup| {
+            locked.map_err(LoginError::Store)?;
+            Self::check_checkpoint_peer(store, committed, scope, fingerprint)?
+                .verify_handle(lookup())
+                .map_err(|error| LoginError::Store(StoreError::KeyPort(error)))?;
+            Ok(())
+        })?;
+        self.store
+            .profile_mut(scope.identity)
+            .map_err(LoginError::Store)?
+            .state = ProfileState::Unlocked;
+        Ok(())
+    }
+
+    fn with_revalidated_checkpoint<T>(
+        &mut self,
+        scope: Scope,
+        operation: impl FnOnce(
+            &Store,
+            &Store,
+            &dyn Fn() -> Result<NonZeroU64, KeyError>,
+        ) -> Result<T, LoginError>,
+    ) -> Result<T, LoginError> {
+        if self.retired {
+            return Err(LoginError::Persistence(PersistenceError::Retired));
+        }
         self.retired = true;
         let result = self
             .port
@@ -425,22 +468,177 @@ impl<P: CheckpointUnlockPort> CheckpointOwner<P> {
                 let committed =
                     Self::revalidate_checkpoint(&state, self.committed, &mut self.last_reserved)
                         .map_err(LoginError::Persistence)?;
-                locked.map_err(LoginError::Store)?;
-                let local =
-                    Self::check_checkpoint_peer(&self.store, &committed, scope, fingerprint)?;
-                local
-                    .verify_handle(lookup())
-                    .map_err(|error| LoginError::Store(StoreError::KeyPort(error)))?;
-                Ok(())
+                operation(&self.store, &committed, lookup)
             })
             .map_err(|error| LoginError::Persistence(PersistenceError::Load(error)))
             .and_then(|result| result);
         self.retired = matches!(result, Err(LoginError::Persistence(_)));
-        result?;
-        self.store
-            .profile_mut(scope.identity)
-            .map_err(LoginError::Store)?
-            .state = ProfileState::Unlocked;
+        result
+    }
+}
+
+/// Checkpoint authorization for one verified connection. Each stage compares
+/// a fresh checkpoint and holds the native boundary through synchronous use.
+/// Driver callbacks on this path must use the handle synchronously and avoid
+/// reentering the checkpoint port for this store.
+pub struct CheckpointLogin<'a, P> {
+    owner: &'a mut CheckpointOwner<P>,
+    peer: VerifiedPeer,
+    authentication_used: Cell<bool>,
+    authenticated: bool,
+    admission_used: Cell<bool>,
+}
+
+type DriverTransport<'a, B, C> = &'a RefCell<Driver<B, C>>;
+
+impl<P: CheckpointUnlockPort> CheckpointLogin<'_, P> {
+    /// Verify trust and authenticate on the exact connection that issued the peer.
+    pub fn authenticate<B: Backend, C: Clock>(
+        &mut self,
+        driver: &mut Driver<B, C>,
+    ) -> Result<(), Failure> {
+        // Driver::authenticate can expire a candidate before it asks for keys.
+        if !driver.matches_verified_peer(&self.peer) {
+            return Err(Failure::Stale);
+        }
+        self.with_keys(KeyUse::Authentication, |context, keys| {
+            driver.authenticate(context, keys)
+        })?;
+        self.authenticated = true;
         Ok(())
+    }
+
+    /// Use a fresh authorization to admit the connection authenticated by this login.
+    pub fn ready<'d, B: Backend, C: Clock, A: AudioSource, K: Clock>(
+        &mut self,
+        driver: DriverTransport<'d, B, C>,
+        audio: A,
+        clock: K,
+    ) -> Result<Control<DriverTransport<'d, B, C>, A, K>, KeyError> {
+        self.with_admission(driver, |context, keys| {
+            Driver::ready(driver, context, keys, audio, clock)
+        })
+    }
+
+    /// Use the same admission stage when replacing an existing connection.
+    pub fn reconnect<B: Backend, C: Clock, A: AudioSource, K: Clock>(
+        &mut self,
+        driver: &RefCell<Driver<B, C>>,
+        control: &mut Control<DriverTransport<'_, B, C>, A, K>,
+    ) -> Result<(), KeyError> {
+        self.with_admission(driver, |context, keys| {
+            Driver::reconnect(driver, context, keys, control)
+        })
+    }
+
+    fn with_admission<B: Backend, C: Clock, T>(
+        &mut self,
+        driver: DriverTransport<'_, B, C>,
+        operation: impl FnOnce(Context, &DriverKeys<'_>) -> Result<T, KeyError>,
+    ) -> Result<T, KeyError> {
+        if !self.authenticated {
+            return Err(KeyError::Unverified);
+        }
+        self.with_keys(KeyUse::Admission, |context, keys| {
+            // A rejected key request tears down the candidate. Check its exact
+            // driver before admission can reach that cleanup path.
+            let matches_peer = driver
+                .try_borrow()
+                .map_err(|_| KeyError::Busy)?
+                .matches_verified_peer(keys.peer);
+            if !matches_peer {
+                return Err(KeyError::Stale);
+            }
+            operation(context, keys)
+        })
+    }
+
+    fn with_keys<T>(
+        &mut self,
+        purpose: KeyUse,
+        operation: impl FnOnce(Context, &DriverKeys<'_>) -> T,
+    ) -> T {
+        let peer = &self.peer;
+        let context = peer.context();
+        let scope = Scope::new(context.server, context.identity);
+        let fingerprint = peer.fingerprint();
+        let used = match purpose {
+            KeyUse::Authentication => &self.authentication_used,
+            KeyUse::Admission => &self.admission_used,
+        };
+        let mut operation = Some(operation);
+        let mut run = |peer_check, resolve: &dyn Fn() -> Result<NonZeroU64, KeyError>| {
+            let keys = DriverKeys {
+                peer,
+                purpose,
+                used,
+                peer_check,
+                resolve,
+            };
+            operation.take().expect("one driver operation")(context, &keys)
+        };
+        let result = self
+            .owner
+            .with_revalidated_checkpoint(scope, |store, committed, lookup| {
+                let peer_check = store
+                    .connection_profile(scope, fingerprint)
+                    .map(|_| ())
+                    .map_err(|error| match error {
+                        StoreError::ChangedPeer => Failure::TrustChanged,
+                        _ => Failure::Authentication,
+                    });
+                let resolve = || {
+                    let profile = CheckpointOwner::<P>::check_checkpoint_peer(
+                        store,
+                        committed,
+                        scope,
+                        fingerprint,
+                    )
+                    .map_err(|_| KeyError::KeyUnavailable)?;
+                    if !matches!(profile.state, ProfileState::Unlocked) {
+                        return Err(KeyError::KeyUnavailable);
+                    }
+                    profile.verify_handle(lookup())
+                };
+                Ok(run(peer_check, &resolve))
+            });
+        result.unwrap_or_else(|_| {
+            // Let the driver run its normal denial and teardown path. The
+            // native port reports load errors before calling the operation.
+            run(Err(Failure::Authentication), &|| {
+                Err(KeyError::KeyUnavailable)
+            })
+        })
+    }
+}
+
+struct DriverKeys<'a> {
+    peer: &'a VerifiedPeer,
+    purpose: KeyUse,
+    used: &'a Cell<bool>,
+    peer_check: Result<(), Failure>,
+    resolve: &'a dyn Fn() -> Result<NonZeroU64, KeyError>,
+}
+
+impl KeyPort for DriverKeys<'_> {
+    fn unlock(&self, _: NonZeroU64, _: NonZeroU64) -> Result<NonZeroU64, KeyError> {
+        Err(KeyError::Unverified)
+    }
+
+    fn verify_peer(&self, token: SetupToken) -> Result<(), Failure> {
+        if !self.peer.matches(token) {
+            return Err(Failure::Stale);
+        }
+        self.peer_check
+    }
+
+    fn unlock_for_connection(&self, request: &KeyRequest) -> Result<NonZeroU64, KeyError> {
+        if request.purpose() != self.purpose
+            || !request.matches(self.peer)
+            || self.used.replace(true)
+        {
+            return Err(KeyError::Stale);
+        }
+        (self.resolve)()
     }
 }
