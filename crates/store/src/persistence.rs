@@ -417,6 +417,7 @@ impl<P: CheckpointUnlockPort> CheckpointOwner<P> {
             owner: self,
             peer,
             authentication_used: Cell::new(false),
+            authenticated: false,
             admission_used: Cell::new(false),
         }
     }
@@ -484,6 +485,7 @@ pub struct CheckpointLogin<'a, P> {
     owner: &'a mut CheckpointOwner<P>,
     peer: VerifiedPeer,
     authentication_used: Cell<bool>,
+    authenticated: bool,
     admission_used: Cell<bool>,
 }
 
@@ -497,17 +499,19 @@ impl<P: CheckpointUnlockPort> CheckpointLogin<'_, P> {
     ) -> Result<(), Failure> {
         self.with_keys(KeyUse::Authentication, |context, keys| {
             driver.authenticate(context, keys)
-        })
+        })?;
+        self.authenticated = true;
+        Ok(())
     }
 
-    /// Use a fresh authorization to admit the synchronized connection.
+    /// Use a fresh authorization to admit the connection authenticated by this login.
     pub fn ready<'d, B: Backend, C: Clock, A: AudioSource, K: Clock>(
         &mut self,
         driver: DriverTransport<'d, B, C>,
         audio: A,
         clock: K,
     ) -> Result<Control<DriverTransport<'d, B, C>, A, K>, KeyError> {
-        self.with_keys(KeyUse::Admission, |context, keys| {
+        self.with_admission(driver, |context, keys| {
             Driver::ready(driver, context, keys, audio, clock)
         })
     }
@@ -518,8 +522,30 @@ impl<P: CheckpointUnlockPort> CheckpointLogin<'_, P> {
         driver: &RefCell<Driver<B, C>>,
         control: &mut Control<DriverTransport<'_, B, C>, A, K>,
     ) -> Result<(), KeyError> {
-        self.with_keys(KeyUse::Admission, |context, keys| {
+        self.with_admission(driver, |context, keys| {
             Driver::reconnect(driver, context, keys, control)
+        })
+    }
+
+    fn with_admission<B: Backend, C: Clock, T>(
+        &mut self,
+        driver: DriverTransport<'_, B, C>,
+        operation: impl FnOnce(Context, &DriverKeys<'_>) -> Result<T, KeyError>,
+    ) -> Result<T, KeyError> {
+        if !self.authenticated {
+            return Err(KeyError::Unverified);
+        }
+        self.with_keys(KeyUse::Admission, |context, keys| {
+            // A rejected key request tears down the candidate. Check its exact
+            // driver before admission can reach that cleanup path.
+            let matches_peer = driver
+                .try_borrow()
+                .map_err(|_| KeyError::Busy)?
+                .matches_verified_peer(keys.peer);
+            if !matches_peer {
+                return Err(KeyError::Stale);
+            }
+            operation(context, keys)
         })
     }
 

@@ -661,6 +661,13 @@ impl<B: Backend, C: Clock> Driver<B, C> {
         Ok(())
     }
 
+    /// Compare the exact setup without taking it or triggering admission cleanup.
+    /// Matching ownership alone does not establish readiness or authentication.
+    pub fn matches_verified_peer(&self, peer: &VerifiedPeer) -> bool {
+        self.last == Some(peer.context())
+            && self.setup_token.is_some_and(|token| peer.matches(token))
+    }
+
     /// Transfer this connection's evidence once. Dropping it requires a new setup.
     pub fn take_verified_peer(&mut self, context: Context) -> Result<VerifiedPeer, Failure> {
         self.check_setup(context, Phase::Verified)?;
