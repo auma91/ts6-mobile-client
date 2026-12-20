@@ -1,3 +1,4 @@
+import com.android.build.api.variant.DeviceTestBuilder
 import com.android.build.api.variant.HostTestBuilder
 import java.nio.file.Files
 import java.nio.file.Path
@@ -63,7 +64,16 @@ dependencies {
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
 }
 
-gradle.startParameter.projectProperties["retainedBinding"]?.let { selection ->
+val commandLineProperties = gradle.startParameter.projectProperties
+val retainedBinding = commandLineProperties["retainedBinding"]
+val retainedLab = commandLineProperties["retainedLab"]?.let {
+    require(it == "true" && retainedBinding != null) {
+        "Use -PretainedLab=true only with -PretainedBinding=retained-binding-<unique>"
+    }
+    true
+} ?: false
+
+retainedBinding?.let { selection ->
     require(selection.matches(Regex("retained-binding-[A-Za-z0-9][A-Za-z0-9_-]*"))) {
         "Use -PretainedBinding=retained-binding-<unique>"
     }
@@ -88,6 +98,9 @@ gradle.startParameter.projectProperties["retainedBinding"]?.let { selection ->
         jniOutput.set(layout.buildDirectory.dir("generated/retainedBinding/jniLibs"))
     }
     android.buildTypes.named("debug") { ndk { abiFilters += listOf("arm64-v8a", "x86_64") } }
+    if (retainedLab) {
+        android.sourceSets.named("debug") { manifest.srcFile("src/retainedLab/AndroidManifest.xml") }
+    }
     dependencies { debugImplementation(files(jna)) }
     androidComponents.onVariants(androidComponents.selector().withBuildType("debug")) { variant ->
         checkNotNull(variant.sources.kotlin).apply {
@@ -97,6 +110,11 @@ gradle.startParameter.projectProperties["retainedBinding"]?.let { selection ->
         checkNotNull(variant.sources.jniLibs).addGeneratedSourceDirectory(stageSources, StageRetainedBinding::jniOutput)
         val unitTest = checkNotNull(variant.hostTests[HostTestBuilder.UNIT_TEST_TYPE])
         checkNotNull(unitTest.sources.kotlin).addStaticSourceDirectory("src/testRetained/kotlin")
+        val instrumentation = checkNotNull(variant.deviceTests[DeviceTestBuilder.ANDROID_TEST_TYPE])
+        checkNotNull(instrumentation.sources.kotlin).apply {
+            addStaticSourceDirectory("src/androidTestRetained/kotlin")
+            if (retainedLab) addStaticSourceDirectory("src/androidTestRetainedLab/kotlin")
+        }
     }
 }
 
