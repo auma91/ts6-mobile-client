@@ -5,12 +5,10 @@ import android.security.keystore.KeyProperties
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.security.KeyStore
 import java.util.UUID
-import javax.crypto.AEADBadTagException
-import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -21,43 +19,80 @@ class AndroidKeystoreWrappingTest {
     @Test
     fun syntheticWrappingChecksScopeAndKeyLifetime() {
         val plaintext = byteArrayOf(0x11, 0x26, 0x00, 0x42, 0x7F)
-        val aad = fixtureScope("profile-a", "server-a")
+        val scope = AndroidKeystoreWrapping.Scope(serverId = ULong.MAX_VALUE, profileId = 1uL)
+        val alias = fixtureAlias()
+        val wrapping = AndroidKeystoreWrapping(alias)
+        assertCannotWrapMissingKey(wrapping, scope, plaintext, alias)
 
-        val sealed = withFixtureKey { alias, key ->
-            val firstSeal = seal(key, aad, plaintext)
-            val secondSeal = seal(key, aad, plaintext)
+        val sealed = withFixtureKey(alias) {
+            val firstSeal = wrapping.wrap(scope, plaintext)
+            val secondSeal = wrapping.wrap(scope, plaintext)
+            assertEquals(12, firstSeal.iv.size)
+            assertEquals(plaintext.size + 16, firstSeal.ciphertext.size)
             assertFalse("Provider reused the fixture IV.", firstSeal.iv.contentEquals(secondSeal.iv))
 
-            val readKey = openKeystore().getKey(alias, null) as? SecretKey
-                ?: error("Fixture wrapping key could not be reopened.")
-            val opened = decryptor(readKey, firstSeal, aad).doFinal(firstSeal.ciphertext)
-            assertTrue("Synthetic bytes did not round-trip.", plaintext.contentEquals(opened))
+            val reopened = AndroidKeystoreWrapping(alias)
+            var borrowed: ByteArray? = null
+            reopened.withUnwrapped(scope, firstSeal) { opened ->
+                borrowed = opened
+                assertTrue("Synthetic bytes did not round-trip.", plaintext.contentEquals(opened))
+            }
+            assertTrue("Plaintext remained after use.", checkNotNull(borrowed).all { it == 0.toByte() })
+            borrowed = null
+            val useFailure = IllegalStateException("Synthetic callback failure.")
+            val thrown = assertThrows(IllegalStateException::class.java) {
+                reopened.withUnwrapped<Unit>(scope, firstSeal) { opened ->
+                    borrowed = opened
+                    throw useFailure
+                }
+            }
+            assertSame(useFailure, thrown)
+            assertTrue("Plaintext remained after failure.", checkNotNull(borrowed).all { it == 0.toByte() })
 
-            val altered = firstSeal.ciphertext.copyOf()
-            altered[0] = (altered[0].toInt() xor 1).toByte()
-            assertRejected("Altered ciphertext authenticated.", readKey, firstSeal.copy(ciphertext = altered), aad)
             assertRejected(
-                "A different profile authenticated.", readKey, firstSeal, fixtureScope("profile-b", "server-a"),
+                "Altered ciphertext authenticated.", reopened,
+                AndroidKeystoreWrapping.Wrapped(firstSeal.iv, flippedFirstByte(firstSeal.ciphertext)), scope,
             )
             assertRejected(
-                "A different server authenticated.", readKey, firstSeal, fixtureScope("profile-a", "server-b"),
+                "Altered IV authenticated.", reopened,
+                AndroidKeystoreWrapping.Wrapped(flippedFirstByte(firstSeal.iv), firstSeal.ciphertext), scope,
+            )
+            assertRejected(
+                "A different profile authenticated.", reopened, firstSeal,
+                AndroidKeystoreWrapping.Scope(serverId = ULong.MAX_VALUE, profileId = 2uL),
+            )
+            assertRejected(
+                "A different server authenticated.", reopened, firstSeal,
+                AndroidKeystoreWrapping.Scope(serverId = 3uL, profileId = 1uL),
+            )
+            assertRejected(
+                "Swapped scope authenticated.", reopened, firstSeal,
+                AndroidKeystoreWrapping.Scope(serverId = 1uL, profileId = ULong.MAX_VALUE),
             )
 
-            withFixtureKey { _, otherKey ->
-                assertRejected("A different fixture key authenticated.", otherKey, firstSeal, aad)
+            val otherAlias = fixtureAlias()
+            withFixtureKey(otherAlias) {
+                val other = AndroidKeystoreWrapping(otherAlias)
+                assertRejected("A different fixture key authenticated.", other, firstSeal, scope)
             }
             firstSeal
         }
 
-        // The original alias has been deleted and its absence verified before generating this key.
-        withFixtureKey { _, replacementKey ->
-            assertRejected("A new key opened data from the deleted key.", replacementKey, sealed, aad)
+        assertRejected("A deleted alias opened wrapped data.", wrapping, sealed, scope)
+        assertCannotWrapMissingKey(wrapping, scope, plaintext, alias)
+        withFixtureKey(alias) {
+            assertRejected("A new key opened data from the deleted key.", wrapping, sealed, scope)
+            val replacementSeal = wrapping.wrap(scope, plaintext)
+            wrapping.withUnwrapped(scope, replacementSeal) { opened ->
+                assertTrue("Replacement key did not round-trip.", plaintext.contentEquals(opened))
+            }
         }
     }
 
-    private fun <T> withFixtureKey(use: (String, SecretKey) -> T): T {
+    private fun fixtureAlias(): String = "ts6-androidtest-issue-11-${UUID.randomUUID()}"
+
+    private fun <T> withFixtureKey(alias: String, use: () -> T): T {
         val keystore = openKeystore()
-        val alias = "ts6-androidtest-issue-11-${UUID.randomUUID()}"
         check(!keystore.containsAlias(alias)) { "Refusing to overwrite an existing fixture alias." }
 
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KeystoreProvider)
@@ -72,7 +107,7 @@ class AndroidKeystoreWrappingTest {
         val key = generator.generateKey()
         try {
             assertTrue("Fixture key must be non-exportable.", key.encoded == null)
-            return use(alias, key)
+            return use()
         } finally {
             keystore.deleteEntry(alias)
             assertFalse("Fixture alias still exists after deletion.", openKeystore().containsAlias(alias))
@@ -81,34 +116,37 @@ class AndroidKeystoreWrappingTest {
 
     private fun openKeystore(): KeyStore = KeyStore.getInstance(KeystoreProvider).apply { load(null) }
 
-    private fun seal(key: SecretKey, aad: ByteArray, plaintext: ByteArray): SealedFixture {
-        val cipher = Cipher.getInstance(Transformation)
-        cipher.init(Cipher.ENCRYPT_MODE, key)
-        val iv = cipher.iv
-        cipher.updateAAD(aad)
-        return SealedFixture(iv, cipher.doFinal(plaintext))
-    }
-
-    private fun decryptor(key: SecretKey, sealed: SealedFixture, aad: ByteArray): Cipher =
-        Cipher.getInstance(Transformation).apply {
-            init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TagBits, sealed.iv))
-            updateAAD(aad)
+    private fun assertCannotWrapMissingKey(
+        wrapping: AndroidKeystoreWrapping,
+        scope: AndroidKeystoreWrapping.Scope,
+        plaintext: ByteArray,
+        alias: String,
+    ) {
+        assertFalse("Expected the fixture alias to be absent.", openKeystore().containsAlias(alias))
+        assertThrows(AndroidKeystoreWrapping.WrappingException::class.java) {
+            wrapping.wrap(scope, plaintext)
         }
-
-    private fun assertRejected(message: String, key: SecretKey, sealed: SealedFixture, aad: ByteArray) {
-        val cipher = decryptor(key, sealed, aad)
-        assertThrows(message, AEADBadTagException::class.java) { cipher.doFinal(sealed.ciphertext) }
+        assertFalse("Wrapping created a fixture alias.", openKeystore().containsAlias(alias))
     }
 
-    // NUL separates the fixed, NUL-free fixture labels for the profile and server reference.
-    private fun fixtureScope(profile: String, serverReference: String): ByteArray =
-        "ts6-androidtest-issue-11\u0000$profile\u0000$serverReference".encodeToByteArray()
+    private fun assertRejected(
+        message: String,
+        wrapping: AndroidKeystoreWrapping,
+        sealed: AndroidKeystoreWrapping.Wrapped,
+        scope: AndroidKeystoreWrapping.Scope,
+    ) {
+        val failure = assertThrows(message, AndroidKeystoreWrapping.WrappingException::class.java) {
+            wrapping.withUnwrapped<Unit>(scope, sealed) { throw AssertionError("Rejected plaintext was released.") }
+        }
+        assertEquals("Keystore wrapping failed.", failure.message)
+        assertTrue("Wrapping failure retained its cause.", failure.cause == null)
+    }
 
-    private data class SealedFixture(val iv: ByteArray, val ciphertext: ByteArray)
+    private fun flippedFirstByte(bytes: ByteArray): ByteArray = bytes.copyOf().apply {
+        this[0] = (this[0].toInt() xor 1).toByte()
+    }
 
     private companion object {
         const val KeystoreProvider = "AndroidKeyStore"
-        const val Transformation = "AES/GCM/NoPadding"
-        const val TagBits = 128
     }
 }
