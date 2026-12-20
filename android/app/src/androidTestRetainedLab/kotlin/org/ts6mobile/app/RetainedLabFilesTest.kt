@@ -5,10 +5,14 @@ import androidx.test.platform.app.InstrumentationRegistry
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.ts6mobile.app.RetainedLabFiles.InputOperation
 
 @RunWith(AndroidJUnit4::class)
 class RetainedLabFilesTest {
@@ -31,6 +35,72 @@ class RetainedLabFilesTest {
             assertNull(files.takeRecord())
         }
         assertGone(first, rejoin)
+    }
+
+    @Test
+    fun cancellationBeforeEitherDemandRetiresClaimAndCleansBothSlots() {
+        for (consumeFirst in listOf(false, true)) {
+            fixture { root ->
+                val nonce = "a".repeat(32)
+                val run = Files.createDirectory(root.resolve("retained-$nonce"))
+                val marker = root.resolve(".retained-$nonce.claimed")
+                val initial = record("first")
+                val next = record("rejoin")
+                val first = Files.write(run.resolve("retained-first.bin"), initial)
+                val rejoin = Files.write(run.resolve("retained-rejoin.bin"), next)
+                var cancelled = false
+                checkNotNull(RetainedLabFiles.claim(
+                    root,
+                    nonce,
+                    beforeOperation = { if (cancelled) assertEquals(InputOperation.CLEANUP, it) },
+                    cancelled = { cancelled },
+                )).use { owner ->
+                    if (consumeFirst) {
+                        assertRecord(initial, owner.takeRecord())
+                        Files.write(first, initial)
+                    }
+                    cancelled = true
+                    assertNull(owner.takeRecord())
+                    assertGone(first, rejoin)
+                    assertTrue(Files.isDirectory(run, NOFOLLOW_LINKS))
+                    assertTrue(Files.isRegularFile(marker, NOFOLLOW_LINKS) && Files.size(marker) == 0L)
+
+                    cancelled = false
+                    Files.write(rejoin, next)
+                    assertNull(owner.takeRecord())
+                    assertTrue(Files.exists(rejoin, NOFOLLOW_LINKS))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun cancellationOnEitherSideOfConsumptionUnlinkPreventsTransfer() {
+        for (cancelBeforeUnlink in listOf(true, false)) {
+            fixture { root ->
+                val nonce = "a".repeat(32)
+                val run = Files.createDirectory(root.resolve("retained-$nonce"))
+                val first = Files.write(run.resolve("retained-first.bin"), record("first"))
+                val rejoin = Files.write(run.resolve("retained-rejoin.bin"), record("rejoin"))
+                var consuming = false
+                var firstPresentAtCleanup: Boolean? = null
+                checkNotNull(RetainedLabFiles.claim(
+                    root,
+                    nonce,
+                    beforeOperation = { operation ->
+                        if (operation == InputOperation.CONSUME) consuming = true
+                        if (operation == InputOperation.CLEANUP && firstPresentAtCleanup == null) {
+                            firstPresentAtCleanup = Files.exists(first, NOFOLLOW_LINKS)
+                        }
+                    },
+                    cancelled = { if (cancelBeforeUnlink) consuming else Files.notExists(first, NOFOLLOW_LINKS) },
+                )).use { owner ->
+                    assertNull(owner.takeRecord())
+                    assertEquals(cancelBeforeUnlink, firstPresentAtCleanup)
+                    assertGone(first, rejoin)
+                }
+            }
+        }
     }
 
     @Test
@@ -106,6 +176,55 @@ class RetainedLabFilesTest {
             assertGone(first, rejoin)
         }
         assertTrue(Files.readAllBytes(target).contentEquals(valid))
+    }
+
+    @Test
+    fun closeInCallbackRejectsDeletion() = fixture { root ->
+        val directory = Files.createDirectory(root.resolve("run"))
+        val otherDirectory = Files.createDirectory(root.resolve("other"))
+        val name = "entry"
+        val originalBytes = record("original")
+        val otherBytes = record("other")
+        val original = Files.write(directory.resolve(name), originalBytes)
+        val other = Files.write(otherDirectory.resolve(name), otherBytes)
+
+        checkNotNull(PinnedLabDirectory.pin(directory)).use { pinned ->
+            var otherPin: PinnedLabDirectory? = null
+            try {
+                assertThrows(IllegalStateException::class.java) {
+                    pinned.deleteIfExists(name) {
+                        pinned.close()
+                        otherPin = PinnedLabDirectory.pin(otherDirectory)
+                    }
+                }
+                assertNotNull(otherPin)
+            } finally {
+                otherPin?.close()
+            }
+        }
+        assertTrue(Files.readAllBytes(original).contentEquals(originalBytes))
+        assertTrue(Files.readAllBytes(other).contentEquals(otherBytes))
+    }
+
+    @Test
+    fun siblingRenameAndUnlinkStayInsidePinnedDirectory() = fixture { root ->
+        val directory = Files.createDirectory(root.resolve("run"))
+        val content = record("source")
+        val source = Files.write(directory.resolve("source"), content)
+        val destination = Files.write(directory.resolve("destination"), record("old destination"))
+        val unrelatedBytes = record("unrelated")
+        val unrelated = Files.write(root.resolve("unrelated"), unrelatedBytes)
+
+        checkNotNull(PinnedLabDirectory.pin(directory)).use { pinned ->
+            assertThrows(IllegalArgumentException::class.java) { pinned.rename("../unrelated", "destination") }
+            assertThrows(IllegalArgumentException::class.java) { pinned.rename("source", "../unrelated") }
+            pinned.rename("source", "destination")
+            assertTrue(Files.notExists(source, NOFOLLOW_LINKS))
+            assertTrue(Files.readAllBytes(destination).contentEquals(content))
+            assertTrue(pinned.deleteIfExists("destination"))
+            assertTrue(Files.notExists(destination, NOFOLLOW_LINKS))
+        }
+        assertTrue(Files.readAllBytes(unrelated).contentEquals(unrelatedBytes))
     }
 
     @Test

@@ -1,14 +1,21 @@
-use super::SpeechSendError;
-use crate::voice::PairGate;
+use super::{
+    NativeSpeechSender, PairedSpeechConsent, SpeechSendError, admit_scope, session_room_scope,
+};
+use crate::voice::{ObservationError, PairGate};
+use std::ptr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
-use ts6_audio::{CaptureCallback, CaptureRegistrations, CaptureSender, CaptureSource, PcmFrame};
+use ts6_audio::{
+    CaptureCallback, CaptureRegistrations, CaptureSender, CaptureSource, PcmFrame, wire,
+};
 use ts6_bindings::{Command, SCHEMA, Session, Snapshot};
+use ts6_codec_probe::track::{Sender, Track};
 use ts6_session::{
     RequestId,
-    control::Intent,
+    control::{Capability, Evidence, Intent, Phase},
     ports::{Clock, Transport},
 };
+use zeroize::Zeroizing;
 
 /// Close this PTT ring from a cancellation or permission observer.
 #[derive(Clone)]
@@ -101,6 +108,16 @@ fn interrupt_capture(
     }
 }
 
+/// Own the generated-only callback and exclusively borrow the Session.
+#[must_use]
+pub struct GeneratedPtt<'session, T: Transport, C: Clock, K: Clock> {
+    pub(super) capture: PttCapture<'session, T, C>,
+    pub(in crate::voice) project: wire::Scope,
+    pub(super) clock: &'session K,
+    pub(super) track: Sender,
+    control: Zeroizing<PcmFrame>,
+}
+
 pub(super) struct PttCapture<'session, T: Transport, C: Clock> {
     pub(super) session: &'session mut Session<T, CaptureSource, C>,
     pub(super) sender: CaptureSender,
@@ -108,6 +125,167 @@ pub(super) struct PttCapture<'session, T: Transport, C: Clock> {
     pub(super) revocation: CaptureRevocation,
     pressed: Snapshot,
     release_id: RequestId,
+}
+
+impl NativeSpeechSender<'_, '_> {
+    /// Lend the active press to a single duplex operation. The grant deadline
+    /// remains armed while the operation waits for audio or the remote peer.
+    pub async fn with_generated<'session, T: Transport, C: Clock, K: Clock, R, E>(
+        session: &'session mut Session<T, CaptureSource, C>,
+        registrations: &mut CaptureRegistrations,
+        (placement, consent, gate): (
+            &super::Placement<'_>,
+            &PairedSpeechConsent<'_>,
+            Arc<PairGate>,
+        ),
+        requests: (RequestId, RequestId),
+        track: Track,
+        clock: &'session K,
+        drive: impl AsyncFnOnce(
+            &mut GeneratedPtt<'session, T, C, K>,
+            &NativeSpeechSender<'_, '_>,
+        ) -> Result<R, E>,
+    ) -> Result<(R, usize), E>
+    where
+        E: From<SpeechSendError>,
+    {
+        let deadline = consent.speaker.deadline;
+        let mut press = Self::press_generated(
+            session,
+            registrations,
+            (consent, gate),
+            requests,
+            track,
+            clock,
+        )?;
+        until_expiry(deadline, async move {
+            // Receiver drop revokes the gate. Only lend the callback a sender
+            // so it cannot end observation before the release silence check.
+            let receiver = super::NativeVoiceBridge::register_generated(placement, &press, consent)
+                .map_err(|_| SpeechSendError::Scope)?;
+            let sender = NativeSpeechSender::new(&receiver, placement, consent)
+                .ok_or(SpeechSendError::Scope)?;
+            let result = drive(&mut press, &sender).await?;
+            let sent = press.release()?;
+            drop(receiver);
+            Ok((result, sent))
+        })
+        .await?
+    }
+
+    /// Take the sole generated capture from an admitted Session with paired
+    /// consent and no hardware callbacks. Receiver setup uses the press cursor.
+    fn press_generated<'session, T: Transport, C: Clock, K: Clock>(
+        session: &'session mut Session<T, CaptureSource, C>,
+        registrations: &mut CaptureRegistrations,
+        (consent, gate): (&PairedSpeechConsent<'_>, Arc<PairGate>),
+        (press_id, release_id): (RequestId, RequestId),
+        track: Track,
+        clock: &'session K,
+    ) -> Result<GeneratedPtt<'session, T, C, K>, SpeechSendError> {
+        if !ptr::eq(gate.as_ref(), consent.gate) {
+            return Err(SpeechSendError::Scope);
+        }
+        let claim = CaptureClaim::take(gate.clone())?;
+        let grant = consent.speaker;
+        let before = session.snapshot();
+        (move || {
+            if !gate.admit()
+                || Instant::now() >= grant.deadline
+                || before.context != grant.local.context
+                || before.context.epoch.get() != grant.session
+                || before.view.phase != Phase::Ready
+                || before.view.channel != Some(grant.room)
+                || before.view.permissions.talk
+                    != Capability::Available(Evidence::ServerPermissions)
+                || !before.view.mic_allowed
+                || before.view.deafened
+            {
+                return Err(SpeechSendError::Scope);
+            }
+            let peer = *grant
+                .identities
+                .get(grant.uid)
+                .ok_or(SpeechSendError::Scope)?;
+            session_room_scope(session, grant.local, grant.room, peer, true)
+                .ok_or(SpeechSendError::Scope)?;
+            let control = Zeroizing::new(*track.active_control().ok_or(SpeechSendError::Capture)?);
+            let track = track.into_sender().ok_or(SpeechSendError::Capture)?;
+
+            admit_scope(&gate, grant.deadline)?;
+            let mut capture = PttCapture::press(
+                session,
+                registrations,
+                before,
+                (press_id, release_id),
+                claim,
+                grant.deadline,
+            )?;
+            let now_ms = clock.now_ms();
+            if capture.revocation.capture(&control, now_ms) != 1
+                || capture
+                    .session
+                    .transmit_next(&mut capture.sender, now_ms, |pcm, timestamp| {
+                        pcm == &*control && timestamp == now_ms
+                    })
+                    != Some(true)
+            {
+                return Err(SpeechSendError::Capture);
+            }
+            let project = session_room_scope(capture.session, grant.local, grant.room, peer, true)
+                .ok_or(SpeechSendError::Scope)?;
+            admit_scope(&capture.revocation.gate, grant.deadline)?;
+            Ok(GeneratedPtt {
+                capture,
+                project,
+                clock,
+                track,
+                control,
+            })
+        })()
+        .inspect_err(|_| consent.gate.revoke())
+    }
+}
+
+impl<T: Transport, C: Clock, K: Clock> GeneratedPtt<'_, T, C, K> {
+    /// Check whether the phrase has another frame before requesting native PCM.
+    pub fn has_next_frame(&self) -> bool {
+        self.track.next_frame().is_some()
+    }
+
+    pub(in crate::voice) fn gate(&self) -> &Arc<PairGate> {
+        &self.capture.revocation.gate
+    }
+
+    pub(in crate::voice) fn session_for_receive(
+        &self,
+        gate: &PairGate,
+    ) -> Result<&Session<T, CaptureSource, C>, ObservationError> {
+        if !ptr::eq(self.gate().as_ref(), gate) {
+            return Err(ObservationError::Invalidated);
+        }
+        self.capture
+            .check_current()
+            .map_err(|_| ObservationError::Invalidated)?;
+        Ok(self.capture.session)
+    }
+
+    /// Install this handle in the parent's local cancellation path.
+    pub fn revocation(&self) -> CaptureRevocation {
+        self.capture.revocation.clone()
+    }
+
+    /// Release after draining observations and report the completed phrase.
+    fn release(mut self) -> Result<usize, SpeechSendError> {
+        self.capture
+            .release_checked(&self.control, self.clock.now_ms())?;
+        let count = self.track.finish().ok_or(SpeechSendError::Capture)?;
+        let deadline = self.capture.deadline;
+        drop(self.capture);
+        (Instant::now() < deadline)
+            .then_some(count)
+            .ok_or(SpeechSendError::Scope)
+    }
 }
 
 impl<'session, T: Transport, C: Clock> PttCapture<'session, T, C> {
@@ -145,6 +323,13 @@ impl<'session, T: Transport, C: Clock> PttCapture<'session, T, C> {
         };
         capture.check_current()?;
         Ok(capture)
+    }
+
+    pub(super) fn for_gate(&mut self, gate: &PairGate) -> Result<&mut Self, SpeechSendError> {
+        if !ptr::eq(self.revocation.gate.as_ref(), gate) {
+            return Err(SpeechSendError::Scope);
+        }
+        Ok(self)
     }
 
     pub(super) fn check_current(&self) -> Result<(), SpeechSendError> {
@@ -207,7 +392,7 @@ mod tests {
     use ts6_audio::{FRAME_SAMPLES, capture_source};
     use ts6_bindings::{Context, Update};
     use ts6_session::{
-        control::{Capability, Control, Evidence, Permissions},
+        control::{Control, Permissions},
         ports::mock::{FakeClock, MockKey, MockTransport},
     };
 
@@ -305,6 +490,23 @@ mod tests {
         assert_eq!(second.snapshot(), other);
         assert!(b.take().is_none());
         assert!(CaptureClaim::take(gate).is_err());
+    }
+
+    #[test]
+    fn foreign_sender_cannot_interrupt_another_press() {
+        let (mut session, mut registrations) = endpoint();
+        let before = session.snapshot();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut ptt = pressed(&mut session, &mut registrations, before, deadline).unwrap();
+        let gate = ptt.revocation.gate.clone();
+        assert_eq!(ptt.revocation.capture(&CONTROL, 0), 1);
+        assert!(matches!(
+            ptt.for_gate(&PairGate::default()),
+            Err(SpeechSendError::Scope)
+        ));
+        let own = ptt.for_gate(&gate).unwrap();
+        assert!(own.check_current().is_ok());
+        assert_eq!(forward(own.session, &mut own.sender), Some(CONTROL));
     }
 
     #[test]

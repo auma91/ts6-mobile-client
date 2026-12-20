@@ -25,6 +25,7 @@ internal class PinnedLabDirectory private constructor(
     private val identity: StructStat,
 ) : AutoCloseable {
     private val anchor = "/proc/self/fd/${descriptor.fd}"
+    private val closeLock = Any()
     private var closed = false
 
     fun isStillNamed(): Boolean {
@@ -44,21 +45,33 @@ internal class PinnedLabDirectory private constructor(
     fun rename(source: String, destination: String) = Os.rename(childPath(source), childPath(destination))
 
     fun deleteIfExists(name: String, beforeDelete: () -> Unit = {}): Boolean {
-        val path = Paths.get(childPath(name))
+        synchronized(closeLock) {
+            check(!closed)
+            requireChildName(name)
+        }
+        // The callback can close this pin or wait for another thread to close it.
         beforeDelete()
-        return Files.deleteIfExists(path)
+        return synchronized(closeLock) {
+            Files.deleteIfExists(Paths.get(childPath(name)))
+        }
     }
 
     override fun close() {
-        if (closed) return
-        closed = true
-        descriptor.close()
+        synchronized(closeLock) {
+            if (closed) return
+            closed = true
+            descriptor.close()
+        }
     }
 
     private fun childPath(name: String): String {
         check(!closed)
-        require(name.isNotEmpty() && name != "." && name != ".." && '/' !in name && '\u0000' !in name)
+        requireChildName(name)
         return "$anchor/$name"
+    }
+
+    private fun requireChildName(name: String) {
+        require(name.isNotEmpty() && name != "." && name != ".." && '/' !in name && '\u0000' !in name)
     }
 
     companion object {

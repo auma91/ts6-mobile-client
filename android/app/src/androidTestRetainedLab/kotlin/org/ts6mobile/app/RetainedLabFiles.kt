@@ -26,6 +26,7 @@ internal class RetainedLabFiles private constructor(
     private val root: PinnedLabDirectory?,
     private val beforeOperation: (InputOperation) -> Unit,
     private val syntheticExtraLinkAt: ((LinkCountCheck) -> Boolean)? = null,
+    private val cancelled: () -> Boolean = { false },
 ) : AutoCloseable {
     internal enum class InputOperation { OPEN, CONSUME, CLEANUP }
     internal enum class LinkCountCheck { ENTRY, OPEN, BEFORE_UNLINK, AFTER_UNLINK }
@@ -55,7 +56,7 @@ internal class RetainedLabFiles private constructor(
             try {
                 val directory = root.openDirectory("retained-$nonce") ?: return null
                 run = directory
-                val files = RetainedLabFiles(directory, root, beforeOperation)
+                val files = RetainedLabFiles(directory, root, beforeOperation, cancelled = cancelled)
                 if (!files.hasDirectory()) return null
                 // Keep the reservation in the pinned root for the life of this install.
                 val marker = root.openFile(".retained-$nonce.claimed", O_WRONLY or O_CREAT or O_EXCL, S_IRUSR or S_IWUSR)
@@ -100,11 +101,12 @@ internal class RetainedLabFiles private constructor(
         var transferred = false
         try {
             val directory = directory ?: return null
-            if (Thread.currentThread().isInterrupted || !hasDirectory()) return null
+            if (isCancelled() || !hasDirectory()) return null
             val entry = directory.entry(name) ?: return null
             if (!entry.isRecord(LinkCountCheck.ENTRY)) return null
 
             beforeOperation(InputOperation.OPEN)
+            if (isCancelled()) return null
             val fd = directory.openFile(name, O_RDONLY)
             try {
                 val opened = Os.fstat(fd)
@@ -114,7 +116,7 @@ internal class RetainedLabFiles private constructor(
                 val bytes = ByteArray(opened.st_size.toInt()).also { record = it }
                 var offset = 0
                 while (offset < bytes.size) {
-                    if (Thread.currentThread().isInterrupted) return null
+                    if (isCancelled()) return null
                     val count = Os.read(fd, bytes, offset, bytes.size - offset)
                     if (count <= 0) return null
                     offset += count
@@ -127,7 +129,11 @@ internal class RetainedLabFiles private constructor(
                 if (!current.isRecord(LinkCountCheck.BEFORE_UNLINK) || !opened.sameLabEntry(current) ||
                     current.st_size != opened.st_size
                 ) return null
-                if (!directory.deleteIfExists(name) { beforeOperation(InputOperation.CONSUME) }) return null
+                val unlinked = directory.deleteIfExists(name) {
+                    beforeOperation(InputOperation.CONSUME)
+                    if (isCancelled()) throw IOException("Retained lab input consumption cancelled")
+                }
+                if (!unlinked) return null
                 // A link created after the entry check still prevents transfer.
                 val consumed = Os.fstat(fd)
                 if (!consumed.hasLinkCount(0L, LinkCountCheck.AFTER_UNLINK) || consumed.st_size != opened.st_size ||
@@ -136,7 +142,7 @@ internal class RetainedLabFiles private constructor(
             } finally {
                 Os.close(fd)
             }
-            if (Thread.currentThread().isInterrupted) return null
+            if (isCancelled()) return null
             transferred = true
             return record
         } catch (_: InterruptedIOException) {
@@ -184,6 +190,8 @@ internal class RetainedLabFiles private constructor(
             }
         }
     }
+
+    private fun isCancelled(): Boolean = cancelled() || Thread.currentThread().isInterrupted
 
     private fun hasDirectory(): Boolean = root?.isStillNamed() != false && directory?.isStillNamed() == true
 
