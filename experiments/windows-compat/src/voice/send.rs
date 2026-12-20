@@ -85,6 +85,16 @@ impl<'a, 'client> NativeSpeechSender<'a, 'client> {
         })
     }
 
+    /// Read the opposite fixture through the receiver owned by this press.
+    pub fn try_recv_pcm(
+        &self,
+        ptt: &GeneratedPtt<'_, impl Transport, impl Clock, impl Clock>,
+        reference: &mut ts6_codec_probe::track::Receiver,
+    ) -> Result<Option<Zeroizing<PcmFrame>>, ObservationError> {
+        self.receiver
+            .try_recv_pcm(ptt, self.placement, self.consent, reference)
+    }
+
     /// Submit one native PCM frame if it exactly matches the next staged
     /// fixture frame. Returned bytes describe the local SDK enqueue for
     /// comparison with SDK observations. They provide no authenticated packet
@@ -96,12 +106,9 @@ impl<'a, 'client> NativeSpeechSender<'a, 'client> {
     ) -> Result<Zeroizing<Vec<u8>>, SpeechSendError> {
         let client = self.receiver.0.client;
         let gate = self.consent.gate;
-        let capture = &mut ptt.capture;
+        let capture = ptt.capture.for_gate(gate)?;
         let deadline = capture.deadline.min(self.consent.speaker.deadline);
         let result = (|| {
-            if !ptr::eq(capture.revocation.gate.as_ref(), gate) {
-                return Err(SpeechSendError::Scope);
-            }
             capture.check_current()?;
             self.check(capture.session, ptt.project)?;
             let captured_ms = ptt.clock.now_ms();

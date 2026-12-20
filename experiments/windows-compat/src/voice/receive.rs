@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 impl<'client> NativeVoiceBridge<'client> {
     /// Observe the other fixture from the same Session and gate as this press.
-    pub fn register_generated(
+    pub(super) fn register_generated(
         placement: &Placement<'client>,
         ptt: &GeneratedPtt<'_, impl Transport, impl Clock, impl Clock>,
         consent: &PairedSpeechConsent<'_>,
@@ -39,7 +39,7 @@ impl<'client> NativeVoiceBridge<'client> {
     /// for this grant and revoke the shared gate before stopping. The
     /// sequence and byte comparison must pass before the reference decodes
     /// its own bytes. The result remains an SDK observation of a lab fixture.
-    pub fn try_recv_pcm(
+    pub(super) fn try_recv_pcm(
         &self,
         ptt: &GeneratedPtt<'_, impl Transport, impl Clock, impl Clock>,
         placement: &Placement<'_>,

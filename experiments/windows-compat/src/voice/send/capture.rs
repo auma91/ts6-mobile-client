@@ -133,21 +133,42 @@ impl NativeSpeechSender<'_, '_> {
     pub async fn with_generated<'session, T: Transport, C: Clock, K: Clock, R, E>(
         session: &'session mut Session<T, CaptureSource, C>,
         registrations: &mut CaptureRegistrations,
-        consent: (&PairedSpeechConsent<'_>, Arc<PairGate>),
+        (placement, consent, gate): (
+            &super::Placement<'_>,
+            &PairedSpeechConsent<'_>,
+            Arc<PairGate>,
+        ),
         requests: (RequestId, RequestId),
         track: Track,
         clock: &'session K,
-        drive: impl AsyncFnOnce(&mut GeneratedPtt<'session, T, C, K>) -> Result<R, E>,
+        drive: impl AsyncFnOnce(
+            &mut GeneratedPtt<'session, T, C, K>,
+            &NativeSpeechSender<'_, '_>,
+        ) -> Result<R, E>,
     ) -> Result<(R, usize), E>
     where
         E: From<SpeechSendError>,
     {
-        let deadline = consent.0.speaker.deadline;
-        let mut press =
-            Self::press_generated(session, registrations, consent, requests, track, clock)?;
+        let deadline = consent.speaker.deadline;
+        let mut press = Self::press_generated(
+            session,
+            registrations,
+            (consent, gate),
+            requests,
+            track,
+            clock,
+        )?;
         until_expiry(deadline, async move {
-            let result = drive(&mut press).await?;
-            Ok((result, press.release()?))
+            // Receiver drop revokes the gate. Only lend the callback a sender
+            // so it cannot end observation before the release silence check.
+            let receiver = super::NativeVoiceBridge::register_generated(placement, &press, consent)
+                .map_err(|_| SpeechSendError::Scope)?;
+            let sender = NativeSpeechSender::new(&receiver, placement, consent)
+                .ok_or(SpeechSendError::Scope)?;
+            let result = drive(&mut press, &sender).await?;
+            let sent = press.release()?;
+            drop(receiver);
+            Ok((result, sent))
         })
         .await?
     }
@@ -302,6 +323,13 @@ impl<'session, T: Transport, C: Clock> PttCapture<'session, T, C> {
         };
         capture.check_current()?;
         Ok(capture)
+    }
+
+    pub(super) fn for_gate(&mut self, gate: &PairGate) -> Result<&mut Self, SpeechSendError> {
+        if !ptr::eq(self.revocation.gate.as_ref(), gate) {
+            return Err(SpeechSendError::Scope);
+        }
+        Ok(self)
     }
 
     pub(super) fn check_current(&self) -> Result<(), SpeechSendError> {
@@ -462,6 +490,23 @@ mod tests {
         assert_eq!(second.snapshot(), other);
         assert!(b.take().is_none());
         assert!(CaptureClaim::take(gate).is_err());
+    }
+
+    #[test]
+    fn foreign_sender_cannot_interrupt_another_press() {
+        let (mut session, mut registrations) = endpoint();
+        let before = session.snapshot();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut ptt = pressed(&mut session, &mut registrations, before, deadline).unwrap();
+        let gate = ptt.revocation.gate.clone();
+        assert_eq!(ptt.revocation.capture(&CONTROL, 0), 1);
+        assert!(matches!(
+            ptt.for_gate(&PairGate::default()),
+            Err(SpeechSendError::Scope)
+        ));
+        let own = ptt.for_gate(&gate).unwrap();
+        assert!(own.check_current().is_ok());
+        assert_eq!(forward(own.session, &mut own.sender), Some(CONTROL));
     }
 
     #[test]
