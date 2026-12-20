@@ -41,7 +41,9 @@ internal class InteractiveChatAccess(
 /** Read-only call display state from the owner, independent of text selection and membership. */
 data class LiveChatCall(val channel: LiveChatChannel, val confirmedMuted: Boolean)
 
+/** A single session's drafts. An injected map belongs to this store for its lifetime. */
 internal class InteractiveChatDrafts(
+    private val ownerSession: LiveChatSession,
     private val drafts: MutableMap<LiveChatChannel, Draft> = mutableMapOf(),
 ) {
     sealed interface Draft {
@@ -49,14 +51,23 @@ internal class InteractiveChatDrafts(
         class Queued(val scope: LiveChatScope, val requestId: LiveChatRequestId) : Draft
     }
 
-    operator fun get(channel: LiveChatChannel): String =
-        (drafts[channel] as? Draft.Editing)?.text.orEmpty()
+    operator fun get(session: LiveChatSession, channel: LiveChatChannel): String {
+        if (session !== ownerSession) return ""
+        return (drafts[channel] as? Draft.Editing)?.text.orEmpty()
+    }
 
-    operator fun set(channel: LiveChatChannel, text: String) {
+    operator fun set(session: LiveChatSession, channel: LiveChatChannel, text: String) {
+        if (session !== ownerSession) return
         if (text.isEmpty()) drafts.remove(channel) else drafts[channel] = Draft.Editing(text)
     }
 
-    fun submit(scope: LiveChatScope, requestId: LiveChatRequestId, dispatch: (String) -> Boolean) {
+    fun submit(
+        session: LiveChatSession,
+        scope: LiveChatScope,
+        requestId: LiveChatRequestId,
+        dispatch: (String) -> Boolean,
+    ) {
+        if (session !== ownerSession) return
         val draft = drafts[scope.channel] as? Draft.Editing ?: return
         if (draft.text.isNotBlank() && dispatch(draft.text) && drafts[scope.channel] === draft) {
             drafts[scope.channel] = Draft.Queued(scope, requestId)
@@ -64,9 +75,11 @@ internal class InteractiveChatDrafts(
     }
 
     fun recoverFailed(
+        session: LiveChatSession,
         scope: LiveChatScope,
         recover: (LiveChatScope, LiveChatRequestId) -> String?,
     ) {
+        if (session !== ownerSession) return
         val queued = drafts[scope.channel] as? Draft.Queued ?: return
         if (queued.scope != scope) return
         val text = recover(scope, queued.requestId) ?: return

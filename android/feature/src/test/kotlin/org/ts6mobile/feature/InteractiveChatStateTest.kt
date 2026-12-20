@@ -78,11 +78,11 @@ class InteractiveChatStateTest {
 
     @Test
     fun membershipRequiredPreservesDraftForTheAuthorizedSelectedChannel() {
-        val drafts = InteractiveChatDrafts()
+        val drafts = InteractiveChatDrafts(session)
         val selectedDraft = "  Draft for the selected channel  "
         val settledDraft = "Draft for the settled channel"
-        drafts[target] = selectedDraft
-        drafts[other] = settledDraft
+        drafts[session, target] = selectedDraft
+        drafts[session, other] = settledDraft
 
         val blocked = destination.copy(sendAccess = LiveChatTextAccess.MembershipRequired)
         val readOnly = requireNotNull(blocked.project(scope, conversation))
@@ -99,85 +99,127 @@ class InteractiveChatStateTest {
         val grant = requireNotNull(restored.sendGrant)
         assertEquals(scope, restoredScope)
         assertEquals(request, grant)
-        drafts.submit(restoredScope, grant) { submitted ->
+        drafts.submit(session, restoredScope, grant) { submitted ->
             assertEquals(selectedDraft, submitted)
             true
         }
-        assertEquals("", drafts[target])
+        assertEquals("", drafts[session, target])
 
-        drafts.recoverFailed(settledScope) { _, _ -> error("Recovery must stay in the selected channel") }
-        drafts.recoverFailed(restoredScope) { failedScope, failedRequest ->
+        drafts.recoverFailed(session, settledScope) { _, _ -> error("Recovery must stay in the selected channel") }
+        drafts.recoverFailed(session, restoredScope) { failedScope, failedRequest ->
             assertEquals(scope, failedScope)
             assertEquals(request, failedRequest)
             selectedDraft
         }
-        assertEquals(selectedDraft, drafts[target])
-        assertEquals(settledDraft, drafts[other])
+        assertEquals(selectedDraft, drafts[session, target])
+        assertEquals(settledDraft, drafts[session, other])
+    }
+
+    @Test
+    fun replacementSessionCannotReadEditOrSubmitAnEditingDraft() {
+        val drafts = InteractiveChatDrafts(session)
+        val replacement = LiveChatSession()
+        val text = "  Original session draft  "
+        drafts[session, target] = text
+
+        assertEquals("", drafts[replacement, target])
+        drafts.submit(replacement, scope, request) { error("Replacement must not dispatch the original draft") }
+        drafts[replacement, target] = "Replacement draft"
+        assertEquals(text, drafts[session, target])
+        drafts[replacement, target] = ""
+        assertEquals(text, drafts[session, target])
+
+        drafts.submit(session, scope, request) { submitted ->
+            assertEquals(text, submitted)
+            true
+        }
+        assertEquals("", drafts[session, target])
+    }
+
+    @Test
+    fun replacementSessionCannotConsumeQueuedRecoveryWithReusedIds() {
+        val drafts = InteractiveChatDrafts(session)
+        val replacement = LiveChatSession()
+        val text = "Original queued draft"
+        drafts[session, target] = text
+        drafts.submit(session, scope, request) { true }
+
+        drafts.recoverFailed(replacement, scope) { _, _ -> error("Replacement must not see queued recovery") }
+        drafts[replacement, target] = ""
+        assertEquals("", drafts[session, target])
+
+        drafts.recoverFailed(session, scope) { failedScope, failedRequest ->
+            assertEquals(scope, failedScope)
+            assertEquals(request, failedRequest)
+            text
+        }
+        assertEquals(text, drafts[session, target])
+        assertEquals("", drafts[replacement, target])
     }
 
     @Test
     fun rejectedSendKeepsTheDraftAndQueueingHidesIt() {
-        val drafts = InteractiveChatDrafts()
-        drafts[target] = "First room"
-        assertEquals("", drafts[other])
-        drafts[other] = "Second room"
+        val drafts = InteractiveChatDrafts(session)
+        drafts[session, target] = "First room"
+        assertEquals("", drafts[session, other])
+        drafts[session, other] = "Second room"
 
-        drafts.submit(scope, request) { false }
-        drafts.recoverFailed(scope) { _, _ -> error("A rejected send never queued") }
-        assertEquals("First room", drafts[target])
-        assertEquals("Second room", drafts[other])
-        drafts.submit(scope, request) { true }
-        assertEquals("", drafts[target])
-        assertEquals("Second room", drafts[other])
+        drafts.submit(session, scope, request) { false }
+        drafts.recoverFailed(session, scope) { _, _ -> error("A rejected send never queued") }
+        assertEquals("First room", drafts[session, target])
+        assertEquals("Second room", drafts[session, other])
+        drafts.submit(session, scope, request) { true }
+        assertEquals("", drafts[session, target])
+        assertEquals("Second room", drafts[session, other])
     }
 
     @Test
     fun definiteFailureRestoresExactTextOnlyForTheQueuedScopeAndRequest() {
-        val drafts = InteractiveChatDrafts()
+        val drafts = InteractiveChatDrafts(session)
         val text = "  First room  "
-        drafts[target] = text
-        drafts[other] = "Second room"
-        drafts.submit(scope, request) { submitted ->
+        drafts[session, target] = text
+        drafts[session, other] = "Second room"
+        drafts.submit(session, scope, request) { submitted ->
             assertEquals(text, submitted)
             true
         }
 
-        drafts.recoverFailed(scope.copy(channel = other)) { _, _ -> error("Wrong target") }
-        drafts.recoverFailed(scope.copy(epoch = LiveChatEpoch(2))) { _, _ -> error("Wrong admission") }
-        drafts.recoverFailed(scope) { _, _ -> null }
+        drafts.recoverFailed(session, scope.copy(channel = other)) { _, _ -> error("Wrong target") }
+        drafts.recoverFailed(session, scope.copy(epoch = LiveChatEpoch(2))) { _, _ -> error("Wrong admission") }
+        drafts.recoverFailed(session, scope) { _, _ -> null }
         val differentRequest = LiveChatRequestId(8)
-        drafts.recoverFailed(scope) { _, requested -> text.takeIf { requested == differentRequest } }
-        assertEquals("", drafts[target])
-        drafts.recoverFailed(scope) { at, requested -> text.takeIf { at == scope && requested == request } }
-        assertEquals(text, drafts[target])
-        assertEquals("Second room", drafts[other])
-        drafts.recoverFailed(scope) { _, _ -> error("This failure was already recovered") }
+        drafts.recoverFailed(session, scope) { _, requested -> text.takeIf { requested == differentRequest } }
+        assertEquals("", drafts[session, target])
+        drafts.recoverFailed(session, scope) { at, requested -> text.takeIf { at == scope && requested == request } }
+        assertEquals(text, drafts[session, target])
+        assertEquals("Second room", drafts[session, other])
+        drafts.recoverFailed(session, scope) { _, _ -> error("This failure was already recovered") }
     }
 
     @Test
     fun failureCannotOverwriteNewerEditsEvenWhenTheNewDraftWasErased() {
-        val drafts = InteractiveChatDrafts()
-        drafts[target] = "Original"
-        drafts.submit(scope, request) { true }
+        val drafts = InteractiveChatDrafts(session)
+        drafts[session, target] = "Original"
+        drafts.submit(session, scope, request) { true }
 
-        drafts[target] = "Newer draft"
-        drafts.recoverFailed(scope) { _, _ -> error("The newer draft replaced this recovery candidate") }
-        assertEquals("Newer draft", drafts[target])
+        drafts[session, target] = "Newer draft"
+        drafts.recoverFailed(session, scope) { _, _ -> error("The newer draft replaced this recovery candidate") }
+        assertEquals("Newer draft", drafts[session, target])
 
-        drafts[target] = ""
-        drafts.recoverFailed(scope) { _, _ -> error("Deleting the newer draft cannot revive a queued send") }
-        assertEquals("", drafts[target])
+        drafts[session, target] = ""
+        drafts.recoverFailed(session, scope) { _, _ -> error("Deleting the newer draft cannot revive a queued send") }
+        assertEquals("", drafts[session, target])
     }
 
     @Test
     fun clearingSessionMemoryDropsDraftsAndQueuedRecovery() {
-        val drafts = InteractiveChatDrafts()
-        drafts[target] = "First room"
-        drafts.submit(scope, request) { true }
-        drafts[other] = "Second room"
+        val drafts = InteractiveChatDrafts(session)
+        drafts[session, target] = "First room"
+        drafts.submit(session, scope, request) { true }
+        drafts[session, other] = "Second room"
         drafts.clear()
-        drafts.recoverFailed(scope) { _, _ -> error("Session memory was cleared") }
-        assertEquals("", drafts[target])
-        assertEquals("", drafts[other])
+        drafts.recoverFailed(session, scope) { _, _ -> error("Session memory was cleared") }
+        assertEquals("", drafts[session, target])
+        assertEquals("", drafts[session, other])
     }
 }
