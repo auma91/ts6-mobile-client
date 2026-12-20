@@ -211,6 +211,52 @@ fn unsupported_text_preserves_draft_and_request_before_writer_failure() {
 const NOTICE: &[u8] = b"notifytextmessage targetmode=2 msg=hi invokerid=9 invokername=Riley";
 
 #[test]
+fn channel_route_tracks_valid_membership_sequence() {
+    let mut fixture = Fixture::new();
+    let capture =
+        |fixture: &mut Fixture| ChannelRoute::capture(&mut fixture.chat, &fixture.control).unwrap();
+    assert_eq!(capture(&mut fixture).membership_sequence(), None);
+
+    let denied = Capability::Denied(DenialReason::PermissionMissing, Evidence::Synthetic);
+    let scope = fixture.membership(1, denied);
+    let route = capture(&mut fixture);
+    assert!(!route.can_send());
+    assert_eq!(route.membership_sequence(), Some(id(1)));
+
+    fixture
+        .notify(scope, 2, NOTICE, |_, _, _| mapped(PEER))
+        .unwrap();
+    assert_eq!(capture(&mut fixture).membership_sequence(), Some(id(1)));
+
+    assert_eq!(fixture.membership(3, denied), scope);
+    assert_eq!(capture(&mut fixture).membership_sequence(), Some(id(3)));
+
+    fixture
+        .chat
+        .invalidate_membership(&fixture.control, scope, id(4))
+        .unwrap();
+    assert_eq!(capture(&mut fixture).membership_sequence(), None);
+
+    fixture.membership(5, denied);
+    assert_eq!(capture(&mut fixture).membership_sequence(), Some(id(5)));
+    assert_eq!(
+        fixture.chat.replace_membership(
+            &fixture.control,
+            scope,
+            id(6),
+            Membership {
+                local: REMOTE,
+                peers: &[],
+                send_server: ALLOWED,
+                send_channel: denied,
+            },
+        ),
+        Err(crate::chat::Error::InvalidMembership)
+    );
+    assert_eq!(capture(&mut fixture).membership_sequence(), None);
+}
+
+#[test]
 fn sends_authorized_channel_text_once_with_exact_escaping() {
     let mut fixture = Fixture::new();
     let denied = Capability::Denied(DenialReason::PermissionMissing, Evidence::Synthetic);

@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::watch,
+    sync::{Notify, watch},
     time::{Instant, MissedTickBehavior, interval, sleep_until},
 };
 
@@ -145,13 +145,22 @@ impl Owner {
     ) -> Result<(), Error> {
         let client = placement.client();
         let mut projector = RosterProjector::new(placement, handle);
+        // A peer can join and mute within one fallback interval. Wake the
+        // serialized owner for each SDK change without reading it in a callback.
+        // If changes coalesce, drive still rejects any skipped revision.
+        let changed = Arc::new(Notify::new());
+        let wake = Arc::clone(&changed);
+        client.on_view_changed(Arc::new(move |_| wake.notify_one()));
         let mut cadence = interval(VIEW_CHECK);
         cadence.set_missed_tick_behavior(MissedTickBehavior::Skip);
         self.drive(
             admission_revision,
             deadline,
             async || {
-                cadence.tick().await;
+                tokio::select! {
+                    _ = changed.notified() => {}
+                    _ = cadence.tick() => {}
+                }
             },
             || {
                 let revision = client.view_revision();

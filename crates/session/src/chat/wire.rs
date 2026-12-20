@@ -43,6 +43,7 @@ pub struct ChannelRoute {
     channel: ChannelId,
     scope: Scope,
     can_send: bool,
+    membership_sequence: Option<NonZeroU64>,
 }
 
 impl ChannelRoute {
@@ -58,6 +59,10 @@ impl ChannelRoute {
             channel,
             scope,
             can_send: chat.can_send_channel(scope),
+            membership_sequence: chat
+                .access
+                .as_ref()
+                .map(|access| access.membership_sequence),
         })
     }
 
@@ -75,6 +80,11 @@ impl ChannelRoute {
 
     pub fn can_send(self) -> bool {
         self.can_send
+    }
+
+    /// The sequence of the valid Chat membership snapshot at capture time.
+    pub fn membership_sequence(self) -> Option<NonZeroU64> {
+        self.membership_sequence
     }
 }
 

@@ -5,6 +5,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertArrayEquals
@@ -15,6 +16,9 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.ts6mobile.app.NativeSessionPort.CloseResult
+import org.ts6mobile.feature.LinkPhase
+import org.ts6mobile.feature.LiveChannel
+import org.ts6mobile.feature.LiveMember
 import org.ts6mobile.feature.LiveSessionState
 import uniffi.windows_compat.End
 import uniffi.windows_compat.MutedSnapshot
@@ -24,6 +28,142 @@ import uniffi.windows_compat.RetainedUpdate
 import uniffi.windows_compat.VisibleMember
 
 class RetainedAdmissionTest {
+    @Test
+    fun projectsMutedRosterAndWaitsForEndBeforeOpeningAFreshAttempt() {
+        val ui = LinkedBlockingQueue<Runnable>()
+        fun nextUiTask(): Runnable = checkNotNull(ui.poll(5, SECONDS)) { "Expected a session callback" }
+
+        val firstStopped = CountDownLatch(1)
+        val awaitingFirstEnd = CountDownLatch(1)
+        val releaseFirstEnd = CountDownLatch(1)
+        val releaseStaleUpdate = CountDownLatch(1)
+        val staleUpdate = update(3uL, 1, "Stale room", "Stale member")
+        val firstUpdates = ArrayDeque(listOf(
+            update(1uL, 1, "First room", "First member"),
+            update(2uL, 1, "Updated room", "Updated member"),
+            staleUpdate,
+        ))
+        val first = FakeAttempt(
+            next = {
+                firstUpdates.pollFirst()?.also {
+                    if (it === staleUpdate) check(releaseStaleUpdate.await(5, SECONDS))
+                } ?: run {
+                    check(firstStopped.await(5, SECONDS))
+                    null
+                }
+            },
+            stop = firstStopped::countDown,
+            end = {
+                awaitingFirstEnd.countDown()
+                check(releaseFirstEnd.await(5, SECONDS))
+                End.STOPPED
+            },
+        )
+        val freshStopped = CountDownLatch(1)
+        val freshUpdates = ArrayDeque(listOf(update(1uL, 2, "Fresh room", "Fresh member")))
+        val fresh = FakeAttempt(
+            next = {
+                freshUpdates.pollFirst() ?: run {
+                    check(freshStopped.await(5, SECONDS))
+                    null
+                }
+            },
+            stop = freshStopped::countDown,
+        )
+        val records = listOf(byteArrayOf(7), byteArrayOf(8))
+        val attempts = listOf(first, fresh)
+        val supplied = AtomicInteger()
+        val allocated = AtomicInteger()
+        val inputsDisposed = AtomicInteger()
+        val firstDisposalsAtReconnect = AtomicInteger(-1)
+        val adapter = RetainedAdmission({
+            val index = supplied.getAndIncrement()
+            if (index == 1) firstDisposalsAtReconnect.set(first.disposals.get())
+            records[index]
+        }) {
+            val attempt = attempts[allocated.getAndIncrement()]
+            object : RetainedAdmission.Input {
+                override fun appendByte(index: Int, value: Byte) = true
+                override fun openRetained() = attempt.handle
+                override fun destroy() { inputsDisposed.incrementAndGet() }
+            }
+        }
+
+        val original = NativeSession(adapter.port, { ui.add(it) }) {}
+        val replacement = NativeSession(adapter.port, { ui.add(it) }) {}
+        try {
+            assertEquals(0, supplied.get())
+            assertEquals(0, allocated.get())
+            original.connect()
+            assertEquals(LiveSessionState(LinkPhase.Connecting), original.state)
+            nextUiTask().run()
+            assertEquals(connected(1, "First room", "First member"), original.state)
+            nextUiTask().run()
+            assertEquals(connected(1, "Updated room", "Updated member"), original.state)
+            releaseStaleUpdate.countDown()
+            val staleDelivery = nextUiTask()
+
+            original.disconnect()
+            assertEquals(1, first.stopCalls.get())
+            assertEquals(LiveSessionState(LinkPhase.Disconnecting), original.state)
+            assertTrue(awaitingFirstEnd.await(5, SECONDS))
+            assertEquals(0, first.disposals.get())
+
+            // A recreated activity uses a fresh controller with the same application port.
+            original.close()
+            assertEquals(LiveSessionState(LinkPhase.Disconnected), replacement.state)
+            replacement.connect()
+            assertEquals(LiveSessionState(LinkPhase.Connecting), replacement.state)
+            assertEquals(1, supplied.get())
+            releaseFirstEnd.countDown()
+            nextUiTask().run() // Close acknowledgement for the retired controller.
+            assertEquals(LiveSessionState(LinkPhase.Disconnected), original.state)
+            assertEquals(LiveSessionState(LinkPhase.Connecting), replacement.state)
+            nextUiTask().run()
+            assertEquals(1, firstDisposalsAtReconnect.get())
+            assertEquals(connected(2, "Fresh room", "Fresh member"), replacement.state)
+            staleDelivery.run()
+            assertEquals(LiveSessionState(LinkPhase.Disconnected), original.state)
+            assertEquals(connected(2, "Fresh room", "Fresh member"), replacement.state)
+
+            replacement.disconnect()
+            assertEquals(1, fresh.stopCalls.get())
+            assertEquals(LiveSessionState(LinkPhase.Disconnecting), replacement.state)
+            nextUiTask().run()
+            assertEquals(LiveSessionState(LinkPhase.Disconnected), replacement.state)
+            assertEquals(2, supplied.get())
+            assertEquals(2, allocated.get())
+            assertEquals(2, inputsDisposed.get())
+            records.forEach { assertArrayEquals(ByteArray(1), it) }
+            attempts.forEach {
+                assertEquals(1, it.stopCalls.get())
+                assertEquals(1, it.endCalls.get())
+                assertEquals(1, it.disposals.get())
+            }
+        } finally {
+            try {
+                original.close()
+                replacement.close()
+            } finally {
+                releaseStaleUpdate.countDown()
+                firstStopped.countDown()
+                freshStopped.countDown()
+                releaseFirstEnd.countDown()
+            }
+        }
+    }
+
+    private fun update(revision: ULong, roomId: Long, room: String, member: String) = RetainedUpdate(
+        revision,
+        MutedSnapshot(listOf(NamedRoom(roomId, null, room)), listOf(VisibleMember(3, roomId, member)), 3, roomId, true),
+    )
+
+    private fun connected(roomId: Long, room: String, member: String) = LiveSessionState(
+        LinkPhase.Connected,
+        listOf(LiveChannel(roomId, null, room, listOf(LiveMember(3, member, self = true)))),
+        muted = true,
+    )
+
     @Test
     fun copiesGeneratedUpdatesAndKeepsUnsignedRevisions() {
         val rooms = mutableListOf(NamedRoom(1, null, "synthetic root"), NamedRoom(2, 1, "synthetic child"))

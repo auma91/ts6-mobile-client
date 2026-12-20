@@ -108,6 +108,7 @@ pub struct Membership<'a> {
 }
 
 struct Access {
+    membership_sequence: Id,
     peers: BTreeMap<Id, Peer>,
     send_server: Capability,
     send_channel: Capability,
@@ -502,6 +503,7 @@ impl Chat {
         }
         self.local = Some(membership.local);
         self.access = Some(Access {
+            membership_sequence: sequence,
             peers,
             send_server: membership.send_server,
             send_channel: membership.send_channel,
