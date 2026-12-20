@@ -5,6 +5,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -12,6 +13,34 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class RetainedLabFilesTest {
+    @Test
+    fun closeInCallbackRejectsDeletion() = fixture { root ->
+        val directory = Files.createDirectory(root.resolve("run"))
+        val otherDirectory = Files.createDirectory(root.resolve("other"))
+        val name = "entry"
+        val originalBytes = record("original")
+        val otherBytes = record("other")
+        val original = Files.write(directory.resolve(name), originalBytes)
+        val other = Files.write(otherDirectory.resolve(name), otherBytes)
+
+        checkNotNull(PinnedLabDirectory.pin(directory)).use { pinned ->
+            var otherPin: PinnedLabDirectory? = null
+            try {
+                assertThrows(IllegalStateException::class.java) {
+                    pinned.deleteIfExists(name) {
+                        pinned.close()
+                        otherPin = PinnedLabDirectory.pin(otherDirectory)
+                    }
+                }
+                assertNotNull(otherPin)
+            } finally {
+                otherPin?.close()
+            }
+        }
+        assertTrue(Files.readAllBytes(original).contentEquals(originalBytes))
+        assertTrue(Files.readAllBytes(other).contentEquals(otherBytes))
+    }
+
     @Test
     fun siblingRenameAndUnlinkStayInsidePinnedDirectory() = fixture { root ->
         val directory = Files.createDirectory(root.resolve("run"))
