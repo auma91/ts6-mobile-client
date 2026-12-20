@@ -1,6 +1,6 @@
 //! Receive-only SDK ingress for a retained, admitted Session.
 
-use super::{MAX_TEXT_BYTES, Mode, Stop, valid_slot};
+use super::{MAX_TEXT_BYTES, Mode, PermissionWatch, Stop, valid_slot};
 use crate::projection::Active;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
@@ -11,7 +11,7 @@ use ts6_bindings::{Context, Session, roster};
 use ts6_session::chat::{Incoming, wire::ChannelRoute};
 use ts6_session::control::Target;
 use ts6_session::ports::{AudioSource, Clock, Transport};
-use tsclient_rs::{AbortSignal, ClientType, Event, EventMiddleware, TextMessage};
+use tsclient_rs::{ClientType, Event, EventMiddleware, TextMessage};
 use zeroize::Zeroizing;
 
 const CAPACITY: usize = 16;
@@ -24,7 +24,7 @@ const INGRESS_OPEN: u8 = u8::MAX;
 pub struct RetainedChannelReceiver<'a, T: Transport, A: AudioSource, C: Clock> {
     active: &'a Active<'a>,
     session: &'a Session<T, A, C>,
-    cancel: AbortSignal,
+    cancel: PermissionWatch,
     inbox: Result<Inbox, Stop>,
 }
 
@@ -40,8 +40,9 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> RetainedChannelReceiver<'a, T, 
         admitted: Context,
         identities: &BTreeMap<String, roster::MemberId>,
         roster_sequence: NonZeroU64,
-        cancel: AbortSignal,
+        cancel: impl Into<PermissionWatch>,
     ) -> Result<Self, Stop> {
+        let cancel = cancel.into();
         check_owner(active, &cancel)?;
         let route = session.channel_text_route().ok_or(Stop::Projection)?;
         if !matches_admission(route, admitted, active.scope) || route.channel() != active.room {
@@ -97,10 +98,8 @@ fn matches_admission(route: ChannelRoute, admitted: Context, candidate: Context)
         && Context::new(admitted.server, admitted.identity, admitted.epoch) == candidate
 }
 
-fn check_owner(active: &Active<'_>, cancel: &AbortSignal) -> Result<(), Stop> {
-    if cancel.is_aborted() {
-        return Err(Stop::Cancelled);
-    }
+fn check_owner(active: &Active<'_>, cancel: &PermissionWatch) -> Result<(), Stop> {
+    cancel.check()?;
     active.current().then_some(()).ok_or(Stop::RoomChanged)
 }
 
@@ -175,7 +174,7 @@ fn bind_members(
 type Notice = (roster::MemberId, Zeroizing<String>);
 
 struct Ingress {
-    cancel: AbortSignal,
+    cancel: PermissionWatch,
     route: ChannelRoute,
     revision: u64,
     local_slot: i32,
@@ -186,13 +185,10 @@ struct Ingress {
 
 impl Ingress {
     fn check(&self) -> Result<(), Stop> {
-        if self.cancel.is_aborted() {
-            return Err(Stop::Cancelled);
-        }
+        self.cancel.check()?;
         match self.state.load(Ordering::Acquire) {
             INGRESS_OPEN => Ok(()),
             state if state == Stop::RoomChanged as u8 => Err(Stop::RoomChanged),
-            state if state == Stop::Permission as u8 => Err(Stop::Permission),
             _ => Err(Stop::ReceiveClosed),
         }
     }
@@ -209,7 +205,9 @@ impl Ingress {
     fn observe(&self, event: &Event) {
         match event {
             Event::TextMessage(message) => self.offer(message),
-            Event::OwnPermissionsChanged => self.stop(Stop::Permission),
+            // Revoke before dispatch can resume a pending send. The separate
+            // SDK listener may run later without advancing the view revision.
+            Event::OwnPermissionsChanged => self.cancel.withdraw(),
             Event::ViewChanged(view) if view.revision != self.revision => {
                 self.stop(Stop::RoomChanged);
             }
@@ -285,7 +283,7 @@ impl Inbox {
         revision: u64,
         local_slot: i32,
         bindings: BTreeMap<i32, Binding>,
-        cancel: AbortSignal,
+        cancel: PermissionWatch,
     ) -> Self {
         let (sender, receiver) = mpsc::channel(CAPACITY);
         Self {
@@ -417,7 +415,14 @@ mod tests {
         let bindings = BTreeMap::from([(1, binding("local", LOCAL)), (2, binding("peer", PEER))]);
         (
             session,
-            Inbox::new(route, FIRST, 1, 1, bindings, AbortSignal::new()),
+            Inbox::new(
+                route,
+                FIRST,
+                1,
+                1,
+                bindings,
+                tsclient_rs::AbortSignal::new().into(),
+            ),
         )
     }
 
@@ -455,9 +460,21 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_revokes_the_shared_sender_before_the_sdk_listener_runs() {
+        let (_session, inbox) = fixture();
+        let sender = inbox.ingress.cancel.clone();
+        let hook = Hook(Arc::downgrade(&inbox.ingress)).wrap(Arc::new(move |_| {
+            assert_eq!(sender.check(), Err(Stop::Permission));
+        }));
+        assert_eq!(inbox.ingress.check(), Ok(()));
+        hook(Event::OwnPermissionsChanged);
+        assert_eq!(inbox.ingress.check(), Err(Stop::Permission));
+    }
+
+    #[test]
     fn cancelled_hook_rejects_new_text_without_a_consumer_poll() {
         let (_session, mut inbox) = fixture();
-        inbox.ingress.cancel.abort();
+        inbox.ingress.cancel.signal.abort();
         inbox.ingress.observe(&text(2, "peer", "late"));
         assert!(matches!(
             inbox.receiver.try_recv(),
