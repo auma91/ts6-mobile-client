@@ -15,7 +15,7 @@ use tsclient_rs::{ClientInfo, Codec};
 use zeroize::Zeroizing;
 
 mod capture;
-use capture::GeneratedPtt;
+pub use capture::{CaptureRevocation, GeneratedPtt};
 
 /// Terminal failure of the scoped lab send. The pair must be retired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +51,41 @@ impl PairedSpeechConsent<'_> {
             && active.speaker.slot == grant.slot
             && active.speaker.uid.as_str() == grant.uid
             && grant.identities.get(grant.uid) == Some(&active.speaker.member)
+    }
+}
+
+impl<'client> NativeVoiceBridge<'client> {
+    /// Bind observations to this generated press, including its private
+    /// Session instance, post-press scope and revocation gate.
+    pub fn register_generated(
+        placement: &Placement<'client>,
+        ptt: &GeneratedPtt<'_, impl Transport, impl Clock, impl Clock>,
+        consent: &PairedSpeechConsent<'_>,
+    ) -> Result<Self, SpeechSendError> {
+        let capture = &ptt.capture;
+        (|| {
+            let gate = &capture.revocation.gate;
+            if !ptr::eq(gate.as_ref(), consent.gate)
+                || !placement.owns_speech_dispatch()
+                || !gate.admit()
+            {
+                return Err(SpeechSendError::Scope);
+            }
+            capture.check_current()?;
+            let bridge = Self::register_scoped(
+                placement.client(),
+                capture.session,
+                consent.speaker,
+                Route::Channel,
+                gate.clone(),
+            )
+            .ok_or(SpeechSendError::Scope)?;
+            NativeSpeechSender::new(&bridge, placement, consent)
+                .ok_or(SpeechSendError::Scope)?
+                .check(capture.session, ptt.project)?;
+            Ok(bridge)
+        })()
+        .inspect_err(|_| consent.gate.revoke())
     }
 }
 

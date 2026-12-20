@@ -143,6 +143,20 @@ impl CaptureRegistrations {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
+    /// Claim the pending PTT endpoints only while this control owns their live,
+    /// authorized capture. A rejected claim leaves the handoff intact.
+    pub fn take_for(
+        &mut self,
+        control: &Control<impl Transport, CaptureSource, impl Clock>,
+    ) -> Option<(CaptureCallback, CaptureSender)> {
+        let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_, sender) = pending.as_ref()?;
+        if !sender.can_transmit(control) {
+            return None;
+        }
+        pending.take()
+    }
+
     /// Arm voice activation on a fresh, session-authorized registration.
     /// No audio is published before onset. Silence after onset, tail expiry
     /// or overflow retires both endpoints and invalidates queued PCM.

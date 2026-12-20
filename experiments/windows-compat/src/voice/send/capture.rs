@@ -196,7 +196,7 @@ impl<'session, T: Transport, C: Clock> PttCapture<'session, T, C> {
             .submit(press_command(before, press_id))
             .map_err(|_| SpeechSendError::Capture)?;
         let pressed = session.snapshot();
-        let Some((input, sender)) = registrations.take() else {
+        let Some((input, sender)) = session.take_capture(registrations) else {
             gate.revoke();
             interrupt_capture(session, pressed);
             return Err(SpeechSendError::Capture);
