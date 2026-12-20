@@ -164,14 +164,13 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> InteractiveChannel<'a, T, A, C>
             expires_at: live.scope.deadline,
         };
         let active_grant = || still_approved().then_some(approval);
-        let result = live
+        let receipt = live
             .sender
             .send(approval, text, ack_sequence, active_grant)
-            .await;
-        if result.is_ok() && live.check().is_ok() {
-            self.live = Some(live);
-        }
-        result
+            .await?;
+        let receipt = checked_receipt(receipt, still_approved, || live.check())?;
+        self.live = Some(live);
+        Ok(receipt)
     }
 
     /// Nonblocking. Take only one projected message from the original peer.
@@ -199,17 +198,23 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> InteractiveChannel<'a, T, A, C>
     }
 }
 
+// Session settlement can race withdrawal after the last SDK poll. Never
+// expose that receipt to a retired caller or offer the message for retry.
+fn checked_receipt(
+    receipt: (ReceiptId, Outcome),
+    still_approved: impl FnOnce() -> bool,
+    check_scope: impl FnOnce() -> Result<(), Stop>,
+) -> Result<(ReceiptId, Outcome), SendError> {
+    if !still_approved() || check_scope().is_err() {
+        return Err(SendError::Unconfirmed);
+    }
+    Ok(receipt)
+}
+
 impl<T: Transport, A: AudioSource, C: Clock> LiveChannel<'_, T, A, C> {
     fn check(&self) -> Result<(), Stop> {
         check_muted(self.placement, &self.scope, self.feed.session)?;
-        let route = self
-            .feed
-            .session
-            .channel_text_route()
-            .ok_or(Stop::Projection)?;
-        (route.scope() == self.feed.route.scope() && route.can_send())
-            .then_some(())
-            .ok_or(Stop::Projection)
+        self.feed.check_membership(self.membership_sequence)
     }
 }
 
@@ -241,6 +246,15 @@ struct ChatFeed<'a, T: Transport, A: AudioSource, C: Clock> {
 }
 
 impl<T: Transport, A: AudioSource, C: Clock> ChatFeed<'_, T, A, C> {
+    fn check_membership(&self, expected: Id) -> Result<(), Stop> {
+        let route = self.session.channel_text_route().ok_or(Stop::Projection)?;
+        (route.scope() == self.route.scope()
+            && route.can_send()
+            && route.membership_sequence() == Some(expected))
+        .then_some(())
+        .ok_or(Stop::Projection)
+    }
+
     fn advance(&mut self) -> Result<Id, Stop> {
         let sequence = self.next;
         self.next = sequence
@@ -329,6 +343,35 @@ mod tests {
             next: Id::MIN,
             cancel: Arc::new(AbortSignal::new()),
         }
+    }
+
+    #[test]
+    fn settlement_does_not_authorize_a_revoked_handoff() {
+        let session = fixture();
+        let mut feed = feed(&session);
+        let membership = feed.publish(LOCAL, PEER, SEND_CHANNEL).unwrap();
+        let id = ReceiptId {
+            context: session.snapshot().context,
+            request: Id::MIN,
+        };
+        let authorized = || feed.check_membership(membership);
+        for outcome in [Outcome::Accepted, Outcome::Denied] {
+            let receipt = (id, outcome);
+            assert_eq!(checked_receipt(receipt, || true, authorized), Ok(receipt));
+            assert_eq!(
+                checked_receipt(receipt, || false, authorized),
+                Err(SendError::Unconfirmed)
+            );
+        }
+        // Even a new publication granting the same permission cannot
+        // authorize the previous request's handoff.
+        let receipt = (id, Outcome::Accepted);
+        feed.publish(LOCAL, PEER, SEND_CHANNEL).unwrap();
+        assert!(session.channel_text_route().unwrap().can_send());
+        assert_eq!(
+            checked_receipt(receipt, || true, || feed.check_membership(membership)),
+            Err(SendError::Unconfirmed)
+        );
     }
 
     #[test]
