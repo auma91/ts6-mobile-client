@@ -1,0 +1,259 @@
+package org.ts6mobile.app
+
+import java.util.ArrayDeque
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.atomic.AtomicInteger
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.ts6mobile.app.NativeSessionPort.CloseResult
+import org.ts6mobile.feature.LiveSessionState
+import uniffi.windows_compat.End
+import uniffi.windows_compat.MutedSnapshot
+import uniffi.windows_compat.NamedRoom
+import uniffi.windows_compat.RetainedAttemptInterface
+import uniffi.windows_compat.RetainedUpdate
+import uniffi.windows_compat.VisibleMember
+
+class RetainedAdmissionTest {
+    @Test
+    fun copiesGeneratedUpdatesAndKeepsUnsignedRevisions() {
+        val rooms = mutableListOf(NamedRoom(1, null, "synthetic root"), NamedRoom(2, 1, "synthetic child"))
+        val members = mutableListOf(VisibleMember(3, 2, "synthetic listener"))
+        val snapshot = MutedSnapshot(rooms, members, 3, 2, true)
+        val updates = ArrayDeque(listOf(RetainedUpdate(1uL, snapshot), RetainedUpdate(ULong.MAX_VALUE, snapshot)))
+        val native = FakeAttempt(next = updates::pollFirst)
+        val attempt = checkNotNull(adapter(byteArrayOf(7), native).openMuted())
+        val first = checkNotNull(attempt.nextRoster())
+        rooms[1].name = "synthetic updated child"
+        members[0].channel = 1
+        val second = checkNotNull(attempt.nextRoster())
+        rooms.clear()
+        members.clear()
+
+        assertEquals(1uL, first.revision)
+        assertEquals(ULong.MAX_VALUE, second.revision)
+        assertEquals(
+            MutedRoster(
+                listOf(MutedRoster.Room(1, null, "synthetic root"), MutedRoster.Room(2, 1, "synthetic child")),
+                listOf(MutedRoster.Member(3, 2, "synthetic listener")), 3, 2, true,
+            ),
+            first.roster,
+        )
+        assertEquals("synthetic updated child", second.roster.rooms[1].name)
+        assertEquals(1L, second.roster.members.single().channel)
+        assertThrows(UnsupportedOperationException::class.java) { (first.roster.rooms as MutableList<*>).clear() }
+        assertThrows(UnsupportedOperationException::class.java) { (first.roster.members as MutableList<*>).clear() }
+        assertNull(attempt.nextRoster())
+        assertEquals(CloseResult.STOPPED, attempt.awaitEnd())
+    }
+
+    @Test
+    fun wipesFreshInputOnRejectionOrBindingFailure() {
+        for (point in listOf("allocate", "append", "open")) {
+            for (throwsOnRejection in listOf(false, true)) {
+                val record = byteArrayOf(7, 8)
+                var destroys = 0
+                fun reject(): Nothing? {
+                    if (throwsOnRejection) throw UnsatisfiedLinkError()
+                    return null
+                }
+                val adapter = RetainedAdmission({ record }) { size ->
+                    assertEquals(2, size)
+                    if (point == "allocate") reject() else {
+                        object : RetainedAdmission.Input {
+                            override fun appendByte(index: Int, value: Byte): Boolean {
+                                assertEquals((7 + index).toByte(), value)
+                                if (point == "append") reject()
+                                return point != "append"
+                            }
+
+                            override fun openRetained(): RetainedAdmission.Handle? {
+                                assertEquals("open", point)
+                                return reject()
+                            }
+
+                            override fun destroy() {
+                                destroys++
+                                assertArrayEquals(ByteArray(2), record)
+                            }
+                        }
+                    }
+                }
+                if (throwsOnRejection) {
+                    assertThrows(IllegalStateException::class.java) { adapter.openMuted() }
+                } else {
+                    assertNull(adapter.openMuted())
+                }
+                assertEquals(if (point == "allocate") 0 else 1, destroys)
+                assertArrayEquals(ByteArray(2), record)
+            }
+        }
+    }
+
+    @Test
+    fun inputDisposalFailureRetiresOpenedAttemptBeforeThrowing() {
+        val calls = mutableListOf<String>()
+        val native = FakeAttempt(
+            stop = { calls.add("stop") },
+            end = {
+                calls.add("end")
+                End.STOPPED
+            },
+            destroy = { calls.add("attempt destroy") },
+        )
+        val adapter = adapter(byteArrayOf(7), native) {
+            calls.add("input destroy")
+            throw UnsatisfiedLinkError()
+        }
+
+        assertThrows(IllegalStateException::class.java) { adapter.openMuted() }
+        assertEquals(listOf("input destroy", "stop", "end", "attempt destroy"), calls)
+    }
+
+    @Test
+    fun stopIsIndependentOfBlockedRosterRead() = withWorkers { workers ->
+        val reading = CountDownLatch(1)
+        val stopped = CountDownLatch(1)
+        val native = FakeAttempt(
+            next = {
+                reading.countDown()
+                check(stopped.await(5, SECONDS))
+                null
+            },
+            stop = stopped::countDown,
+        )
+        val attempt = checkNotNull(adapter(byteArrayOf(7), native).openMuted())
+        val read = workers.submit<SerializedAdmission.RosterUpdate?> { attempt.nextRoster() }
+        assertTrue(reading.await(5, SECONDS))
+        workers.submit { repeat(2) { attempt.requestStop() } }.get(5, SECONDS)
+        assertNull(read.get(5, SECONDS))
+        assertEquals(CloseResult.STOPPED, attempt.awaitEnd())
+        assertEquals(1, native.stopCalls.get())
+    }
+
+    @Test
+    fun stopIsIndependentOfEndAndDisposalWaitsForIt() = withWorkers { workers ->
+        val ending = CountDownLatch(1)
+        val stopping = CountDownLatch(1)
+        val finishStop = CountDownLatch(1)
+        val stopFinished = CountDownLatch(1)
+        val native = FakeAttempt(
+            end = {
+                ending.countDown()
+                check(stopping.await(5, SECONDS))
+                End.FAILED
+            },
+            stop = {
+                stopping.countDown()
+                check(finishStop.await(5, SECONDS))
+                stopFinished.countDown()
+            },
+            destroy = { assertEquals(0L, stopFinished.count) },
+        )
+        val attempt = checkNotNull(adapter(byteArrayOf(7), native).openMuted())
+        val end = workers.submit<CloseResult?> { attempt.awaitEnd() }
+        assertTrue(ending.await(5, SECONDS))
+        val stop = workers.submit { attempt.requestStop() }
+        assertTrue(stopping.await(5, SECONDS))
+        workers.submit { attempt.requestStop() }.get(5, SECONDS)
+        finishStop.countDown()
+
+        stop.get(5, SECONDS)
+        assertEquals(CloseResult.FAILED, end.get(5, SECONDS))
+        attempt.requestStop()
+        assertEquals(CloseResult.FAILED, attempt.awaitEnd())
+        assertNull(attempt.nextRoster())
+        assertEquals(1, native.stopCalls.get())
+        assertEquals(1, native.endCalls.get())
+        assertEquals(1, native.disposals.get())
+    }
+
+    @Test
+    fun uncertainEndOrDisposalBlocksFurtherAdmission() {
+        val failures = listOf(
+            FakeAttempt(end = { End.UNVERIFIED_RELEASE }),
+            FakeAttempt(end = { throw UnsatisfiedLinkError() }),
+            FakeAttempt(destroy = { error("synthetic disposal failure") }),
+        )
+        for (native in failures) {
+            val binding = adapter(byteArrayOf(7), native)
+            val port = binding.port
+            val readFinished = CountDownLatch(1)
+            val events = object : NativeSessionPort.Events {
+                override fun connected(owner: NativeSessionPort.Owner, snapshot: LiveSessionState) = error("unexpected roster")
+                override fun snapshot(snapshot: LiveSessionState) = error("unexpected roster")
+                override fun failed() = readFinished.countDown()
+            }
+            val active = port.connectMuted(events)
+            assertTrue(readFinished.await(5, SECONDS))
+            val closed = CompletableFuture<CloseResult>()
+            active.close { closed.complete(it) }
+            assertEquals(CloseResult.UNVERIFIED_RELEASE, closed.get(5, SECONDS))
+
+            assertSame(port, binding.port)
+            val rejected = CompletableFuture<CloseResult>()
+            port.connectMuted(events).close { rejected.complete(it) }
+            assertEquals(CloseResult.UNVERIFIED_RELEASE, rejected.get(5, SECONDS))
+            assertEquals(1, native.endCalls.get())
+            assertEquals(1, native.disposals.get())
+        }
+    }
+
+    private fun adapter(record: ByteArray, native: FakeAttempt, destroyInput: () -> Unit = {}) =
+        RetainedAdmission({ record }) {
+            object : RetainedAdmission.Input {
+                override fun appendByte(index: Int, value: Byte) = true
+                override fun openRetained() = native.handle
+                override fun destroy() {
+                    assertArrayEquals(ByteArray(1), record)
+                    destroyInput()
+                }
+            }
+        }
+
+    private fun withWorkers(block: (ExecutorService) -> Unit) {
+        val workers = Executors.newFixedThreadPool(3)
+        try {
+            block(workers)
+        } finally {
+            workers.shutdownNow()
+            assertTrue(workers.awaitTermination(5, SECONDS))
+        }
+    }
+
+    private class FakeAttempt(
+        private val next: () -> RetainedUpdate? = { null },
+        private val stop: () -> Unit = {},
+        private val end: () -> End = { End.STOPPED },
+        destroy: () -> Unit = {},
+    ) : RetainedAttemptInterface {
+        val stopCalls = AtomicInteger()
+        val endCalls = AtomicInteger()
+        val disposals = AtomicInteger()
+        val handle = RetainedAdmission.Handle(this) {
+            disposals.incrementAndGet()
+            destroy()
+        }
+
+        override fun awaitNext(): RetainedUpdate? = next()
+
+        override fun requestStop() {
+            stopCalls.incrementAndGet()
+            stop()
+        }
+
+        override fun awaitEnd(): End {
+            endCalls.incrementAndGet()
+            return end()
+        }
+    }
+}

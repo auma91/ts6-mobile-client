@@ -34,6 +34,16 @@ The test round-trips invented bytes with non-exportable AES-GCM keys, provider-g
 
 Evidence is limited to in-memory synthetic wrapping on the tested device and OS. Device lock, hardware backing, process restart, app backup and restore, and production security remain outside this test. [Android Auto Backup](https://developer.android.com/identity/data/autobackup)
 
+## Retained Android binding (issue #15)
+
+This adapter requires retained support in `SerializedAdmission` and the retained Android binding generator. From the repository root, run `python -IB bindings/android/generate_lab.py --retained`. It creates one `.audit/retained-binding-<unique>/` containing `windows_compat.kt`, `arm64-v8a/libwindows_compat.so`, and `x86_64/libwindows_compat.so`. Separately copy the pinned JNA 5.17.0 AAR into that directory as `jna.aar`. Gradle requires exactly those four files and checks the AAR against the SHA-256 in [the Android binding verifier](../bindings/android/verify.py).
+
+From `android/`, substitute the generated directory name in the command below. The tests use synthetic bytes and a fake generated attempt. The property includes the adapter in Debug and leaves session registration to the caller.
+
+```powershell
+.\gradlew.bat --offline --dependency-verification strict '-PretainedBinding=retained-binding-<unique>' :app:testDebugUnitTest --tests org.ts6mobile.app.RetainedAdmissionTest
+```
+
 ## Tool and dependency boundaries
 
 - [Gradle 9.9.4 checksums](https://gradle.org/release-checksums/) cover the wrapper JAR (`621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8`) and the binary distribution pinned in the wrapper properties. Generated wrapper files are Gradle build tooling under Apache-2.0.
