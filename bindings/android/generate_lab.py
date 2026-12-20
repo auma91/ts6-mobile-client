@@ -16,15 +16,22 @@ ROOT = HERE.parents[1]
 CRATE = ROOT / "experiments/windows-compat"
 KOTLIN = "ca9a75353f8b175d297d1bb5c3a376443728be8abac0f1cc464b28b2a51e0aae"
 CHAT_KOTLIN = "19bd7d18004f88ab963f26c9b6b9aef629021c18f52814a25d42dba7ed684272"
+RETAINED_KOTLIN = "b9b850ae73c967ae9d4268129e9d9d88e018ffd795fd4e6e8a3b163750860011"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--paired-chat", action="store_true",
-                        help="Check the isolated x86_64 debug chat binding only")
-    paired = parser.parse_args().paired_chat
-    feature = "paired-ffi" if paired else "local-ffi"
-    expected = CHAT_KOTLIN if paired else KOTLIN
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--paired-chat", action="store_true",
+                      help="Check the isolated x86_64 debug chat binding only")
+    mode.add_argument("--retained", action="store_true",
+                      help="Stage the retained muted debug binding for both Android ABIs")
+    args = parser.parse_args()
+    name, feature, expected = "lab", "local-ffi", KOTLIN
+    if args.paired_chat:
+        name, feature, expected = "paired-chat", "paired-ffi", CHAT_KOTLIN
+    elif args.retained:
+        name, feature, expected = "retained", "retained-ffi", RETAINED_KOTLIN
     if sys.platform != "win32":
         raise SystemExit("Use the Windows Android build host")
     verify = runpy.run_path(str(HERE / "verify.py"))
@@ -35,7 +42,7 @@ def main():
 
     audit = ROOT / ".audit"
     audit.mkdir(exist_ok=True)
-    target = audit / ("paired-chat-target" if paired else "lab-target")
+    target = audit / f"{name}-target"
     env = dict(os.environ, CARGO_NET_OFFLINE="true", CARGO_BUILD_JOBS="2",
                CARGO_TARGET_DIR=str(target))
     env.pop("CARGO_BUILD_TARGET", None)
@@ -47,7 +54,9 @@ def main():
         HERE.parent / "probe/Cargo.toml", "--bin", "generate", "--features", "generator")
     with tempfile.TemporaryDirectory(dir=audit) as temporary:
         stage = Path(temporary)
-        abis = ("x86_64",) if paired else verify["ABIS"]
+        abis = ("x86_64",) if args.paired_chat else verify["ABIS"]
+        bundle = stage / "binding"
+        bundle.mkdir()
         for abi in abis:
             triple, machine = verify["ABIS"][abi]
             key = triple.replace("-", "_")
@@ -58,9 +67,12 @@ def main():
             run("cargo", "rustc", "--locked", "--offline", "--lib", "--features",
                 feature, "--crate-type", "cdylib", "--target", triple)
             library = target / triple / "debug/libwindows_compat.so"
-            if paired:
+            if args.paired_chat or args.retained:
                 # Verify and generate against the same private staged library.
-                library = Path(shutil.copyfile(library, stage / library.name))
+                directory = bundle / abi if args.retained else bundle
+                directory.mkdir(exist_ok=True)
+                library = Path(shutil.copyfile(library, directory / library.name))
+                print(abi, "debug library SHA-256", hashlib.sha256(library.read_bytes()).hexdigest())
             verify["check_elf"](library.read_bytes(), machine)
             run(target / "debug/generate.exe", "generate", "--config", CRATE / "uniffi.toml",
                 "--library", library, "--language", "kotlin", "--no-format",
@@ -70,12 +82,9 @@ def main():
                 raise SystemExit(f"Review changed Kotlin binding for {abi}")
             print(abi, "Kotlin SHA-256", expected)
 
-        output_prefix = "paired-chat-binding-" if paired else "lab-binding-"
-        output = Path(tempfile.mkdtemp(prefix=output_prefix, dir=audit))
-        shutil.copyfile(source, output / source.name)
-        if paired:
-            shutil.copyfile(library, output / library.name)
-            print(abi, "debug library SHA-256", hashlib.sha256(library.read_bytes()).hexdigest())
+        shutil.copyfile(source, bundle / source.name)
+        # Expose the directory only after all selected ABIs passed verification.
+        output = bundle.rename(audit / f"{name}-binding-{stage.name}")
         print("Verified Kotlin source", output.relative_to(ROOT) / source.name)
 
 
