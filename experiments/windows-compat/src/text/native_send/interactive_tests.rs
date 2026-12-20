@@ -2,7 +2,6 @@ use super::*;
 use std::pin::pin;
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Duration;
-use ts6_bindings::Update;
 use ts6_session::chat::{Membership, Peer};
 use ts6_session::control::{Context, Control, Error, Outcome};
 use ts6_session::ports::mock::{FakeClock, MockAudio, MockKey};
@@ -117,14 +116,17 @@ fn explicit_submissions_share_control_but_never_queue_or_replay() {
     ));
     assert!(pending_message(session.snapshot(), first.command));
 
-    // Supply a synthetic server result through the normal Control ingress.
-    session
-        .update(
-            first.command.context,
-            1,
-            Update::Ack(first.command.id, true),
-        )
-        .unwrap();
+    assert_eq!(
+        settle(&session, first.command, id(1), Receipt::Unknown),
+        Err(SendError::Unconfirmed)
+    );
+    assert!(pending_message(session.snapshot(), first.command));
+    assert_eq!(
+        settle(&session, first.command, id(1), Receipt::Accepted)
+            .unwrap()
+            .1,
+        Outcome::Accepted
+    );
     assert!(matches!(submit(id(5), "replay"), Err(SendError::SendUsed)));
     let (line, second) = submit(id(6), "second").unwrap();
     assert_eq!(line.as_str(), "sendtextmessage targetmode=2 msg=second");
@@ -134,6 +136,21 @@ fn explicit_submissions_share_control_but_never_queue_or_replay() {
     assert_eq!(view.attempts.len(), 2);
     assert_eq!(view.attempts[0].receipt.outcome, Outcome::Accepted);
     assert_eq!(view.attempts[1].receipt.outcome, Outcome::Pending);
+    assert_eq!(
+        settle(&session, first.command, id(2), Receipt::Accepted),
+        Err(SendError::Unconfirmed)
+    );
+    assert_eq!(
+        settle(
+            &session,
+            second.command,
+            id(2),
+            Receipt::Refused { code: None }
+        )
+        .unwrap()
+        .1,
+        Outcome::Denied
+    );
 }
 
 #[test]

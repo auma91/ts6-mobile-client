@@ -1,3 +1,4 @@
+use super::receipt::{Receipt, ReceiptTransport};
 use super::{
     Mode, Outbox, PermissionWatch, RoomConsent, Scope, SendError, Stop, check_room_roster,
     matches_room, pending_message, text_command,
@@ -10,7 +11,9 @@ use std::sync::Arc;
 use tokio::time::Instant;
 use ts6_bindings::{ReceiptId, Session};
 use ts6_session::chat::{self, Payload};
-use ts6_session::control::{Capability, Command, Evidence, Intent, SCHEMA, Target};
+use ts6_session::control::{
+    Capability, Command, Evidence, Intent, Outcome, SCHEMA, Target, Update,
+};
 use ts6_session::ports::{AudioSource, Clock, Transport};
 use tsclient_rs::Client;
 use zeroize::Zeroizing;
@@ -257,6 +260,7 @@ pub struct InteractiveChannelGrant {
 /// Serial channel sends on one admitted muted placement. The owner retains
 /// the original Session, Outbox and Chat feed, and retires grants on scope loss.
 pub struct InteractiveChannelSender<'a, T: Transport, A: AudioSource, C: Clock> {
+    receipts: ReceiptTransport<'a>,
     channel: ChannelHandoff<'a, T, A, C>,
     placement: &'a Placement<'a>,
     outbox: &'a Outbox,
@@ -282,6 +286,7 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> InteractiveChannelSender<'a, T,
             return Err(Stop::RoomChanged);
         }
         let sender = Self {
+            receipts: ReceiptTransport::install(placement.client()),
             channel: ChannelHandoff::bind(
                 placement.client(),
                 session,
@@ -307,15 +312,16 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> InteractiveChannelSender<'a, T,
     /// current verified membership publication. Clear approval on revocation,
     /// replacement, cancellation or loss of consent. Serialize these changes
     /// with dispatch and call outside Session and transport callbacks.
-    /// The receipt identifies SDK handoff only. Control owns acknowledgement
-    /// and holds its message slot while the receipt is pending. An attempted
-    /// enqueue consumes its request ID even if Control rejects admission.
+    /// Reserve the next Control update sequence for this serialized command.
+    /// Only a correlated server response settles a receipt. Never resubmit
+    /// uncertain sends. Server acceptance does not establish peer delivery.
     pub async fn send(
         &mut self,
         approval: InteractiveChannelGrant,
         text: &str,
+        update_sequence: NonZeroU64,
         active_grant: impl Fn() -> Option<InteractiveChannelGrant>,
-    ) -> Result<ReceiptId, SendError> {
+    ) -> Result<(ReceiptId, Outcome), SendError> {
         let channel = &self.channel;
         let scope = Scope {
             deadline: channel.scope.deadline.min(approval.expires_at),
@@ -350,17 +356,44 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> InteractiveChannelSender<'a, T,
         let polled = Cell::new(false);
         let send = async {
             polled.set(true);
-            scope.client.send_command_no_wait(line.as_str()).await
+            self.receipts.send(line).await
         };
         match scope.within(checked_send(check, send)).await {
-            Ok(Ok(Ok(()))) => Ok(ReceiptId {
-                context: grant.command.context,
-                request: grant.command.id,
-            }),
+            Ok(Ok(result)) => settle(channel.session, grant.command, update_sequence, result),
             Ok(Err(stop)) | Err(stop) if !polled.get() => Err(SendError::Stopped(stop)),
             _ => Err(SendError::Unconfirmed),
         }
     }
+}
+
+fn settle(
+    session: &Session<impl Transport, impl AudioSource, impl Clock>,
+    command: Command,
+    sequence: NonZeroU64,
+    receipt: Receipt,
+) -> Result<(ReceiptId, Outcome), SendError> {
+    let accepted = match receipt {
+        Receipt::Accepted => true,
+        Receipt::Refused { .. } => false,
+        Receipt::Unknown => return Err(SendError::Unconfirmed),
+    };
+    if !pending_message(session.snapshot(), command) {
+        return Err(SendError::Unconfirmed);
+    }
+    session
+        .update(
+            command.context,
+            sequence.get(),
+            Update::Ack(command.id, accepted),
+        )
+        .map_err(|_| SendError::Unconfirmed)?;
+    session
+        .recover()
+        .terminal_receipts
+        .iter()
+        .find(|r| r.command == command && matches!(r.outcome, Outcome::Accepted | Outcome::Denied))
+        .map(|r| (r.identity(), r.outcome))
+        .ok_or(SendError::Unconfirmed)
 }
 
 fn check_muted_channel(
