@@ -151,7 +151,7 @@ fn verified(wire: &Wire, candidate: Context) -> (Driver<&Wire, FakeClock>, Verif
     (driver, evidence)
 }
 
-fn verify(driver: &mut Driver<&Wire, FakeClock>, candidate: Context) -> VerifiedPeer {
+fn verify(driver: &mut Driver<&Wire, impl Clock>, candidate: Context) -> VerifiedPeer {
     driver.start(candidate, None).unwrap();
     assert!(matches!(driver.poll(), Some((_, Event::Resolved(_)))));
     driver.approve(candidate, endpoint()).unwrap();
@@ -244,6 +244,38 @@ fn a_competing_pin_publication_is_blocked_through_authentication_and_admission()
         first.contender.as_ref().unwrap().borrow_mut().checkpoint(),
         Ok(id(3))
     );
+}
+
+#[test]
+fn login_cannot_expire_a_foreign_driver_with_the_same_context() {
+    struct SetupClock<'a>(&'a Cell<u64>);
+    impl Clock for SetupClock<'_> {
+        fn now_ms(&self) -> u64 {
+            self.0.get()
+        }
+    }
+
+    let (mut owner, port) = pinned_owner();
+    owner.unlock_profile(scope(), pin()).unwrap();
+    let wire = wire(pin());
+    let candidate = Context::new(scope().server, scope().identity, id(1));
+    let (mut driver, peer) = verified(&wire, candidate);
+    let now = Cell::new(0);
+    let mut foreign = Driver::new(&wire, SetupClock(&now));
+    let foreign_peer = verify(&mut foreign, candidate);
+    now.set(ts6_session::transport::SETUP_TIMEOUT_MS);
+
+    let mut login = owner.connection_login(peer);
+    assert_eq!(login.authenticate(&mut foreign), Err(Failure::Stale));
+    assert_eq!(foreign.phase(), DriverPhase::Verified);
+    assert_eq!(port.0.borrow().lookups.get(), 1);
+    login.authenticate(&mut driver).unwrap();
+    assert_eq!(wire.authentications.get(), 1);
+
+    let mut own_login = owner.connection_login(foreign_peer);
+    assert_eq!(own_login.authenticate(&mut foreign), Err(Failure::Timeout));
+    assert_eq!(foreign.phase(), DriverPhase::Closed);
+    assert_eq!(port.0.borrow().lookups.get(), 2);
 }
 
 #[test]

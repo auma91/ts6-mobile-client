@@ -497,6 +497,10 @@ impl<P: CheckpointUnlockPort> CheckpointLogin<'_, P> {
         &mut self,
         driver: &mut Driver<B, C>,
     ) -> Result<(), Failure> {
+        // Driver::authenticate can expire a candidate before it asks for keys.
+        if !driver.matches_verified_peer(&self.peer) {
+            return Err(Failure::Stale);
+        }
         self.with_keys(KeyUse::Authentication, |context, keys| {
             driver.authenticate(context, keys)
         })?;
