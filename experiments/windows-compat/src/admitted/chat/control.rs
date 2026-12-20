@@ -31,7 +31,16 @@ struct PrivateChatIdentity {
 }
 
 impl PrivateChatIdentity {
-    fn proof(&self) -> Proof {
+    fn member(&self) -> Member<'_> {
+        Member {
+            slot: self.slot,
+            uid: &self.uid,
+        }
+    }
+}
+
+impl Member<'_> {
+    pub(super) fn proof(&self) -> Proof {
         Sha256::new()
             .chain_update(b"paired-native-chat-v1\0")
             .chain_update(self.slot.to_be_bytes())
@@ -40,7 +49,7 @@ impl PrivateChatIdentity {
             .into()
     }
 
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         (1..=i32::from(u16::MAX)).contains(&self.slot)
             && !self.uid.is_empty()
             && self.uid.len() <= 128
@@ -251,18 +260,24 @@ impl ChatOwner {
     }
 }
 
-async fn exchange(
+pub(crate) struct BoundPair {
+    local: PrivateChatIdentity,
+    peer: PrivateChatIdentity,
+}
+
+impl BoundPair {
+    pub(crate) fn peer(&self) -> Member<'_> {
+        self.peer.member()
+    }
+}
+
+pub(crate) async fn bind_pair(
     placement: &Placement<'_>,
-    handle: NonZeroU64,
-    side: PairSide,
     deadline: Instant,
     cancel: &AbortSignal,
-    Handshake {
-        identity,
-        peer,
-        ready,
-    }: Handshake,
-) -> Outcome {
+    identity: oneshot::Sender<Proof>,
+    peer: oneshot::Receiver<Proof>,
+) -> Result<BoundPair, ChatControlError> {
     running(cancel, deadline)?;
     if !placement.current_muted_loopback() {
         return Err(ChatControlError::Scope);
@@ -272,18 +287,18 @@ async fn exchange(
         uid: Zeroizing::new(client.uid()),
         slot: client.client_id(),
     };
-    if !local.valid() || !placement.current_muted_loopback() {
+    if !local.member().valid() || !placement.current_muted_loopback() {
         return Err(ChatControlError::Scope);
     }
     running(cancel, deadline)?;
     identity
-        .send(local.proof())
+        .send(local.member().proof())
         .map_err(|_| ChatControlError::Closed)?;
 
     let proof = before_binding(cancel, deadline, peer)
         .await?
         .map_err(|_| ChatControlError::Closed)?;
-    if proof == local.proof() {
+    if proof == local.member().proof() {
         return Err(ChatControlError::InvalidPeer);
     }
     let peer = before_binding(cancel, deadline, async {
@@ -302,10 +317,11 @@ async fn exchange(
                     slot: row.id,
                     uid: Zeroizing::new(uid),
                 };
-                if !peer.valid() || peer.uid == local.uid || peer.proof() != proof {
+                if !peer.member().valid() || peer.uid == local.uid || peer.member().proof() != proof
+                {
                     return Err(ChatControlError::InvalidPeer);
                 }
-                if muted_pair(placement, &local, &peer)? {
+                if muted_pair(placement, &local, &peer)?.is_some() {
                     return Ok(peer);
                 }
             }
@@ -314,25 +330,37 @@ async fn exchange(
     })
     .await??;
     running(cancel, deadline)?;
+    Ok(BoundPair { local, peer })
+}
 
+async fn exchange(
+    placement: &Placement<'_>,
+    handle: NonZeroU64,
+    side: PairSide,
+    deadline: Instant,
+    cancel: &AbortSignal,
+    Handshake {
+        identity,
+        peer,
+        ready,
+    }: Handshake,
+) -> Outcome {
+    let bound = bind_pair(placement, deadline, cancel, identity, peer).await?;
     let expected = match side {
         PairSide::Android => CHALLENGE,
         PairSide::Windows => REPLY,
     };
-    let (local, peer) = (&local, &peer);
+    let (local, peer) = (&bound.local, &bound.peer);
     let pair = ChatPair {
         side,
-        peer: Member {
-            slot: peer.slot,
-            uid: peer.uid.as_str(),
-        },
+        peer: bound.peer(),
         deadline,
         cancel: cancel.clone(),
     };
     let mut run = pin!(
         pair.run(placement, handle, async move |snapshot, peer_handle| {
             let check_mute = || match muted_pair(placement, local, peer) {
-                Ok(true) => Ok(()),
+                Ok(Some(_)) => Ok(()),
                 _ => Err(Stop::RoomChanged),
             };
             check_mute()?;
@@ -407,7 +435,7 @@ fn muted_pair(
     placement: &Placement<'_>,
     local: &PrivateChatIdentity,
     peer: &PrivateChatIdentity,
-) -> Result<bool, ChatControlError> {
+) -> Result<Option<u64>, ChatControlError> {
     let client = placement.client();
     let revision = client.view_revision();
     if !placement.current_muted_loopback() {
@@ -441,7 +469,7 @@ fn muted_pair(
     if !placement.current_muted_loopback() || !allowed {
         return Err(ChatControlError::Scope);
     }
-    Ok(complete && client.view_revision() == revision)
+    Ok((complete && client.view_revision() == revision).then_some(revision))
 }
 
 #[cfg(test)]
@@ -533,11 +561,11 @@ mod tests {
             uid: Zeroizing::new("synthetic".into()),
             slot: 2,
         };
-        let expected = peer.proof();
+        let expected = peer.member().proof();
         peer.slot = 3;
-        assert_ne!(expected, peer.proof());
+        assert_ne!(expected, peer.member().proof());
         peer.slot = 2;
         peer.uid.push('X');
-        assert_ne!(expected, peer.proof());
+        assert_ne!(expected, peer.member().proof());
     }
 }
