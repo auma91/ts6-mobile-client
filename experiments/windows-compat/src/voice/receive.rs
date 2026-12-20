@@ -1,5 +1,6 @@
 use super::{
-    GeneratedPtt, NativeVoiceBridge, ObservationError, PairedSpeechConsent, Route, is_recent,
+    GeneratedPtt, NativeVoiceBridge, ObservationError, PairGate, PairedSpeechConsent, Route,
+    is_recent,
 };
 use crate::lab_policy::Placement;
 use std::time::Instant;
@@ -8,6 +9,21 @@ use ts6_codec_probe::track::Receiver;
 use ts6_session::ports::{Clock, Transport};
 use zeroize::Zeroizing;
 
+// A stale argument must never revoke a different press. Once ownership
+// matches, any observation failure still retires the shared grant.
+fn observe_owned<T>(
+    owner: &PairGate,
+    press: &PairGate,
+    consent: &PairGate,
+    operation: impl FnOnce() -> Result<T, ObservationError>,
+    revoke: impl FnOnce(),
+) -> Result<T, ObservationError> {
+    if !std::ptr::eq(owner, press) || !std::ptr::eq(owner, consent) {
+        return Err(ObservationError::Invalidated);
+    }
+    operation().inspect_err(|_| revoke())
+}
+
 impl<'client> NativeVoiceBridge<'client> {
     /// Observe the other fixture from the same Session and gate as this press.
     pub(super) fn register_generated(
@@ -15,23 +31,28 @@ impl<'client> NativeVoiceBridge<'client> {
         ptt: &GeneratedPtt<'_, impl Transport, impl Clock, impl Clock>,
         consent: &PairedSpeechConsent<'_>,
     ) -> Result<Self, ObservationError> {
-        (|| {
-            if !placement.owns_speech_dispatch() || !consent.gate.admit() {
-                return Err(ObservationError::Invalidated);
-            }
-            let session = ptt.session_for_receive(consent.gate)?;
-            let bridge = Self::register_scoped(
-                placement.client(),
-                session,
-                consent.speaker,
-                Route::Channel,
-                ptt.gate().clone(),
-            )
-            .ok_or(ObservationError::Invalidated)?;
-            bridge.check_speech_scope(session, placement, consent, ptt.project)?;
-            Ok(bridge)
-        })()
-        .inspect_err(|_| consent.gate.revoke())
+        observe_owned(
+            consent.gate,
+            ptt.gate(),
+            consent.gate,
+            || {
+                if !placement.owns_speech_dispatch() || !consent.gate.admit() {
+                    return Err(ObservationError::Invalidated);
+                }
+                let session = ptt.session_for_receive(consent.gate)?;
+                let bridge = Self::register_scoped(
+                    placement.client(),
+                    session,
+                    consent.speaker,
+                    Route::Channel,
+                    ptt.gate().clone(),
+                )
+                .ok_or(ObservationError::Invalidated)?;
+                bridge.check_speech_scope(session, placement, consent, ptt.project)?;
+                Ok(bridge)
+            },
+            || consent.gate.revoke(),
+        )
     }
 
     /// Poll one SDK observation and hand off PCM decoded from the locally
@@ -46,40 +67,68 @@ impl<'client> NativeVoiceBridge<'client> {
         consent: &PairedSpeechConsent<'_>,
         reference: &mut Receiver,
     ) -> Result<Option<Zeroizing<PcmFrame>>, ObservationError> {
-        let result = (|| {
-            let session = ptt.session_for_receive(consent.gate)?;
-            self.check_speech_scope(session, placement, consent, ptt.project)?;
-            let packet = self.try_recv_checked(session)?;
-            let pcm = if let Some(packet) = &packet {
-                let speech = packet.speech().map_err(|_| ObservationError::Dropped)?;
-                let Speech::Audio(frame) = speech else {
-                    return Err(ObservationError::Dropped);
-                };
-                let pcm = reference
-                    .observe(frame.as_bytes(), packet.sequence, packet.received_at)
-                    .ok_or(ObservationError::Dropped)?;
-                let pcm = Zeroizing::new(pcm);
-
+        observe_owned(
+            &self.0.state.gate,
+            ptt.gate(),
+            consent.gate,
+            || {
+                let session = ptt.session_for_receive(consent.gate)?;
                 self.check_speech_scope(session, placement, consent, ptt.project)?;
-                if !is_recent(packet.received_at) {
-                    return Err(ObservationError::Dropped);
-                }
-                Some(pcm)
-            } else {
-                None
-            };
+                let packet = self.try_recv_checked(session)?;
+                let pcm = if let Some(packet) = &packet {
+                    let speech = packet.speech().map_err(|_| ObservationError::Dropped)?;
+                    let Speech::Audio(frame) = speech else {
+                        return Err(ObservationError::Dropped);
+                    };
+                    let pcm = reference
+                        .observe(frame.as_bytes(), packet.sequence, packet.received_at)
+                        .ok_or(ObservationError::Dropped)?;
+                    let pcm = Zeroizing::new(pcm);
 
-            // The PCM stays local to this call until handoff wins against
-            // cancellation or an observer callback reporting loss.
-            ptt.session_for_receive(consent.gate)?;
-            if Instant::now() >= consent.speaker.deadline || !consent.gate.admit() {
-                return Err(ObservationError::Invalidated);
-            }
-            Ok(pcm)
-        })();
-        if result.is_err() {
-            self.revoke();
-        }
-        result
+                    self.check_speech_scope(session, placement, consent, ptt.project)?;
+                    if !is_recent(packet.received_at) {
+                        return Err(ObservationError::Dropped);
+                    }
+                    Some(pcm)
+                } else {
+                    None
+                };
+
+                // The PCM stays local to this call until handoff wins against
+                // cancellation or an observer callback reporting loss.
+                ptt.session_for_receive(consent.gate)?;
+                if Instant::now() >= consent.speaker.deadline || !consent.gate.admit() {
+                    return Err(ObservationError::Invalidated);
+                }
+                Ok(pcm)
+            },
+            || self.revoke(),
+        )
     }
+}
+
+#[test]
+fn foreign_press_or_consent_cannot_retire_receiver() {
+    let owner = PairGate::default();
+    let other = PairGate::default();
+    for (press, consent) in [(&other, &owner), (&owner, &other), (&other, &other)] {
+        let result = observe_owned::<()>(
+            &owner,
+            press,
+            consent,
+            || panic!("foreign observation"),
+            || owner.revoke(),
+        );
+        assert_eq!(result, Err(ObservationError::Invalidated));
+        assert!(owner.admit() && other.admit());
+    }
+    let result = observe_owned::<()>(
+        &owner,
+        &owner,
+        &owner,
+        || Err(ObservationError::Dropped),
+        || owner.revoke(),
+    );
+    assert_eq!(result, Err(ObservationError::Dropped));
+    assert!(!owner.admit() && other.admit());
 }
