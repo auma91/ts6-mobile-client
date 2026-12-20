@@ -68,7 +68,7 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> RetainedChannelReceiver<'a, T, 
         );
         active
             .client
-            .use_event_middleware(vec![Box::new(Hook(Arc::downgrade(&inbox.ingress)))]);
+            .use_event_middleware(vec![Box::new(Hook::new(&inbox.ingress))]);
         Ok(Self {
             active,
             session,
@@ -205,9 +205,6 @@ impl Ingress {
     fn observe(&self, event: &Event) {
         match event {
             Event::TextMessage(message) => self.offer(message),
-            // Revoke before dispatch can resume a pending send. The separate
-            // SDK listener may run later without advancing the view revision.
-            Event::OwnPermissionsChanged => self.cancel.withdraw(),
             Event::ViewChanged(view) if view.revision != self.revision => {
                 self.stop(Stop::RoomChanged);
             }
@@ -252,7 +249,20 @@ impl Ingress {
     }
 }
 
-struct Hook(Weak<Ingress>);
+struct Hook {
+    ingress: Weak<Ingress>,
+    withdraw: Handler,
+}
+
+impl Hook {
+    fn new(ingress: &Arc<Ingress>) -> Self {
+        Self {
+            ingress: Arc::downgrade(ingress),
+            withdraw: ingress.cancel.listener(),
+        }
+    }
+}
+
 type Handler = Arc<dyn Fn(Event) + Send + Sync>;
 
 impl EventMiddleware for Hook {
@@ -260,9 +270,14 @@ impl EventMiddleware for Hook {
         // SDK text and permission handlers run in separate spawned tasks. The
         // event middleware sees both in dispatch order without calling SDK or
         // Session methods from the hook.
-        let ingress = self.0.clone();
+        let ingress = self.ingress.clone();
+        // The inbox can retire before a pending send. Watch permission
+        // withdrawal independently, using only weak grant references.
+        let withdraw = self.withdraw.clone();
         Arc::new(move |event| {
-            if let Some(ingress) = ingress.upgrade() {
+            if matches!(event, Event::OwnPermissionsChanged) {
+                withdraw(Event::OwnPermissionsChanged);
+            } else if let Some(ingress) = ingress.upgrade() {
                 ingress.observe(&event);
             }
             next(event);
@@ -463,12 +478,30 @@ mod tests {
     fn dispatch_revokes_the_shared_sender_before_the_sdk_listener_runs() {
         let (_session, inbox) = fixture();
         let sender = inbox.ingress.cancel.clone();
-        let hook = Hook(Arc::downgrade(&inbox.ingress)).wrap(Arc::new(move |_| {
+        let hook = Hook::new(&inbox.ingress).wrap(Arc::new(move |_| {
             assert_eq!(sender.check(), Err(Stop::Permission));
         }));
         assert_eq!(inbox.ingress.check(), Ok(()));
         hook(Event::OwnPermissionsChanged);
         assert_eq!(inbox.ingress.check(), Err(Stop::Permission));
+    }
+
+    #[test]
+    fn withdrawal_after_overflow_still_precedes_sender_dispatch() {
+        let (_session, inbox) = fixture();
+        let sender = inbox.ingress.cancel.clone();
+        let hook = Hook::new(&inbox.ingress);
+        for _ in 0..=CAPACITY {
+            inbox.ingress.observe(&text(2, "peer", "queued"));
+        }
+        assert_eq!(inbox.ingress.check(), Err(Stop::ReceiveClosed));
+        drop(inbox);
+        assert!(hook.ingress.upgrade().is_none());
+        assert_eq!(sender.check(), Ok(()));
+        let dispatch = hook.wrap(Arc::new(move |_| {
+            assert_eq!(sender.check(), Err(Stop::Permission));
+        }));
+        dispatch(Event::OwnPermissionsChanged);
     }
 
     #[test]
@@ -485,7 +518,7 @@ mod tests {
     #[test]
     fn delivers_two_distinct_messages_through_one_hook() {
         let (session, mut inbox) = fixture();
-        let hook = Hook(Arc::downgrade(&inbox.ingress)).wrap(Arc::new(drop));
+        let hook = Hook::new(&inbox.ingress).wrap(Arc::new(drop));
         hook(text(1, "local", "echo"));
         hook(text(2, "peer", "first"));
         assert_eq!(inbox.project(&session, SECOND, || Ok(())), Ok(true));
@@ -517,7 +550,7 @@ mod tests {
     fn invalidation_rejects_queued_delivery() {
         for stop in [Stop::RoomChanged, Stop::Permission, Stop::ReceiveClosed] {
             let (session, mut inbox) = fixture();
-            let hook = Hook(Arc::downgrade(&inbox.ingress)).wrap(Arc::new(drop));
+            let hook = Hook::new(&inbox.ingress).wrap(Arc::new(drop));
             hook(text(2, "peer", "queued"));
             match stop {
                 Stop::RoomChanged => install_roster(&session, SECOND),
