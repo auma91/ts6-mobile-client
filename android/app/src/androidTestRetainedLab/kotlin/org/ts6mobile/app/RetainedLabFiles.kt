@@ -166,29 +166,41 @@ internal class RetainedLabFiles private constructor(
         closed = true
         next = inputs.size
         val interrupted = Thread.interrupted()
+        var firstFailure: Throwable? = null
+
+        fun attempt(operation: () -> Unit) {
+            try {
+                operation()
+            } catch (failure: Throwable) {
+                val reported = when (failure) {
+                    is IOException, is ErrnoException -> IllegalStateException("Retained lab input cleanup failed")
+                    else -> failure
+                }
+                val first = firstFailure
+                if (first == null) firstFailure = reported
+                else if (first !== reported) first.addSuppressed(reported)
+            }
+        }
+
         try {
-            var clean = true
             if (directory != null) {
                 for (name in inputs) {
-                    try {
-                        directory.deleteIfExists(name) { beforeOperation(InputOperation.CLEANUP) }
-                    } catch (_: IOException) {
-                        clean = false
-                    }
+                    attempt { beforeOperation(InputOperation.CLEANUP) }
+                    attempt { directory.deleteIfExists(name) }
                 }
             }
-            check(clean) { "Retained lab input cleanup failed" }
         } finally {
             try {
                 try {
-                    directory?.close()
+                    attempt { directory?.close() }
                 } finally {
-                    root?.close()
+                    attempt { root?.close() }
                 }
             } finally {
                 if (interrupted) Thread.currentThread().interrupt()
             }
         }
+        firstFailure?.let { throw it }
     }
 
     private fun isCancelled(): Boolean = cancelled() || Thread.currentThread().isInterrupted

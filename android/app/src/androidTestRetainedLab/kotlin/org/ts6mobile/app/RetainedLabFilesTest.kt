@@ -258,6 +258,45 @@ class RetainedLabFilesTest {
     }
 
     @Test
+    fun closeCleansBothAndPreservesFirstCallbackFailure() = fixture { root ->
+        val nonce = "a".repeat(32)
+        val run = Files.createDirectory(root.resolve("retained-$nonce"))
+        val marker = root.resolve(".retained-$nonce.claimed")
+        val first = Files.write(run.resolve("retained-first.bin"), record("first"))
+        val rejoin = Files.write(run.resolve("retained-rejoin.bin"), record("rejoin"))
+        val firstFailure = IllegalStateException("first cleanup callback")
+        val laterFailure = IllegalStateException("later cleanup callback")
+        var callbacks = 0
+        checkNotNull(RetainedLabFiles.claim(root, nonce, beforeOperation = {
+            assertEquals(InputOperation.CLEANUP, it)
+            throw if (++callbacks == 1) firstFailure else laterFailure
+        })).use { owner ->
+            val failure = assertThrows(IllegalStateException::class.java) { owner.close() }
+            assertTrue(failure === firstFailure)
+            assertEquals(listOf(laterFailure), failure.suppressed.toList())
+        }
+        assertEquals(2, callbacks)
+        assertGone(first, rejoin)
+        assertTrue(Files.isRegularFile(marker, NOFOLLOW_LINKS) && Files.size(marker) == 0L)
+    }
+
+    @Test
+    fun closeReportsNonemptySlotAndStillDeletesOtherRecord() = fixture { root ->
+        val first = Files.createDirectory(root.resolve("retained-first.bin"))
+        val unrelated = record("unrelated")
+        val child = Files.write(first.resolve("unrelated"), unrelated)
+        val rejoin = Files.write(root.resolve("retained-rejoin.bin"), record("rejoin"))
+        RetainedLabFiles.forSyntheticFixture(root).use { files ->
+            val failure = assertThrows(IllegalStateException::class.java) { files.close() }
+            assertEquals("Retained lab input cleanup failed", failure.message)
+            assertNull(failure.cause)
+        }
+        assertTrue(Files.isDirectory(first, NOFOLLOW_LINKS))
+        assertTrue(Files.readAllBytes(child).contentEquals(unrelated))
+        assertTrue(Files.notExists(rejoin, NOFOLLOW_LINKS))
+    }
+
+    @Test
     fun closeBeforeDemandCleansBothAndPreventsLaterConsumption() = fixture { root ->
         val first = Files.write(root.resolve("retained-first.bin"), record("first"))
         val rejoin = Files.write(root.resolve("retained-rejoin.bin"), record("rejoin"))
