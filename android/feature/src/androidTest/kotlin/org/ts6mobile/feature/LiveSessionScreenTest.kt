@@ -9,16 +9,21 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
@@ -99,7 +104,7 @@ class LiveSessionScreenTest {
         val child = compose.onNode(
             hasText("Side room") and hasText("Current channel") and
                 SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Inside Atrium"),
-        ).assertIsDisplayed()
+        ).assertIsDisplayed().assertHasNoClickAction()
         assertTrue(child.getUnclippedBoundsInRoot().left > parent.getUnclippedBoundsInRoot().left)
 
         val self = hasText("Sample listener") and hasText("You")
@@ -118,6 +123,81 @@ class LiveSessionScreenTest {
         assertTreeHidden()
         stop.performClick()
         assertEquals(2, compose.runOnIdle { disconnectRequests })
+    }
+
+    @Test
+    fun optInChannelSelectionRequiresATapAndKeepsStopUsable() {
+        val eligible = tree.first()
+        val decoyChannel = tree[1]
+        val selectableChannel = mutableStateOf<LiveChannelSelection?>(LiveChannelSelection(eligible.id))
+        val selectedChannels = mutableListOf<Long>()
+        var connectRequests = 0
+        var stopRequests = 0
+        val snapshot = LiveSessionState(LinkPhase.Connected, tree, muted = true)
+        compose.setContent {
+            LiveSessionScreen(
+                state = snapshot,
+                onConnect = { connectRequests++ },
+                onDisconnect = { stopRequests++ },
+                modifier = Modifier,
+                selectableChannel = { selectableChannel.value },
+                onChannelSelected = { selectedChannels.add(it) },
+            )
+        }
+
+        val list = compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex))
+        val decoy = hasText(decoyChannel.name)
+        list.performScrollToNode(decoy)
+        compose.onNode(decoy).assertIsDisplayed().assertHasNoClickAction().performTouchInput { click() }
+
+        val action = hasText(eligible.name) and hasTestTag("live-selectable-channel")
+        list.performScrollToNode(action)
+        val eligibleRow = compose.onNode(action).assertIsDisplayed().assertHasClickAction()
+        assertEquals(emptyList<Long>(), compose.runOnIdle { selectedChannels.toList() })
+        eligibleRow.performTouchInput { click() }
+
+        list.performScrollToNode(hasTestTag("live-location"))
+        compose.onNodeWithText("Atrium \u203A Side room").assertIsDisplayed()
+        val current = hasText("Side room") and hasText("Current channel")
+        list.performScrollToNode(current)
+        compose.onNode(current).assertIsDisplayed().assertHasNoClickAction()
+        val self = hasText("Sample listener") and hasText("You") and hasTestTag("live-self")
+        list.performScrollToNode(self)
+        compose.onNode(self).assertIsDisplayed()
+
+        assertEquals(listOf(eligible.id), compose.runOnIdle { selectedChannels.toList() })
+        assertEquals(0, compose.runOnIdle { connectRequests })
+        assertEquals(0, compose.runOnIdle { stopRequests })
+
+        list.performScrollToNode(action)
+        val staleClick = checkNotNull(eligibleRow.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+        compose.runOnIdle {
+            selectableChannel.value = LiveChannelSelection(eligible.id)
+            staleClick()
+            assertEquals(listOf(eligible.id), selectedChannels)
+        }
+        eligibleRow.assertHasClickAction().performClick()
+        val expectedSelections = listOf(eligible.id, eligible.id)
+        assertEquals(expectedSelections, compose.runOnIdle { selectedChannels.toList() })
+
+        val replacementClick = checkNotNull(eligibleRow.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+        compose.runOnIdle {
+            selectableChannel.value = null
+            replacementClick()
+            assertEquals(expectedSelections, selectedChannels)
+
+            selectableChannel.value = LiveChannelSelection(decoyChannel.id)
+            replacementClick()
+            assertEquals(expectedSelections, selectedChannels)
+            selectableChannel.value = null
+        }
+        val revoked = hasText(eligible.name)
+        list.performScrollToNode(revoked)
+        compose.onNode(revoked).assertIsDisplayed().assertHasNoClickAction().performTouchInput { click() }
+        compose.onNodeWithText("Stop connection").assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
+        assertEquals(expectedSelections, compose.runOnIdle { selectedChannels.toList() })
+        assertEquals(0, compose.runOnIdle { connectRequests })
+        assertEquals(1, compose.runOnIdle { stopRequests })
     }
 
     private fun assertTreeHidden() {
