@@ -32,6 +32,8 @@ use zeroize::Zeroizing;
 mod chat;
 mod retained;
 pub use retained::RetainedAttempt;
+#[cfg(feature = "retained-ffi")]
+pub use retained::RetainedUpdate;
 
 pub struct LocalProfile {
     pub port: NonZeroU16,
@@ -261,14 +263,27 @@ impl LocalInput {
 
     /// Consume once, including on rejection. The caller must wipe its own copy.
     pub fn open_muted(&self) -> Option<Arc<Attempt>> {
+        Attempt::open_on(LocalRoute::FFI, self.consume_profile()?).map(Arc::new)
+    }
+}
+
+#[cfg(feature = "retained-ffi")]
+#[uniffi::export]
+impl LocalInput {
+    /// Consume once, including on rejection. The caller must wipe its own copy.
+    pub fn open_retained(&self) -> Option<Arc<RetainedAttempt>> {
+        RetainedAttempt::open_on(LocalRoute::FFI, self.consume_profile()?).map(Arc::new)
+    }
+}
+
+#[cfg(feature = "local-ffi")]
+impl LocalInput {
+    fn consume_profile(&self) -> Option<LocalProfile> {
         let input = self.bytes.lock().ok()?.take()?;
         if input.len() != self.length {
             return None;
         }
-        let route = LocalRoute::FFI;
-        let profile = LocalProfile::parse_for(route, &input)?;
-        drop(input);
-        Attempt::open_on(route, profile).map(Arc::new)
+        LocalProfile::parse_for(LocalRoute::FFI, &input)
     }
 }
 
@@ -465,6 +480,47 @@ mod tests {
         let record = new_local_input(2).unwrap();
         assert!(!record.append_byte(1, 42));
         assert!(!record.append_byte(0, 42));
+    }
+
+    #[cfg(feature = "retained-ffi")]
+    #[test]
+    fn binding_open_methods_share_single_consumption() {
+        let record = |fields: &str| {
+            let input = format!(
+                "{}muted-native-owner-v1\n{fields}",
+                LocalRoute::FFI.header()
+            );
+            let record = new_local_input(input.len() as i32).unwrap();
+            for (index, byte) in input.bytes().enumerate() {
+                assert!(record.append_byte(index as i32, byte as i8));
+            }
+            record
+        };
+
+        // Exercise the successful parse without handing the profile to the SDK.
+        let valid = record("synthetic\n1\n9987\nfixture");
+        assert_eq!(valid.consume_profile().unwrap().port.get(), 9987);
+        assert!(valid.open_muted().is_none());
+        assert!(valid.open_retained().is_none());
+
+        // The address fails parsing. The empty password fails owner validation.
+        for fields in [
+            "synthetic\n1\n127.0.0.1:9987\nfixture",
+            "synthetic\n1\n9987\n",
+        ] {
+            for retained_first in [false, true] {
+                let input = record(fields);
+                if retained_first {
+                    assert!(input.open_retained().is_none());
+                } else {
+                    assert!(input.open_muted().is_none());
+                }
+                assert!(input.bytes.lock().unwrap().is_none());
+                assert!(!input.append_byte(0, 0));
+                assert!(input.open_muted().is_none());
+                assert!(input.open_retained().is_none());
+            }
+        }
     }
 
     #[test]
