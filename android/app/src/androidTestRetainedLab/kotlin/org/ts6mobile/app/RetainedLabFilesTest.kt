@@ -1,0 +1,181 @@
+package org.ts6mobile.app
+
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class RetainedLabFilesTest {
+    @Test
+    fun consumesInOrderOnDemandAndNeverReplays() = fixture { root ->
+        val first = root.resolve("retained-first.bin")
+        val rejoin = root.resolve("retained-rejoin.bin")
+        val initial = record("first")
+        val next = record("rejoin").copyOf(1280)
+        Files.write(first, initial)
+        Files.write(rejoin, next)
+        RetainedLabFiles.forSyntheticFixture(root).use { files ->
+            assertTrue(Files.exists(first) && Files.exists(rejoin))
+            assertRecord(initial, files.takeRecord())
+            assertTrue(Files.notExists(first) && Files.exists(rejoin))
+            Files.write(first, initial)
+            assertRecord(next, files.takeRecord())
+            assertTrue(Files.notExists(rejoin))
+            Files.write(rejoin, next)
+            assertNull(files.takeRecord())
+        }
+        assertGone(first, rejoin)
+    }
+
+    @Test
+    fun missingFirstDiscardsRejoinAndRetiresSupplier() = fixture { root ->
+        val first = root.resolve("retained-first.bin")
+        val rejoin = Files.write(root.resolve("retained-rejoin.bin"), record("rejoin"))
+        RetainedLabFiles.forSyntheticFixture(root).use { files ->
+            assertNull(files.takeRecord())
+            assertGone(first, rejoin)
+            Files.write(first, record("late"))
+            assertNull(files.takeRecord())
+        }
+        assertGone(first, rejoin)
+    }
+
+    @Test
+    fun missingRejoinDiscardsARecreatedFirst() = fixture { root ->
+        val initial = record("first")
+        val first = Files.write(root.resolve("retained-first.bin"), initial)
+        val rejoin = Files.write(root.resolve("retained-rejoin.bin"), record("rejoin"))
+        RetainedLabFiles.forSyntheticFixture(root).use { files ->
+            assertRecord(initial, files.takeRecord())
+            Files.delete(rejoin)
+            Files.write(first, initial)
+            assertNull(files.takeRecord())
+            assertGone(first, rejoin)
+        }
+    }
+
+    @Test
+    fun rejectsInvalidLengthsAndFramingAndCleansBothFiles() = fixture { root ->
+        val first = root.resolve("retained-first.bin")
+        val rejoin = root.resolve("retained-rejoin.bin")
+        val valid = record("sample")
+        val invalid = listOf(
+            ByteArray(0),
+            valid.copyOf(1),
+            "emulator-host-only-v1\nmuted-native-owner-v1\n".encodeToByteArray(),
+            valid.copyOf(1281),
+            valid.copyOf().also { it[0] = 'X'.code.toByte() },
+            valid.copyOf().also { it["emulator-host-only-v1\n".length] = 'X'.code.toByte() },
+            "emulator-host-only-v1\r\nmuted-native-owner-v1\nsample\n1\n9987\nfixture".encodeToByteArray(),
+        )
+        for (bytes in invalid) {
+            Files.write(first, bytes)
+            Files.write(rejoin, valid)
+            RetainedLabFiles.forSyntheticFixture(root).use { files ->
+                assertNull(files.takeRecord())
+                assertGone(first, rejoin)
+            }
+        }
+    }
+
+    @Test
+    fun rejectsDirectoryInputAndDiscardsRejoin() = fixture { root ->
+        val first = Files.createDirectory(root.resolve("retained-first.bin"))
+        val rejoin = Files.write(root.resolve("retained-rejoin.bin"), record("rejoin"))
+        RetainedLabFiles.forSyntheticFixture(root).use { files ->
+            assertNull(files.takeRecord())
+            assertGone(first, rejoin)
+        }
+    }
+
+    @Test
+    fun removesInputSymlinkWithoutTouchingItsTarget() = fixture { root ->
+        val valid = record("outside")
+        val target = Files.write(root.resolve("unrelated"), valid)
+        val first = Files.createSymbolicLink(root.resolve("retained-first.bin"), target)
+        val rejoin = Files.write(root.resolve("retained-rejoin.bin"), record("rejoin"))
+        RetainedLabFiles.forSyntheticFixture(root).use { files ->
+            assertNull(files.takeRecord())
+            assertGone(first, rejoin)
+        }
+        assertTrue(Files.readAllBytes(target).contentEquals(valid))
+    }
+
+    @Test
+    fun refusesSymlinkDirectoryForReadAndCleanup() = fixture { root ->
+        val outside = Files.createDirectory(root.resolve("outside"))
+        val initial = record("first")
+        val next = record("rejoin")
+        val first = Files.write(outside.resolve("retained-first.bin"), initial)
+        val rejoin = Files.write(outside.resolve("retained-rejoin.bin"), next)
+        val link = Files.createSymbolicLink(root.resolve("linked-input-directory"), outside)
+        RetainedLabFiles.forSyntheticFixture(link).use { files -> assertNull(files.takeRecord()) }
+        assertTrue(Files.isSymbolicLink(link))
+        assertTrue(Files.readAllBytes(first).contentEquals(initial))
+        assertTrue(Files.readAllBytes(rejoin).contentEquals(next))
+    }
+
+    @Test
+    fun interruptedDemandCleansBothAndPreservesInterrupt() = fixture { root ->
+        val first = Files.write(root.resolve("retained-first.bin"), record("first"))
+        val rejoin = Files.write(root.resolve("retained-rejoin.bin"), record("rejoin"))
+        RetainedLabFiles.forSyntheticFixture(root).use { files ->
+            Thread.currentThread().interrupt()
+            try {
+                assertNull(files.takeRecord())
+                assertTrue(Thread.currentThread().isInterrupted)
+            } finally {
+                Thread.interrupted()
+            }
+            assertGone(first, rejoin)
+        }
+    }
+
+    @Test
+    fun closeBeforeDemandCleansBothAndPreventsLaterConsumption() = fixture { root ->
+        val first = Files.write(root.resolve("retained-first.bin"), record("first"))
+        val rejoin = Files.write(root.resolve("retained-rejoin.bin"), record("rejoin"))
+        RetainedLabFiles.forSyntheticFixture(root).use { files ->
+            files.close()
+            assertGone(first, rejoin)
+            Files.write(first, record("late"))
+            assertNull(files.takeRecord())
+        }
+        assertGone(first, rejoin)
+    }
+
+    private fun record(label: String) = "emulator-host-only-v1\nmuted-native-owner-v1\n$label\n1\n9987\nfixture"
+        .encodeToByteArray()
+
+    private fun assertRecord(expected: ByteArray, actual: ByteArray?) {
+        val bytes = checkNotNull(actual)
+        try {
+            assertTrue(bytes.contentEquals(expected))
+        } finally {
+            bytes.fill(0)
+        }
+    }
+
+    private fun assertGone(first: Path, rejoin: Path) {
+        assertTrue(Files.notExists(first, NOFOLLOW_LINKS))
+        assertTrue(Files.notExists(rejoin, NOFOLLOW_LINKS))
+    }
+
+    private fun fixture(check: (Path) -> Unit) {
+        val cache = InstrumentationRegistry.getInstrumentation().targetContext.cacheDir.toPath()
+        val root = Files.createTempDirectory(cache, "retained-lab-fixture-")
+        try {
+            check(root)
+        } finally {
+            Files.walk(root).use { paths ->
+                paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+            }
+        }
+    }
+}
