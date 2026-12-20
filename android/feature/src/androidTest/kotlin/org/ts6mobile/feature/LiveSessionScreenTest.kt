@@ -129,7 +129,7 @@ class LiveSessionScreenTest {
     fun optInChannelSelectionRequiresATapAndKeepsStopUsable() {
         val eligible = tree.first()
         val decoyChannel = tree[1]
-        val selectableChannel = mutableStateOf<Long?>(eligible.id)
+        val selectableChannel = mutableStateOf<LiveChannelSelection?>(LiveChannelSelection(eligible.id))
         val selectedChannels = mutableListOf<Long>()
         var connectRequests = 0
         var stopRequests = 0
@@ -168,24 +168,34 @@ class LiveSessionScreenTest {
         assertEquals(listOf(eligible.id), compose.runOnIdle { selectedChannels.toList() })
         assertEquals(0, compose.runOnIdle { connectRequests })
         assertEquals(0, compose.runOnIdle { stopRequests })
-        compose.onNodeWithText("Stop connection").assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
 
         list.performScrollToNode(action)
         val staleClick = checkNotNull(eligibleRow.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
         compose.runOnIdle {
-            selectableChannel.value = null
+            selectableChannel.value = LiveChannelSelection(eligible.id)
             staleClick()
             assertEquals(listOf(eligible.id), selectedChannels)
+        }
+        eligibleRow.assertHasClickAction().performClick()
+        val expectedSelections = listOf(eligible.id, eligible.id)
+        assertEquals(expectedSelections, compose.runOnIdle { selectedChannels.toList() })
 
-            selectableChannel.value = decoyChannel.id
-            staleClick()
-            assertEquals(listOf(eligible.id), selectedChannels)
+        val replacementClick = checkNotNull(eligibleRow.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+        compose.runOnIdle {
+            selectableChannel.value = null
+            replacementClick()
+            assertEquals(expectedSelections, selectedChannels)
+
+            selectableChannel.value = LiveChannelSelection(decoyChannel.id)
+            replacementClick()
+            assertEquals(expectedSelections, selectedChannels)
             selectableChannel.value = null
         }
         val revoked = hasText(eligible.name)
         list.performScrollToNode(revoked)
         compose.onNode(revoked).assertIsDisplayed().assertHasNoClickAction().performTouchInput { click() }
-        assertEquals(listOf(eligible.id), compose.runOnIdle { selectedChannels.toList() })
+        compose.onNodeWithText("Stop connection").assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
+        assertEquals(expectedSelections, compose.runOnIdle { selectedChannels.toList() })
         assertEquals(0, compose.runOnIdle { connectRequests })
         assertEquals(1, compose.runOnIdle { stopRequests })
     }

@@ -54,6 +54,9 @@ import androidx.compose.ui.unit.dp
 
 internal const val LiveSearchEditorTag = "live-search-editor"
 
+/** One continuous grant to select [channel] in the current session. */
+class LiveChannelSelection(val channel: Long)
+
 /** Renders a session snapshot and forwards connection actions to the caller. */
 @Composable
 fun LiveSessionScreen(
@@ -64,9 +67,10 @@ fun LiveSessionScreen(
 ) = LiveSessionScreen(state, onConnect, onDisconnect, modifier, selectableChannel = { null }, onChannelSelected = {})
 
 /**
- * [selectableChannel] must read current session authority and return the eligible channel ID or null.
- * It is read during composition and again when a row is activated. Use observable state so eligibility
- * changes also update the rendered rows.
+ * [selectableChannel] reads current session authority during composition and again on activation.
+ * Return null when selection is unavailable. Keep the same [LiveChannelSelection] instance while its
+ * grant remains valid, and issue a fresh instance for each replacement session, retarget, or regrant,
+ * even when the channel ID is unchanged. Use observable state to update the rendered rows.
  */
 @Composable
 fun LiveSessionScreen(
@@ -74,7 +78,7 @@ fun LiveSessionScreen(
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
     modifier: Modifier,
-    selectableChannel: () -> Long?,
+    selectableChannel: () -> LiveChannelSelection?,
     onChannelSelected: (Long) -> Unit,
 ) {
     ClientTheme(isSystemInDarkTheme()) {
@@ -291,11 +295,11 @@ private fun LiveChannelTree(
     channels: List<LiveChannel>,
     term: String,
     modifier: Modifier,
-    selectableChannel: () -> Long?,
+    selectableChannel: () -> LiveChannelSelection?,
     onChannelSelected: (Long) -> Unit,
 ) {
     val palette = LocalPalette.current
-    val renderedSelectableChannel = selectableChannel()
+    val renderedSelection = selectableChannel()
     val byId = remember(channels) { channels.associateBy(LiveChannel::id) }
     val rows = remember(channels) { channelRows(channels) }
     val matches = remember(rows, term) { if (term.isEmpty()) null else searchTree(rows, term) }
@@ -312,7 +316,7 @@ private fun LiveChannelTree(
     LazyColumn(modifier.fillMaxWidth(), state = list, contentPadding = PaddingValues(vertical = 8.dp)) {
         if (current != null) {
             item(key = "location") {
-                val locationModifier = if (renderedSelectableChannel == null) Modifier else Modifier.testTag("live-location")
+                val locationModifier = if (renderedSelection == null) Modifier else Modifier.testTag("live-location")
                 Column(locationModifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
                     Text("Your location", color = palette.secondary, style = MaterialTheme.typography.labelLarge)
                     Text(location, style = MaterialTheme.typography.bodyLarge)
@@ -344,9 +348,12 @@ private fun LiveChannelTree(
             val parentName = channel.parent?.let(byId::get)?.name
             val indent = minOf(depth, MaxChannelIndent) * 12
             item(key = "channel:${channel.id}", contentType = "channel") {
-                val selection = if (channel.id == renderedSelectableChannel) {
+                val selection = if (channel.id == renderedSelection?.channel) {
                     Modifier.testTag("live-selectable-channel").clickable {
-                        if (selectableChannel() == channel.id) onChannelSelected(channel.id)
+                        val currentSelection = selectableChannel()
+                        if (currentSelection === renderedSelection && currentSelection.channel == channel.id) {
+                            onChannelSelected(channel.id)
+                        }
                     }
                 } else Modifier
                 Column(
@@ -381,7 +388,7 @@ private fun LiveChannelTree(
                 }
             }
             items(members, key = { "member:${channel.id}:${it.id}" }, contentType = { "member" }) { member ->
-                val marker = if (renderedSelectableChannel != null && member.self) Modifier.testTag("live-self") else Modifier
+                val marker = if (renderedSelection != null && member.self) Modifier.testTag("live-self") else Modifier
                 LiveMemberRow(member, marker.padding(start = memberIndent, end = 16.dp, top = 4.dp, bottom = 4.dp))
             }
         }
