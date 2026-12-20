@@ -1,3 +1,18 @@
+import com.android.build.api.variant.HostTestBuilder
+import java.nio.file.Files
+import java.nio.file.Path
+import java.io.OutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
+import java.nio.file.attribute.BasicFileAttributes
+import java.security.DigestInputStream
+import java.security.MessageDigest
+import java.util.HexFormat
+import javax.inject.Inject
+import org.gradle.api.file.FileSystemOperations
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -24,6 +39,15 @@ androidComponents {
     beforeVariants(selector().withBuildType("release")) { it.enable = false }
 }
 
+val retainedProperties = gradle.startParameter.projectProperties
+val retainedArm64Sha256 = retainedProperties["retainedArm64Sha256"]
+val retainedX86_64Sha256 = retainedProperties["retainedX86_64Sha256"]
+val retainedPropertyCount = listOf(retainedProperties["retainedBinding"], retainedArm64Sha256, retainedX86_64Sha256)
+    .count { it != null }
+require(retainedPropertyCount == 0 || retainedPropertyCount == 3) {
+    "Use -PretainedBinding, -PretainedArm64Sha256 and -PretainedX86_64Sha256 together"
+}
+
 dependencies {
     val bom = platform("androidx.compose:compose-bom:2026.09.00")
     debugImplementation(project(":feature"))
@@ -37,4 +61,203 @@ dependencies {
     androidTestImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.8.0-alpha04")
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+}
+
+gradle.startParameter.projectProperties["retainedBinding"]?.let { selection ->
+    require(selection.matches(Regex("retained-binding-[A-Za-z0-9][A-Za-z0-9_-]*"))) {
+        "Use -PretainedBinding=retained-binding-<unique>"
+    }
+    val arm64Digest = retainedDigest("retainedArm64Sha256", retainedArm64Sha256)
+    val x86_64Digest = retainedDigest("retainedX86_64Sha256", retainedX86_64Sha256)
+    val audit = rootDir.toPath().toRealPath().parent.resolve(".audit")
+    val stage = audit.resolve(selection)
+    StageRetainedBinding.requireSourceLayout(stage)
+    val retainedOutputRoot = layout.buildDirectory.dir("generated/retainedBinding").get()
+    StageRetainedBinding.requireSafeOutputTrees(
+        listOf("kotlin", "jniLibs", "jna").map { retainedOutputRoot.dir(it).asFile.toPath() },
+    )
+
+    val stageSources = tasks.register<StageRetainedBinding>("stageRetainedBinding")
+    val jna = files(stageSources.flatMap { it.jnaOutput.file("jna.aar") }).builtBy(stageSources)
+    stageSources.configure {
+        bindingDirectory.set(stage.toFile())
+        arm64Sha256.set(arm64Digest)
+        x86_64Sha256.set(x86_64Digest)
+        jnaOutput.set(layout.buildDirectory.dir("generated/retainedBinding/jna"))
+        kotlinOutput.set(layout.buildDirectory.dir("generated/retainedBinding/kotlin"))
+        jniOutput.set(layout.buildDirectory.dir("generated/retainedBinding/jniLibs"))
+    }
+    android.buildTypes.named("debug") { ndk { abiFilters += listOf("arm64-v8a", "x86_64") } }
+    dependencies { debugImplementation(files(jna)) }
+    androidComponents.onVariants(androidComponents.selector().withBuildType("debug")) { variant ->
+        checkNotNull(variant.sources.kotlin).apply {
+            addStaticSourceDirectory("src/retained/kotlin")
+            addGeneratedSourceDirectory(stageSources, StageRetainedBinding::kotlinOutput)
+        }
+        checkNotNull(variant.sources.jniLibs).addGeneratedSourceDirectory(stageSources, StageRetainedBinding::jniOutput)
+        val unitTest = checkNotNull(variant.hostTests[HostTestBuilder.UNIT_TEST_TYPE])
+        checkNotNull(unitTest.sources.kotlin).addStaticSourceDirectory("src/testRetained/kotlin")
+    }
+}
+
+fun retainedDigest(property: String, value: String?): String {
+    require(value != null && value.matches(Regex("[0-9a-fA-F]{64}"))) {
+        "Use -P$property with exactly 64 hexadecimal characters"
+    }
+    return value.lowercase()
+}
+
+abstract class StageRetainedBinding @Inject constructor(private val fileSystem: FileSystemOperations) : DefaultTask() {
+    @get:InputDirectory abstract val bindingDirectory: DirectoryProperty
+    @get:Input abstract val arm64Sha256: Property<String>
+    @get:Input abstract val x86_64Sha256: Property<String>
+    @get:OutputDirectory abstract val kotlinOutput: DirectoryProperty
+    @get:OutputDirectory abstract val jniOutput: DirectoryProperty
+    @get:OutputDirectory abstract val jnaOutput: DirectoryProperty
+
+    init {
+        doNotTrackState("Verify retained binding inputs and staged outputs on every execution")
+        // Gradle can create declared output directories before the task action runs.
+        onlyIf("retained outputs have no redirected paths") {
+            requireSafeOutputTrees(listOf(kotlinOutput, jniOutput, jnaOutput).map { it.get().asFile.toPath() })
+            true
+        }
+    }
+
+    @TaskAction
+    fun stage() {
+        val source = bindingDirectory.get().asFile.toPath()
+        requireSourceLayout(source)
+        // Keep the Kotlin and JNA digests in sync with generate_lab.py and verify.py, respectively.
+        val outputs = listOf(
+            kotlinOutput.get().asFile.toPath() to mapOf(
+                "windows_compat.kt" to BindingFile("b9b850ae73c967ae9d4268129e9d9d88e018ffd795fd4e6e8a3b163750860011"),
+            ),
+            jniOutput.get().asFile.toPath() to mapOf(
+                "arm64-v8a/libwindows_compat.so" to BindingFile(arm64Sha256.get(), elfMachine = 183),
+                "x86_64/libwindows_compat.so" to BindingFile(x86_64Sha256.get(), elfMachine = 62),
+            ),
+            jnaOutput.get().asFile.toPath() to mapOf(
+                "jna.aar" to BindingFile("4dbeffffa665d97ad5aa7eee297531d3c841a86716ab7f774fd6956422b3cf38"),
+            ),
+        )
+        outputs.forEach { (_, files) -> verifyFiles(source, files) }
+        requireSafeOutputTrees(outputs.map { it.first })
+        outputs.forEach { (destination, files) ->
+            requireSafeOutputTree(destination.toAbsolutePath())
+            fileSystem.sync {
+                from(source.toFile()) { include(files.keys) }
+                into(destination.toFile())
+            }
+            verifyFiles(destination, files)
+        }
+    }
+
+    private data class BindingFile(val sha256: String, val elfMachine: Int? = null)
+
+    private fun verifyFiles(directory: Path, files: Map<String, BindingFile>) {
+        files.forEach { (name, expected) -> verifyFile(directory.resolve(name), expected) }
+    }
+
+    private fun verifyFile(path: Path, expected: BindingFile) {
+        requireLocalFile(path)
+        val digest = MessageDigest.getInstance("SHA-256")
+        DigestInputStream(Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS), digest).use { stream ->
+            expected.elfMachine?.let { requireElfHeader(path, stream.readNBytes(ELF_HEADER_SIZE), it) }
+            stream.copyTo(OutputStream.nullOutputStream())
+        }
+        require(HexFormat.of().formatHex(digest.digest()) == expected.sha256) {
+            "Unexpected retained binding SHA-256 for $path"
+        }
+    }
+
+    private fun requireElfHeader(path: Path, header: ByteArray, expectedMachine: Int) {
+        // Match the ELF identification, version, type and machine checks in bindings/android/verify.py.
+        require(header.size == ELF_HEADER_SIZE) { "Truncated retained binding ELF header for $path" }
+        val fields = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
+        require(header.copyOf(7).contentEquals(byteArrayOf(0x7f, 0x45, 0x4c, 0x46, 2, 1, 1)) &&
+            fields.getInt(20) == 1 && fields.getShort(52).toInt() == ELF_HEADER_SIZE && fields.getShort(16).toInt() == 3
+        ) {
+            "Expected a little-endian ELF64 shared object for $path"
+        }
+        val machine = fields.getShort(18).toInt()
+        require(machine == expectedMachine) {
+            "Wrong retained binding ELF machine for $path (expected $expectedMachine, found $machine)"
+        }
+    }
+
+    companion object {
+        private const val ELF_HEADER_SIZE = 64
+
+        fun requireSafeOutputTrees(outputs: Iterable<Path>) {
+            outputs.forEach { output ->
+                val path = output.toAbsolutePath()
+                require(path == path.normalize()) { "Expected a normalized retained output path: $path" }
+                requireSafeOutputTree(path)
+            }
+        }
+
+        private fun requireSafeOutputTree(output: Path) {
+            val ancestors = generateSequence(output) { it.parent }.toList().asReversed()
+            for (path in ancestors) {
+                val attributes = try {
+                    outputAttributes(path)
+                } catch (missing: NoSuchFileException) {
+                    val parent = path.parent ?: throw missing
+                    // Distinguish a missing directory from an existing entry whose target is missing.
+                    Files.newDirectoryStream(parent).use { children ->
+                        require(children.none { it.fileName == path.fileName }) { "Unresolvable retained output path: $path" }
+                    }
+                    return
+                }
+                requireLocalOutput(path, attributes)
+                require(attributes.isDirectory) { "Expected a retained output directory: $path" }
+            }
+            requireSafeOutputChildren(output)
+        }
+
+        private fun requireSafeOutputChildren(directory: Path) {
+            Files.newDirectoryStream(directory).use { children ->
+                children.forEach { child ->
+                    val attributes = outputAttributes(child)
+                    requireLocalOutput(child, attributes)
+                    if (attributes.isDirectory) requireSafeOutputChildren(child)
+                }
+            }
+        }
+
+        private fun outputAttributes(path: Path): BasicFileAttributes =
+            Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+
+        private fun requireLocalOutput(path: Path, attributes: BasicFileAttributes) {
+            require(!attributes.isSymbolicLink && !attributes.isOther &&
+                (attributes.isDirectory || attributes.isRegularFile) && path.toRealPath() == path
+            ) {
+                "Expected a local retained output path without links: $path"
+            }
+        }
+
+        fun requireSourceLayout(stage: Path) {
+            val audit = stage.parent
+            require(Files.isDirectory(audit) && audit.toRealPath() == audit) { "Expected repository .audit directory" }
+            val abis = listOf("arm64-v8a", "x86_64")
+            requireExactDirectory(stage, setOf("windows_compat.kt", "jna.aar") + abis)
+            abis.forEach { abi ->
+                requireExactDirectory(stage.resolve(abi), setOf("libwindows_compat.so"))
+                requireLocalFile(stage.resolve("$abi/libwindows_compat.so"))
+            }
+            requireLocalFile(stage.resolve("windows_compat.kt"))
+            requireLocalFile(stage.resolve("jna.aar"))
+        }
+
+        private fun requireExactDirectory(path: Path, entries: Set<String>) {
+            require(Files.isDirectory(path) && path.toRealPath() == path && path.toFile().list()?.toSet() == entries) {
+                "Unexpected retained binding directory layout"
+            }
+        }
+
+        private fun requireLocalFile(path: Path) {
+            require(Files.isRegularFile(path) && path.toRealPath() == path) { "Expected a local retained binding file" }
+        }
+    }
 }
