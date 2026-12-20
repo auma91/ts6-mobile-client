@@ -4,6 +4,8 @@ use std::rc::Rc;
 use super::PersistenceError::{Commit, InvalidNativeState, Load, Metadata, Reserve, Retired};
 use super::*;
 
+mod connection;
+
 // Shared synthetic native state. Bytes stand in for authenticated plaintext.
 #[derive(Default)]
 struct MemoryState {
