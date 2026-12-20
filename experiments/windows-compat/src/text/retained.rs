@@ -94,13 +94,34 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> RetainedChannelReceiver<'a, T, 
     /// An error retires the inbox and drops all queued text. `ReceiveClosed`
     /// includes queue overflow. Recover the Chat feed through owner admission.
     pub fn try_receive(&mut self, sequence: NonZeroU64) -> Result<bool, Stop> {
-        let inbox = self.inbox.as_mut().map_err(|stop| *stop)?;
-        let check = || check_owner(self.active, &self.cancel);
-        let result = inbox.project(self.session, sequence, check);
-        if let Err(stop) = result {
-            self.inbox = Err(stop);
-        }
-        result
+        self.receive(None, sequence).map(|text| text.is_some())
+    }
+
+    /// Take one projected message for a room the owner explicitly verified.
+    /// Supply the original independently verified remote member on every call.
+    /// Advance the Chat feed sequence on `Some` and retain it on `None`.
+    /// An error retires this inbox and drops queued text.
+    pub fn try_receive_verified(
+        &mut self,
+        peer: roster::MemberId,
+        sequence: NonZeroU64,
+    ) -> Result<Option<Zeroizing<String>>, Stop> {
+        self.receive(Some(peer), sequence)
+    }
+
+    fn receive(
+        &mut self,
+        peer: Option<roster::MemberId>,
+        sequence: NonZeroU64,
+    ) -> Result<Option<Zeroizing<String>>, Stop> {
+        let check = || {
+            check_owner(self.active, &self.cancel)?;
+            if peer.is_some() && self.active.client.clients_in(self.active.room.get()).len() != 2 {
+                return Err(Stop::RoomChanged);
+            }
+            Ok(())
+        };
+        Inbox::receive(&mut self.inbox, self.session, peer, sequence, check)
     }
 }
 
@@ -328,12 +349,31 @@ impl Inbox {
         }
     }
 
+    fn receive(
+        inbox: &mut Result<Self, Stop>,
+        session: &Session<impl Transport, impl AudioSource, impl Clock>,
+        peer: Option<roster::MemberId>,
+        sequence: NonZeroU64,
+        check_owner: impl Fn() -> Result<(), Stop>,
+    ) -> Result<Option<Zeroizing<String>>, Stop> {
+        let result =
+            inbox
+                .as_mut()
+                .map_err(|stop| *stop)?
+                .project(session, peer, sequence, check_owner);
+        if let Err(stop) = result {
+            *inbox = Err(stop);
+        }
+        result
+    }
+
     fn project(
         &mut self,
         session: &Session<impl Transport, impl AudioSource, impl Clock>,
+        peer: Option<roster::MemberId>,
         sequence: NonZeroU64,
         check_owner: impl Fn() -> Result<(), Stop>,
-    ) -> Result<bool, Stop> {
+    ) -> Result<Option<Zeroizing<String>>, Stop> {
         self.ingress.check()?;
         check_owner()?;
         let route = self.ingress.route;
@@ -342,26 +382,50 @@ impl Inbox {
         if roster.local != local {
             return Err(Stop::RoomChanged);
         }
+        if let Some(peer) = peer {
+            let current = session.channel_text_route().ok_or(Stop::RoomChanged)?;
+            let remotes = roster
+                .members
+                .iter()
+                .filter(|member| member.channel == route.channel() && member.id != local)
+                .map(|member| member.id);
+            if current.context() != route.context()
+                || current.channel() != route.channel()
+                || current.scope() != route.scope()
+                || self.ingress.bindings.len() != 2
+                || !self
+                    .ingress
+                    .bindings
+                    .values()
+                    .any(|binding| binding.member == peer)
+                || !remotes.eq([peer])
+            {
+                return Err(Stop::RoomChanged);
+            }
+        }
         let (sender, text) = match self.receiver.try_recv() {
             Ok(notice) => notice,
-            Err(mpsc::error::TryRecvError::Empty) => return Ok(false),
+            Err(mpsc::error::TryRecvError::Empty) => return Ok(None),
             Err(mpsc::error::TryRecvError::Disconnected) => return Err(Stop::ReceiveClosed),
         };
+        if peer.is_some_and(|peer| peer != sender) {
+            return Err(Stop::RoomChanged);
+        }
+        let incoming = Incoming {
+            sender: sender.0,
+            recipient: Target::Channel(route.channel()),
+            text: text.as_str(),
+            echo: None,
+        };
+        // This serialized handoff is the last cancellation point. A successful
+        // receive commits this exact text and consumes the sequence. Do not
+        // turn a committed receive into an error or clone the whole history.
         check_owner()?;
         self.ingress.check()?;
         session
-            .receive_chat(
-                route.scope(),
-                sequence,
-                Incoming {
-                    sender: sender.0,
-                    recipient: Target::Channel(route.channel()),
-                    text: text.as_str(),
-                    echo: None,
-                },
-            )
+            .receive_chat(route.scope(), sequence, incoming)
             .map_err(|_| Stop::Projection)?;
-        Ok(true)
+        Ok(Some(text))
     }
 }
 
@@ -533,10 +597,15 @@ mod tests {
         let hook = Hook::new(&inbox.ingress).wrap(Arc::new(drop));
         hook(text(1, "local", "echo"));
         hook(text(2, "peer", "first"));
-        assert_eq!(inbox.project(&session, SECOND, || Ok(())), Ok(true));
-        assert_eq!(inbox.project(&session, THIRD, || Ok(())), Ok(false));
+        let mut project = |sequence| {
+            inbox
+                .project(&session, None, sequence, || Ok(()))
+                .map(|text| text.is_some())
+        };
+        assert_eq!(project(SECOND), Ok(true));
+        assert_eq!(project(THIRD), Ok(false));
         hook(text(2, "peer", "second"));
-        assert_eq!(inbox.project(&session, THIRD, || Ok(())), Ok(true));
+        assert_eq!(project(THIRD), Ok(true));
         let view = session.chat_view(session.snapshot().cursor()).unwrap();
         assert_eq!(view.messages.len(), 2);
         assert!(view.messages[0].text == "first" && view.messages[1].text == "second");
@@ -548,14 +617,124 @@ mod tests {
     }
 
     #[test]
+    fn verified_receive_projects_identical_messages_once_each() {
+        let (session, inbox) = fixture();
+        let hook = Hook::new(&inbox.ingress).wrap(Arc::new(drop));
+        hook(text(2, "peer", "same"));
+        hook(text(2, "peer", "same"));
+        let mut inbox = Ok(inbox);
+        let mut take =
+            |sequence| Inbox::receive(&mut inbox, &session, Some(PEER), sequence, || Ok(()));
+        assert_eq!(take(SECOND).unwrap().unwrap().as_str(), "same");
+        let view = session.chat_view(session.snapshot().cursor()).unwrap();
+        assert_eq!(view.messages.len(), 1);
+        assert_eq!(view.messages[0].sequence, SECOND);
+        assert_eq!(take(THIRD).unwrap().unwrap().as_str(), "same");
+        assert!(take(THIRD.saturating_add(1)).unwrap().is_none());
+
+        // An identical queued message cannot be matched to the old history entry.
+        hook(text(2, "peer", "same"));
+        assert!(matches!(take(THIRD), Err(Stop::Projection)));
+        assert!(matches!(
+            take(THIRD.saturating_add(1)),
+            Err(Stop::Projection)
+        ));
+        let view = session.chat_view(session.snapshot().cursor()).unwrap();
+        assert_eq!(view.messages.len(), 2);
+        assert_eq!(view.messages[1].sequence, THIRD);
+    }
+
+    #[test]
+    fn cancellation_before_handoff_leaves_the_chat_position_unused() {
+        let (session, inbox) = fixture();
+        let scope = inbox.ingress.route.scope();
+        inbox.ingress.observe(&text(2, "peer", "withdrawn"));
+        let mut inbox = Ok(inbox);
+        let first_check = std::cell::Cell::new(true);
+        let result = Inbox::receive(&mut inbox, &session, Some(PEER), SECOND, || {
+            if first_check.replace(false) {
+                Ok(())
+            } else {
+                Err(Stop::RoomChanged)
+            }
+        });
+        assert!(matches!(result, Err(Stop::RoomChanged)));
+        assert!(inbox.is_err());
+        assert!(
+            session
+                .chat_view(session.snapshot().cursor())
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+        session
+            .receive_chat(
+                scope,
+                SECOND,
+                Incoming {
+                    sender: PEER.0,
+                    recipient: Target::Channel(FIRST),
+                    text: "current",
+                    echo: None,
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn cancellation_after_handoff_cannot_turn_a_commit_into_failure() {
+        let (session, inbox) = fixture();
+        inbox.ingress.observe(&text(2, "peer", "committed"));
+        let mut inbox = Ok(inbox);
+        let result = Inbox::receive(&mut inbox, &session, Some(PEER), SECOND, || {
+            if session
+                .chat_view(session.snapshot().cursor())
+                .unwrap()
+                .messages
+                .is_empty()
+            {
+                Ok(())
+            } else {
+                Err(Stop::RoomChanged)
+            }
+        });
+        assert_eq!(result.unwrap().unwrap().as_str(), "committed");
+        let view = session.chat_view(session.snapshot().cursor()).unwrap();
+        assert_eq!(view.messages.len(), 1);
+        assert_eq!(view.messages[0].sequence, SECOND);
+        assert_eq!(view.messages[0].text, "committed");
+    }
+
+    #[test]
+    fn verified_receive_retires_on_wrong_peer_or_stale_roster() {
+        for peer in [LOCAL, roster::MemberId(THIRD), PEER] {
+            let (session, inbox) = fixture();
+            let ingress = Arc::downgrade(&inbox.ingress);
+            inbox.ingress.observe(&text(2, "peer", "queued"));
+            if peer == PEER {
+                install_roster(&session, SECOND);
+            }
+            let mut inbox = Ok(inbox);
+            assert!(matches!(
+                Inbox::receive(&mut inbox, &session, Some(peer), SECOND, || Ok(())),
+                Err(Stop::RoomChanged)
+            ));
+            assert!(ingress.upgrade().is_none());
+            let view = session.chat_view(session.snapshot().cursor()).unwrap();
+            assert!(view.messages.is_empty());
+        }
+    }
+
+    #[test]
     fn empty_poll_rejects_a_replaced_roster() {
         let (session, mut inbox) = fixture();
-        assert_eq!(inbox.project(&session, SECOND, || Ok(())), Ok(false));
+        let idle = inbox.project(&session, None, SECOND, || Ok(()));
+        assert!(idle.unwrap().is_none());
         install_roster(&session, SECOND);
-        assert_eq!(
-            inbox.project(&session, SECOND, || Ok(())),
+        assert!(matches!(
+            inbox.project(&session, None, SECOND, || Ok(())),
             Err(Stop::RoomChanged)
-        );
+        ));
     }
 
     #[test]
@@ -574,7 +753,8 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
-            assert_eq!(inbox.project(&session, SECOND, || Ok(())), Err(stop));
+            let result = inbox.project(&session, None, SECOND, || Ok(()));
+            assert_eq!(result.err(), Some(stop));
             let view = session.chat_view(session.snapshot().cursor()).unwrap();
             assert!(view.messages.is_empty());
         }
