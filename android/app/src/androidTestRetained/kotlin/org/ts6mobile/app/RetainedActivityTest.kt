@@ -1,10 +1,17 @@
 package org.ts6mobile.app
 
 import android.app.Application
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.ComposeTestRule
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performScrollToNode
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.atomic.AtomicInteger
@@ -73,11 +80,11 @@ class RetainedActivityTest {
 }
 
 private class OfflineAdmission(private val compose: ComposeTestRule) {
+    private val lateRoster = SyntheticRoster("Late")
     private val attempts = listOf(
-        FakeAttempt("First synthetic room", "First synthetic listener", lateUpdate = true),
-        FakeAttempt("Second synthetic room", "Second synthetic listener"),
+        FakeAttempt(SyntheticRoster("First"), lateRoster.update(2uL)),
+        FakeAttempt(SyntheticRoster("Second")),
     )
-    private val lateLabels = listOf(LateRoom, LateListener)
     private val supplied = AtomicInteger()
     private val allocated = AtomicInteger()
     private val opened = AtomicInteger()
@@ -113,7 +120,7 @@ private class OfflineAdmission(private val compose: ComposeTestRule) {
             check(attempt.endCalls.get() == expected)
             check(attempt.disposals.get() == expected)
         }
-        val labels = attempts.flatMap { listOf(it.room, it.listener) } + lateLabels
+        val labels = attempts.flatMap { it.roster.labels } + lateRoster.labels
         compose.assertRosterHidden(*labels.toTypedArray())
     }
 
@@ -122,8 +129,29 @@ private class OfflineAdmission(private val compose: ComposeTestRule) {
         check(attempt.readingAfterRoster.await(JourneyTimeoutMillis, MILLISECONDS))
         check(opened.get() == cycle + 1 && inputsDisposed.get() == cycle + 1)
         check(attempt.stopCalls.get() == 0 && attempt.endCalls.get() == 0 && attempt.disposals.get() == 0)
-        val stale = attempts.take(cycle).flatMap { listOf(it.room, it.listener) } + lateLabels
-        compose.assertRosterRowsDisplayed(attempt.room, attempt.listener, *stale.toTypedArray())
+        val stale = attempts.take(cycle).flatMap { it.roster.labels } + lateRoster.labels
+        val roster = attempt.roster
+        val tree = SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex)
+        val heading = SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)
+        val currentChannel = hasText("Current channel")
+        val you = hasText("You")
+        val unmarked = !currentChannel and !you
+        val rows = listOf(
+            (hasText(roster.decoyRoom) and heading) to unmarked,
+            hasText(roster.decoyMember) to unmarked,
+            (hasText(roster.room) and heading) to currentChannel,
+            hasText(roster.peer) to unmarked,
+            hasText(roster.self) to you,
+        )
+        val list = compose.onNode(tree)
+        list.performScrollToIndex(0)
+        stale.forEach { compose.onNodeWithText(it).assertDoesNotExist() }
+        for ((namedRow, markers) in rows) {
+            val row = namedRow and hasAnyAncestor(tree)
+            list.performScrollToNode(row)
+            compose.onNode(row and markers).assertIsDisplayed()
+            stale.forEach { compose.onNodeWithText(it).assertDoesNotExist() }
+        }
     }
 
     fun verifyStopPending(cycle: Int) {
@@ -131,7 +159,7 @@ private class OfflineAdmission(private val compose: ComposeTestRule) {
         check(attempt.awaitingEnd.await(JourneyTimeoutMillis, MILLISECONDS))
         check(attempt.stopCalls.get() == 1 && attempt.endCalls.get() == 1 && attempt.disposals.get() == 0)
         compose.onNodeWithText("Disconnecting").assertIsDisplayed()
-        compose.assertRosterHidden(attempt.room, attempt.listener, LateRoom, LateListener)
+        compose.assertRosterHidden(*(attempt.roster.labels + lateRoster.labels).toTypedArray())
         attempt.finishEnd.countDown()
     }
 
@@ -140,10 +168,7 @@ private class OfflineAdmission(private val compose: ComposeTestRule) {
     }
 }
 
-private const val LateRoom = "Late synthetic room"
-private const val LateListener = "Late synthetic listener"
-
-private class FakeAttempt(val room: String, val listener: String, private val lateUpdate: Boolean = false) :
+private class FakeAttempt(val roster: SyntheticRoster, private val lateUpdate: RetainedUpdate? = null) :
     RetainedAttemptInterface {
     val readingAfterRoster = CountDownLatch(1)
     val awaitingEnd = CountDownLatch(1)
@@ -157,11 +182,11 @@ private class FakeAttempt(val room: String, val listener: String, private val la
     private var reads = 0
 
     override fun awaitNext(): RetainedUpdate? = when (reads++) {
-        0 -> update(1uL, room, listener)
+        0 -> roster.update(1uL)
         1 -> {
             readingAfterRoster.countDown()
             check(stopped.await(JourneyTimeoutMillis, MILLISECONDS))
-            if (lateUpdate) update(2uL, LateRoom, LateListener) else null
+            lateUpdate
         }
         else -> null
     }
@@ -177,14 +202,23 @@ private class FakeAttempt(val room: String, val listener: String, private val la
         check(finishEnd.await(JourneyTimeoutMillis, MILLISECONDS))
         return End.STOPPED
     }
+}
 
-    private fun update(revision: ULong, roomName: String, memberName: String) = RetainedUpdate(
+private class SyntheticRoster(prefix: String) {
+    val decoyRoom = "$prefix synthetic decoy room"
+    val room = "$prefix synthetic room"
+    val decoyMember = "$prefix synthetic decoy member"
+    val peer = "$prefix synthetic peer"
+    val self = "$prefix synthetic self"
+    val labels = listOf(decoyRoom, room, decoyMember, peer, self)
+
+    fun update(revision: ULong) = RetainedUpdate(
         revision,
         MutedSnapshot(
-            listOf(NamedRoom(1, null, roomName)),
-            listOf(VisibleMember(3, 1, memberName)),
-            3,
-            1,
+            listOf(NamedRoom(1, null, decoyRoom), NamedRoom(2, null, room)),
+            listOf(VisibleMember(3, 1, decoyMember), VisibleMember(4, 2, peer), VisibleMember(5, 2, self)),
+            5,
+            2,
             true,
         ),
     )
