@@ -1,6 +1,7 @@
 //! Native ownership of one already-muted local SDK view.
 
 pub mod chat;
+pub mod updates;
 pub use chat::{ChatError, ChatPair};
 
 use crate::{
