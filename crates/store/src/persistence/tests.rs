@@ -456,6 +456,63 @@ fn checkpoint_metadata_edits_keep_profiles_and_servers_isolated() {
 }
 
 #[test]
+fn checkpoint_recents_are_opt_in_and_isolated_by_profile() {
+    let port = MemoryPort::default();
+    let mut owner = CheckpointOwner::open(port.clone()).unwrap();
+    let primary = Scope::new(id(1), id(2));
+    let other = Scope::new(id(4), id(5));
+    let profiles = [(primary, id(3)), (other, id(6))];
+    let pin = PeerFingerprint::new([7; 32]);
+    for (scope, handle) in profiles {
+        owner
+            .edit_metadata()
+            .unwrap()
+            .register_profile(scope.identity, handle)
+            .unwrap();
+        port.0.borrow_mut().inventory.push((scope.identity, handle));
+        set_pin(&mut owner, scope, pin);
+    }
+    owner.checkpoint().unwrap();
+
+    // Seed rows through Store to exercise checkpoint metadata independently of the driver.
+    for (scope, handle) in profiles {
+        port.0.borrow_mut().unlock_result = Some((scope, Ok(handle)));
+        owner.unlock_profile(scope, pin).unwrap();
+        owner.store.record_recent(scope, Some(pin)).unwrap();
+        let mut edit = owner.edit_metadata().unwrap();
+        assert!(edit.recents(scope.identity).unwrap().is_empty());
+        edit.set_recents_enabled(scope.identity, true).unwrap();
+        owner.store.record_recent(scope, Some(pin)).unwrap();
+    }
+    let edit = owner.edit_metadata().unwrap();
+    assert_eq!(edit.recents(primary.identity).unwrap(), &[primary.server]);
+    assert_eq!(edit.recents(other.identity).unwrap(), &[other.server]);
+
+    let mut reopened = CheckpointOwner::open(port.clone()).unwrap();
+    let edit = reopened.edit_metadata().unwrap();
+    assert!(edit.recents(primary.identity).unwrap().is_empty());
+    assert!(edit.recents(other.identity).unwrap().is_empty());
+
+    owner.checkpoint().unwrap();
+    let mut reopened = CheckpointOwner::open(owner.into_port()).unwrap();
+    let mut edit = reopened.edit_metadata().unwrap();
+    assert_eq!(edit.recents(primary.identity).unwrap(), &[primary.server]);
+    assert_eq!(edit.recents(other.identity).unwrap(), &[other.server]);
+    edit.set_recents_enabled(primary.identity, false).unwrap();
+    assert!(edit.recents(primary.identity).unwrap().is_empty());
+    assert_eq!(edit.recents(other.identity).unwrap(), &[other.server]);
+
+    reopened.checkpoint().unwrap();
+    let mut reopened = CheckpointOwner::open(reopened.into_port()).unwrap();
+    port.0.borrow_mut().unlock_result = Some((primary, Ok(id(3))));
+    reopened.unlock_profile(primary, pin).unwrap();
+    reopened.store.record_recent(primary, Some(pin)).unwrap();
+    let edit = reopened.edit_metadata().unwrap();
+    assert!(edit.recents(primary.identity).unwrap().is_empty());
+    assert_eq!(edit.recents(other.identity).unwrap(), &[other.server]);
+}
+
+#[test]
 fn peer_review_cannot_cross_owners_or_override_a_newer_decision() {
     let port = seeded_port();
     let mut owner = CheckpointOwner::open(port.clone()).unwrap();

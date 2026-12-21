@@ -349,6 +349,65 @@ fn login_cannot_expire_a_foreign_driver_with_the_same_context() {
 }
 
 #[test]
+fn stage_recent_requires_admission_by_the_matching_login() {
+    let (mut owner, port) = pinned_owner();
+    let original = scope();
+    let other_identity = id(6);
+    let mut edit = owner.edit_metadata().unwrap();
+    edit.register_profile(other_identity, id(7)).unwrap();
+    edit.set_recents_enabled(original.identity, true).unwrap();
+    edit.set_recents_enabled(other_identity, true).unwrap();
+    port.0.borrow_mut().inventory.push((other_identity, id(7)));
+    owner.checkpoint().unwrap();
+    owner.unlock_profile(original, pin()).unwrap();
+
+    let wire = wire(pin());
+    let candidate = Context::new(original.server, original.identity, id(1));
+    let (mut driver, peer) = verified(&wire, candidate);
+    let (foreign, _) = verified(&wire, candidate);
+    let foreign = RefCell::new(foreign);
+    let mut login = owner.connection_login(peer);
+    login.authenticate(&mut driver).unwrap();
+    assert_eq!(login.stage_recent(), Err(LoginError::NotAdmitted));
+
+    let driver = RefCell::new(driver);
+    assert_eq!(admit(&driver, &mut login).err(), Some(KeyError::NotReady));
+    assert_eq!(login.stage_recent(), Err(LoginError::NotAdmitted));
+    synchronize(&mut driver.borrow_mut());
+    assert_eq!(admit(&foreign, &mut login).err(), Some(KeyError::Stale));
+    assert_eq!(login.stage_recent(), Err(LoginError::NotAdmitted));
+    let mut control = login
+        .ready(&driver, MockAudio::default(), FakeClock::default())
+        .unwrap();
+    assert_eq!(control.snapshot().view.phase, Phase::Ready);
+    login.stage_recent().unwrap();
+
+    let mut edit = owner.edit_metadata().unwrap();
+    assert_eq!(edit.recents(original.identity).unwrap(), &[original.server]);
+    edit.set_recents_enabled(original.identity, false).unwrap();
+    edit.set_recents_enabled(original.identity, true).unwrap();
+
+    let old = control.snapshot().context;
+    control.update(old, 1, Update::Lost).unwrap();
+    assert!(driver.borrow_mut().poll().is_none());
+    let candidate = Context::new(original.server, original.identity, id(2));
+    let peer = verify(&mut driver.borrow_mut(), candidate);
+    let mut login = owner.connection_login(peer);
+    login.authenticate(&mut driver.borrow_mut()).unwrap();
+    synchronize(&mut driver.borrow_mut());
+    assert_eq!(login.stage_recent(), Err(LoginError::NotAdmitted));
+    login.reconnect(&driver, &mut control).unwrap();
+    assert_eq!(control.snapshot().context.epoch, candidate.epoch);
+    login.stage_recent().unwrap();
+
+    owner.checkpoint().unwrap();
+    let mut reopened = CheckpointOwner::open(owner.into_port()).unwrap();
+    let edit = reopened.edit_metadata().unwrap();
+    assert_eq!(edit.recents(original.identity).unwrap(), &[original.server]);
+    assert!(edit.recents(other_identity).unwrap().is_empty());
+}
+
+#[test]
 fn ready_rejects_external_authentication_and_leaves_a_matching_candidate_untouched() {
     let (mut owner, port) = pinned_owner();
     owner.unlock_profile(scope(), pin()).unwrap();

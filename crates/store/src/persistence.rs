@@ -86,7 +86,7 @@ pub enum PersistenceError {
     Retired,
 }
 
-/// Sanitized outcomes of checking committed trust and changing local lock state.
+/// Sanitized outcomes of checkpoint login and its staged metadata changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoginError {
     Persistence(PersistenceError),
@@ -95,6 +95,8 @@ pub enum LoginError {
     UncommittedRegistration,
     /// The checkpoint lacks a matching pin for the selected identity and server.
     UncommittedPin,
+    /// This login has not successfully admitted its connection.
+    NotAdmitted,
 }
 
 /// Trusted synchronous operations for one local store. Implementations must
@@ -254,6 +256,20 @@ impl MetadataEdit<'_> {
         bookmark: NonZeroU64,
     ) -> Result<Option<Bookmark>, StoreError> {
         self.0.remove_bookmark(scope, bookmark)
+    }
+
+    /// Stage this profile's recents preference. Disabling clears its list.
+    pub fn set_recents_enabled(
+        &mut self,
+        identity: NonZeroU64,
+        enabled: bool,
+    ) -> Result<(), StoreError> {
+        self.0.set_recents_enabled(identity, enabled)
+    }
+
+    /// Return this profile's staged logical server IDs, most recent first.
+    pub fn recents(&self, identity: NonZeroU64) -> Result<&[NonZeroU64], StoreError> {
+        self.0.recents(identity)
     }
 }
 
@@ -419,6 +435,7 @@ impl<P: CheckpointUnlockPort> CheckpointOwner<P> {
             authentication_used: Cell::new(false),
             authenticated: false,
             admission_used: Cell::new(false),
+            admitted: false,
         }
     }
 
@@ -487,6 +504,7 @@ pub struct CheckpointLogin<'a, P> {
     authentication_used: Cell<bool>,
     authenticated: bool,
     admission_used: Cell<bool>,
+    admitted: bool,
 }
 
 type DriverTransport<'a, B, C> = &'a RefCell<Driver<B, C>>;
@@ -545,6 +563,26 @@ impl<P: CheckpointUnlockPort> CheckpointLogin<'_, P> {
         })
     }
 
+    /// Stage this login's server if its profile opted in and this login's
+    /// [`Self::ready`] or [`Self::reconnect`] succeeded. Publish with
+    /// [`CheckpointOwner::checkpoint`] after the login borrow ends.
+    pub fn stage_recent(&mut self) -> Result<(), LoginError> {
+        if self.owner.retired {
+            return Err(LoginError::Persistence(PersistenceError::Retired));
+        }
+        if !self.admitted {
+            return Err(LoginError::NotAdmitted);
+        }
+        let context = self.peer.context();
+        let scope = Scope::new(context.server, context.identity);
+        let fingerprint = self.peer.fingerprint();
+        self.owner.check_committed_peer(scope, fingerprint)?;
+        self.owner
+            .store
+            .record_recent(scope, Some(fingerprint))
+            .map_err(LoginError::Store)
+    }
+
     fn with_admission<B: Backend, C: Clock, T>(
         &mut self,
         driver: DriverTransport<'_, B, C>,
@@ -553,7 +591,7 @@ impl<P: CheckpointUnlockPort> CheckpointLogin<'_, P> {
         if !self.authenticated {
             return Err(KeyError::Unverified);
         }
-        self.with_keys(KeyUse::Admission, |context, keys| {
+        let admitted = self.with_keys(KeyUse::Admission, |context, keys| {
             // A rejected key request tears down the candidate. Check its exact
             // driver before admission can reach that cleanup path.
             let matches_peer = driver
@@ -564,7 +602,9 @@ impl<P: CheckpointUnlockPort> CheckpointLogin<'_, P> {
                 return Err(KeyError::Stale);
             }
             operation(context, keys)
-        })
+        })?;
+        self.admitted = true;
+        Ok(admitted)
     }
 
     fn with_keys<T>(
