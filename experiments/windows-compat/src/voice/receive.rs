@@ -56,17 +56,18 @@ impl<'client> NativeVoiceBridge<'client> {
     }
 
     /// Poll one SDK observation and hand off PCM decoded from the locally
-    /// staged reference for the opposite fixture. Keep one reference receiver
-    /// for this grant and revoke the shared gate before stopping. The
-    /// sequence and byte comparison must pass before the reference decodes
-    /// its own bytes. The result remains an SDK observation of a lab fixture.
-    pub(super) fn try_recv_pcm(
+    /// staged reference for the opposite fixture with the SDK receive time.
+    /// Keep one reference receiver for this grant and revoke the shared gate
+    /// before stopping. The sequence and byte comparison must pass before the
+    /// reference decodes its own bytes. The result remains an SDK observation
+    /// of a lab fixture.
+    pub(super) fn try_recv_timed_pcm(
         &self,
         ptt: &GeneratedPtt<'_, impl Transport, impl Clock, impl Clock>,
         placement: &Placement<'_>,
         consent: &PairedSpeechConsent<'_>,
         reference: &mut Receiver,
-    ) -> Result<Option<Zeroizing<PcmFrame>>, ObservationError> {
+    ) -> Result<Option<(Instant, Zeroizing<PcmFrame>)>, ObservationError> {
         observe_owned(
             &self.0.state.gate,
             ptt.gate(),
@@ -75,7 +76,7 @@ impl<'client> NativeVoiceBridge<'client> {
                 let session = ptt.session_for_receive(consent.gate)?;
                 self.check_speech_scope(session, placement, consent, ptt.project)?;
                 let packet = self.try_recv_checked(session)?;
-                let pcm = if let Some(packet) = &packet {
+                let received = if let Some(packet) = &packet {
                     let speech = packet.speech().map_err(|_| ObservationError::Dropped)?;
                     let Speech::Audio(frame) = speech else {
                         return Err(ObservationError::Dropped);
@@ -89,7 +90,7 @@ impl<'client> NativeVoiceBridge<'client> {
                     if !is_recent(packet.received_at) {
                         return Err(ObservationError::Dropped);
                     }
-                    Some(pcm)
+                    Some((packet.received_at, pcm))
                 } else {
                     None
                 };
@@ -100,7 +101,7 @@ impl<'client> NativeVoiceBridge<'client> {
                 if Instant::now() >= consent.speaker.deadline || !consent.gate.admit() {
                     return Err(ObservationError::Invalidated);
                 }
-                Ok(pcm)
+                Ok(received)
             },
             || self.revoke(),
         )
