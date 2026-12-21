@@ -15,42 +15,59 @@ mod lab {
     use zeroize::Zeroizing;
 
     type Result<T, E = &'static str> = std::result::Result<T, E>;
+    const PRE_WORKER: &str = "pre_worker";
 
-    pub(super) enum PeerError {
-        Stage(&'static str),
-        Cleanup {
-            first: Option<&'static str>,
-            end: End,
-        },
+    pub(super) struct PeerError {
+        code: &'static str,
+        admission: &'static str,
+        first: Option<&'static str>,
     }
 
-    impl From<&'static str> for PeerError {
-        fn from(stage: &'static str) -> Self {
-            Self::Stage(stage)
-        }
-    }
-
-    impl fmt::Debug for PeerError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            match self {
-                Self::Stage(stage) => fmt::Debug::fmt(stage, f),
-                Self::Cleanup { first, end } => f
-                    .debug_struct("VoiceFailure")
-                    .field("first", first)
-                    .field("end", end)
-                    .finish(),
+    impl PeerError {
+        fn at(code: &'static str, admission: &'static str) -> Self {
+            Self {
+                code,
+                admission,
+                first: None,
             }
         }
     }
 
-    fn check_completion(result: Result<()>, end: End) -> Result<(), PeerError> {
-        match end {
-            End::Stopped => result.map_err(PeerError::from),
-            End::Failed | End::UnverifiedRelease => Err(PeerError::Cleanup {
-                first: result.err(),
-                end,
-            }),
+    impl From<&'static str> for PeerError {
+        fn from(code: &'static str) -> Self {
+            Self::at(code, PRE_WORKER)
         }
+    }
+
+    impl fmt::Display for PeerError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                f,
+                "voice_peer code={} admission={}",
+                self.code, self.admission
+            )?;
+            if let Some(first) = self.first {
+                write!(f, " first={first}")?;
+            }
+            Ok(())
+        }
+    }
+
+    fn check_completion(
+        result: Result<()>,
+        end: End,
+        admission: &'static str,
+    ) -> Result<(), PeerError> {
+        let code = match end {
+            End::Stopped => return result.map_err(|code| PeerError::at(code, admission)),
+            End::Failed => "failed",
+            End::UnverifiedRelease => "unverified_release",
+        };
+        Err(PeerError {
+            code,
+            admission,
+            first: result.err(),
+        })
     }
 
     fn read<const N: usize>() -> Result<[u8; N]> {
@@ -71,7 +88,7 @@ mod lab {
             PairSide::Android => (a, b.len()),
             PairSide::Windows => (b, a.len()),
         };
-        reply(&voice.proof().ok_or("login")?)?;
+        reply(&voice.proof().ok_or("proof")?)?;
         if !voice.bind(read()?) {
             return Err("peer");
         }
@@ -171,35 +188,55 @@ mod lab {
             .ok_or("missing_owner")
             .and_then(|voice| exchange(voice, side, &staged));
         owner.request_stop();
-        check_completion(result, owner.await_end())?;
-        reply(b"X").map_err(PeerError::from)
+        let end = owner.await_end();
+        let admission = owner.speech_admission_code().unwrap_or(PRE_WORKER);
+        check_completion(result, end, admission)?;
+        reply(b"X").map_err(|code| PeerError::at(code, admission))
     }
 
     #[cfg(test)]
     #[test]
-    fn completion_requires_verified_stop_and_preserves_the_first_failure() {
-        assert!(check_completion(Ok(()), End::Stopped).is_ok());
-        let failed = check_completion(Err("ready"), End::Stopped).unwrap_err();
-        assert_eq!(format!("{failed:?}"), r#""ready""#);
+    fn failure_reports_admission_and_preserves_release_precedence() {
+        assert_eq!(
+            PeerError::from("open").to_string(),
+            "voice_peer code=open admission=pre_worker"
+        );
+        assert!(check_completion(Ok(()), End::Stopped, "mute_seen").is_ok());
+        let failed = check_completion(Err("proof"), End::Stopped, "welcome").unwrap_err();
+        assert_eq!(
+            failed.to_string(),
+            "voice_peer code=proof admission=welcome"
+        );
 
-        for end in [End::Failed, End::UnverifiedRelease] {
-            let failed = check_completion(Ok(()), end).unwrap_err();
+        for (end, code) in [
+            (End::Failed, "failed"),
+            (End::UnverifiedRelease, "unverified_release"),
+        ] {
+            let failed = check_completion(Ok(()), end, "mute_seen").unwrap_err();
             assert_eq!(
-                format!("{failed:?}"),
-                format!("VoiceFailure {{ first: None, end: {end:?} }}")
+                failed.to_string(),
+                format!("voice_peer code={code} admission=mute_seen")
             );
-            let failed = check_completion(Err("ready"), end).unwrap_err();
+            let failed = check_completion(Err("proof"), end, "mute_update").unwrap_err();
             assert_eq!(
-                format!("{failed:?}"),
-                format!(r#"VoiceFailure {{ first: Some("ready"), end: {end:?} }}"#)
+                failed.to_string(),
+                format!("voice_peer code={code} admission=mute_update first=proof")
             );
         }
     }
 }
 
 #[cfg(all(windows, feature = "lab-speech"))]
-fn main() -> Result<(), lab::PeerError> {
-    lab::run()
+fn main() -> std::process::ExitCode {
+    use std::io::Write as _;
+
+    match lab::run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            let _ = writeln!(std::io::stderr().lock(), "{error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(not(all(windows, feature = "lab-speech")))]
