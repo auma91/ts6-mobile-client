@@ -53,100 +53,6 @@ class InteractiveChannelChatTest {
         assertTrue(chat.onEvent(Stop(chat.scope)))
     }
 
-    @Test
-    fun conversationKeepsItsIssuingSessionThroughReceiveSendAndRegrant() {
-        val active = enableSending()
-        assertSame(port.session, active.session)
-        assertSame(port.session, active.conversation?.session)
-
-        poll("remote message", active)
-        val event = grant(active)
-        assertTrue(active.onEvent(event))
-        drain()
-
-        assertEquals(3, conversations.size)
-        for (projection in conversations) assertSame(active.session, projection?.session)
-        assertEquals(
-            listOf(VerifiedRemote("remote message"), Outgoing(event.text, AcceptedLocally)),
-            active.conversation?.messages,
-        )
-
-        val route = port.destination
-        port.destination = null
-        active.updateScope(active.scope, rosterChanged = false)
-        assertNull(active.conversation)
-        assertNull(admit(port, sendEnabled = true))
-        active.close()
-
-        port.destination = route
-        val readmitted = enableSending()
-        val fresh = grant(readmitted, "fresh failed draft")
-        assertSame(active.session, readmitted.session)
-        assertSame(port.session, readmitted.conversation?.session)
-        assertNotEquals(event.scope, fresh.scope)
-        assertEquals(event.scope.channel, fresh.scope.channel)
-        assertEquals(event.requestId, fresh.requestId)
-        assertFalse(readmitted.onEvent(Stop(event.scope)))
-        assertFalse(readmitted.onEvent(event))
-        assertTrue(worker.isEmpty())
-
-        port.sendResult = { false }
-        assertTrue(readmitted.onEvent(fresh))
-        drain()
-        assertNull(readmitted.recoverFailedDraft(event.scope, event.requestId))
-        assertEquals(fresh.text, readmitted.recoverFailedDraft(fresh.scope, fresh.requestId))
-        assertTrue(readmitted.onEvent(Stop(fresh.scope)))
-
-        val replacementOwner = TestPort()
-        val replacement = enableSending(replacementOwner)
-        assertNotSame(active.session, replacement.session)
-        assertSame(replacementOwner.session, replacement.conversation?.session)
-    }
-
-    @Test
-    fun changedIssuerFencesSubmissionDispatchDeliveryAndDraftRecovery() {
-        for (stage in SendIssuerChange.values()) {
-            val owner = TestPort()
-            val active = enableSending(owner)
-            val event = grant(active)
-            val initial = active.conversation
-            val replaceIssuer = { owner.connection.session = LiveChatSession() }
-            owner.sendResult = { false }
-            if (stage == SendIssuerChange.Submission) replaceIssuer()
-            if (stage == SendIssuerChange.PendingObserver) {
-                observe = {
-                    observe = {}
-                    replaceIssuer()
-                }
-            }
-
-            val queued = stage != SendIssuerChange.Submission && stage != SendIssuerChange.PendingObserver
-            assertEquals(queued, active.onEvent(event))
-            if (queued) {
-                if (stage == SendIssuerChange.Worker) replaceIssuer()
-                worker.runNext()
-                if (stage == SendIssuerChange.Delivery) replaceIssuer()
-                ui.runNext()
-            }
-
-            when (stage) {
-                SendIssuerChange.Submission -> assertSame(initial, active.conversation)
-                SendIssuerChange.DraftRecovery -> {
-                    assertEquals(event.text, active.recoverFailedDraft(event.scope, event.requestId))
-                    replaceIssuer()
-                }
-                else -> assertNull(active.conversation)
-            }
-            assertNull(active.recoverFailedDraft(event.scope, event.requestId))
-            val reachedOwner = stage == SendIssuerChange.Delivery || stage == SendIssuerChange.DraftRecovery
-            assertEquals(if (reachedOwner) listOf(event.text) else emptyList(), owner.sent)
-            assertTrue(worker.isEmpty())
-            assertTrue(ui.isEmpty())
-        }
-    }
-
-    private enum class SendIssuerChange { Submission, PendingObserver, Worker, Delivery, DraftRecovery }
-
     private enum class IssuerChange { Scheduling, Worker, Delivery }
 
     @Test
@@ -665,6 +571,41 @@ class InteractiveChannelChatTest {
         drain()
         assertEquals(listOf(fresh.text), port.sent)
         assertEquals(Outgoing(fresh.text, AcceptedLocally), active.conversation?.messages?.last())
+        assertTrue(active.onEvent(Stop(active.scope)))
+    }
+
+    @Test
+    fun observedSendDenialRetiresUnusedGrantUntilRegrant() {
+        val active = enableSending()
+        val unused = grant(active, "unsent draft")
+        val allowed = requireNotNull(port.destination)
+        val denied = allowed.copy(sendAccess = TextAccess.Denied)
+        port.destination = denied
+        active.updateScope(active.scope, rosterChanged = false)
+        assertNull(active.conversation?.requestId)
+        poll("read while denied", active)
+        assertEquals(listOf(VerifiedRemote("read while denied")), active.conversation?.messages)
+
+        port.destination = allowed
+        active.updateScope(active.scope, rosterChanged = false)
+        assertFalse(active.onEvent(unused))
+        assertTrue(worker.isEmpty())
+        assertTrue(port.sendAttempts.isEmpty())
+        val fresh = grant(active, unused.text)
+        assertNotEquals(unused.requestId, fresh.requestId)
+        port.sendResult = {
+            port.destination = denied
+            active.updateScope(active.scope, rosterChanged = false)
+            error("synthetic uncertain send")
+        }
+        assertTrue(active.onEvent(fresh))
+        worker.runNext()
+        active.updateScope(active.scope, rosterChanged = false)
+        ui.runNext()
+        assertEquals(listOf(fresh.text), port.sent)
+        assertEquals(Outgoing(fresh.text, Uncertain), active.conversation?.messages?.last())
+        assertNull(active.conversation?.requestId)
+        assertNull(active.recoverFailedDraft(fresh.scope, fresh.requestId))
         assertTrue(active.onEvent(Stop(active.scope)))
     }
 

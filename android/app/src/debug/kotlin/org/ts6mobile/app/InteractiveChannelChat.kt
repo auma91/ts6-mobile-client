@@ -95,9 +95,11 @@ internal class InteractiveChannelChat private constructor(
     private val lock = Any()
     private var activeOwner: VerifiedInteractiveOwner? = owner
     private var currentSessionLookup: (() -> LiveChatSession?)? = currentSession
+    private var nextRequestId = if (sendEnabled) LiveChatRequestId(1) else null
+    private var sendDenied = false
     private var projection: LiveChatConversation? = LiveChatConversation(
         scope, owner.channelName, owner.localName, owner.remoteName,
-        requestId = if (sendEnabled) LiveChatRequestId(1) else null,
+        requestId = nextRequestId,
         session = session,
     )
     private var pendingRead: Work.Read? = null
@@ -223,15 +225,28 @@ internal class InteractiveChannelChat private constructor(
         val changed = synchronized(lock) {
             when {
                 revoke || clearPending -> revokeLocked()
-                destination != null && destination.sendAccess != TextAccess.Allowed &&
-                    send != null && pendingSend === send && !send.dispatched -> {
-                    finishSendLocked(send, LiveChatSendStatus.Failed)
-                    true
-                }
+                destination != null -> updateSendAccessLocked(destination.sendAccess, send)
                 else -> false
             }
         }
         if (changed) publish()
+    }
+
+    private fun updateSendAccessLocked(access: TextAccess, send: Work.Send?): Boolean {
+        val current = projection ?: return false
+        sendDenied = access != TextAccess.Allowed
+        if (sendDenied && send != null && pendingSend === send && !send.dispatched) {
+            finishSendLocked(send, LiveChatSendStatus.Failed)
+            return true
+        }
+        if (pendingSend != null) return false
+        // Retire an unused grant once and withhold its successor until regrant.
+        val offered = current.requestId
+        if (sendDenied && offered != null) nextRequestId = offered.next()
+        val requestId = nextRequestId.takeUnless { sendDenied }
+        if (requestId == offered) return false
+        projection = current.copy(requestId = requestId)
+        return true
     }
 
     override fun close() {
@@ -379,9 +394,9 @@ internal class InteractiveChannelChat private constructor(
         val history = ArrayList(current.messages)
         val index = history.indexOfFirst { it === send.message }
         history[index] = send.message.copy(status = status)
-        val consumed = send.event.requestId.value
+        nextRequestId = send.event.requestId.next()
         projection = current.copy(
-            requestId = if (consumed < Long.MAX_VALUE) LiveChatRequestId(consumed + 1) else null,
+            requestId = nextRequestId.takeUnless { sendDenied },
             messages = Collections.unmodifiableList(history),
         )
         pendingSend = null
@@ -453,6 +468,9 @@ internal class InteractiveChannelChat private constructor(
         }
     }
 }
+
+private fun LiveChatRequestId.next(): LiveChatRequestId? =
+    if (value < Long.MAX_VALUE) LiveChatRequestId(value + 1) else null
 
 private fun (() -> LiveChatSession?).matchesSession(expectedSession: LiveChatSession): Boolean = try {
     this() === expectedSession
