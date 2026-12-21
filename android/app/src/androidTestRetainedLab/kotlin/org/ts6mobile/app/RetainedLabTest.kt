@@ -21,7 +21,7 @@ internal class RetainedLabAttempts(
     private var current: LabAttemptPhases? = null
     private var demanded = false
 
-    val adapter = RetainedAdmission(
+    private val retained = RetainedAdmission(
         recordForAttempt = {
             val attempt = synchronized(lock) {
                 current?.takeUnless { sealed || demanded }?.also { demanded = true }
@@ -34,6 +34,24 @@ internal class RetainedLabAttempts(
         },
     )
 
+    val adapter = Adapter()
+
+    inner class Adapter {
+        val port: NativeSessionPort = object : NativeSessionPort {
+            override fun connectMuted(events: NativeSessionPort.Events): NativeSessionPort.Admission =
+                synchronized(lock) {
+                    if (sealed) return@synchronized SealedAdmission
+                    val attempt = checkNotNull(current)
+                    check(attempt.admission == null && !demanded)
+                    // The admission worker must acquire this lock before consuming the record.
+                    retained.port.connectMuted(attempt.guard(events)).also { attempt.admission = it }
+                }
+        }
+
+        // Direct access for synthetic record and allocation probes.
+        fun openMuted() = retained.openMuted()
+    }
+
     // Keep the demand's phase object current until its handle has retired.
     fun next(): LabAttemptPhases = synchronized(lock) {
         check(!sealed && current?.stopped != false)
@@ -41,16 +59,20 @@ internal class RetainedLabAttempts(
         LabAttemptPhases().also { current = it }
     }
 
-    private fun seal(): LabAttemptPhases? = synchronized(lock) {
+    private fun seal(): Pair<LabAttemptPhases?, NativeSessionPort.Admission?> = synchronized(lock) {
+        val admission = if (sealed) null else current?.admission
         sealed = true
-        current?.takeIf { demanded }?.also { it.seal() }
+        current?.seal()
+        current.takeIf { demanded } to admission
     }
 
     fun retire(cleanup: RetainedLabCleanup, timeoutMillis: Long = LabAttemptTimeoutMillis, stopActivity: () -> Unit) {
         check(Looper.myLooper() !== Looper.getMainLooper())
-        val attempt = seal() ?: return
         val deadline = System.nanoTime() + MILLISECONDS.toNanos(timeoutMillis)
+        val (attempt, admission) = seal()
+        val stopNeeded = attempt != null && !attempt.retired.isDone
         AutoCloseable {
+            if (attempt == null) return@AutoCloseable
             var timedOut = false
             retainedPhase({
                 val phase = attempt.retirementFailure()
@@ -61,24 +83,40 @@ internal class RetainedLabAttempts(
                 check(outcome == LabRetirement.VERIFIED)
             }
         }.use {
-            if (attempt.retired.isDone) return@use
-            val stopped = CompletableFuture<Pair<Result<Unit>, Boolean>>()
-            retainedPhase("Stop retained Activity") {
-                // Do not cancel a late Stop. The sealed adapter cannot admit another attempt.
-                Thread({
-                    val result = runCatching<Unit> { if (!attempt.retired.isDone) stopActivity() }
-                    stopped.complete(result to Thread.currentThread().isInterrupted)
-                }, "retained-lab-stop").apply { isDaemon = true }.start()
-            }
-            val (result, interrupted) = cleanup.awaitUntil(stopped, deadline)
-                ?: throw AssertionError("Stop retained Activity (retirement timed out)")
-            if (interrupted) Thread.currentThread().interrupt()
-            retainedPhase("Stop retained Activity") { result.getOrThrow() }
+            AutoCloseable {
+                if (stopNeeded) stopActivityUntil(cleanup, deadline, stopActivity)
+            }.use { cancelAdmission(admission) }
+        }
+    }
+
+    private fun stopActivityUntil(cleanup: RetainedLabCleanup, deadline: Long, stopActivity: () -> Unit) {
+        val stopped = CompletableFuture<Pair<Result<Unit>, Boolean>>()
+        retainedPhase("Stop retained Activity") {
+            Thread({
+                val result = runCatching(stopActivity)
+                stopped.complete(result to Thread.currentThread().isInterrupted)
+            }, "retained-lab-stop").apply { isDaemon = true }.start()
+        }
+        val (result, interrupted) = cleanup.awaitUntil(stopped, deadline)
+            ?: throw AssertionError("Stop retained Activity (retirement timed out)")
+        if (interrupted) Thread.currentThread().interrupt()
+        retainedPhase("Stop retained Activity") { result.getOrThrow() }
+    }
+
+    private fun cancelAdmission(admission: NativeSessionPort.Admission?) {
+        if (admission == null) return
+        retainedPhase("Cancel retained admission") {
+            // Detach the event sink and reuse the serialized owner's Stop and End path.
+            Thread(admission::cancel, "retained-lab-cancel").apply { isDaemon = true }.start()
         }
     }
 
     fun closeInputs(close: () -> Unit) {
-        val retired = seal()?.retired
+        val (attempt, admission) = seal()
+        AutoCloseable { removeInputs(attempt?.retired, close) }.use { cancelAdmission(admission) }
+    }
+
+    private fun removeInputs(retired: CompletableFuture<LabRetirement>?, close: () -> Unit) {
         val outcome = retired?.getNow(null)
         if (retired == null || outcome?.canCloseInputs == true) {
             retainedPhase("Remove retained lab input", close)
@@ -90,6 +128,12 @@ internal class RetainedLabAttempts(
                 }
             }
         }
+    }
+
+    private object SealedAdmission : NativeSessionPort.Admission {
+        override fun cancel() = Unit
+        override fun close(onClosed: (NativeSessionPort.CloseResult) -> Unit) =
+            onClosed(NativeSessionPort.CloseResult.STOPPED)
     }
 }
 
@@ -142,11 +186,17 @@ internal class RetainedLabCleanup {
 }
 
 internal class LabAttemptPhases {
-    private val mayOpen = java.util.concurrent.atomic.AtomicBoolean(true)
+    private enum class OpenState { AVAILABLE, CLAIMED, SEALED }
+
+    private val openState = java.util.concurrent.atomic.AtomicReference(OpenState.AVAILABLE)
+    private val mayOpen: Boolean get() = openState.get() == OpenState.AVAILABLE
+    private val sealed: Boolean get() = openState.get() == OpenState.SEALED
     private val opening = LabPhase("Open retained attempt")
     private val firstUpdate = LabPhase("Receive first retained update")
     private val stop = LabPhase("Request retained Stop")
     private val end = LabPhase("Verify retained End and disposal")
+    // Set under the adapter lock before the worker can claim a record.
+    var admission: NativeSessionPort.Admission? = null
     val retired = CompletableFuture<LabRetirement>()
     val stopped: Boolean get() = retired.isDone && end.complete
 
@@ -165,12 +215,32 @@ internal class LabAttemptPhases {
     fun retirementFailure(): String = if (opening.complete) end.failure() else opening.failure()
 
     fun seal() {
-        mayOpen.set(false)
+        openState.set(OpenState.SEALED)
+    }
+
+    private fun cancelIfSealed(): Boolean {
+        if (!sealed) return false
+        admission?.cancel()
+        return true
+    }
+
+    fun guard(events: NativeSessionPort.Events): NativeSessionPort.Events = object : NativeSessionPort.Events {
+        override fun connected(owner: NativeSessionPort.Owner, snapshot: org.ts6mobile.feature.LiveSessionState) {
+            if (!sealed) events.connected(owner, snapshot)
+        }
+
+        override fun snapshot(snapshot: org.ts6mobile.feature.LiveSessionState) {
+            if (!sealed) events.snapshot(snapshot)
+        }
+
+        override fun failed() {
+            if (!sealed) events.failed()
+        }
     }
 
     fun takeRecord(read: () -> ByteArray?): ByteArray? = try {
-        val record = if (mayOpen.get()) opening.call(read) else null
-        if (record == null || !mayOpen.get()) {
+        val record = if (mayOpen) opening.call(read) else null
+        if (record == null || !mayOpen) {
             record?.fill(0)
             retired.complete(LabRetirement.VERIFIED)
             null
@@ -184,7 +254,7 @@ internal class LabAttemptPhases {
 
     fun newInput(allocate: () -> RetainedAdmission.Input?): RetainedAdmission.Input? {
         val input = try {
-            if (mayOpen.get()) opening.call(allocate) else null
+            if (mayOpen) opening.call(allocate) else null
         } catch (failure: Throwable) {
             // Allocation happens before any native open can acquire an owner.
             retired.complete(LabRetirement.VERIFIED)
@@ -199,13 +269,13 @@ internal class LabAttemptPhases {
             private var uncertainOpen = false
             private var inputDisposed = false
 
-            override fun appendByte(index: Int, value: Byte) = mayOpen.get() &&
+            override fun appendByte(index: Int, value: Byte) = mayOpen &&
                 opening.call { input.appendByte(index, value) }
 
             override fun openRetained(): RetainedAdmission.Handle? {
                 val handle = opening.call {
                     // Claim the open before entering the binding without holding a lock across it.
-                    if (!mayOpen.compareAndSet(true, false)) return@call null
+                    if (!openState.compareAndSet(OpenState.AVAILABLE, OpenState.CLAIMED)) return@call null
                     uncertainOpen = true
                     input.openRetained()
                 }
@@ -217,7 +287,11 @@ internal class LabAttemptPhases {
                 var outcome: End? = null
                 val observed = object : RetainedAttemptInterface {
                     override fun awaitNext() = firstUpdate.call {
-                        attempt.awaitNext().also { if (it != null) firstUpdate.complete = true }
+                        if (cancelIfSealed()) return@call null
+                        val update = attempt.awaitNext()
+                        if (cancelIfSealed()) return@call null
+                        if (update != null) firstUpdate.complete = true
+                        update
                     }
 
                     override fun requestStop() = stop.call {
@@ -230,6 +304,8 @@ internal class LabAttemptPhases {
                     }
                 }
                 opened = true
+                // Cancel a late handoff while the serialized admission still has no attached owner.
+                cancelIfSealed()
                 return RetainedAdmission.Handle(observed) {
                     var disposed = false
                     try {
