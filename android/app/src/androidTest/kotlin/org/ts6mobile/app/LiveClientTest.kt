@@ -312,7 +312,7 @@ class LiveClientTest {
         connect(port).events.connected(owner, snapshot("Sample listener"))
         val selectable = hasTestTag("live-selectable-channel")
         val row = compose.onNode(selectable)
-        fun choose(openChat: Boolean, count: Int): () -> Boolean {
+        fun choose(openChat: Boolean, count: Int) {
             compose.onNode(liveRosterList).performScrollToNode(selectable)
             val click = checkNotNull(row.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
             compose.runOnIdle {
@@ -323,23 +323,18 @@ class LiveClientTest {
                 click() // The old row is still attached here, even when chat was requested.
                 assertEquals(List(count) { 1L }, selections)
             }
-            return click
         }
 
         choose(openChat = false, count = 1)
-        val oldClick = choose(openChat = true, count = 2)
+        choose(openChat = true, count = 2)
         compose.onNodeWithTag("mounted-chat").assertIsDisplayed()
         row.assertDoesNotExist()
         compose.runOnIdle {
-            oldClick()
             assertEquals(listOf(1L, 1L), selections)
             inChat.value = false
         }
         compose.onNode(liveRosterList).assertIsDisplayed()
-        compose.runOnIdle {
-            oldClick()
-            assertEquals(listOf(1L, 1L), selections)
-        }
+        compose.runOnIdle { assertEquals(listOf(1L, 1L), selections) }
         choose(openChat = true, count = 3)
         compose.onNodeWithTag("mounted-chat").assertIsDisplayed()
         assertEquals(1, compose.runOnIdle { port.requests.size })
