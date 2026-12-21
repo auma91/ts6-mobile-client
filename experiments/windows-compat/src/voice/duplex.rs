@@ -423,3 +423,384 @@ mod tests {
         assert_eq!(wait.as_mut().poll(cx), Poll::Ready(()));
     }
 }
+
+#[cfg(test)]
+mod caller_tests {
+    use super::*;
+    use std::{fmt::Debug, sync::mpsc as thread_channel, thread};
+    use tokio::sync::oneshot::error::TryRecvError;
+
+    struct Peer {
+        identity: Ends<Proof, Proof>,
+        policy: Ends<Proof, Proof>,
+        start: Ends<(), ()>,
+        release: Ends<(), ()>,
+        done: oneshot::Sender<(usize, ReceiverReport)>,
+        gate: Arc<PairGate>,
+        _pump: VoicePump,
+    }
+
+    fn pair() -> (VoiceCaller, Peer) {
+        pair_with_deadline(Instant::now() + Duration::from_secs(90))
+    }
+
+    fn pair_with_deadline(deadline: Instant) -> (VoiceCaller, Peer) {
+        let gate = Arc::new(PairGate::default());
+        let (port, pump) = voice_port(gate.clone(), deadline).unwrap();
+        let (identity, peer_identity) = link();
+        let (policy, peer_policy) = link();
+        let (start, peer_start) = link();
+        let (release, peer_release) = link();
+        let (done, report) = oneshot::channel();
+        (
+            VoiceCaller {
+                port,
+                identity,
+                policy,
+                start,
+                release,
+                done: Mutex::new(Some(report)),
+                pump_failure: Arc::new(OnceLock::new()),
+                deadline,
+            },
+            Peer {
+                identity: peer_identity,
+                policy: peer_policy,
+                start: peer_start,
+                release: peer_release,
+                done,
+                gate,
+                _pump: pump,
+            },
+        )
+    }
+
+    fn assert_reply_order<T: Copy + Debug + PartialEq>(
+        ends: Ends<T, T>,
+        notice: T,
+        reply: T,
+        observe: impl Fn() -> Option<T>,
+        respond: impl Fn(T) -> bool,
+    ) {
+        let Ends { send, mut receive } = ends;
+        assert!(!respond(reply));
+        send.send(notice).unwrap();
+        assert!(!respond(reply));
+        assert!(matches!(receive.try_recv(), Err(TryRecvError::Empty)));
+
+        assert_eq!(observe(), Some(notice));
+        assert!(respond(reply));
+        assert!(!respond(reply));
+        assert_eq!(receive.try_recv().ok(), Some(reply));
+        assert_eq!(observe(), None);
+        assert!(!respond(reply));
+    }
+
+    #[test]
+    fn each_reply_requires_its_own_notice_and_can_only_be_sent_once() {
+        let (caller, peer) = pair();
+        assert_reply_order(
+            peer.identity,
+            [1; 32],
+            [2; 32],
+            || caller.proof(),
+            |proof| caller.bind(proof),
+        );
+        assert_reply_order(
+            peer.policy,
+            [3; 32],
+            [4; 32],
+            || caller.policy(),
+            |proof| caller.agree(proof),
+        );
+        assert_reply_order(
+            peer.start,
+            (),
+            (),
+            || caller.ready().then_some(()),
+            |()| caller.authorize(),
+        );
+        assert_reply_order(
+            peer.release,
+            (),
+            (),
+            || caller.released().then_some(()),
+            |()| caller.restore_mute(),
+        );
+    }
+
+    #[test]
+    fn closed_notice_or_reply_channel_rejects_replies() {
+        let (caller, peer) = pair();
+        let Ends { send, mut receive } = peer.start;
+        drop(send);
+
+        assert!(!caller.ready());
+        assert!(!caller.authorize());
+        assert!(matches!(receive.try_recv(), Err(TryRecvError::Closed)));
+
+        drop(peer.release.receive);
+        peer.release.send.send(()).unwrap();
+        assert!(caller.released());
+        assert!(!caller.restore_mute());
+        assert!(!caller.restore_mute());
+    }
+
+    #[test]
+    fn authorize_waker_can_stop_the_caller_synchronously() {
+        use std::{
+            future::Future,
+            pin::Pin,
+            task::{Context, Wake, Waker},
+        };
+
+        struct StopOnWake(Arc<VoiceCaller>);
+
+        impl Wake for StopOnWake {
+            fn wake(self: Arc<Self>) {
+                self.0.cancel();
+            }
+        }
+
+        // Keep all port owners on the worker. Even dropping the pump can
+        // acquire the publication lock if Stop deadlocks during a wake.
+        let (finished, outcome) = thread_channel::channel();
+        let worker = thread::spawn(move || {
+            let (caller, peer) = pair();
+            let caller = Arc::new(caller);
+            let Ends { send, mut receive } = peer.start;
+            send.send(()).unwrap();
+            assert!(caller.ready());
+
+            let waker = Waker::from(Arc::new(StopOnWake(caller.clone())));
+            let mut cx = Context::from_waker(&waker);
+            assert!(Pin::new(&mut receive).poll(&mut cx).is_pending());
+
+            assert!(!caller.authorize());
+            assert!(caller.port().handoff().abort_signal().is_aborted());
+            drop((receive, waker, caller, peer._pump));
+            let _ = finished.send(());
+        });
+        outcome
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reentrant Stop or its cleanup blocked");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn owner_bound_cannot_shorten_or_extend_the_duplex_deadline() {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let offset = Duration::from_nanos(1);
+        assert_eq!(
+            owner_deadline(deadline, (deadline - offset).into()),
+            Err(Error::Deadline)
+        );
+        for bound in [deadline, deadline + offset] {
+            assert_eq!(owner_deadline(deadline, bound.into()), Ok(deadline));
+        }
+    }
+
+    #[tokio::test]
+    async fn port_cancel_aborts_pending_waits_after_normal_gate_revocation() {
+        use std::{
+            future::Future,
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
+
+        let (caller, peer) = pair();
+        peer.gate.revoke();
+        let Pending { notice, .. } = caller.identity.pending.lock().unwrap().take().unwrap();
+        let report = caller.done.lock().unwrap().take().unwrap();
+        let mut notice = pin!(caller.owner_value(notice));
+        let mut report = pin!(caller.owner_value(report));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // Keep both publishers open so neither wait can finish through channel closure.
+        assert!(notice.as_mut().poll(&mut cx).is_pending());
+        assert!(report.as_mut().poll(&mut cx).is_pending());
+        caller.port().cancel();
+        assert_eq!(notice.as_mut().poll(&mut cx), Poll::Ready(None));
+        assert_eq!(report.as_mut().poll(&mut cx), Poll::Ready(None));
+    }
+
+    #[test]
+    fn either_stop_entry_rejects_an_observed_reply_and_a_buffered_notice() {
+        let stop_actions: [fn(&VoiceCaller); 2] =
+            [VoiceCaller::cancel, |caller| caller.port().cancel()];
+        for stop in stop_actions {
+            let (caller, mut peer) = pair();
+            peer.identity.send.send([1; 32]).unwrap();
+            assert_eq!(caller.proof(), Some([1; 32]));
+            peer.policy.send.send([2; 32]).unwrap();
+
+            stop(&caller);
+
+            assert!(!caller.bind([3; 32]));
+            assert!(peer.identity.receive.try_recv().is_err());
+            assert_eq!(caller.policy(), None);
+            assert!(!caller.agree([4; 32]));
+            assert!(peer.policy.receive.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn port_cancel_rejects_a_buffered_report_after_normal_gate_revocation() {
+        for stopped in [false, true] {
+            let (caller, peer) = pair();
+            peer.gate.revoke();
+            let report = ReceiverReport {
+                expected: 1,
+                matched: 1,
+            };
+            peer.done.send((1, report)).unwrap();
+            if stopped {
+                caller.port().cancel();
+            }
+            assert_eq!(caller.report().is_some(), !stopped);
+        }
+    }
+
+    #[test]
+    fn deadline_releases_waiters_and_refuses_observed_authorization() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let (proof_caller, proof_peer) = pair_with_deadline(deadline);
+        let (report_caller, report_peer) = pair_with_deadline(deadline);
+        thread::scope(|scope| {
+            // Hold the publishers until the waiters return. Drop them before joining on panic.
+            let proof = proof_peer.identity.send;
+            let late_report = proof_peer.done;
+            let done = report_peer.done;
+            let late_proof = report_peer.identity.send;
+            proof_peer.start.send.send(()).unwrap();
+            assert!(proof_caller.ready());
+
+            let (proof_finished, proof_result) = thread_channel::channel();
+            let (report_finished, report_result) = thread_channel::channel();
+            let proof_caller = &proof_caller;
+            let report_caller = &report_caller;
+            // Each caller expires on its first wait. Its second wait sees
+            // cancellation before taking the receiver.
+            scope.spawn(move || {
+                let no_proof = proof_caller.proof().is_none();
+                let finished_at = Instant::now();
+                let no_late_report = proof_caller.report().is_none();
+                let _ = proof_finished.send((no_proof, finished_at, no_late_report));
+            });
+            scope.spawn(move || {
+                let no_report = report_caller.report().is_none();
+                let finished_at = Instant::now();
+                let no_late_proof = report_caller.proof().is_none();
+                let _ = report_finished.send((no_report, finished_at, no_late_proof));
+            });
+
+            let timeout = Duration::from_secs(5);
+            let (no_proof, proof_finished_at, no_late_report) = proof_result
+                .recv_timeout(timeout)
+                .expect("proof or late report was blocked");
+            let (no_report, report_finished_at, no_late_proof) = report_result
+                .recv_timeout(timeout)
+                .expect("report or late proof was blocked");
+            assert!(no_proof && proof_finished_at >= deadline);
+            assert!(no_report && report_finished_at >= deadline);
+            assert!(proof.is_closed());
+            assert!(done.is_closed());
+            assert!(no_late_report && !late_report.is_closed());
+            assert!(no_late_proof && !late_proof.is_closed());
+            assert!(!proof_caller.authorize());
+            assert!(!proof_peer.gate.admit());
+        });
+    }
+
+    #[test]
+    fn stop_releases_ready_and_report_while_owner_holds_senders() {
+        let (caller, peer) = pair();
+        thread::scope(|scope| {
+            // Keep the senders in this scope body so a timeout drops them before joining.
+            let Ends {
+                send: ready,
+                receive: mut authorize,
+            } = peer.start;
+            let done = peer.done;
+            let (ready_finished, ready_result) = thread_channel::channel();
+            let (report_finished, report_result) = thread_channel::channel();
+            let caller = &caller;
+            scope.spawn(move || {
+                let _ = ready_finished.send(caller.ready());
+            });
+            scope.spawn(move || {
+                let _ = report_finished.send(caller.report().is_none());
+            });
+            let timeout = Duration::from_secs(5);
+            let deadline = Instant::now() + timeout;
+            // Wait until both callers have taken their receivers.
+            while !caller
+                .start
+                .pending
+                .try_lock()
+                .is_ok_and(|slot| slot.is_none())
+                || !caller.done.try_lock().is_ok_and(|slot| slot.is_none())
+            {
+                assert!(Instant::now() < deadline, "callers did not start waiting");
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(matches!(
+                ready_result.try_recv(),
+                Err(thread_channel::TryRecvError::Empty)
+            ));
+            assert!(matches!(
+                report_result.try_recv(),
+                Err(thread_channel::TryRecvError::Empty)
+            ));
+
+            let (finished, result) = thread_channel::channel();
+            scope.spawn(move || {
+                let early_reply = caller.authorize();
+                caller.cancel();
+                let _ = finished.send(early_reply);
+            });
+            assert!(!result.recv_timeout(timeout).expect("Stop was blocked"));
+            assert!(!peer.gate.admit());
+
+            assert!(
+                !ready_result
+                    .recv_timeout(timeout)
+                    .expect("ready was blocked")
+            );
+            assert!(
+                report_result
+                    .recv_timeout(timeout)
+                    .expect("report was blocked")
+            );
+            drop((ready, done));
+            assert!(!caller.authorize());
+            assert!(matches!(authorize.try_recv(), Err(TryRecvError::Closed)));
+        });
+    }
+
+    #[test]
+    fn cancel_rejects_queued_notices_and_an_observed_ready() {
+        let (caller, mut peer) = pair();
+        peer.start.send.send(()).unwrap();
+        assert!(caller.ready());
+        peer.identity.send.send([1; 32]).unwrap();
+        peer.release.send.send(()).unwrap();
+
+        caller.cancel();
+
+        assert!(!caller.authorize());
+        assert!(caller.proof().is_none());
+        assert!(!caller.bind([2; 32]));
+        assert!(!caller.released());
+        assert!(!caller.restore_mute());
+        assert!(matches!(
+            peer.start.receive.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            peer.release.receive.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+        assert!(!peer.gate.admit());
+    }
+}
