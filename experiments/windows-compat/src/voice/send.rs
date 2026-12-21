@@ -92,8 +92,17 @@ impl<'a, 'client> NativeSpeechSender<'a, 'client> {
         ptt: &GeneratedPtt<'_, impl Transport, impl Clock, impl Clock>,
         reference: &mut ts6_codec_probe::track::Receiver,
     ) -> Result<Option<Zeroizing<PcmFrame>>, ObservationError> {
+        self.try_recv_timed_pcm(ptt, reference)
+            .map(|received| received.map(|(_, pcm)| pcm))
+    }
+
+    pub(super) fn try_recv_timed_pcm(
+        &self,
+        ptt: &GeneratedPtt<'_, impl Transport, impl Clock, impl Clock>,
+        reference: &mut ts6_codec_probe::track::Receiver,
+    ) -> Result<Option<(Instant, Zeroizing<PcmFrame>)>, ObservationError> {
         self.receiver
-            .try_recv_pcm(ptt, self.placement, self.consent, reference)
+            .try_recv_timed_pcm(ptt, self.placement, self.consent, reference)
     }
 
     /// Submit one native PCM frame if it exactly matches the next staged
