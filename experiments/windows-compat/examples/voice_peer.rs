@@ -11,8 +11,8 @@ mod lab {
         local::{Attempt, End},
         text::PairSide,
         voice::{
-            ObservationError, SpeechSendError, SpeechSessionError, VoicePortError,
-            duplex::VoiceCaller,
+            VoicePortError,
+            duplex::{VoiceCaller, pump_code},
         },
     };
     use zeroize::Zeroizing;
@@ -26,6 +26,7 @@ mod lab {
         first: Option<&'static str>,
         pump: Option<VoicePortError>,
         acknowledged: Option<usize>,
+        pcm: Option<u8>,
     }
 
     impl PeerError {
@@ -36,6 +37,7 @@ mod lab {
                 first: None,
                 pump: None,
                 acknowledged: None,
+                pcm: None,
             }
         }
 
@@ -43,9 +45,11 @@ mod lab {
             mut self,
             pump: Option<VoicePortError>,
             acknowledged: Option<usize>,
+            pcm: Option<u8>,
         ) -> Self {
             self.pump = pump;
             self.acknowledged = acknowledged;
+            self.pcm = pcm;
             self
         }
     }
@@ -72,6 +76,9 @@ mod lab {
             if let Some(acknowledged) = self.acknowledged {
                 write!(f, " sent={acknowledged}")?;
             }
+            if let Some(pcm) = self.pcm {
+                write!(f, " pcm={pcm}")?;
+            }
             Ok(())
         }
     }
@@ -94,34 +101,6 @@ mod lab {
             first: result.err(),
             ..PeerError::at(code, admission)
         })
-    }
-
-    fn pump_code(error: VoicePortError) -> &'static str {
-        match error {
-            VoicePortError::Closed => "closed",
-            VoicePortError::Stopped => "stopped",
-            VoicePortError::Deadline | VoicePortError::Speech(SpeechSessionError::Deadline) => {
-                "deadline"
-            }
-            VoicePortError::OutOfOrder => "out_of_order",
-            VoicePortError::InvalidFrame => "invalid_frame",
-            VoicePortError::IncompleteSend => "send_incomplete",
-            VoicePortError::IncompleteReceive => "receive_incomplete",
-            VoicePortError::IncomingFull => "incoming_full",
-            VoicePortError::Speech(SpeechSessionError::Send(error)) => match error {
-                SpeechSendError::Scope => "send_scope",
-                SpeechSendError::Capture => "capture",
-                SpeechSendError::Encode => "encode",
-                SpeechSendError::Enqueue => "enqueue",
-            },
-            VoicePortError::Speech(SpeechSessionError::Receive(error)) => match error {
-                ObservationError::Invalidated => "receive_invalidated",
-                ObservationError::Contended => "receive_contended",
-                ObservationError::Dropped => "receive_dropped",
-            },
-            VoicePortError::Speech(SpeechSessionError::Scope) => "scope",
-            VoicePortError::Speech(_) => "speech",
-        }
     }
 
     fn read<const N: usize>() -> Result<[u8; N]> {
@@ -256,7 +235,11 @@ mod lab {
         check_completion(result, end, admission)
             .and_then(|()| reply(b"X").map_err(|code| PeerError::at(code, admission)))
             .map_err(|error| {
-                error.with_voice_evidence(voice.and_then(VoiceCaller::pump_failure), acknowledged)
+                error.with_voice_evidence(
+                    voice.and_then(VoiceCaller::pump_failure),
+                    acknowledged,
+                    voice.and_then(|voice| voice.port().first_pcm_cancel_code()),
+                )
             })
     }
 
@@ -304,6 +287,8 @@ mod lab {
     #[cfg(test)]
     #[test]
     fn frame_failure_reports_pump_cause_and_acknowledged_sends() {
+        use windows_compat::voice::{ObservationError, SpeechSendError, SpeechSessionError};
+
         let failed = check_completion(Err("frame"), End::Failed, "mute_seen")
             .unwrap_err()
             .with_voice_evidence(
@@ -311,6 +296,7 @@ mod lab {
                     SpeechSendError::Capture,
                 ))),
                 Some(0),
+                None,
             );
         assert_eq!(
             failed.to_string(),
@@ -324,10 +310,23 @@ mod lab {
                     ObservationError::Dropped,
                 ))),
                 Some(17),
+                None,
             );
         assert_eq!(
             failed.to_string(),
             "voice_peer code=unverified_release admission=mute_seen first=frame pump=receive_dropped sent=17"
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn pcm_cancellation_appends_to_the_error_line() {
+        let failed = check_completion(Err("frame"), End::UnverifiedRelease, "mute_seen")
+            .unwrap_err()
+            .with_voice_evidence(Some(VoicePortError::Stopped), Some(25), Some(255));
+        assert_eq!(
+            failed.to_string(),
+            "voice_peer code=unverified_release admission=mute_seen first=frame pump=stopped sent=25 pcm=255"
         );
     }
 }

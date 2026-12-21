@@ -91,6 +91,46 @@ impl From<Error> for VoiceOwnerError {
     }
 }
 
+/// Sanitized pump classification shared with the standalone Windows lab example.
+#[doc(hidden)]
+#[cfg(any(
+    windows,
+    test,
+    all(
+        feature = "paired-ffi",
+        target_os = "android",
+        target_arch = "x86_64",
+        debug_assertions
+    )
+))]
+pub fn pump_code(error: VoicePortError) -> &'static str {
+    use super::{ObservationError, SpeechSendError};
+
+    match error {
+        VoicePortError::Closed => "closed",
+        VoicePortError::Stopped => "stopped",
+        VoicePortError::Deadline | VoicePortError::Speech(Error::Deadline) => "deadline",
+        VoicePortError::OutOfOrder => "out_of_order",
+        VoicePortError::InvalidFrame => "invalid_frame",
+        VoicePortError::IncompleteSend => "send_incomplete",
+        VoicePortError::IncompleteReceive => "receive_incomplete",
+        VoicePortError::IncomingFull => "incoming_full",
+        VoicePortError::Speech(Error::Send(error)) => match error {
+            SpeechSendError::Scope => "send_scope",
+            SpeechSendError::Capture => "capture",
+            SpeechSendError::Encode => "encode",
+            SpeechSendError::Enqueue => "enqueue",
+        },
+        VoicePortError::Speech(Error::Receive(error)) => match error {
+            ObservationError::Invalidated => "receive_invalidated",
+            ObservationError::Contended => "receive_contended",
+            ObservationError::Dropped => "receive_dropped",
+        },
+        VoicePortError::Speech(Error::Scope) => "scope",
+        VoicePortError::Speech(_) => "speech",
+    }
+}
+
 pub(crate) struct VoiceHold {
     deadline: Instant,
     handoff: Arc<Shared>,
