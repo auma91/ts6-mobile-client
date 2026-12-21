@@ -323,9 +323,9 @@ fn retained_send_before_deadline(
         Err(InteractiveChatError::Send(
             SendError::InvalidPayload | SendError::SendUsed | SendError::Stopped(_),
         )) => "send-unavailable",
+        Ok(InteractiveSendOutcome::Denied) => "send-denied",
         _ if expired => return Err(uncertain_deadline),
         Ok(InteractiveSendOutcome::Accepted) => return Ok(()),
-        Ok(InteractiveSendOutcome::Denied) => "send-denied",
         _ => "send-uncertain",
     };
     Err((stage, ChatControlError::Closed))
@@ -419,6 +419,10 @@ fn retained_send_distinguishes_rejection_from_deadline() {
         (
             Err(InteractiveChatError::Send(SendError::InvalidPayload)),
             ("send-unavailable", ChatControlError::Closed),
+        ),
+        (
+            Ok(InteractiveSendOutcome::Denied),
+            ("send-denied", ChatControlError::Closed),
         ),
         (Ok(InteractiveSendOutcome::Accepted), uncertain_deadline),
     ] {
