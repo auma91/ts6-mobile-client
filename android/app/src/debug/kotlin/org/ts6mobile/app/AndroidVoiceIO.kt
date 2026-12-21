@@ -11,6 +11,10 @@ internal class AndroidVoiceIO private constructor(
 ) {
     private val capture = createCapture(output)
 
+    init {
+        output.onTerminalOutputFailure = capture::retireOnOutputFailure
+    }
+
     constructor(
         voice: VoicePort,
         hasMicPermission: () -> Boolean,

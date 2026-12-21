@@ -135,16 +135,82 @@ class AndroidVoiceIOTest {
         assertEquals(1, record.releases)
     }
 
-    private class Fixture(duringRead: () -> Unit = {}, duringStop: () -> Unit = {}) {
+    @Test(timeout = 15000)
+    fun terminalOutputFailureRetiresPressBeforeRecorderConstructionReturns() {
+        val pressReady = CountDownLatch(1)
+        val opening = CountDownLatch(1)
+        val finishOpen = CountDownLatch(1)
+        val failWrite = CountDownLatch(1)
+        val f = Fixture(
+            duringOpen = {
+                opening.countDown()
+                assertTrue(finishOpen.await(10, SECONDS))
+            },
+            writeResult = {
+                assertTrue(failWrite.await(10, SECONDS))
+                -6
+            },
+        )
+        f.voice.incoming.add(pcm(30))
+        val worker = FutureTask<Unit> {
+            try {
+                f.io.pumpFrame()
+                assertTrue(pressReady.await(5, SECONDS))
+                f.io.pumpFrame()
+                f.io.pumpFrame()
+            } finally {
+                f.io.closeOnWorker()
+            }
+        }
+        Thread(worker).apply { isDaemon = true }.start()
+
+        try {
+            f.output.expect("play", "write:30")
+            assertTrue(f.io.press())
+            pressReady.countDown()
+            assertTrue(opening.await(5, SECONDS))
+            assertTrue(f.voice.gateOpen)
+
+            failWrite.countDown()
+            f.output.expect("discard", "release")
+            assertFalse(f.voice.gateOpen)
+            assertFalse(f.io.press())
+            assertFalse(worker.isDone)
+            assertEquals(0, f.records.single().releases)
+        } finally {
+            pressReady.countDown()
+            failWrite.countDown()
+            finishOpen.countDown()
+            worker.get(5, SECONDS)
+        }
+
+        assertFalse(f.io.press())
+        assertTrue(f.voice.sent.isEmpty())
+        val record = f.records.single()
+        assertEquals(0, record.starts)
+        assertEquals(0, record.reads)
+        assertEquals(0, record.stops)
+        assertEquals(1, record.releases)
+    }
+
+    private class Fixture(
+        duringRead: () -> Unit = {},
+        duringStop: () -> Unit = {},
+        duringOpen: () -> Unit = {},
+        writeResult: (Int) -> Int = { it },
+    ) {
         val voice = TestVoice()
-        val output = TestOutput()
+        val output = TestOutput(writeResult)
         val records = mutableListOf<TestRecord>()
         var permission = true
         val io = AndroidVoiceIO(
             voice,
             hasMicPermission = { permission },
             openRecord = {
-                TestRecord((records.size + 1).toShort(), duringRead, duringStop).also { records.add(it) }
+                TestRecord((records.size + 1).toShort(), duringRead, duringStop).also {
+                    records.add(it)
+                    duringOpen()
+                }
             },
             openOutput = { output },
         )
@@ -186,11 +252,14 @@ class AndroidVoiceIOTest {
         private val duringStop: () -> Unit,
     ) : PlatformCaptureRecord {
         private val worker = Thread.currentThread()
+        var starts = 0
         var reads = 0
         var stops = 0
         var releases = 0
 
-        override fun start() = Unit
+        override fun start() {
+            starts++
+        }
 
         override fun read(samples: ShortArray, offset: Int, count: Int): Int {
             reads++
@@ -210,7 +279,7 @@ class AndroidVoiceIOTest {
         }
     }
 
-    private class TestOutput : PlatformPlaybackOutput {
+    private class TestOutput(private val writeResult: (Int) -> Int) : PlatformPlaybackOutput {
         private val events = LinkedBlockingQueue<String>()
 
         fun expect(vararg expected: String) {
@@ -223,7 +292,7 @@ class AndroidVoiceIOTest {
 
         override fun write(pcm: ShortArray, offset: Int, count: Int): Int {
             events.add("write:${pcm[offset]}")
-            return count
+            return writeResult(count)
         }
     }
 

@@ -127,6 +127,14 @@ internal class PlatformCapture(
         }
     }
 
+    /** Playback seals its own gate. The capture worker disposes of any recorder. */
+    fun retireOnOutputFailure() {
+        synchronized(gate) {
+            currentPress = null
+            closeRequested = true
+        }
+    }
+
     private fun readFrame(press: Press): ShortArray? {
         try {
             val active = recording ?: openAndStart(press) ?: return null
