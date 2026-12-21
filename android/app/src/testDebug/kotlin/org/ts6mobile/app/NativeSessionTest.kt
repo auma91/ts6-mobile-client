@@ -4,6 +4,10 @@ import java.util.ArrayDeque
 import java.util.concurrent.Executor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Test
 import org.ts6mobile.app.NativeSessionPort.CloseResult
 import org.ts6mobile.feature.LinkPhase
@@ -23,7 +27,9 @@ class NativeSessionTest {
 
     @Test
     fun deliversMutedSnapshotsAndWaitsForExplicitCloseAcknowledgement() {
+        assertNull(session.disconnectAction())
         session.connect()
+        val cancel = checkNotNull(session.disconnectAction())
         session.connect()
         val request = port.requests.single()
         val owner = TestOwner()
@@ -31,6 +37,7 @@ class NativeSessionTest {
         assertPhase(LinkPhase.Connecting)
         drain()
         assertEquals(connected, session.state)
+        assertSame(cancel, session.disconnectAction())
 
         val updated = connected.copy(channels = listOf(root, child.copy(name = "updated")))
         request.events.snapshot(updated)
@@ -41,6 +48,7 @@ class NativeSessionTest {
         session.disconnect()
         session.connect()
         assertEquals(LiveSessionState(LinkPhase.Disconnecting), session.state)
+        assertNull(session.disconnectAction())
         assertEquals(1, port.requests.size)
         assertEquals(0, request.cancels)
         assertEquals(1, owner.closes)
@@ -55,6 +63,53 @@ class NativeSessionTest {
     }
 
     @Test
+    fun stalePendingCancelCannotCancelSamePortReconnect() {
+        session.connect()
+        val first = port.requests.single()
+        val oldCancel = checkNotNull(session.disconnectAction())
+        oldCancel()
+        assertEquals(1, first.cancels)
+        drain()
+        assertPhase(LinkPhase.Disconnected)
+
+        session.connect()
+        val second = port.requests.last()
+        oldCancel()
+        assertPhase(LinkPhase.Connecting)
+        assertEquals(0, second.cancels)
+
+        checkNotNull(session.disconnectAction()).invoke()
+        assertEquals(1, second.cancels)
+        drain()
+        assertPhase(LinkPhase.Disconnected)
+    }
+
+    @Test
+    fun staleConnectedStopCannotStopSamePortSameChannelReconnect() {
+        val first = admit()
+        val oldStop = checkNotNull(session.disconnectAction())
+        oldStop()
+        assertEquals(1, first.closes)
+        first.finishClose()
+        drain()
+        assertPhase(LinkPhase.Disconnected)
+
+        session.connect()
+        val second = TestOwner()
+        port.requests.last().events.connected(second, connected)
+        drain()
+        oldStop()
+        assertEquals(connected, session.state)
+        assertEquals(0, second.closes)
+
+        checkNotNull(session.disconnectAction()).invoke()
+        assertEquals(1, second.closes)
+        second.finishClose()
+        drain()
+        assertPhase(LinkPhase.Disconnected)
+    }
+
+    @Test
     fun pausedUiCoalescesBurstAndDeliversInitialBeforeLatest() {
         session.connect()
         val events = port.requests.single().events
@@ -66,12 +121,60 @@ class NativeSessionTest {
         val latest = connected.copy(channels = listOf(root, child.copy(name = "snapshot 499")))
         tasks.addLast(Runnable {
             assertEquals(connected, session.state)
+            assertNull(session.selectionFence())
             assertEquals(1, tasks.size)
         })
 
         drain()
 
         assertEquals(listOf(LiveSessionState(LinkPhase.Connecting), connected, latest), delivered)
+        assertNotNull(session.selectionFence())
+    }
+
+    @Test
+    fun initialIsDeliveredFirstAndSelectionWaitsForAnEqualPendingUpdate() {
+        session.connect()
+        val events = port.requests.single().events
+        events.connected(TestOwner(), connected)
+        events.snapshot(connected)
+
+        tasks.removeFirst().run()
+        val initial = session.state
+        assertEquals(connected, initial)
+        assertNull(session.selectionFence())
+        val initialFence = checkNotNull(session.deliveredSelectionFence())
+        drain()
+
+        assertEquals(connected, session.state)
+        assertNotSame(initial, session.state)
+        assertSame(initialFence, session.selectionFence())
+    }
+
+    @Test
+    fun placementFenceChangesBeforeACoalescedMoveAwayAndBackIsDelivered() {
+        admit()
+        val events = port.requests.single().events
+        val original = checkNotNull(session.selectionFence())
+        val renamed = connected.copy(channels = listOf(root, child.copy(name = "Renamed room")))
+        events.snapshot(renamed)
+        assertNull(session.selectionFence())
+        drain()
+        assertSame(original, session.selectionFence())
+
+        val moved = connected.copy(
+            channels = listOf(root.copy(members = listOf(self)), child.copy(members = emptyList())),
+        )
+        events.snapshot(moved)
+        assertNull(session.selectionFence())
+        events.snapshot(renamed)
+        assertNull(session.selectionFence())
+        assertEquals(1, tasks.size)
+        assertEquals(renamed, session.state)
+
+        drain()
+
+        assertNotSame(original, checkNotNull(session.selectionFence()))
+        assertEquals(listOf(LiveSessionState(LinkPhase.Connecting), connected, renamed, renamed), delivered)
     }
 
     @Test
@@ -121,7 +224,10 @@ class NativeSessionTest {
     fun lifecycleCloseCancelsPendingAdmissionAndPermanentlyFencesCallbacks() {
         session.connect()
         val request = port.requests.single()
+        val cancel = checkNotNull(session.disconnectAction())
         session.close()
+        cancel()
+        assertNull(session.disconnectAction())
         session.close()
         val late = TestOwner()
         request.events.connected(late, connected)
@@ -186,6 +292,7 @@ class NativeSessionTest {
         val events = port.requests.single().events
         events.snapshot(connected.copy(muted = false))
         events.snapshot(connected)
+        assertNull(session.selectionFence())
         drain()
         assertEquals(1, owner.closes)
         assertEquals(LiveSessionState(LinkPhase.Disconnecting), session.state)
