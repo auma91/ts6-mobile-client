@@ -1,18 +1,21 @@
 //! Private Android binding for the retained interactive lab owner.
 
 #[cfg(target_os = "android")]
-use super::{AdmissionStage, RetainedAttempt};
+use super::{AdmissionStage, RetainedAttempt, interactive::SetupRetirement};
 use super::{LocalInput, LocalProfile, LocalRoute, RetainedChat};
 use crate::{
-    admitted::chat::{InteractiveChatCaller, InteractiveChatError, InteractiveSendOutcome},
+    admitted::chat::{
+        ChatControlError, InteractiveChatCaller, InteractiveChatError, InteractiveSendOutcome,
+    },
     text::SendError,
 };
-#[cfg(target_os = "android")]
-use std::sync::atomic::Ordering;
 use std::{
     future::Future,
     mem,
-    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicU8, Ordering},
+    },
 };
 use tokio::{
     runtime::{Builder, Handle, Runtime},
@@ -40,15 +43,18 @@ impl LocalInput {
     pub fn open_retained_interactive(&self) -> Option<Arc<RetainedInteractiveAttempt>> {
         let profile = self.consume_interactive_profile()?;
         let admission_stage = AdmissionStage::default();
+        let setup_retirement = SetupRetirement::default();
         let (retained, chat) = RetainedAttempt::open_interactive_on(
             LocalRoute::FFI,
             profile,
             Some(admission_stage.clone()),
+            Some(setup_retirement.clone()),
         )?;
         Some(Arc::new(RetainedInteractiveAttempt {
             retained: Arc::new(retained),
             chat: ChatCalls::new(chat),
             admission_stage,
+            setup_retirement,
         }))
     }
 }
@@ -81,6 +87,7 @@ pub struct RetainedInteractiveAttempt {
     retained: Arc<RetainedAttempt>,
     chat: ChatCalls,
     admission_stage: AdmissionStage,
+    setup_retirement: SetupRetirement,
 }
 
 #[cfg(target_os = "android")]
@@ -104,6 +111,18 @@ impl RetainedInteractiveAttempt {
 
     pub fn bind_pair_proof(&self, proof: Vec<u8>) -> bool {
         self.chat.bind_pair_proof(proof)
+    }
+
+    /// Debug only. Low byte is the first bind rejection: 1 malformed proof,
+    /// 2 FFI state, 3 cancelled before supply, 4 receiver closed, 5 cancelled
+    /// after supply, 6 other supply rejection. High byte is the first observed
+    /// setup end: 1 roster scope or projection, 2 other roster retirement,
+    /// 3 worker bind failed, 4 worker rejected peer, 5 roster revision unavailable.
+    /// Zero in either byte means no such observation has been recorded yet.
+    pub fn pair_bind_diagnostic(&self) -> u16 {
+        let bind = u16::from(self.chat.bind_failure.load(Ordering::Relaxed));
+        let setup = self.setup_retirement.get().map_or(0, |&end| end as u16);
+        bind | (setup << 8)
     }
 
     /// Blocking foreign worker only. Read display data through the retained roster.
@@ -143,10 +162,35 @@ enum State {
     Closed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum BindFailure {
+    MalformedProof = 1,
+    StateRejected = 2,
+    CancelledBeforeSupply = 3,
+    ReceiverClosed = 4,
+    CancelledAfterSupply = 5,
+    SupplyRejected = 6,
+}
+
+impl BindFailure {
+    fn after_supply(result: Result<(), ChatControlError>, cancel: &AbortSignal) -> Option<Self> {
+        match result {
+            Ok(()) if cancel.is_aborted() => Some(Self::CancelledAfterSupply),
+            Ok(()) => None,
+            Err(ChatControlError::Stopped) => Some(Self::CancelledBeforeSupply),
+            Err(ChatControlError::Closed) => Some(Self::ReceiverClosed),
+            Err(ChatControlError::OutOfOrder) => Some(Self::StateRejected),
+            Err(_) => Some(Self::SupplyRejected),
+        }
+    }
+}
+
 struct ChatCalls {
     state: Mutex<State>,
     admission: OnceLock<(u64, Instant)>,
     cancel: Arc<AbortSignal>,
+    bind_failure: AtomicU8,
     #[cfg(test)]
     proof_waiting: Option<std::sync::mpsc::SyncSender<()>>,
 }
@@ -156,6 +200,7 @@ impl ChatCalls {
         Self {
             admission: OnceLock::new(),
             cancel: chat.stop_signal(),
+            bind_failure: AtomicU8::new(0),
             state: Mutex::new(State::Setup(chat, SetupStage::ReadProof)),
             #[cfg(test)]
             proof_waiting: None,
@@ -204,21 +249,38 @@ impl ChatCalls {
     fn bind_pair_proof(&self, proof: Vec<u8>) -> bool {
         let proof = Zeroizing::new(proof);
         let Ok(digest) = proof.as_slice().try_into() else {
+            // Revocation can wake an overlapping bind to publish its rejection.
+            self.reject_bind(BindFailure::MalformedProof);
             self.revoke_chat();
             return false;
         };
-        let Some(mut state) = self.active_state() else {
-            return false;
+        let Ok(mut state) = self.state.try_lock() else {
+            return self.reject_bind(BindFailure::StateRejected);
         };
+        if self.cancel.is_aborted() {
+            return self.reject_bind(BindFailure::CancelledBeforeSupply);
+        }
         let State::Setup(chat, stage @ SetupStage::BindPeer) = &mut *state else {
-            return false;
+            return self.reject_bind(BindFailure::StateRejected);
         };
-        if chat.supply_peer(digest).is_err() || self.cancel.is_aborted() {
+        if let Some(failure) = BindFailure::after_supply(chat.supply_peer(digest), &self.cancel) {
+            // Dropping the retained chat can synchronously wake another bind.
+            self.reject_bind(failure);
             *state = State::Closed;
             return false;
         }
         *stage = SetupStage::WaitReady;
         true
+    }
+
+    fn reject_bind(&self, failure: BindFailure) -> bool {
+        let _ = self.bind_failure.compare_exchange(
+            0,
+            failure as u8,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        false
     }
 
     fn await_chat_ready(&self) -> bool {
@@ -382,7 +444,13 @@ mod tests {
         admitted::{chat::cancel_on_drop, updates},
         local::{interactive, new_local_input},
     };
-    use std::{sync::mpsc, thread, time::Duration};
+    use std::{
+        pin::pin,
+        sync::mpsc,
+        task::{Context, Wake, Waker},
+        thread,
+        time::Duration,
+    };
 
     fn record(route: LocalRoute, frame: &str) -> Arc<LocalInput> {
         let bytes = format!("{}{frame}synthetic\n1\n9987\nfixture", route.header());
@@ -437,6 +505,73 @@ mod tests {
         assert!(!calls.bind_pair_proof(vec![1]));
         assert!(calls.cancel.is_aborted());
         assert!(calls.await_pair_proof().is_none());
+    }
+
+    #[test]
+    fn bind_rejection_is_recorded_before_cancellation_wakes_another_bind() {
+        struct BindOnAbort(Arc<ChatCalls>, mpsc::Sender<()>);
+
+        impl Wake for BindOnAbort {
+            fn wake(self: Arc<Self>) {
+                assert!(!self.0.bind_pair_proof(vec![3; 32]));
+                let _ = self.1.send(());
+            }
+        }
+
+        let assert_rejection = |calls: ChatCalls, proof, expected: BindFailure| {
+            let calls = Arc::new(calls);
+            let (notify, notified) = mpsc::channel();
+            let waker = Waker::from(Arc::new(BindOnAbort(Arc::clone(&calls), notify)));
+            let mut cx = Context::from_waker(&waker);
+            let mut abort = pin!(calls.cancel.wait_for_abort());
+            assert!(abort.as_mut().poll(&mut cx).is_pending());
+
+            assert!(!calls.bind_pair_proof(proof));
+            notified
+                .try_recv()
+                .expect("cancellation did not wake the waiter");
+            assert_eq!(calls.bind_failure.load(Ordering::Relaxed), expected as u8);
+        };
+
+        let (reader, roster) = updates::channel();
+        let (chat, _owner) = interactive::channel(roster, reader.stop_handle());
+        assert_rejection(ChatCalls::new(chat), vec![1], BindFailure::MalformedProof);
+
+        #[cfg(windows)]
+        {
+            let (reader, roster) = updates::channel();
+            let (chat, owner) = interactive::channel(roster, reader.stop_handle());
+            let peer = owner.publish_test_proof();
+            let calls = ChatCalls::new(chat);
+            assert!(calls.await_pair_proof().is_some());
+            drop(peer);
+            assert_rejection(calls, vec![2; 32], BindFailure::ReceiverClosed);
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pair_supply_distinguishes_closure_from_cancellation() {
+        for expected in [
+            BindFailure::ReceiverClosed,
+            BindFailure::CancelledBeforeSupply,
+            BindFailure::CancelledAfterSupply,
+        ] {
+            let (reader, roster) = updates::channel();
+            let (mut chat, owner) = interactive::channel(roster, reader.stop_handle());
+            let peer = owner.publish_test_proof();
+            let cancel = chat.stop_signal();
+            chat.await_pair_proof().await.unwrap();
+            if expected == BindFailure::ReceiverClosed {
+                drop(peer);
+            }
+            if expected == BindFailure::CancelledBeforeSupply {
+                cancel.abort();
+            }
+            let result = chat.supply_peer([2; 32]);
+            cancel.abort();
+            assert_eq!(BindFailure::after_supply(result, &cancel), Some(expected));
+        }
     }
 
     #[test]

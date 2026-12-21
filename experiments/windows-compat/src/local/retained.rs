@@ -36,16 +36,18 @@ impl RetainedAttempt {
 
     /// Explicit private opt-in on the numeric loopback owner.
     pub fn open_interactive(profile: LocalProfile) -> Option<(Self, RetainedChat)> {
-        Self::open_interactive_on(LocalRoute::Loopback, profile, None)
+        Self::open_interactive_on(LocalRoute::Loopback, profile, None, None)
     }
 
     pub(super) fn open_interactive_on(
         route: LocalRoute,
         profile: LocalProfile,
         admission_stage: Option<AdmissionStage>,
+        setup_retirement: Option<interactive::SetupRetirement>,
     ) -> Option<(Self, RetainedChat)> {
         let (reader, owner) = updates::channel();
-        let (chat, owner) = interactive::channel(owner, reader.stop_handle());
+        let (chat, mut owner) = interactive::channel(owner, reader.stop_handle());
+        owner.setup_retirement = setup_retirement;
         let attempt = Attempt::spawn_owner(
             route,
             profile,
