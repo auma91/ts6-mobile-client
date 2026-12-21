@@ -13,6 +13,12 @@ use crate::{
 use std::num::NonZeroU64;
 use tokio::{sync::oneshot, time::Instant};
 
+pub(super) struct SpeechCaller {
+    voice: VoiceCaller,
+    #[cfg(windows)]
+    admission: super::AdmissionStage,
+}
+
 #[cfg(any(
     windows,
     all(
@@ -29,21 +35,36 @@ impl Attempt {
     /// Private Windows harness entry. Wipe the caller's buffers after use.
     #[cfg(windows)]
     pub fn open_speech(input: &[u8], side: crate::text::PairSide, staged: &[u8]) -> Option<Self> {
-        use super::{LocalProfile, LocalRoute, Owner};
+        use super::{AdmissionStage, LocalProfile, LocalRoute, Owner};
         use crate::voice::duplex::duplex;
 
         let route = LocalRoute::Loopback;
         let profile = LocalProfile::parse_framed(route, FRAME, input)?;
         let (caller, owner) = duplex(side, staged)?;
-        let mut attempt =
-            Self::spawn_owner(route, profile, Owner::Speech(Box::new(owner)), None, None)?;
-        attempt.voice = Some(Box::new(caller));
+        let admission = AdmissionStage::default();
+        let mut attempt = Self::spawn_owner(
+            route,
+            profile,
+            Owner::Speech(Box::new(owner), Some(admission.clone())),
+            None,
+            None,
+        )?;
+        attempt.voice = Some(Box::new(SpeechCaller {
+            voice: caller,
+            admission,
+        }));
         Some(attempt)
+    }
+
+    /// Last sanitized admission milestone. Read after joining the worker.
+    #[cfg(windows)]
+    pub fn speech_admission_code(&self) -> Option<&'static str> {
+        self.voice.as_ref().map(|caller| caller.admission.code())
     }
 
     /// Private Rust control for the admitted speech attempt.
     pub fn voice_caller(&self) -> Option<&VoiceCaller> {
-        self.voice.as_deref()
+        self.voice.as_ref().map(|caller| &caller.voice)
     }
 }
 
@@ -79,9 +100,14 @@ impl LocalInput {
         drop(input);
         let (caller, owner) = duplex(PairSide::Android, &staged)?;
         drop(staged);
-        let mut attempt =
-            Attempt::spawn_owner(route, profile, Owner::Speech(Box::new(owner)), None, None)?;
-        attempt.voice = Some(Box::new(caller));
+        let mut attempt = Attempt::spawn_owner(
+            route,
+            profile,
+            Owner::Speech(Box::new(owner), None),
+            None,
+            None,
+        )?;
+        attempt.voice = Some(Box::new(SpeechCaller { voice: caller }));
         Some(std::sync::Arc::new(attempt))
     }
 }
