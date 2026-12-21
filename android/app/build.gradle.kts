@@ -203,7 +203,7 @@ abstract class StageRetainedBinding @Inject constructor(
         requireSourceLayout(source, bindingAbis(interactive))
         // Keep the Kotlin and JNA digests in sync with generate_lab.py and verify.py, respectively.
         val kotlinDigest = if (interactive) {
-            "eccdf5ec68d4de5f4f81d6001bdffe6f05e0d4792ad42ba1ca1ee48a768f6472"
+            "f130159d85dadada8ba4705de5a2b1d140c71cea83135f752966b256dc2f191e"
         } else {
             "b9b850ae73c967ae9d4268129e9d9d88e018ffd795fd4e6e8a3b163750860011"
         }
