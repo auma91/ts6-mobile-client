@@ -53,8 +53,9 @@ internal fun LiveClient(
     }
 
     val state = client.state
-    if (state.isConnectedMuted && connectedContent != null) {
-        connectedContent(client::disconnect)
+    val stop = client.connectedStop()
+    if (state.isConnectedMuted && connectedContent != null && stop != null) {
+        connectedContent(stop)
     } else {
         LiveSessionScreen(
             state, client::connect, client::disconnect, modifier,
@@ -86,12 +87,17 @@ private class LiveClientSession(
     private var disposed = false
     // Main-thread grant identity. Resolving it during rendering does not invalidate composition.
     private var selection: LiveChannelSelection? = null
+    private var publishedPlacement by mutableStateOf<Any?>(null)
 
     var state by mutableStateOf(LiveSessionState(LinkPhase.Disconnected))
         private set
 
+    fun connectedStop(): (() -> Unit)? = session?.connectedStop()
+
     fun currentSelection(): LiveChannelSelection? {
         val channel = eligibleChannel(state)
+        val placement = publishedPlacement
+        if (placement == null || session?.selectionFence() !== placement) return null
         val current = selection
         if (current?.channel == channel) return current
         return channel?.let(::LiveChannelSelection).also { selection = it }
@@ -101,9 +107,13 @@ private class LiveClientSession(
         if (!disposed && snapshot.isConnectedMuted) selectableChannel(snapshot) else null
 
     private fun publish(snapshot: LiveSessionState) {
-        // Retire a revoked grant even when another snapshot arrives before the next render.
+        val placement = session?.selectionFence()
         val current = selection
-        if (current != null && eligibleChannel(snapshot) != current.channel) selection = null
+        if (placement !== publishedPlacement || (current != null && eligibleChannel(snapshot) != current.channel)) {
+            selection = null
+        }
+        // A coalesced return to an identical roster can still require a new rendered selection.
+        publishedPlacement = placement
         state = snapshot
     }
 
@@ -130,6 +140,7 @@ private class LiveClientSession(
     fun dispose() {
         disposed = true
         selection = null
+        publishedPlacement = null
         val active = session ?: return
         session = null
         active.close()

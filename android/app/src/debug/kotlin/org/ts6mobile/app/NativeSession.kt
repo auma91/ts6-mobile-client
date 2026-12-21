@@ -49,6 +49,13 @@ internal class NativeSession(
         private set
     private var current: Attempt? = null
     private var closed = false
+    private var deliveredPlacement: LocalPlacement? = null
+
+    /** Capture the connected attempt for a UI action that can outlive the current render. */
+    fun connectedStop(): (() -> Unit)? = if (state.phase == LinkPhase.Connected) current?.stop else null
+
+    /** The delivered roster can authorize selection only while its local placement is continuous. */
+    fun selectionFence(): Any? = deliveredPlacement?.takeIf { current?.hasPlacement(it) == true }
 
     fun connect() {
         if (closed || current != null) return
@@ -96,6 +103,7 @@ internal class NativeSession(
         closed = true
         val attempt = current
         current = null
+        deliveredPlacement = null
         state = LiveSessionState(LinkPhase.Disconnected)
         attempt?.retire()?.close {}
     }
@@ -104,7 +112,8 @@ internal class NativeSession(
         finish(attempt, LinkPhase.Failed)
     }
 
-    private fun publish(next: LiveSessionState) {
+    private fun publish(next: LiveSessionState, placement: LocalPlacement? = null) {
+        deliveredPlacement = placement
         state = next
         onState(next)
     }
@@ -119,15 +128,22 @@ internal class NativeSession(
         private val lock = Any()
         private var ownership: Ownership = Ownership.Pending
         private var ended = false
-        private var pendingInitial: LiveSessionState? = null
-        private var pendingUpdate: LiveSessionState? = null
+        private var latestPlacement: LocalPlacement? = null
+        private var pendingInitial: Roster? = null
+        private var pendingUpdate: Roster? = null
         private var deliveryScheduled = false
         var admission: NativeSessionPort.Admission? = null
+        val stop: () -> Unit = { if (current === this) disconnect() }
+
+        fun hasPlacement(placement: LocalPlacement): Boolean = synchronized(lock) {
+            latestPlacement === placement
+        }
 
         fun retire(): NativeSessionPort.Owner? {
             val previous = synchronized(lock) {
                 val previous = ownership
                 ownership = Ownership.Retired
+                latestPlacement = null
                 pendingInitial = null
                 pendingUpdate = null
                 previous
@@ -166,14 +182,19 @@ internal class NativeSession(
             }
             val schedule = synchronized(lock) {
                 if (ended || ownership === Ownership.Retired) return
-                when {
-                    next == null || ownership === Ownership.Pending -> {
-                        ended = true
-                        pendingInitial = null
-                        pendingUpdate = null
-                    }
-                    initial -> pendingInitial = next
-                    else -> pendingUpdate = next
+                if (next == null || ownership === Ownership.Pending) {
+                    ended = true
+                    latestPlacement = null
+                    pendingInitial = null
+                    pendingUpdate = null
+                } else {
+                    // Record placement changes even if this roster is replaced before delivery.
+                    val previous = latestPlacement
+                    val roster = if (previous != null && previous.matches(next.placement)) {
+                        next.copy(placement = previous)
+                    } else next
+                    latestPlacement = roster.placement
+                    if (initial) pendingInitial = roster else pendingUpdate = roster
                 }
                 claimDelivery()
             }
@@ -206,7 +227,7 @@ internal class NativeSession(
                     fail(this)
                 } else {
                     admission = null
-                    publish(next)
+                    publish(next.state, next.placement)
                 }
             } finally {
                 // Yield to other UI work after one delivery, then recheck for concurrent arrivals.
@@ -220,12 +241,18 @@ internal class NativeSession(
     }
 }
 
-private fun LiveSessionState.validatedCopy(): LiveSessionState? {
+private class LocalPlacement(val channel: Long, val member: Long) {
+    fun matches(other: LocalPlacement): Boolean = channel == other.channel && member == other.member
+}
+
+private data class Roster(val state: LiveSessionState, val placement: LocalPlacement)
+
+private fun LiveSessionState.validatedCopy(): Roster? {
     if (phase != LinkPhase.Connected || !muted) return null
 
     val channelIds = HashSet<Long>()
     val memberIds = HashSet<Long>()
-    var seenSelf = false
+    var placement: LocalPlacement? = null
     val copiedChannels = channels.map { channel ->
         val parent = channel.parent
         if (channel.id <= 0 || (parent != null && parent !in channelIds) ||
@@ -233,12 +260,15 @@ private fun LiveSessionState.validatedCopy(): LiveSessionState? {
         ) return null
 
         val members = channel.members.map { member ->
-            if (member.id <= 0 || !memberIds.add(member.id) || (member.self && seenSelf)) return null
-            seenSelf = seenSelf || member.self
+            if (member.id <= 0 || !memberIds.add(member.id)) return null
+            if (member.self) {
+                if (placement != null) return null
+                placement = LocalPlacement(channel.id, member.id)
+            }
             member
         }
         channel.copy(members = Collections.unmodifiableList(members))
     }
-    if (!seenSelf) return null
-    return copy(channels = Collections.unmodifiableList(copiedChannels))
+    val local = placement ?: return null
+    return Roster(copy(channels = Collections.unmodifiableList(copiedChannels)), local)
 }

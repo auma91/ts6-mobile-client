@@ -4,6 +4,9 @@ import java.util.ArrayDeque
 import java.util.concurrent.Executor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Test
 import org.ts6mobile.app.NativeSessionPort.CloseResult
 import org.ts6mobile.feature.LinkPhase
@@ -72,6 +75,33 @@ class NativeSessionTest {
         drain()
 
         assertEquals(listOf(LiveSessionState(LinkPhase.Connecting), connected, latest), delivered)
+    }
+
+    @Test
+    fun placementFenceChangesBeforeACoalescedMoveAwayAndBackIsDelivered() {
+        admit()
+        val events = port.requests.single().events
+        val original = checkNotNull(session.selectionFence())
+        val renamed = connected.copy(channels = listOf(root, child.copy(name = "Renamed room")))
+        events.snapshot(renamed)
+        assertSame(original, session.selectionFence())
+        drain()
+        assertSame(original, session.selectionFence())
+
+        val moved = connected.copy(
+            channels = listOf(root.copy(members = listOf(self)), child.copy(members = emptyList())),
+        )
+        events.snapshot(moved)
+        assertNull(session.selectionFence())
+        events.snapshot(renamed)
+        assertNull(session.selectionFence())
+        assertEquals(1, tasks.size)
+        assertEquals(renamed, session.state)
+
+        drain()
+
+        assertNotSame(original, checkNotNull(session.selectionFence()))
+        assertEquals(listOf(LiveSessionState(LinkPhase.Connecting), connected, renamed, renamed), delivered)
     }
 
     @Test
@@ -186,6 +216,7 @@ class NativeSessionTest {
         val events = port.requests.single().events
         events.snapshot(connected.copy(muted = false))
         events.snapshot(connected)
+        assertNull(session.selectionFence())
         drain()
         assertEquals(1, owner.closes)
         assertEquals(LiveSessionState(LinkPhase.Disconnecting), session.state)
