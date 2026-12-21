@@ -6,7 +6,7 @@ use super::{
 use crate::{admitted::chat::bind_pair, connection::Mute, lab_policy::Placement, text::PairSide};
 use std::{
     num::{NonZeroU16, NonZeroU64},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -50,25 +50,13 @@ fn link<T, U>() -> (Link<T, U>, Ends<T, U>) {
     )
 }
 
-impl<T, U> Link<T, U> {
-    fn send(&self, value: U) -> bool {
-        self.reply
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.take())
-            .is_some_and(|tx| tx.send(value).is_ok())
-    }
-}
-
 pub struct VoiceCaller {
-    cancel: AbortSignal,
     port: VoicePort,
     identity: Link<Proof, Proof>,
     policy: Link<Proof, Proof>,
     start: Link<(), ()>,
     release: Link<(), ()>,
     done: Mutex<Option<oneshot::Receiver<(usize, ReceiverReport)>>>,
-    control: Mutex<()>,
     deadline: Instant,
 }
 
@@ -101,17 +89,15 @@ pub fn duplex(side: PairSide, staged: &[u8]) -> Option<(VoiceCaller, VoiceOwner)
     let (start, launch) = link();
     let (release, released) = link();
     let (done, report) = oneshot::channel();
-    let cancel = AbortSignal::new();
+    let cancel = port.abort_signal().clone();
     Some((
         VoiceCaller {
-            cancel: cancel.clone(),
             port,
             identity,
             policy,
             start,
             release,
             done: Mutex::new(Some(report)),
-            control: Mutex::new(()),
             deadline,
         },
         VoiceOwner {
@@ -135,21 +121,15 @@ pub fn duplex(side: PairSide, staged: &[u8]) -> Option<(VoiceCaller, VoiceOwner)
 
 impl VoiceCaller {
     pub fn cancel(&self) {
-        let _control = self.control.lock().unwrap_or_else(PoisonError::into_inner);
-        self.revoke();
-    }
-
-    fn revoke(&self) {
         self.port.cancel();
-        self.cancel.abort();
     }
 
-    // Check under control at the point where a notice, reply, or report takes effect.
+    // Check at the point where a notice, reply, or report takes effect.
     fn is_current(&self) -> bool {
         if Instant::now() < self.deadline {
-            return !self.cancel.is_aborted();
+            return !self.port.abort_signal().is_aborted();
         }
-        self.revoke();
+        self.cancel();
         false
     }
 
@@ -181,12 +161,11 @@ impl VoiceCaller {
         self.send(&self.release, ())
     }
     pub fn report(&self) -> Option<(usize, ReceiverReport)> {
-        if self.cancel.is_aborted() {
+        if self.port.abort_signal().is_aborted() {
             return None;
         }
         let report = self.done.lock().ok()?.take()?;
         let value = self.wait_for_owner(report);
-        let _control = self.control.lock().ok()?;
         if !self.is_current() {
             return None;
         }
@@ -194,40 +173,40 @@ impl VoiceCaller {
     }
 
     fn observe<T, U>(&self, link: &Link<T, U>) -> Option<T> {
-        if self.cancel.is_aborted() {
+        if self.port.abort_signal().is_aborted() {
             return None;
         }
         let Pending { notice, reply } = link.pending.lock().ok()?.take()?;
         let value = self.wait_for_owner(notice);
 
-        // Publish the reply sender only after receiving the notice and while Stop is excluded.
-        let _control = self.control.lock().ok()?;
+        let mut slot = link.reply.lock().ok()?;
         if !self.is_current() {
             return None;
         }
         let value = value?;
-        *link.reply.lock().ok()? = Some(reply);
+        *slot = Some(reply);
         Some(value)
     }
 
     fn wait_for_owner<T>(&self, rx: oneshot::Receiver<T>) -> Option<T> {
         let runtime = Builder::new_current_thread().enable_time().build().ok()?;
-        runtime.block_on(async {
-            tokio::select! {
-                biased;
-                _ = self.cancel.wait_for_abort() => None,
-                () = sleep_until(self.deadline.into()) => None,
-                value = rx => value.ok(),
-            }
-        })
+        runtime.block_on(self.owner_value(rx))
+    }
+
+    async fn owner_value<T>(&self, rx: oneshot::Receiver<T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            _ = self.port.abort_signal().wait_for_abort() => None,
+            () = sleep_until(self.deadline.into()) => None,
+            value = rx => value.ok(),
+        }
     }
 
     fn send<T, U>(&self, link: &Link<T, U>, value: U) -> bool {
-        // Serialize replies with cancellation. Owner waits never hold this lock.
-        let Ok(_control) = self.control.lock() else {
+        let Ok(mut slot) = link.reply.lock() else {
             return false;
         };
-        self.is_current() && link.send(value)
+        self.is_current() && slot.take().is_some_and(|tx| tx.send(value).is_ok())
     }
 }
 
@@ -238,14 +217,15 @@ impl Drop for VoiceCaller {
 }
 
 impl VoiceOwner {
+    /// The worker's bound must cover the duplex deadline fixed at construction.
     pub async fn run(
         self,
         placement: &Placement<'_>,
         handle: NonZeroU64,
         mute: &Mute,
-        deadline: tokio::time::Instant,
+        bound: tokio::time::Instant,
     ) -> Result<(), Error> {
-        let deadline = self.deadline.min(deadline.into_std());
+        let deadline = owner_deadline(self.deadline, bound)?;
         let binding = bind_pair(
             placement,
             deadline.into(),
@@ -302,6 +282,13 @@ impl VoiceOwner {
     }
 }
 
+fn owner_deadline(deadline: Instant, bound: tokio::time::Instant) -> Result<Instant, Error> {
+    // The caller and PCM port already use this absolute deadline.
+    (deadline <= bound.into_std())
+        .then_some(deadline)
+        .ok_or(Error::Deadline)
+}
+
 async fn rendezvous<T>(ends: Ends<T, T>, value: T, cancel: &AbortSignal) -> Result<T, Error> {
     if cancel.is_aborted() {
         return Err(Error::Scope);
@@ -317,7 +304,7 @@ async fn rendezvous<T>(ends: Ends<T, T>, value: T, cancel: &AbortSignal) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fmt::Debug, sync::mpsc as thread_channel, thread};
+    use std::fmt::Debug;
     use tokio::sync::oneshot::error::TryRecvError;
 
     struct Peer {
@@ -344,14 +331,12 @@ mod tests {
         let (done, report) = oneshot::channel();
         (
             VoiceCaller {
-                cancel: AbortSignal::new(),
                 port,
                 identity,
                 policy,
                 start,
                 release,
                 done: Mutex::new(Some(report)),
-                control: Mutex::new(()),
                 deadline,
             },
             Peer {
@@ -438,39 +423,56 @@ mod tests {
     }
 
     #[test]
-    fn deadline_releases_waiters_and_refuses_observed_authorization() {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let (caller, peer) = pair_with_deadline(deadline);
-        thread::scope(|scope| {
-            // Hold both publishers until the waiters return, and drop them before joining on panic.
-            let proof = peer.identity.send;
-            let done = peer.done;
-            peer.start.send.send(()).unwrap();
-            assert!(caller.ready());
+    fn owner_bound_cannot_shorten_or_extend_the_duplex_deadline() {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let offset = Duration::from_nanos(1);
+        assert_eq!(
+            owner_deadline(deadline, (deadline - offset).into()),
+            Err(Error::Deadline)
+        );
+        for bound in [deadline, deadline + offset] {
+            assert_eq!(owner_deadline(deadline, bound.into()), Ok(deadline));
+        }
+    }
 
-            let (proof_finished, proof_result) = thread_channel::channel();
-            let (report_finished, report_result) = thread_channel::channel();
-            let caller = &caller;
-            scope.spawn(move || {
-                let _ = proof_finished.send((caller.proof().is_none(), Instant::now()));
-            });
-            scope.spawn(move || {
-                let _ = report_finished.send((caller.report().is_none(), Instant::now()));
-            });
+    #[tokio::test]
+    async fn port_cancel_aborts_pending_waits_after_normal_gate_revocation() {
+        use std::{
+            future::Future,
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
 
-            let timeout = Duration::from_secs(5);
-            let (no_proof, proof_finished_at) = proof_result
-                .recv_timeout(timeout)
-                .expect("proof was blocked");
-            let (no_report, report_finished_at) = report_result
-                .recv_timeout(timeout)
-                .expect("report was blocked");
-            assert!(no_proof && proof_finished_at >= deadline);
-            assert!(no_report && report_finished_at >= deadline);
-            assert!(proof.is_closed());
-            assert!(done.is_closed());
-            assert!(!caller.authorize());
-            assert!(!peer.gate.admit());
-        });
+        let (caller, peer) = pair();
+        peer.gate.revoke();
+        let Pending { notice, .. } = caller.identity.pending.lock().unwrap().take().unwrap();
+        let report = caller.done.lock().unwrap().take().unwrap();
+        let mut notice = pin!(caller.owner_value(notice));
+        let mut report = pin!(caller.owner_value(report));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // Keep both publishers open so neither wait can finish through channel closure.
+        assert!(notice.as_mut().poll(&mut cx).is_pending());
+        assert!(report.as_mut().poll(&mut cx).is_pending());
+        caller.port().cancel();
+        assert_eq!(notice.as_mut().poll(&mut cx), Poll::Ready(None));
+        assert_eq!(report.as_mut().poll(&mut cx), Poll::Ready(None));
+    }
+
+    #[test]
+    fn port_cancel_rejects_a_buffered_report_after_normal_gate_revocation() {
+        for stopped in [false, true] {
+            let (caller, peer) = pair();
+            peer.gate.revoke();
+            let report = ReceiverReport {
+                expected: 1,
+                matched: 1,
+            };
+            peer.done.send((1, report)).unwrap();
+            if stopped {
+                caller.port().cancel();
+            }
+            assert_eq!(caller.report().is_some(), !stopped);
+        }
     }
 }

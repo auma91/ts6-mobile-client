@@ -15,6 +15,7 @@ use tokio::{
 };
 use ts6_audio::{FRAME_MS, PcmFrame};
 use ts6_codec_probe::track::{Receiver, ReceiverReport};
+use tsclient_rs::AbortSignal;
 use zeroize::Zeroizing;
 
 pub const VOICE_INCOMING_CAPACITY: usize = 32;
@@ -65,6 +66,7 @@ struct Shared {
     next_send: Mutex<Option<Instant>>,
     gate: Arc<PairGate>,
     deadline: Instant,
+    abort_signal: AbortSignal,
     stopped: Notify,
 }
 
@@ -104,6 +106,7 @@ impl Shared {
     fn cancel(&self) {
         self.gate.revoke();
         self.state.fetch_or(CANCELLED, Ordering::AcqRel);
+        self.abort_signal.abort();
         self.stopped.notify_one();
     }
 }
@@ -143,6 +146,7 @@ pub fn voice_port(
         next_send: Mutex::new(None),
         gate,
         deadline,
+        abort_signal: AbortSignal::new(),
         stopped: Notify::new(),
     });
     shared.check()?;
@@ -212,9 +216,13 @@ impl VoicePort {
         }
     }
 
-    /// Revoke authorization and wake the pump from any thread.
+    /// Revoke authorization and wake the pump and duplex waiters from any thread.
     pub fn cancel(&self) {
         self.shared.cancel();
+    }
+
+    pub(super) fn abort_signal(&self) -> &AbortSignal {
+        &self.shared.abort_signal
     }
 
     fn request(
