@@ -53,13 +53,9 @@ impl RetainedAttempt {
             None,
             None,
         )?;
-        Some((
-            Self {
-                chat_stop: Some(chat.stop_signal()),
-                ..Self::new(attempt, reader)
-            },
-            chat,
-        ))
+        let mut retained = Self::new(attempt, reader);
+        retained.chat_stop = Some(chat.stop_signal());
+        Some((retained, chat))
     }
 
     pub(super) fn open_on(route: LocalRoute, profile: LocalProfile) -> Option<Self> {
@@ -75,6 +71,14 @@ impl RetainedAttempt {
             reader: Mutex::new(reader),
             feed_stop,
             chat_stop: None,
+        }
+    }
+
+    fn revoke_chat(&self) {
+        if let Some(cancel) = &self.chat_stop
+            && !cancel.is_aborted()
+        {
+            cancel.abort();
         }
     }
 
@@ -123,9 +127,7 @@ impl RetainedAttempt {
 impl RetainedAttempt {
     /// Retire the reader immediately and cancel setup or the admitted feed.
     pub fn request_stop(&self) {
-        if let Some(cancel) = &self.chat_stop {
-            cancel.abort();
-        }
+        self.revoke_chat();
         self.attempt.request_stop();
         self.feed_stop.request();
     }
@@ -133,6 +135,12 @@ impl RetainedAttempt {
     /// Join once on a blocking thread. Only this call reports SDK teardown.
     pub fn await_end(&self) -> End {
         self.attempt.await_end()
+    }
+}
+
+impl Drop for RetainedAttempt {
+    fn drop(&mut self) {
+        self.revoke_chat();
     }
 }
 
@@ -166,6 +174,8 @@ mod tests {
             ready: StdMutex::new(None),
             ready_stopped: Default::default(),
             chat: None,
+            #[cfg(feature = "lab-speech")]
+            voice: None,
             worker: StdMutex::new(None),
             retired: Arc::new(AtomicBool::new(false)),
         };
@@ -288,6 +298,45 @@ mod tests {
         }
 
         assert_eq!(chat.supply_peer([1; 32]), Err(ChatControlError::Stopped));
+        assert!(fresh_roster.as_mut().poll(&mut cx).is_pending());
+        assert!(fresh_proof.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            fresh_cancelled.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+        drop((owner, fresh_owner));
+    }
+
+    #[tokio::test]
+    async fn dropping_retained_attempt_revokes_chat_while_publishers_are_held() {
+        let (attempt, mut chat, owner, mut cancelled) = pending_interactive_attempt();
+        let (fresh, mut fresh_chat, fresh_owner, mut fresh_cancelled) =
+            pending_interactive_attempt();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fresh_roster = pin!(fresh.next_snapshot());
+        let mut fresh_proof = pin!(fresh_chat.await_pair_proof());
+
+        assert!(fresh_roster.as_mut().poll(&mut cx).is_pending());
+        assert!(fresh_proof.as_mut().poll(&mut cx).is_pending());
+
+        {
+            let mut proof = pin!(chat.await_pair_proof());
+            assert!(proof.as_mut().poll(&mut cx).is_pending());
+
+            drop(attempt);
+
+            assert_eq!(
+                proof.as_mut().poll(&mut cx),
+                Poll::Ready(Err(ChatControlError::Stopped))
+            );
+            cancelled.try_recv().unwrap();
+        }
+
+        assert_eq!(chat.supply_peer([1; 32]), Err(ChatControlError::Stopped));
+        assert!(matches!(
+            pin!(chat.await_ready()).as_mut().poll(&mut cx),
+            Poll::Ready(Err(ChatControlError::Stopped))
+        ));
         assert!(fresh_roster.as_mut().poll(&mut cx).is_pending());
         assert!(fresh_proof.as_mut().poll(&mut cx).is_pending());
         assert_eq!(
