@@ -14,17 +14,23 @@ import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotDisplayed
+import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
@@ -128,6 +134,60 @@ class LiveSessionScreenTest {
         assertTreeHidden()
         stop.performClick()
         assertEquals(2, compose.runOnIdle { disconnectRequests })
+    }
+
+    @Test
+    fun duplicateRoomPlacementKeepsTheSelfPathVisibleAfterScrolling() {
+        val current = tree.last().copy(parent = 2L)
+        val decoy = tree.last().copy(id = 4L, members = listOf(LiveMember(3L, "Sample guest", false)))
+        val channels = tree.dropLast(1) + listOf(decoy, current)
+        val selection = LiveChannelSelection(decoy.id)
+        var stops = 0
+        compose.setContent {
+            TestViewport(320.dp, 400.dp) {
+                LiveSessionScreen(
+                    state = LiveSessionState(LinkPhase.Connected, channels, muted = true),
+                    onConnect = {},
+                    onDisconnect = { stops++ },
+                    modifier = Modifier,
+                    selectableChannel = { selection },
+                    onChannelSelected = {},
+                )
+            }
+        }
+
+        val path = "Courtyard \u203A Side room"
+        val placement = compose.onNodeWithContentDescription("Current channel: $path")
+        val breadcrumb = compose.onNodeWithText(path)
+        placement.assertIsDisplayed()
+        breadcrumb.assertIsDisplayed()
+        compose.onNodeWithContentDescription("Current channel: Side room").assertDoesNotExist()
+
+        val list = compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex))
+        val search = compose.onNode(hasContentDescription("Search channels and members") and hasSetTextAction())
+        search.performTextInput("guest")
+        search.performImeAction()
+        list.performScrollToNode(hasText("Sample guest"))
+        compose.onNodeWithText("Sample guest").assertIsDisplayed()
+        placement.assertIsDisplayed()
+        compose.onNodeWithContentDescription("Clear search").performClick()
+
+        val currentRow = hasText("Side room") and hasText("Current channel") and
+            SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Inside Courtyard")
+        val currentIndex = list.fetchSemanticsNode().config[SemanticsProperties.IndexForKey]("channel:${current.id}")
+        list.performScrollToIndex(currentIndex)
+        compose.onNode(currentRow).assertIsDisplayed()
+        val self = hasText("Sample listener") and hasText("You") and hasTestTag("live-self")
+        list.performScrollToNode(self)
+        compose.onNode(self).assertIsDisplayed()
+        breadcrumb.assertIsNotDisplayed()
+        placement.assertIsDisplayed()
+
+        val stop = compose.onNodeWithText("Stop connection").assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
+        assertEquals(stop.getUnclippedBoundsInRoot(), stop.getBoundsInRoot())
+        stop.performClick()
+        assertEquals(1, compose.runOnIdle { stops })
     }
 
     @Test

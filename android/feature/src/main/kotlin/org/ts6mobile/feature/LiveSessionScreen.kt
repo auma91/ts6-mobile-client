@@ -113,6 +113,14 @@ private fun LiveChannelBrowser(
     val current = remember(channels) {
         channels.firstOrNull { channel -> channel.members.any(LiveMember::self) }
     }
+    val byId = remember(channels) { channels.associateBy(LiveChannel::id) }
+    val location = remember(channels, current) {
+        generateSequence(current) { channel -> channel.parent?.let(byId::get) }.take(channels.size)
+            .toList().asReversed().joinToString(" › ") { it.name }
+    }
+    val hasDuplicateName = remember(channels, current) {
+        current != null && channels.any { it.id != current.id && it.name == current.name }
+    }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val compact = maxHeight < 240.dp
         val wide = maxWidth >= 480.dp
@@ -137,10 +145,12 @@ private fun LiveChannelBrowser(
                     LiveChannelSearch(query, { query = it }, beside)
                     BoxWithConstraints(Modifier.fillMaxWidth()) {
                         if (maxHeight >= DesignTokens.spaceSection) {
-                            LiveChannelTree(channels, current, query.trim(), selectableChannel, onChannelSelected)
+                            LiveChannelTree(
+                                channels, byId, current, location, query.trim(), selectableChannel, onChannelSelected,
+                            )
                         }
                     }
-                    LiveMutedBar(current?.name, onDisconnect, compact, wide)
+                    LiveMutedBar(current?.name, location.takeIf { hasDuplicateName }, onDisconnect, compact, wide)
                 },
             ) { measurables, limits ->
                 val (heading, search, roster, connection) = measurables
@@ -198,7 +208,13 @@ private fun CurrentServerRail() {
 }
 
 @Composable
-private fun LiveMutedBar(room: String?, onDisconnect: () -> Unit, compact: Boolean, wide: Boolean) {
+private fun LiveMutedBar(
+    room: String?,
+    roomPath: String?,
+    onDisconnect: () -> Unit,
+    compact: Boolean,
+    wide: Boolean,
+) {
     val palette = LocalPalette.current
     val style = MaterialTheme.typography.labelLarge.copy(lineHeight = TextUnit.Unspecified)
     val inset = if (compact) Modifier else Modifier.padding(
@@ -213,11 +229,12 @@ private fun LiveMutedBar(room: String?, onDisconnect: () -> Unit, compact: Boole
         if (!compact) Symbol(Glyph.MicOff, tint = palette.danger)
         Column(Modifier.weight(1f).padding(vertical = if (compact) 0.dp else DesignTokens.spaceUnit)) {
             if (!compact && room != null) {
+                val placement = roomPath ?: room
                 Text(
-                    room,
-                    Modifier.clearAndSetSemantics { contentDescription = "Current channel: $room" },
+                    placement,
+                    Modifier.clearAndSetSemantics { contentDescription = "Current channel: $placement" },
                     style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
+                    maxLines = if (roomPath == null) 1 else 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -355,20 +372,17 @@ private fun LiveConnectionControls(
 @Composable
 private fun LiveChannelTree(
     channels: List<LiveChannel>,
+    byId: Map<Long, LiveChannel>,
     current: LiveChannel?,
+    location: String,
     term: String,
     selectableChannel: () -> LiveChannelSelection?,
     onChannelSelected: (Long) -> Unit,
 ) {
     val palette = LocalPalette.current
     val renderedSelection = selectableChannel()
-    val byId = remember(channels) { channels.associateBy(LiveChannel::id) }
     val rows = remember(channels) { channelRows(channels) }
     val matches = remember(rows, term) { if (term.isEmpty()) null else searchTree(rows, term) }
-    val location = remember(channels, current) {
-        generateSequence(current) { channel -> channel.parent?.let(byId::get) }.take(channels.size)
-            .toList().asReversed().joinToString(" › ") { it.name }
-    }
 
     val list = remember(term) { LazyListState() }
 
