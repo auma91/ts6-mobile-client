@@ -1,6 +1,8 @@
 //! One capture-closed session on the local test server. Private development only.
 //! The expected UID is checked after SDK authentication, never as a pre-login pin.
 
+#[cfg(feature = "lab-speech")]
+use crate::voice::duplex::VoiceOwner;
 use crate::{
     admitted::{
         self, MutedSnapshot,
@@ -24,7 +26,7 @@ use std::{
 use tokio::{
     runtime::Builder,
     sync::{Notify, oneshot},
-    time::{Instant, timeout},
+    time::{Instant, interval, timeout},
 };
 use tsclient_rs::{Client, ClientStatus};
 use zeroize::Zeroizing;
@@ -40,6 +42,8 @@ mod interactive;
 ))]
 mod interactive_ffi;
 mod retained;
+#[cfg(feature = "lab-speech")]
+mod speech;
 pub use interactive::RetainedChat;
 pub use retained::RetainedAttempt;
 #[cfg(feature = "retained-ffi")]
@@ -68,6 +72,8 @@ pub struct Attempt {
     ready: Mutex<Option<oneshot::Receiver<MutedSnapshot>>>,
     ready_stopped: Notify,
     chat: Option<ChatCaller>,
+    #[cfg(feature = "lab-speech")]
+    voice: Option<Box<speech::SpeechCaller>>,
     worker: Mutex<Option<JoinHandle<End>>>,
     retired: Arc<AtomicBool>,
 }
@@ -86,6 +92,8 @@ enum Owner {
     Retained(updates::Owner),
     Interactive(interactive::Owner, Option<AdmissionStage>),
     Paired(ChatOwner, PairSide),
+    #[cfg(feature = "lab-speech")]
+    Speech(Box<VoiceOwner>, Option<AdmissionStage>),
 }
 
 #[derive(Clone, Default)]
@@ -105,6 +113,19 @@ impl AdmissionStage {
 
     fn placement_verified(&self) {
         self.0.store(4, Ordering::Relaxed);
+    }
+
+    #[cfg(any(test, all(windows, feature = "lab-speech")))]
+    fn code(&self) -> &'static str {
+        match self.0.load(Ordering::Relaxed) {
+            1 => "connecting",
+            2 => "login",
+            3 => "welcome",
+            4 => "placement",
+            5 => "mute_update",
+            6 => "mute_seen",
+            _ => "pre_worker",
+        }
     }
 }
 
@@ -162,6 +183,8 @@ impl Attempt {
             ready: Mutex::new(ready),
             ready_stopped: Notify::new(),
             chat,
+            #[cfg(feature = "lab-speech")]
+            voice: None,
             worker: Mutex::new(Some(worker)),
             retired,
         })
@@ -190,6 +213,10 @@ impl Attempt {
         self.retired.store(true, Ordering::Release);
         if let Some(chat) = &self.chat {
             chat.request_stop();
+        }
+        #[cfg(feature = "lab-speech")]
+        if let Some(voice) = self.voice_caller() {
+            voice.cancel();
         }
         if let Ok(mut sender) = self.stop.lock()
             && let Some(stop) = sender.take()
@@ -350,6 +377,8 @@ async fn run(
     let admission = async {
         let stage = match &owner {
             Owner::Interactive(_, stage) => stage.as_ref(),
+            #[cfg(feature = "lab-speech")]
+            Owner::Speech(_, stage) => stage.as_ref(),
             _ => None,
         };
         let report = |milestone| {
@@ -412,6 +441,10 @@ async fn run(
                     )
                     .await
                 }
+                #[cfg(feature = "lab-speech")]
+                Owner::Speech(owner, _) => {
+                    speech::run(&placement, handle, &mute, deadline, *owner, stop).await
+                }
             }
         }
         Err(end) => {
@@ -421,6 +454,27 @@ async fn run(
     };
     drop(retirement);
     finish(&client, result).await
+}
+
+async fn hold_muted(
+    placement: &Placement<'_>,
+    mut stop: oneshot::Receiver<()>,
+    expiry: impl Future<Output = ()>,
+) -> End {
+    let mut checks = interval(Duration::from_millis(50));
+    tokio::pin!(expiry);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut stop => return End::Stopped,
+            _ = &mut expiry => return End::Stopped,
+            _ = checks.tick() => {
+                if !placement.current_muted_loopback() {
+                    return End::Failed;
+                }
+            }
+        }
+    }
 }
 
 fn muted_end(result: Result<(), native::Error>) -> End {
@@ -460,32 +514,33 @@ mod tests {
         let first = AdmissionStage::default();
         let first_worker = first.clone();
         let second = AdmissionStage::default();
-        let read = |stage: &AdmissionStage| stage.0.load(Ordering::Relaxed);
+        let read = |stage: &AdmissionStage| (stage.0.load(Ordering::Relaxed), stage.code());
 
-        assert_eq!(read(&first), 0);
+        assert_eq!(read(&first), (0, "pre_worker"));
         first_worker.record(Milestone::Connecting);
-        assert_eq!(read(&first), 1);
+        assert_eq!(read(&first), (1, "connecting"));
         first_worker.record(Milestone::Login { major: 6 });
-        assert_eq!(read(&first), 2);
+        assert_eq!(read(&first), (2, "login"));
         first_worker.record(Milestone::Login { major: 3 });
-        assert_eq!(read(&first), 2);
+        assert_eq!(read(&first), (2, "login"));
         first_worker.record(Milestone::Welcome);
-        assert_eq!(read(&first), 3);
+        assert_eq!(read(&first), (3, "welcome"));
         first_worker.placement_verified();
-        assert_eq!(read(&first), 4);
+        assert_eq!(read(&first), (4, "placement"));
         first_worker.record(Milestone::MuteUpdate);
-        assert_eq!(read(&first), 5);
+        assert_eq!(read(&first), (5, "mute_update"));
         first_worker.record(Milestone::MuteSeen {
             update_event: false,
         });
-        assert_eq!(read(&first), 6);
+        assert_eq!(read(&first), (6, "mute_seen"));
         first_worker.record(Milestone::MuteSeen { update_event: true });
-        assert_eq!(read(&first), 6);
+        assert_eq!(read(&first), (6, "mute_seen"));
 
-        assert_eq!(read(&second), 0);
+        drop(first_worker);
+        assert_eq!(read(&second), (0, "pre_worker"));
         second.record(Milestone::Connecting);
-        assert_eq!(read(&second), 1);
-        assert_eq!(read(&first), 6);
+        assert_eq!(read(&second), (1, "connecting"));
+        assert_eq!(read(&first), (6, "mute_seen"));
     }
 
     #[test]
@@ -629,6 +684,8 @@ mod tests {
             ready: Mutex::new(Some(ready)),
             ready_stopped: Notify::new(),
             chat: None,
+            #[cfg(feature = "lab-speech")]
+            voice: None,
             worker: Mutex::new(Some(worker)),
             retired,
         };
@@ -659,6 +716,8 @@ mod tests {
             ready: Mutex::new(Some(ready)),
             ready_stopped: Notify::new(),
             chat: None,
+            #[cfg(feature = "lab-speech")]
+            voice: None,
             worker: Mutex::new(None),
             retired: Arc::new(AtomicBool::new(false)),
         });

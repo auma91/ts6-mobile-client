@@ -17,6 +17,9 @@ internal class AndroidPlayback(
     @Volatile
     private var closeRequested = false
 
+    @Volatile
+    var onTerminalOutputFailure: () -> Unit = {}
+
     /**
      * Drive once per [MutedPlayback.FrameMillis] on the caller's voice worker.
      * If another adapter drives the same controller, pass its tick as [pump].
@@ -34,8 +37,11 @@ internal class AndroidPlayback(
     }
 
     private fun onOutputFailure() {
-        // Let a delegated pump observe the closed controller and retire its own resources.
-        playback.close()
+        try {
+            onTerminalOutputFailure()
+        } finally {
+            playback.close()
+        }
     }
 
     /** Retire the transmit gate synchronously and wake the output worker for cleanup. */

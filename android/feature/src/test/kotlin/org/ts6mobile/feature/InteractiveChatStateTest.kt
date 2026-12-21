@@ -22,6 +22,19 @@ class InteractiveChatStateTest {
     )
 
     @Test
+    fun revokedSendStatusRequiresItsIssuerAndScopeAndCarriesNoTextAccess() {
+        val notice = conversation.copy(revokedSendUncertain = true)
+        val nextScope = scope.copy(epoch = LiveChatEpoch(2))
+        assertEquals(LiveChatSendStatus.Uncertain, notice.revokedSendStatus(session, scope))
+        assertNull(notice.revokedSendStatus(LiveChatSession(), scope))
+        assertNull(notice.revokedSendStatus(session, nextScope))
+        assertNull(notice.revokedSendStatus(session, null))
+        assertNull(conversation.revokedSendStatus(session, scope))
+        assertNull(destination.project(scope, notice))
+        assertNull(LiveChannelChatState(scope, true, true, notice).admittedChat()?.conversation)
+    }
+
+    @Test
     fun readAndSendAccessAreIndependent() {
         val allowed = requireNotNull(destination.project(scope, conversation))
         assertEquals(conversation, allowed.disclosed)

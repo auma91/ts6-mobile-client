@@ -1,9 +1,11 @@
 package org.ts6mobile.app
 
+import androidx.compose.runtime.snapshots.Snapshot
 import java.util.ArrayDeque
 import java.util.concurrent.Executor
 import java.util.concurrent.FutureTask
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -25,7 +27,6 @@ import org.ts6mobile.feature.LiveChatScope
 import org.ts6mobile.feature.LiveChatSendStatus.AcceptedLocally
 import org.ts6mobile.feature.LiveChatSendStatus.Failed
 import org.ts6mobile.feature.LiveChatSendStatus.Pending
-import org.ts6mobile.feature.LiveChatSendStatus.Uncertain
 import org.ts6mobile.feature.LiveChatSession
 
 class InteractiveChannelChatTest {
@@ -61,7 +62,6 @@ class InteractiveChannelChatTest {
             for (stage in IssuerChange.values()) {
                 val owner = TestPort()
                 val active = requireNotNull(admit(owner))
-                val initial = active.conversation
                 val count = conversations.size
                 owner.incoming.addLast("old message")
                 if (stage == IssuerChange.Scheduling) owner.connection.session = newIssuer
@@ -72,14 +72,13 @@ class InteractiveChannelChatTest {
                     worker.runNext()
                     if (stage == IssuerChange.Delivery) owner.connection.session = newIssuer
                     assertEquals(count, conversations.size)
-                    ui.runNext()
                     assertNull(active.conversation)
-                } else {
-                    assertSame(initial, active.conversation)
+                    ui.runNext()
                 }
+                assertNull(active.conversation)
                 assertSame(active.session, owner.session)
                 assertEquals(if (stage == IssuerChange.Delivery) 1 else 0, owner.takes)
-                assertEquals(if (queued) listOf<LiveChatConversation?>(null) else emptyList(), conversations.drop(count))
+                assertEquals(count, conversations.size)
                 assertTrue(worker.isEmpty())
                 assertTrue(ui.isEmpty())
             }
@@ -618,6 +617,288 @@ class InteractiveChannelChatTest {
         assertTrue(active.onEvent(Stop(active.scope)))
     }
 
+    @Test
+    fun revokedUncertaintySurvivesTextClearDuringSendAsStatusOnly() {
+        val active = enableSending()
+        poll("prior message", active)
+        val event = grant(active, "outgoing message")
+        port.sendResult = {
+            port.destination = null
+            active.updateScope(active.scope, rosterChanged = true)
+            throw InteractiveChannelChat.RevokedSendUncertain()
+        }
+        assertTrue(active.onEvent(event))
+        worker.runNext()
+        assertNull(conversations.last())
+        val notice = LiveChatConversation(
+            active.scope, "", "", "",
+            session = active.session,
+            revokedSendUncertain = true,
+        )
+        assertEquals(notice, active.conversation)
+        ui.runNext()
+        assertEquals(notice, conversations.last())
+        active.updateScope(active.scope, rosterChanged = true)
+        assertEquals(notice, active.conversation)
+        assertFalse(active.poll(active.scope))
+        assertFalse(active.onEvent(event))
+        assertNull(active.recoverFailedDraft(event.scope, event.requestId))
+        assertTrue(active.onEvent(Stop(active.scope)))
+        assertNull(conversations.last())
+    }
+
+    @Test
+    fun revokedUncertaintyIsFencedByReplacementIssuerOrScope() {
+        for (sameIssuer in listOf(false, true)) {
+            val owner = TestPort()
+            val active = enableSending(owner)
+            val allowed = owner.destination
+            val event = grant(active)
+            owner.sendResult = {
+                owner.destination = null
+                throw InteractiveChannelChat.RevokedSendUncertain()
+            }
+            assertTrue(active.onEvent(event))
+            worker.runNext()
+            val count = conversations.size
+            val replacement = if (sameIssuer) {
+                owner.destination = allowed
+                enableSending(owner).also { active.updateScope(it.scope, rosterChanged = false) }
+            } else {
+                owner.connection.session = LiveChatSession()
+                enableSending(TestPort(owner.connection))
+            }
+            val replacementProjection = replacement.conversation
+            assertNull(active.conversation)
+            ui.runNext()
+            assertNull(active.conversation)
+            assertEquals(if (sameIssuer) listOf<LiveChatConversation?>(null) else emptyList(), conversations.drop(count))
+            assertSame(replacementProjection, replacement.conversation)
+        }
+    }
+
+    @Test
+    fun issuerLookupDuringPublicationCannotRestoreRevokedTextOrNotifyAReplacement() {
+        for (replaceIssuer in listOf(false, true)) {
+            val owner = TestPort()
+            owner.destination = requireNotNull(owner.destination).copy(sendAccess = TextAccess.Allowed)
+            var checksUntilPublication = 0
+            var duringLookup: () -> Unit = {}
+            val currentSession = {
+                if (checksUntilPublication > 0 && --checksUntilPublication == 0) duringLookup()
+                owner.connection.session
+            }
+            lateinit var active: InteractiveChannelChat
+            active = requireNotNull(InteractiveChannelChat.admit(
+                owner, currentSession, owner.scope.channel, worker, ui, sendEnabled = true,
+                onConversationChanged = { conversations.add(active.conversation) },
+            ))
+            val count = conversations.size
+            owner.incoming.addLast("sample message")
+            assertTrue(active.poll(active.scope))
+            worker.runNext()
+            owner.beforeDestination = {
+                owner.beforeDestination = {}
+                // Reenter at publication, after the issuer check that follows authorization.
+                checksUntilPublication = 2
+            }
+            var lookedUpAfterDelivery = false
+            duringLookup = {
+                lookedUpAfterDelivery = true
+                if (replaceIssuer) {
+                    owner.connection.session = LiveChatSession()
+                } else {
+                    active.updateScope(active.scope, rosterChanged = true)
+                }
+            }
+            ui.runNext()
+
+            assertTrue(lookedUpAfterDelivery)
+            if (replaceIssuer) {
+                assertEquals(count, conversations.size)
+            } else {
+                assertEquals(listOf<LiveChatConversation?>(null), conversations.drop(count))
+                assertNull(active.conversation)
+                assertTrue(active.onEvent(Stop(active.scope)))
+                assertFalse(active.onEvent(Stop(active.scope)))
+            }
+        }
+    }
+
+    @Test
+    fun replacementBetweenInvalidationAndPullCannotDiscloseTextOrGrant() {
+        val owner = port
+        owner.destination = requireNotNull(owner.destination).copy(sendAccess = TextAccess.Allowed)
+        val replacementIssuer = LiveChatSession()
+        var replaceOnInvalidation = false
+        lateinit var active: InteractiveChannelChat
+        active = requireNotNull(InteractiveChannelChat.admit(
+            owner, { owner.connection.session }, owner.scope.channel, worker, ui, sendEnabled = true,
+            onConversationChanged = {
+                if (replaceOnInvalidation) owner.connection.session = replacementIssuer
+                conversations.add(active.conversation)
+            },
+        ))
+        poll("visible sample", active)
+        val visible = requireNotNull(conversations.single())
+        val grant = grant(active)
+        assertSame(owner.session, visible.session)
+        assertEquals(listOf(VerifiedRemote("visible sample")), visible.messages)
+        assertEquals(grant.requestId, visible.requestId)
+
+        owner.incoming.addLast("queued sample")
+        assertTrue(active.poll(active.scope))
+        worker.runNext()
+        assertSame(owner.session, owner.connection.session)
+        replaceOnInvalidation = true
+        ui.runNext()
+
+        assertSame(replacementIssuer, owner.connection.session)
+        assertEquals(listOf(visible, null), conversations)
+        assertNull(active.conversation)
+        assertFalse(active.onEvent(grant))
+        assertTrue(owner.sent.isEmpty())
+        val replacement = requireNotNull(admit(TestPort(owner.connection)))
+        assertSame(replacementIssuer, replacement.conversation?.session)
+        assertEquals(emptyList<LiveChatMessage>(), replacement.conversation?.messages)
+    }
+
+    @Test
+    fun pullFailsClosedOnLookupExceptionsAndReentrantRevocationWithoutConsumingStop() {
+        port.destination = requireNotNull(port.destination).copy(sendAccess = TextAccess.Allowed)
+        var beforeLookup: () -> Unit = {}
+        val currentSession = {
+            beforeLookup()
+            port.connection.session
+        }
+        val active = requireNotNull(InteractiveChannelChat.admit(
+            port, currentSession, port.scope.channel, worker, ui, sendEnabled = true,
+            onConversationChanged = {},
+        ))
+        poll("same-session sample", active)
+        val visible = requireNotNull(active.conversation)
+        assertEquals(listOf(VerifiedRemote("same-session sample")), visible.messages)
+        val grant = grant(active)
+
+        beforeLookup = { error("synthetic lookup failure") }
+        assertNull(active.conversation)
+        beforeLookup = { throw InterruptedException() }
+        try {
+            assertNull(active.conversation)
+            assertTrue(Thread.currentThread().isInterrupted)
+        } finally {
+            Thread.interrupted()
+        }
+        beforeLookup = {}
+        assertSame(visible, active.conversation)
+
+        beforeLookup = {
+            beforeLookup = {}
+            active.updateScope(active.scope, rosterChanged = true)
+        }
+        assertNull(active.conversation)
+        assertFalse(active.onEvent(grant))
+        assertFalse(active.poll(active.scope))
+        assertTrue(active.onEvent(Stop(active.scope)))
+        assertFalse(active.onEvent(Stop(active.scope)))
+    }
+
+    @Test
+    fun invalidationPullSeesWorkerDenialOrRevocationBeforeObservation() {
+        val uiThread = Thread.currentThread()
+        for (revokeRead in listOf(false, true)) {
+            val owner = TestPort()
+            val allowed = requireNotNull(owner.destination).copy(sendAccess = TextAccess.Allowed)
+            owner.destination = allowed
+            var beforePull: () -> Unit = {}
+            lateinit var active: InteractiveChannelChat
+            val observed = mutableListOf<LiveChatConversation?>()
+            active = requireNotNull(InteractiveChannelChat.admit(
+                owner, { owner.connection.session }, owner.scope.channel, worker, ui, sendEnabled = true,
+                onConversationChanged = {
+                    assertSame(uiThread, Thread.currentThread())
+                    beforePull()
+                    observed.add(active.conversation)
+                },
+            ))
+            val grant = grant(active)
+            val incoming = VerifiedRemote("sample before denial")
+            owner.incoming.addLast(incoming.text)
+            assertTrue(active.poll(active.scope))
+            worker.runNext()
+            beforePull = {
+                beforePull = {}
+                assertEquals(listOf(incoming), active.conversation?.messages)
+                assertEquals(grant.requestId, active.conversation?.requestId)
+                owner.destination = if (revokeRead) null else allowed.copy(sendAccess = TextAccess.Denied)
+                assertTrue(active.poll(active.scope))
+                ui.reject = revokeRead
+                try {
+                    val delivery = FutureTask<Unit> { worker.runNext() }
+                    Thread(delivery).start()
+                    delivery.get(5, TimeUnit.SECONDS)
+                } finally {
+                    ui.reject = false
+                }
+            }
+            ui.runNext()
+
+            val pulled = observed.single()
+            if (revokeRead) {
+                assertNull(pulled)
+            } else {
+                val readable = requireNotNull(pulled)
+                assertSame(owner.session, readable.session)
+                assertEquals(active.scope, readable.scope)
+                assertEquals(listOf(incoming), readable.messages)
+                assertNull(readable.requestId)
+            }
+            assertFalse(active.onEvent(grant))
+            ui.runNext()
+            assertEquals(if (revokeRead) listOf(null) else listOf(pulled, pulled), observed)
+            assertTrue(active.onEvent(Stop(active.scope)))
+            assertFalse(active.onEvent(Stop(active.scope)))
+            assertNull(observed.last())
+        }
+    }
+
+    @Test
+    fun rejectedRevokedUncertaintyInvalidatesTheProjectionWithoutAnObserverCallback() {
+        val active = enableSending()
+        port.sendResult = { throw InteractiveChannelChat.RevokedSendUncertain() }
+        assertTrue(active.onEvent(grant(active)))
+        val pending = requireNotNull(conversations.single())
+        val reads = mutableSetOf<Any>()
+        Snapshot.observe(readObserver = { reads.add(it) }) { assertSame(pending, active.conversation) }
+        assertTrue(reads.isNotEmpty())
+
+        var invalidated = false
+        val observer = Snapshot.registerApplyObserver { changed, _ ->
+            if (changed.any { it in reads }) invalidated = true
+        }
+        try {
+            ui.reject = true
+            val delivery = FutureTask<Unit> { worker.runNext() }
+            Thread(delivery).start()
+            delivery.get()
+        } finally {
+            observer.dispose()
+            ui.reject = false
+        }
+
+        assertTrue(invalidated)
+        assertEquals(listOf(pending), conversations)
+        assertEquals(
+            LiveChatConversation(active.scope, "", "", "", session = active.session, revokedSendUncertain = true),
+            active.conversation,
+        )
+        ui.runNext()
+        assertEquals(listOf(pending), conversations)
+        assertTrue(active.onEvent(Stop(active.scope)))
+        assertFalse(active.onEvent(Stop(active.scope)))
+        assertEquals(listOf(pending, null), conversations)
+    }
+
     private enum class SendCheck { BeforeDispatch, Queued, OwnerSubmission }
     private enum class ReadStage { Queued, Claimed, Posted }
     private fun assertInvalidation(canStop: Boolean, invalidate: (InteractiveChannelChat, TestPort) -> Unit) {
@@ -653,9 +934,14 @@ class InteractiveChannelChatTest {
         selectedChannel: LiveChatChannel = LiveChatChannel(5),
         sendEnabled: Boolean = false,
         connection: TestConnection? = (owner as? TestPort)?.connection,
-    ) = InteractiveChannelChat.admit(owner, { connection?.session }, selectedChannel, worker, ui, sendEnabled) {
-        conversations.add(it)
-        observe(it)
+    ): InteractiveChannelChat? {
+        lateinit var active: InteractiveChannelChat
+        active = InteractiveChannelChat.admit(owner, { connection?.session }, selectedChannel, worker, ui, sendEnabled) {
+            val projection = active.conversation
+            conversations.add(projection)
+            observe(projection)
+        } ?: return null
+        return active
     }
 
     private fun enableSending(owner: TestPort = port): InteractiveChannelChat {

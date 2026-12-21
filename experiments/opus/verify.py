@@ -43,12 +43,15 @@ def main():
     extract(args.archive, root)
     prefix = root / "install"
     build = root / "build"
+    # The Android x86_64 lab compares exact Opus bytes before decoding.
+    paired = ("-DOPUS_DISABLE_INTRINSICS=ON", "-DOPUS_FIXED_POINT=OFF")
     run(
         args.cmake, "-S", root / "opus-1.6.1", "-B", build,
         "-G", "Visual Studio 17 2022", "-A", "x64",
         f"-DCMAKE_INSTALL_PREFIX={prefix}",
         "-DOPUS_BUILD_SHARED_LIBRARY=OFF", "-DOPUS_BUILD_TESTING=OFF",
         "-DOPUS_BUILD_PROGRAMS=OFF", "-DOPUS_HARDENING=ON",
+        *(paired if args.paired_speech else ()),
     )
     run(args.cmake, "--build", build, "--config", "Release",
         "--parallel", "2", "--target", "install")
@@ -74,6 +77,7 @@ def main():
             "--", "--ignored", "--exact", "--nocapture", env=env)
         run("cargo", "clippy", *lab, "--all-targets", "--", "-D", "warnings", env=env)
         run("cargo", "build", *lab, env=env)
+        run("cargo", "build", *lab, "--example", "voice_peer", env=env)
         return
     run("cargo", "test", *flags, env=env)
     run("cargo", "clippy", *flags, "--all-targets", "--", "-D", "warnings", env=env)
