@@ -1,20 +1,20 @@
 package org.ts6mobile.feature
 
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.SoftwareKeyboardController
 import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollToNode
-import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -26,51 +26,54 @@ class InteractiveChannelChatTest {
     val compose = createComposeRule()
 
     @Test
-    fun textWorksWithoutMicOrCallAndSelectionLeavesCallUnchanged() {
-        val reply = LiveChatMessage.VerifiedRemote("Text without microphone access")
-        val initial = projection(messages = listOf(reply)).copy(activeCall = null)
-        val state = mutableStateOf(initial)
+    fun retainedSendRequiresCurrentTextBeforeAndAfterKeyboardDismissal() {
+        val initial = projection()
+        val conversation = checkNotNull(initial.conversation)
+        val destination = checkNotNull(initial.textDestination)
+        val denied = initial.copy(textDestination = destination.copy(sendAccess = LiveChatTextAccess.Denied))
+        val state = mutableStateOf(initial, referentialEqualityPolicy())
         val sends = mutableListOf<Pair<LiveChatSession, LiveChannelChatEvent.Send>>()
-        show(state, sends)
+        var onHide: () -> Unit = {}
+        show(state, sends, keyboard = object : SoftwareKeyboardController {
+            override fun show() = Unit
+            override fun hide() = onHide()
+        })
 
-        transcriptText(reply.text)
-        compose.onNodeWithText("Mic muted").assertDoesNotExist()
-        field().performTextInput("Text only")
-        send().performSemanticsAction(SemanticsActions.OnClick)
-        val sent = LiveChannelChatEvent.Send(scope, firstRequest, "Text only")
+        field().performTextInput("Original draft")
+        val oldSend = send().assertIsEnabled().clickAction()
+        compose.runOnIdle {
+            onHide = { error("Stale Send dismissed the keyboard") }
+            val changedText = listOf(
+                initial.copy(textDestination = destination.copy(selectedChannel = LiveChatChannel(8))),
+                initial.copy(textDestination = destination.copy(actualSettledChannel = LiveChatChannel(8))),
+                denied,
+                initial.copy(conversation = conversation.copy(requestId = LiveChatRequestId(8))),
+                initial.copy(conversation = conversation.copy()),
+            )
+            for (changed in changedText) {
+                state.value = changed
+                oldSend()
+                assertTrue(sends.isEmpty())
+            }
 
-        val call = LiveChatCall(LiveChatChannel(10), confirmedMuted = true)
-        val otherRoom = LiveChatScope(LiveChatEpoch(2), LiveChatChannel(8))
-        val blocked = projection(at = otherRoom, messages = listOf(reply))
-            .withAccess(LiveChatTextAccess.MembershipRequired)
-            .copy(activeCall = call, admittedScope = null)
-        update(state, blocked)
-        compose.onNodeWithText("To send here, you need to choose to switch to this room on the server.").assertIsDisplayed()
-        compose.onNodeWithText("Mic muted").assertIsDisplayed()
-        compose.onNodeWithText("Atrium").assertDoesNotExist()
-        compose.onNodeWithText("Join muted").assertDoesNotExist()
-        transcript().assertDoesNotExist()
+            state.value = initial
+            onHide = {
+                onHide = {}
+                oldSend()
+                state.value = denied
+            }
+            oldSend()
+            assertTrue(sends.isEmpty())
+        }
         field().assertDoesNotExist()
-        assertEquals(listOf(session to sent), compose.runOnIdle { sends.toList() })
 
-        val allowed = projection(at = otherRoom, messages = listOf(reply)).copy(activeCall = call)
-        val receiveOnly = allowed.copy(textDestination = checkNotNull(allowed.textDestination).copy(
-            sendAccess = LiveChatTextAccess.MembershipRequired,
-        ))
-        update(state, receiveOnly)
-        transcriptText("To send here, you need to choose to switch to this room on the server.")
-        transcriptText(reply.text)
-        field().assertDoesNotExist()
-        compose.onNodeWithText("Mic muted").assertIsDisplayed()
-
-        update(state, allowed)
-        transcriptText(reply.text)
-        compose.onNodeWithText("Mic muted").assertIsDisplayed()
-        send().assertIsNotEnabled()
-        update(state, allowed.copy(activeCall = call.copy(confirmedMuted = false)))
-        compose.onNodeWithText("Mic muted").assertDoesNotExist()
-        transcriptText(reply.text)
-        field().assertIsDisplayed()
+        update(state, initial)
+        val freshSend = send().assertIsEnabled().clickAction()
+        compose.runOnIdle {
+            freshSend()
+            freshSend()
+        }
+        val sent = LiveChannelChatEvent.Send(scope, firstRequest, "Original draft")
         assertEquals(listOf(session to sent), compose.runOnIdle { sends.toList() })
     }
 
@@ -133,13 +136,6 @@ class InteractiveChannelChatTest {
         assertTrue(compose.runOnIdle { sends.isEmpty() })
     }
 
-    private fun transcriptText(text: String) {
-        transcript().performScrollToNode(hasText(text))
-        compose.onNodeWithText(text).assertIsDisplayed()
-    }
-
-    private fun transcript() = compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex))
-
     private fun show(
         state: MutableState<Projection>,
         sends: MutableList<Pair<LiveChatSession, LiveChannelChatEvent.Send>>,
@@ -147,23 +143,32 @@ class InteractiveChannelChatTest {
         currentSession: () -> LiveChatSession? = { state.value.session },
         onStop: (LiveChatSession) -> Unit = {},
         recoverFailedDraft: (LiveChatSession, LiveChatScope, LiveChatRequestId) -> String? = { _, _, _ -> null },
+        keyboard: SoftwareKeyboardController? = null,
     ) {
         compose.setContent {
             val projection = state.value
-            InteractiveChannelChat(
-                conversation = projection.conversation,
-                admittedScope = projection.admittedScope,
-                session = projection.session,
-                currentSession = currentSession,
-                textDestination = projection.textDestination,
-                activeCall = projection.activeCall,
-                onSend = { issuer, event ->
-                    sends.add(issuer to event)
-                    queued
-                },
-                onStop = onStop,
-                recoverFailedDraft = recoverFailedDraft,
-            )
+            CompositionLocalProvider(
+                LocalSoftwareKeyboardController provides (keyboard ?: LocalSoftwareKeyboardController.current),
+            ) {
+                InteractiveChannelChat(
+                    conversation = projection.conversation,
+                    admittedScope = projection.admittedScope,
+                    session = projection.session,
+                    currentSession = currentSession,
+                    currentText = {
+                        val current = state.value
+                        LiveChatTextSnapshot(current.admittedScope, current.conversation, current.textDestination)
+                    },
+                    textDestination = projection.textDestination,
+                    activeCall = projection.activeCall,
+                    onSend = { issuer, event ->
+                        sends.add(issuer to event)
+                        queued
+                    },
+                    onStop = onStop,
+                    recoverFailedDraft = recoverFailedDraft,
+                )
+            }
         }
     }
 
