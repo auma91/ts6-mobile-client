@@ -16,10 +16,10 @@ import org.ts6mobile.feature.LiveChannelChatEvent.Stop
 import org.ts6mobile.feature.LiveChatChannel
 import org.ts6mobile.feature.LiveChatConversation
 import org.ts6mobile.feature.LiveChatEpoch
-import org.ts6mobile.feature.LiveChatMessage
 import org.ts6mobile.feature.LiveChatMessage.VerifiedRemote
 import org.ts6mobile.feature.LiveChatRequestId
 import org.ts6mobile.feature.LiveChatScope
+import org.ts6mobile.feature.LiveChatSession
 
 class InteractiveChannelChatTest {
     private val worker = Queue()
@@ -129,17 +129,29 @@ class InteractiveChannelChatTest {
 
     @Test
     fun receiveOnlyProjectionsKeepTheIssuingSessionUntilReplacement() {
-        assertSame(chat.session, chat.conversation?.session)
+        assertSame(port.session, chat.session)
+        assertSame(port.session, chat.conversation?.session)
         poll("first")
         poll("second")
         assertEquals(2, conversations.size)
         for (projection in conversations) assertSame(chat.session, projection?.session)
         assertSame(chat.session, chat.conversation?.session)
 
+        chat.updateScope(chat.scope, rosterChanged = true)
+        assertNull(chat.conversation)
         chat.close()
-        val replacement = requireNotNull(admit(port))
+        val readmitted = requireNotNull(admit(port))
+        assertSame(chat.session, readmitted.session)
+        assertSame(port.session, readmitted.conversation?.session)
+        assertTrue(chat.scope != readmitted.scope)
+        assertFalse(readmitted.onEvent(Stop(chat.scope)))
+        assertFalse(readmitted.poll(chat.scope))
+        assertTrue(readmitted.onEvent(Stop(readmitted.scope)))
+
+        val replacementOwner = TestPort()
+        val replacement = requireNotNull(admit(replacementOwner))
         assertNotSame(chat.session, replacement.session)
-        assertSame(replacement.session, replacement.conversation?.session)
+        assertSame(replacementOwner.session, replacement.conversation?.session)
     }
 
     @Test
@@ -222,6 +234,7 @@ class InteractiveChannelChatTest {
         fun isEmpty() = tasks.isEmpty()
     }
     private class TestPort : InteractiveChannelChat.VerifiedInteractiveOwner {
+        override val session = LiveChatSession()
         override var scope = LiveChatScope(LiveChatEpoch(19), LiveChatChannel(5))
         override val channelName = "Atrium"
         override val localName = "Listener"

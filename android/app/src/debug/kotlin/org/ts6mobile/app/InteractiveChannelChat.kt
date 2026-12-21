@@ -30,6 +30,7 @@ internal data class TextDestination(
  */
 internal class InteractiveChannelChat private constructor(
     val scope: LiveChatScope,
+    val session: LiveChatSession,
     owner: VerifiedInteractiveOwner,
     private val ownerScope: LiveChatScope,
     private val serialWorker: Executor,
@@ -39,9 +40,10 @@ internal class InteractiveChannelChat private constructor(
     /**
      * Bound to one session and selected channel. The owner verifies the remote author against
      * the named roster and fences claimed work when that roster or session is retired.
-     * Keep the scope and display names fixed for this admission.
+     * Keep the scope and display names fixed for this admission and the issuer stable across text gaps and regrants.
      */
     interface VerifiedInteractiveOwner {
+        val session: LiveChatSession
         val scope: LiveChatScope
         val channelName: String
         val localName: String
@@ -57,18 +59,12 @@ internal class InteractiveChannelChat private constructor(
         fun takeChannel(scope: LiveChatScope, target: LiveChatChannel): String?
     }
 
-    private class Read {
-        var claimed = false
-    }
-
-    val session: LiveChatSession = LiveChatSession()
+    private class Read(var claimed: Boolean = false)
 
     private val lock = Any()
     private var activeOwner: VerifiedInteractiveOwner? = owner
     private var projection: LiveChatConversation? = LiveChatConversation(
-        scope, owner.channelName, owner.localName, owner.remoteName,
-        requestId = null,
-        session = session,
+        scope, owner.channelName, owner.localName, owner.remoteName, session = session,
     )
     private var pendingRead: Read? = null
     private var clearPending = false
@@ -92,24 +88,18 @@ internal class InteractiveChannelChat private constructor(
             true
         } catch (_: RejectedExecutionException) {
             synchronized(lock) {
-                if (read.claimed) return true
-                if (pendingRead === read) pendingRead = null
-                false
+                if (!read.claimed && pendingRead === read) pendingRead = null
+                read.claimed
             }
         }
     }
 
     /** Keep the current session scope on permanent chat revocation. Pass null on disconnect. */
     fun updateScope(currentScope: LiveChatScope?, rosterChanged: Boolean) {
-        if (currentScope != scope) {
-            close()
-            return
-        }
+        if (currentScope != scope) return close()
         val owner = synchronized(lock) { activeOwner }
-        val revoke = rosterChanged || owner?.canRead(ownerScope) == false
-        val changed = synchronized(lock) {
-            (revoke || clearPending) && revokeLocked()
-        }
+        val revoke = rosterChanged || (owner != null && !canRead(owner))
+        val changed = synchronized(lock) { (revoke || clearPending) && revokeLocked() }
         if (changed) publish()
     }
 
@@ -127,11 +117,11 @@ internal class InteractiveChannelChat private constructor(
         return true
     }
 
-    private fun revokeLocked(): Boolean {
+    private fun revokeLocked(keepRead: Read? = null): Boolean {
         val changed = projection != null || pendingRead != null || clearPending
         activeOwner = null
         projection = null
-        pendingRead = null
+        pendingRead = keepRead
         clearPending = false
         return changed
     }
@@ -139,12 +129,10 @@ internal class InteractiveChannelChat private constructor(
     private fun receive(read: Read) {
         val owner = synchronized(lock) {
             if (pendingRead !== read || read.claimed) return
-            val admittedOwner = activeOwner ?: return
-            read.claimed = true
-            admittedOwner
+            (activeOwner ?: return).also { read.claimed = true }
         }
         val message = try {
-            if (owner.canRead(ownerScope)) {
+            if (canRead(owner)) {
                 if (synchronized(lock) { pendingRead !== read }) return
                 owner.takeChannel(ownerScope, scope.channel)
                     ?.takeIf { it.isValidInteractiveChannelText() }?.let(::VerifiedRemote)
@@ -164,7 +152,7 @@ internal class InteractiveChannelChat private constructor(
                     if (pendingRead !== read) return@execute
                     activeOwner
                 }
-                val authorized = deliveringOwner?.canRead(ownerScope) == true
+                val authorized = deliveringOwner != null && canRead(deliveringOwner)
                 val changed = synchronized(lock) {
                     if (pendingRead !== read) return@execute
                     if (authorized) applyResultLocked(message) else revokeLocked()
@@ -180,18 +168,18 @@ internal class InteractiveChannelChat private constructor(
         }
     }
 
+    private fun canRead(owner: VerifiedInteractiveOwner): Boolean =
+        owner.session === session && owner.canRead(ownerScope)
+
     private fun revokeRead(read: Read) = synchronized(lock) {
-        if (pendingRead !== read) return@synchronized
         // Keep the pending read to deliver the null notification unless it is retired first.
-        activeOwner = null
-        projection = null
+        pendingRead === read && revokeLocked(keepRead = read)
     }
 
     private fun applyResultLocked(message: VerifiedRemote?): Boolean {
         pendingRead = null
         val current = projection ?: return false
         if (message == null) return false
-
         val history = ArrayList(current.messages)
         if (history.size == HistoryLimit) history.removeAt(0)
         history.add(message)
@@ -223,7 +211,7 @@ internal class InteractiveChannelChat private constructor(
             val ownerScope = owner.scope
             if (ownerScope.channel != selectedChannel || !owner.canRead(ownerScope)) return null
             val scope = LiveChatScope(LiveChatEpoch(epochs.updateAndGet { Math.addExact(it, 1L) }), selectedChannel)
-            return InteractiveChannelChat(scope, owner, ownerScope, serialWorker, ui, onConversationChanged)
+            return InteractiveChannelChat(scope, owner.session, owner, ownerScope, serialWorker, ui, onConversationChanged)
         }
     }
 }
