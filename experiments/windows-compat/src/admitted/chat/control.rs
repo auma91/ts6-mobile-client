@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{future::Future, num::NonZeroU64, pin::pin, sync::Mutex, time::Duration};
 use tokio::{
+    runtime::Builder,
     sync::oneshot,
     time::{Instant, sleep, sleep_until},
 };
@@ -144,10 +145,7 @@ pub fn chat_control() -> (ChatCaller, ChatOwner) {
 
 impl ChatCaller {
     pub fn await_pair_proof(&self) -> Result<Proof, ChatControlError> {
-        self.check_running()?;
-        let identity = receive(&self.identity)?;
-        self.check_running()?;
-        Ok(identity)
+        self.wait_for_notice(&self.identity)
     }
 
     pub fn supply_peer(&self, peer: Proof) -> Result<(), ChatControlError> {
@@ -157,10 +155,22 @@ impl ChatCaller {
     }
 
     pub fn await_ready(&self) -> Result<ChatReady, ChatControlError> {
+        let (ready, request) = self.wait_for_notice(&self.ready)?;
+        let mut pending = self.request.lock().map_err(|_| ChatControlError::Closed)?;
+        if self.stop_requested.load(Ordering::Acquire) {
+            return Err(ChatControlError::Stopped);
+        }
+        if Instant::now() >= request.deadline {
+            // A woken task may check the grant synchronously.
+            drop(pending);
+            self.cancel.abort();
+            return Err(ChatControlError::Deadline);
+        }
         self.check_running()?;
-        let (ready, request) = receive(&self.ready)?;
-        self.check_running()?;
-        *self.request.lock().map_err(|_| ChatControlError::Closed)? = Some(request);
+        if request.grant.is_closed() {
+            return Err(ChatControlError::Closed);
+        }
+        *pending = Some(request);
         Ok(ready)
     }
 
@@ -204,6 +214,32 @@ impl ChatCaller {
     pub fn request_stop(&self) {
         self.stop_requested.store(true, Ordering::Release);
         self.cancel.abort();
+    }
+
+    fn wait_for_notice<T>(
+        &self,
+        slot: &Mutex<Option<oneshot::Receiver<T>>>,
+    ) -> Result<T, ChatControlError> {
+        self.check_running()?;
+        let runtime = Builder::new_current_thread()
+            .build()
+            .map_err(|_| ChatControlError::Closed)?;
+        runtime.block_on(self.receive_notice(slot))
+    }
+
+    async fn receive_notice<T>(
+        &self,
+        slot: &Mutex<Option<oneshot::Receiver<T>>>,
+    ) -> Result<T, ChatControlError> {
+        let receiver = take(slot)?;
+        let notice = tokio::select! {
+            biased;
+            // Keep a publisher close visible when it also aborts the worker.
+            result = receiver => result.map_err(|_| ChatControlError::Closed)?,
+            _ = self.cancel.wait_for_abort() => return Err(ChatControlError::Stopped),
+        };
+        self.check_running()?;
+        Ok(notice)
     }
 
     fn check_running(&self) -> Result<(), ChatControlError> {
@@ -292,10 +328,7 @@ pub(crate) async fn bind_pair(
     if !local.member().valid() || !placement.current_muted_loopback() {
         return Err(ChatControlError::Scope);
     }
-    running(cancel, deadline)?;
-    identity
-        .send(local.member().proof())
-        .map_err(|_| ChatControlError::Closed)?;
+    publish_proof(cancel, deadline, identity, || local.member().proof())?;
 
     let proof = before_binding(cancel, deadline, peer)
         .await?
@@ -407,6 +440,20 @@ async fn exchange(
     })
 }
 
+fn publish_proof(
+    cancel: &AbortSignal,
+    deadline: Instant,
+    identity: oneshot::Sender<Proof>,
+    proof: impl FnOnce() -> Proof,
+) -> Result<(), ChatControlError> {
+    running(cancel, deadline)?;
+    identity.send(proof()).or_else(|_| {
+        // Stop can release the waiting receiver after the running check.
+        running(cancel, deadline)?;
+        Err(ChatControlError::Closed)
+    })
+}
+
 fn running(cancel: &AbortSignal, deadline: Instant) -> Result<(), ChatControlError> {
     if Instant::now() >= deadline {
         cancel.abort();
@@ -484,8 +531,44 @@ mod tests {
     use super::*;
     use std::{
         future::poll_fn,
-        task::{Context, Poll, Waker},
+        sync::{Arc, mpsc},
+        task::{Context, Poll, Wake, Waker},
     };
+
+    #[test]
+    fn await_ready_rejects_an_expired_buffered_notice() {
+        let (caller, owner) = chat_control();
+        let (grant, mut approved) = oneshot::channel();
+        let ready = ChatReady {
+            snapshot: MutedSnapshot {
+                rooms: vec![],
+                members: vec![],
+                local: 1,
+                channel: 1,
+                muted: true,
+            },
+            peer: 2,
+        };
+        // Buffer the notice and leave the worker timer unpolled.
+        let request = SendRequest {
+            expected: CHALLENGE,
+            grant,
+            deadline: Instant::now(),
+        };
+        assert!(owner.handshake.ready.send((ready, request)).is_ok());
+        assert!(!owner.cancel.is_aborted());
+
+        assert!(matches!(
+            caller.await_ready(),
+            Err(ChatControlError::Deadline)
+        ));
+        assert!(owner.cancel.is_aborted());
+        assert!(caller.request.lock().unwrap().is_none());
+        assert!(matches!(
+            approved.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+    }
 
     #[test]
     fn peer_barrier_cannot_revive_a_retired_request() {
@@ -533,6 +616,72 @@ mod tests {
             wait.as_mut().poll(&mut cx),
             Poll::Ready(Err(ChatControlError::Stopped))
         );
+    }
+
+    #[test]
+    fn stop_wakes_pending_proof_and_readiness_with_publishers_held() {
+        struct NotifyOnWake(mpsc::Sender<()>);
+
+        impl Wake for NotifyOnWake {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.send(());
+            }
+        }
+
+        fn assert_stop_wakes<T>(
+            caller: &ChatCaller,
+            wait: impl Future<Output = Result<T, ChatControlError>>,
+        ) {
+            let (notify, notified) = mpsc::channel();
+            let waker = Waker::from(Arc::new(NotifyOnWake(notify)));
+            let mut cx = Context::from_waker(&waker);
+            let mut wait = pin!(wait);
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+
+            caller.request_stop();
+            notified
+                .recv_timeout(Duration::from_secs(2))
+                .expect("Stop did not wake the notice wait");
+            assert!(matches!(
+                wait.as_mut().poll(&mut cx),
+                Poll::Ready(Err(ChatControlError::Stopped))
+            ));
+        }
+
+        let (caller, owner) = chat_control();
+        assert_stop_wakes(&caller, caller.receive_notice(&caller.identity));
+        assert!(owner.handshake.identity.is_closed());
+
+        let (caller, owner) = chat_control();
+        assert_stop_wakes(&caller, caller.receive_notice(&caller.ready));
+        assert!(owner.handshake.ready.is_closed());
+    }
+
+    #[test]
+    fn proof_publication_distinguishes_stop_from_unexpected_closure() {
+        for (stop, expected) in [
+            (true, ChatControlError::Stopped),
+            (false, ChatControlError::Closed),
+        ] {
+            let (caller, owner) = chat_control();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut cx = Context::from_waker(Waker::noop());
+            let result = publish_proof(&owner.cancel, deadline, owner.handshake.identity, || {
+                // The publisher has passed its running check. The wait drops
+                // the receiver before the publisher resumes the send.
+                let mut wait = pin!(caller.receive_notice(&caller.identity));
+                assert!(wait.as_mut().poll(&mut cx).is_pending());
+                if stop {
+                    caller.request_stop();
+                    assert_eq!(
+                        wait.as_mut().poll(&mut cx),
+                        Poll::Ready(Err(ChatControlError::Stopped))
+                    );
+                }
+                [1; 32]
+            });
+            assert_eq!(result, Err(expected));
+        }
     }
 
     #[test]
