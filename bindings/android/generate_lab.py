@@ -16,6 +16,7 @@ ROOT = HERE.parents[1]
 CRATE = ROOT / "experiments/windows-compat"
 KOTLIN = "ca9a75353f8b175d297d1bb5c3a376443728be8abac0f1cc464b28b2a51e0aae"
 CHAT_KOTLIN = "19bd7d18004f88ab963f26c9b6b9aef629021c18f52814a25d42dba7ed684272"
+INTERACTIVE_KOTLIN = "68404cdd34ea2d8c140514e7e18d026837dac0102b428354f23538c1655017ac"
 RETAINED_KOTLIN = "b9b850ae73c967ae9d4268129e9d9d88e018ffd795fd4e6e8a3b163750860011"
 
 
@@ -24,12 +25,16 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--paired-chat", action="store_true",
                       help="Check the isolated x86_64 debug chat binding only")
+    mode.add_argument("--interactive-chat", action="store_true",
+                      help="Stage the isolated x86_64 retained chat debug binding")
     mode.add_argument("--retained", action="store_true",
                       help="Stage the retained muted debug binding for both Android ABIs")
     args = parser.parse_args()
     name, feature, expected = "lab", "local-ffi", KOTLIN
     if args.paired_chat:
         name, feature, expected = "paired-chat", "paired-ffi", CHAT_KOTLIN
+    elif args.interactive_chat:
+        name, feature, expected = "interactive-chat", "interactive-ffi", INTERACTIVE_KOTLIN
     elif args.retained:
         name, feature, expected = "retained", "retained-ffi", RETAINED_KOTLIN
     if sys.platform != "win32":
@@ -54,7 +59,8 @@ def main():
         HERE.parent / "probe/Cargo.toml", "--bin", "generate", "--features", "generator")
     with tempfile.TemporaryDirectory(dir=audit) as temporary:
         stage = Path(temporary)
-        abis = ("x86_64",) if args.paired_chat else verify["ABIS"]
+        paired = args.paired_chat or args.interactive_chat
+        abis = ("x86_64",) if paired else verify["ABIS"]
         bundle = stage / "binding"
         bundle.mkdir()
         for abi in abis:
@@ -67,7 +73,7 @@ def main():
             run("cargo", "rustc", "--locked", "--offline", "--lib", "--features",
                 feature, "--crate-type", "cdylib", "--target", triple)
             library = target / triple / "debug/libwindows_compat.so"
-            if args.paired_chat or args.retained:
+            if paired or args.retained:
                 # Verify and generate against the same private staged library.
                 directory = bundle / abi if args.retained else bundle
                 directory.mkdir(exist_ok=True)

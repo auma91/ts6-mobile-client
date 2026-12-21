@@ -75,10 +75,10 @@ pub(super) async fn until_expiry<T>(
 
 // The gate is permanently retired with its first capture. A later attempt
 // must never acquire a revocation handle to that same gate.
-struct CaptureClaim(Arc<PairGate>);
+pub(in crate::voice) struct CaptureClaim(Arc<PairGate>);
 
 impl CaptureClaim {
-    fn take(gate: Arc<PairGate>) -> Result<Self, SpeechSendError> {
+    pub(in crate::voice) fn take(gate: Arc<PairGate>) -> Result<Self, SpeechSendError> {
         gate.1.set(()).map_err(|_| SpeechSendError::Scope)?;
         Ok(Self(gate))
     }
@@ -149,11 +149,46 @@ impl NativeSpeechSender<'_, '_> {
     where
         E: From<SpeechSendError>,
     {
+        if !ptr::eq(gate.as_ref(), consent.gate) {
+            return Err(SpeechSendError::Scope.into());
+        }
+        let claim = CaptureClaim::take(gate)?;
+        Self::with_claim(
+            session,
+            registrations,
+            (placement, consent, claim),
+            requests,
+            track,
+            clock,
+            drive,
+        )
+        .await
+    }
+
+    pub(in crate::voice) async fn with_claim<'session, T: Transport, C: Clock, K: Clock, R, E>(
+        session: &'session mut Session<T, CaptureSource, C>,
+        registrations: &mut CaptureRegistrations,
+        (placement, consent, claim): (
+            &super::Placement<'_>,
+            &PairedSpeechConsent<'_>,
+            CaptureClaim,
+        ),
+        requests: (RequestId, RequestId),
+        track: Track,
+        clock: &'session K,
+        drive: impl AsyncFnOnce(
+            &mut GeneratedPtt<'session, T, C, K>,
+            &NativeSpeechSender<'_, '_>,
+        ) -> Result<R, E>,
+    ) -> Result<(R, usize), E>
+    where
+        E: From<SpeechSendError>,
+    {
         let deadline = consent.speaker.deadline;
         let mut press = Self::press_generated(
             session,
             registrations,
-            (consent, gate),
+            (consent, claim),
             requests,
             track,
             clock,
@@ -178,15 +213,15 @@ impl NativeSpeechSender<'_, '_> {
     fn press_generated<'session, T: Transport, C: Clock, K: Clock>(
         session: &'session mut Session<T, CaptureSource, C>,
         registrations: &mut CaptureRegistrations,
-        (consent, gate): (&PairedSpeechConsent<'_>, Arc<PairGate>),
+        (consent, claim): (&PairedSpeechConsent<'_>, CaptureClaim),
         (press_id, release_id): (RequestId, RequestId),
         track: Track,
         clock: &'session K,
     ) -> Result<GeneratedPtt<'session, T, C, K>, SpeechSendError> {
+        let gate = claim.0.clone();
         if !ptr::eq(gate.as_ref(), consent.gate) {
             return Err(SpeechSendError::Scope);
         }
-        let claim = CaptureClaim::take(gate.clone())?;
         let grant = consent.speaker;
         let before = session.snapshot();
         (move || {
