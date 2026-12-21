@@ -29,9 +29,13 @@ mod receive;
 #[cfg(feature = "lab-speech")]
 mod send;
 #[cfg(feature = "lab-speech")]
+mod session;
+#[cfg(feature = "lab-speech")]
 pub use send::{
     CaptureRevocation, GeneratedPtt, NativeSpeechSender, PairedSpeechConsent, SpeechSendError,
 };
+#[cfg(feature = "lab-speech")]
+pub use session::{SpeechIo, SpeechSessionError, SpeechSessionGrant, run_speech};
 
 const MAX_UID_BYTES: usize = 128;
 const QUEUE_CAPACITY: usize = 32;
