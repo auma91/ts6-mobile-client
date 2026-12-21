@@ -112,12 +112,14 @@ class LiveChatTextSnapshot(
 
 /**
  * Shows the owner's interactive projection. Pass null for [session] on disconnect and use a
- * fresh identity on reconnect. [currentSession] reads the owner directly, including between
+ * fresh identity on reconnect. [currentSession] reads the current issuer, including between
  * compositions. [currentText] reads the owner's latest text snapshot the same way, using the
  * exact conversation instance from the owner. Each consumer must compare the supplied issuer
  * with the current session by reference before acting. [onSend] returns true when the owner queues
- * the request. Publish an updated projection when the outcome changes. [onStop] stops the connection
- * independently of text admission. [recoverFailedDraft] is nonblocking and returns the exact
+ * the request. Publish an updated projection when the outcome changes. [isStopOwnerCurrent]
+ * checks this render's exact Stop owner, even when a replacement shares the issuer. The screen
+ * calls it before and after keyboard dismissal. [onStop] stops that owner independently of text
+ * admission. [recoverFailedDraft] is nonblocking and returns the exact
  * submitted text for the current admission's last definitely failed queued request.
  */
 @Composable
@@ -130,13 +132,15 @@ fun InteractiveChannelChat(
     textDestination: LiveChatTextDestination?,
     activeCall: LiveChatCall?,
     onSend: (LiveChatSession, LiveChannelChatEvent.Send) -> Boolean,
+    isStopOwnerCurrent: () -> Boolean,
     onStop: (LiveChatSession) -> Unit,
     recoverFailedDraft: (LiveChatSession, LiveChatScope, LiveChatRequestId) -> String?,
     modifier: Modifier = Modifier,
     dark: Boolean = isSystemInDarkTheme(),
 ) {
     val chat = rememberInteractiveChat(
-        conversation, admittedScope, session, currentSession, currentText, textDestination, onSend, onStop, recoverFailedDraft,
+        conversation, admittedScope, session, currentSession, currentText, textDestination,
+        onSend, isStopOwnerCurrent, onStop, recoverFailedDraft,
     ) ?: return
     ClientTheme(dark) {
         Surface(modifier, color = LocalPalette.current.canvas, contentColor = LocalPalette.current.ink) {
@@ -176,6 +180,7 @@ internal fun rememberInteractiveChat(
     currentText: () -> LiveChatTextSnapshot,
     textDestination: LiveChatTextDestination?,
     onSend: (LiveChatSession, LiveChannelChatEvent.Send) -> Boolean,
+    isStopOwnerCurrent: () -> Boolean,
     onStop: (LiveChatSession) -> Unit,
     recoverFailedDraft: (LiveChatSession, LiveChatScope, LiveChatRequestId) -> String?,
 ): InteractiveChatPresentation? {
@@ -224,7 +229,7 @@ internal fun rememberInteractiveChat(
 
     // Keep the rendered owner's lookup and callback across keyboard reentrancy.
     fun stopIsCurrent() = admission.active && !memory.stopped &&
-        currentSession() === trustedSession && issuerIsCurrent()
+        issuerIsCurrent() && isStopOwnerCurrent()
 
     fun sendIsCurrent(request: LiveChatRequestId): Boolean {
         val current = readText()

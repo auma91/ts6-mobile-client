@@ -11,6 +11,7 @@ import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -138,39 +139,54 @@ class InteractiveChannelChatTest {
 
     @Test
     fun sameIssuerReplacementDuringKeyboardDismissalCanStillStop() {
-        val replacementScope = scope.copy(epoch = LiveChatEpoch(2))
-        val replacement = projection(at = replacementScope, grant = null).withAccess(LiveChatTextAccess.Denied)
-        val state = mutableStateOf(projection(grant = null).withAccess(LiveChatTextAccess.Denied))
+        val currentScope = scope.copy(epoch = LiveChatEpoch(2))
+        val initial = projection(at = currentScope)
+        val replacement = initial.withAccess(LiveChatTextAccess.Denied)
+            .copy(admittedScope = null, conversation = null, stopOwner = Any())
+        val state = mutableStateOf(initial)
         val sends = mutableListOf<Pair<LiveChatSession, LiveChannelChatEvent.Send>>()
-        val stops = mutableListOf<Pair<LiveChatSession, LiveChatScope?>>()
+        val stops = mutableListOf<Pair<LiveChatSession, Any>>()
         var onHide: () -> Unit = {}
         show(
             state, sends,
-            currentSession = { rendered -> rendered.session.takeIf { state.value === rendered } },
-            onStop = { stops.add(it to state.value.admittedScope) },
+            onStop = { stops.add(it to state.value.stopOwner) },
             keyboard = object : SoftwareKeyboardController {
                 override fun show() = Unit
                 override fun hide() = onHide()
             },
         )
 
+        field().performTextInput("Keep this draft")
         val staleStop = stop().assertIsEnabled().clickAction()
         compose.runOnIdle {
             onHide = {
-                onHide = {}
+                onHide = { error("Reentrant or stale Stop dismissed the keyboard") }
                 staleStop()
                 state.value = replacement
             }
             staleStop()
+            staleStop()
             assertTrue(stops.isEmpty())
+            onHide = {}
         }
+        field().assertDoesNotExist()
+
+        update(state, projection().copy(stopOwner = replacement.stopOwner))
+        field().assertDoesNotExist()
+        val olderGrant = LiveChatRequestId(firstRequest.value - 1)
+        update(state, projection(at = currentScope, grant = olderGrant).copy(stopOwner = replacement.stopOwner))
+        field().assertDoesNotExist()
+        update(state, initial.copy(stopOwner = replacement.stopOwner))
+        field().assertTextContains("Keep this draft")
+
+        update(state, replacement)
         field().assertDoesNotExist()
         val freshStop = stop().assertIsDisplayed().assertIsEnabled().clickAction()
         compose.runOnIdle {
             freshStop()
             freshStop()
         }
-        assertEquals(listOf(session to replacementScope), compose.runOnIdle { stops.toList() })
+        assertEquals(listOf(session to replacement.stopOwner), compose.runOnIdle { stops.toList() })
         assertTrue(compose.runOnIdle { sends.isEmpty() })
     }
 
@@ -178,7 +194,6 @@ class InteractiveChannelChatTest {
         state: MutableState<Projection>,
         sends: MutableList<Pair<LiveChatSession, LiveChannelChatEvent.Send>>,
         queued: Boolean = true,
-        currentSession: (Projection) -> LiveChatSession? = { state.value.session },
         onStop: (LiveChatSession) -> Unit = {},
         recoverFailedDraft: (LiveChatSession, LiveChatScope, LiveChatRequestId) -> String? = { _, _, _ -> null },
         keyboard: SoftwareKeyboardController? = null,
@@ -192,7 +207,7 @@ class InteractiveChannelChatTest {
                     conversation = projection.conversation,
                     admittedScope = projection.admittedScope,
                     session = projection.session,
-                    currentSession = { currentSession(projection) },
+                    currentSession = { state.value.session },
                     currentText = {
                         val current = state.value
                         LiveChatTextSnapshot(current.admittedScope, current.conversation, current.textDestination)
@@ -203,6 +218,7 @@ class InteractiveChannelChatTest {
                         sends.add(issuer to event)
                         queued
                     },
+                    isStopOwnerCurrent = { state.value.stopOwner === projection.stopOwner },
                     onStop = onStop,
                     recoverFailedDraft = recoverFailedDraft,
                 )
@@ -227,6 +243,7 @@ class InteractiveChannelChatTest {
         val conversation: LiveChatConversation?,
         val textDestination: LiveChatTextDestination?,
         val activeCall: LiveChatCall?,
+        val stopOwner: Any = Any(),
     ) {
         fun withAccess(access: LiveChatTextAccess) = copy(
             textDestination = checkNotNull(textDestination).copy(readAccess = access, sendAccess = access),
