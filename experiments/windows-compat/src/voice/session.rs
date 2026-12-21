@@ -119,7 +119,22 @@ pub async fn run_speech<R>(
     track: Track,
     pump: impl AsyncFnOnce(&mut dyn SpeechIo) -> Result<R, SpeechSessionError>,
 ) -> Result<(R, usize), SpeechSessionError> {
-    let (_revoke, claim) = RevokeOnDrop::claim(&grant.gate)?;
+    let reservation = SpeechReservation::claim(&grant.gate)?;
+    run_reserved(projection, placement, grant, track, pump, reservation).await
+}
+
+pub(super) async fn run_reserved<R>(
+    projection: &Projection<'_>,
+    placement: &Placement<'_>,
+    grant: SpeechSessionGrant<'_>,
+    track: Track,
+    pump: impl AsyncFnOnce(&mut dyn SpeechIo) -> Result<R, SpeechSessionError>,
+    reservation: SpeechReservation,
+) -> Result<(R, usize), SpeechSessionError> {
+    let SpeechReservation { cleanup, claim } = reservation;
+    if !Arc::ptr_eq(&cleanup.0, &grant.gate) {
+        return Err(SpeechSessionError::Scope);
+    }
     let active = &projection.active;
     let slot = u16::try_from(active.own)
         .ok()
@@ -250,29 +265,37 @@ pub async fn run_speech<R>(
     result
 }
 
-struct RevokeOnDrop<'a>(&'a PairGate);
+struct RevokeOnDrop(Arc<PairGate>);
 
-impl<'a> RevokeOnDrop<'a> {
-    // Claim before installing cleanup. A rejected duplicate owns neither
-    // the live press nor the right to interrupt it.
-    fn claim(gate: &'a Arc<PairGate>) -> Result<(Self, CaptureClaim), SpeechSendError> {
+pub(super) struct SpeechReservation {
+    cleanup: RevokeOnDrop,
+    claim: CaptureClaim,
+}
+
+impl SpeechReservation {
+    // Claim before registering callbacks or installing cleanup. The same
+    // reservation accompanies the press through Session retirement.
+    pub(super) fn claim(gate: &Arc<PairGate>) -> Result<Self, SpeechSendError> {
         let claim = CaptureClaim::take(Arc::clone(gate))?;
-        Ok((Self(gate), claim))
+        Ok(Self {
+            cleanup: RevokeOnDrop(Arc::clone(gate)),
+            claim,
+        })
     }
 }
 
 #[test]
 fn rejected_session_never_installs_cleanup_for_the_active_press() {
     let gate = Arc::new(PairGate::default());
-    let owner = RevokeOnDrop::claim(&gate).unwrap();
-    assert!(RevokeOnDrop::claim(&gate).is_err());
+    let owner = SpeechReservation::claim(&gate).unwrap();
+    assert!(SpeechReservation::claim(&gate).is_err());
     assert!(gate.admit());
     drop(owner);
     assert!(!gate.admit());
-    assert!(RevokeOnDrop::claim(&gate).is_err());
+    assert!(SpeechReservation::claim(&gate).is_err());
 }
 
-impl Drop for RevokeOnDrop<'_> {
+impl Drop for RevokeOnDrop {
     fn drop(&mut self) {
         self.0.revoke();
     }
@@ -347,7 +370,7 @@ impl Scope<'_, '_> {
     }
 }
 
-fn speech_online(row: &ClientInfo) -> bool {
+pub(super) fn speech_online(row: &ClientInfo) -> bool {
     row.input_muted == Some(false)
         && row.output_muted == Some(false)
         && row.input_hardware == Some(true)
