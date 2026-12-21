@@ -244,6 +244,22 @@ class NativeSessionTest {
     }
 
     @Test
+    fun lifecycleReconcilesCompletedRetirementAfterRejectedRoster() {
+        val owner = admit()
+        rejectUi = true
+        port.requests.single().events.snapshot(connected)
+        owner.finishClose()
+        assertPhase(LinkPhase.Connected)
+        assertEquals(1, owner.closes)
+
+        session.reconcileClose()
+
+        assertPhase(LinkPhase.Failed)
+        assertEquals(1, rejectedTasks.size)
+        assertEquals(1, port.requests.size)
+    }
+
+    @Test
     fun pausedUiCoalescesBurstAndDeliversInitialBeforeLatest() {
         session.connect()
         val events = port.requests.single().events

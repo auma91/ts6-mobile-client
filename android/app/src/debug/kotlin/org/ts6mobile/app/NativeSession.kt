@@ -83,41 +83,41 @@ internal class NativeSession(
 
     fun disconnect() {
         val attempt = current ?: return
-        if (attempt.awaitingClose) {
-            reconcileClose()
-            return
-        }
-
-        finish(attempt, LinkPhase.Disconnected)
+        if (attempt.closeOutcome == null) finish(attempt, LinkPhase.Disconnected)
+        else reconcileCompletedClose(attempt)
     }
 
-    /** Consume a completed close whose acknowledgement could not be posted to the UI. */
+    /** Reconcile retirement from a UI lifecycle event, even when delivery was rejected. */
     fun reconcileClose() {
         val attempt = current ?: return
-        val complete = attempt.rejectedClose ?: return
-        attempt.rejectedClose = null
-        complete()
+        if (reconcileCompletedClose(attempt) || !attempt.hasRejectedDelivery()) return
+        if (attempt.closeOutcome == null) fail(attempt)
+        if (current === attempt && state.phase != LinkPhase.Disconnecting) {
+            publish(LiveSessionState(LinkPhase.Disconnecting))
+        }
+    }
+
+    private fun reconcileCompletedClose(attempt: Attempt): Boolean {
+        val outcome = attempt.closeOutcome ?: return false
+        val result = attempt.retirement.getNow(null) ?: return false
+        finishOnUi(attempt, outcome, result)
+        return true
     }
 
     private fun finish(attempt: Attempt, outcome: LinkPhase) {
-        if (attempt.awaitingClose) return
+        if (attempt.closeOutcome != null) return
+        attempt.closeOutcome = outcome
         if (!attempt.retire()) {
             finishOnUi(attempt, outcome, CloseResult.STOPPED)
             return
         }
 
         val rejected = attempt.hasRejectedDelivery()
-        val result = if (rejected) attempt.retirement.getNow(null) else null
-        if (result != null) {
-            finishOnUi(attempt, outcome, result)
-            return
-        }
-        attempt.awaitingClose = true
+        if (rejected && reconcileCompletedClose(attempt)) return
         attempt.retirement.thenAccept { closed ->
-            val complete = { finishOnUi(attempt, outcome, closed) }
-            postUi(complete) { attempt.rejectedClose = complete }
+            postUi({ finishOnUi(attempt, outcome, closed) })
         }
-        // After a roster rejection, keep Stop available if the close acknowledgement is also rejected.
+        // After rejection, keep Stop available until the host reconciles through its lifecycle.
         if (!rejected) publish(LiveSessionState(LinkPhase.Disconnecting))
     }
 
@@ -128,7 +128,7 @@ internal class NativeSession(
         publish(LiveSessionState(phase))
     }
 
-    private fun postUi(task: () -> Unit, onRejected: () -> Unit) {
+    private fun postUi(task: () -> Unit, onRejected: () -> Unit = {}) {
         val claimed = AtomicBoolean()
         try {
             ui.execute { if (claimed.compareAndSet(false, true)) task() }
@@ -176,9 +176,7 @@ internal class NativeSession(
         private var admissionAttached = false
         private var admission: NativeSessionPort.Admission? = null
         val retirement = CompletableFuture<CloseResult>()
-        var awaitingClose = false // UI thread only.
-        @Volatile
-        var rejectedClose: (() -> Unit)? = null
+        var closeOutcome: LinkPhase? = null // UI thread only.
         val disconnectAction: () -> Unit = { if (current === this) disconnect() }
 
         fun hasSelectionFence(placement: LocalPlacement): Boolean = synchronized(lock) {
