@@ -17,6 +17,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
 import org.ts6mobile.feature.LinkPhase
 import org.ts6mobile.feature.LiveChannelSelection
 import org.ts6mobile.feature.LiveSessionScreen
@@ -38,11 +39,28 @@ internal fun LiveClient(
     connectedContent: (@Composable (disconnect: () -> Unit) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
+    val callbackQueue = remember {
+        val main = Handler(Looper.getMainLooper())
+        Executor { if (!main.post(it)) throw RejectedExecutionException() }
+    }
+    LiveClient(port, selectableChannel, onChannelSelected, connectedContent, callbackQueue, modifier)
+}
+
+@Composable
+@NonSkippableComposable
+internal fun LiveClient(
+    port: NativeSessionPort,
+    selectableChannel: (LiveSessionState) -> Long?,
+    onChannelSelected: (Long) -> Unit,
+    connectedContent: (@Composable (disconnect: () -> Unit) -> Unit)?,
+    callbackQueue: Executor,
+    modifier: Modifier = Modifier,
+) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val selectChannel by rememberUpdatedState(selectableChannel)
     val dispatchSelection by rememberUpdatedState(onChannelSelected)
-    val client = remember(lifecycle, PortIdentity(port)) {
-        LiveClientSession(port, lifecycle) { state -> selectChannel(state) }
+    val client = remember(lifecycle, PortIdentity(port), callbackQueue) {
+        LiveClientSession(port, lifecycle, callbackQueue) { state -> selectChannel(state) }
     }
 
     DisposableEffect(client) {
@@ -80,10 +98,9 @@ private class PortIdentity(private val port: NativeSessionPort) {
 private class LiveClientSession(
     private val port: NativeSessionPort,
     private val lifecycle: Lifecycle,
+    private val callbackQueue: Executor,
     private val selectableChannel: (LiveSessionState) -> Long?,
 ) : LifecycleEventObserver {
-    private val main = Handler(Looper.getMainLooper())
-    private val callbackQueue = Executor { main.post(it) }
     private var session: NativeSession? = null
     private var disposed = false
     // Main-thread grant identity. Resolving it during rendering does not invalidate composition.
@@ -132,6 +149,7 @@ private class LiveClientSession(
 
     override fun onStateChanged(source: LifecycleOwner, event: Lifecycle.Event) {
         when (event) {
+            Lifecycle.Event.ON_START, Lifecycle.Event.ON_RESUME -> session?.reconcileClose()
             Lifecycle.Event.ON_PAUSE -> if (state.phase == LinkPhase.Connecting) disconnect()
             Lifecycle.Event.ON_STOP -> disconnect()
             Lifecycle.Event.ON_DESTROY -> dispose()

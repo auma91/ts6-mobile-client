@@ -25,6 +25,8 @@ use tsclient_rs::{
 use zeroize::Zeroizing;
 
 #[cfg(feature = "lab-speech")]
+mod port;
+#[cfg(feature = "lab-speech")]
 pub mod prepare;
 #[cfg(feature = "lab-speech")]
 mod receive;
@@ -32,6 +34,11 @@ mod receive;
 mod send;
 #[cfg(feature = "lab-speech")]
 mod session;
+#[cfg(feature = "lab-speech")]
+pub use port::{
+    VOICE_INCOMING_CAPACITY, VoicePcm, VoicePort, VoicePortError, VoicePump, VoiceSignals,
+    voice_port,
+};
 #[cfg(feature = "lab-speech")]
 pub use send::{
     CaptureRevocation, GeneratedPtt, NativeSpeechSender, PairedSpeechConsent, SpeechSendError,

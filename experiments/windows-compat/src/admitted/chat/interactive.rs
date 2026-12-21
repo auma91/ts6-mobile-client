@@ -36,6 +36,8 @@ pub enum InteractiveChatError {
     Stopped(Stop),
     Send(SendError),
     Busy,
+    /// The owner closed its queue before accepting this request.
+    QueueClosed,
     Closed,
 }
 
@@ -117,7 +119,10 @@ impl InteractiveChatCaller {
             .try_send(request(reply))
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => InteractiveChatError::Busy,
-                mpsc::error::TrySendError::Closed(_) => InteractiveChatError::Closed,
+                mpsc::error::TrySendError::Closed(_) => {
+                    self.cancel.abort();
+                    InteractiveChatError::QueueClosed
+                }
             })?;
         let cancel = &self.cancel;
         cancel_on_drop(cancel, async {
@@ -365,6 +370,30 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.store(true, Ordering::Relaxed);
         }
+    }
+
+    #[tokio::test]
+    async fn closed_queue_is_distinct_from_lost_reply_after_enqueue() {
+        let (mut caller, pending) = caller_with_pending();
+        drop(pending);
+        assert_eq!(
+            caller.send("before").await,
+            Err(InteractiveChatError::QueueClosed)
+        );
+        assert!(caller.cancel.is_aborted());
+
+        let (mut caller, mut pending) = caller_with_pending();
+        let mut sent = Box::pin(caller.send("after"));
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        assert!(sent.as_mut().poll(&mut cx).is_pending());
+        let Request::Send(_, reply) = pending.try_recv().unwrap() else {
+            panic!("expected the queued send");
+        };
+        drop(reply);
+        assert_eq!(
+            sent.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(InteractiveSendOutcome::Uncertain))
+        );
     }
 
     #[test]

@@ -1,17 +1,23 @@
 //! Private Android binding for the retained interactive lab owner.
 
 #[cfg(target_os = "android")]
-use super::RetainedAttempt;
+use super::{AdmissionStage, RetainedAttempt};
 use super::{LocalInput, LocalProfile, LocalRoute, RetainedChat};
 use crate::{
     admitted::chat::{InteractiveChatCaller, InteractiveChatError, InteractiveSendOutcome},
     text::SendError,
 };
+#[cfg(target_os = "android")]
+use std::sync::atomic::Ordering;
 use std::{
+    future::Future,
     mem,
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
-use tokio::runtime::{Builder, Handle, Runtime};
+use tokio::{
+    runtime::{Builder, Handle, Runtime},
+    time::{Instant, sleep_until},
+};
 use tsclient_rs::AbortSignal;
 use zeroize::Zeroizing;
 
@@ -33,10 +39,16 @@ impl LocalInput {
     /// Consumes the private record even on rejection.
     pub fn open_retained_interactive(&self) -> Option<Arc<RetainedInteractiveAttempt>> {
         let profile = self.consume_interactive_profile()?;
-        let (retained, chat) = RetainedAttempt::open_interactive_on(LocalRoute::FFI, profile)?;
+        let admission_stage = AdmissionStage::default();
+        let (retained, chat) = RetainedAttempt::open_interactive_on(
+            LocalRoute::FFI,
+            profile,
+            Some(admission_stage.clone()),
+        )?;
         Some(Arc::new(RetainedInteractiveAttempt {
             retained: Arc::new(retained),
             chat: ChatCalls::new(chat),
+            admission_stage,
         }))
     }
 }
@@ -68,6 +80,7 @@ pub enum ChannelSendOutcome {
 pub struct RetainedInteractiveAttempt {
     retained: Arc<RetainedAttempt>,
     chat: ChatCalls,
+    admission_stage: AdmissionStage,
 }
 
 #[cfg(target_os = "android")]
@@ -75,6 +88,13 @@ pub struct RetainedInteractiveAttempt {
 impl RetainedInteractiveAttempt {
     pub fn retained_attempt(&self) -> Arc<RetainedAttempt> {
         Arc::clone(&self.retained)
+    }
+
+    /// Read the last admission milestone for this debug attempt. Diagnostic only.
+    /// Codes are 0 created, 1 connecting, 2 login, 3 welcome view, 4 placement
+    /// verified including the local slot, 5 mute update, and 6 mute observed.
+    pub fn admission_stage(&self) -> u8 {
+        self.admission_stage.0.load(Ordering::Relaxed)
     }
 
     /// Blocking foreign worker only. Relay the proof through the private parent.
@@ -125,7 +145,7 @@ enum State {
 
 struct ChatCalls {
     state: Mutex<State>,
-    admission: OnceLock<(u64, tokio::time::Instant)>,
+    admission: OnceLock<(u64, Instant)>,
     cancel: Arc<AbortSignal>,
     #[cfg(test)]
     proof_waiting: Option<std::sync::mpsc::SyncSender<()>>,
@@ -228,12 +248,12 @@ impl ChatCalls {
 
     fn current_chat_revision(&self) -> Option<u64> {
         let &(revision, deadline) = self.admission.get()?;
-        (tokio::time::Instant::now() < deadline && !self.cancel.is_aborted()).then_some(revision)
+        (Instant::now() < deadline && !self.cancel.is_aborted()).then_some(revision)
     }
 
     fn send_channel(&self, text: String) -> ChannelSendOutcome {
         let text = Zeroizing::new(text);
-        let Some(runtime) = caller_runtime() else {
+        let Some(runtime) = chat_caller_runtime() else {
             return ChannelSendOutcome::Unavailable;
         };
         let Some(mut state) = self.active_state() else {
@@ -242,9 +262,12 @@ impl ChatCalls {
         let State::Live(caller) = &mut *state else {
             return ChannelSendOutcome::Unavailable;
         };
-        let result = runtime.block_on(caller.send(text.as_str()));
-        let active = !self.cancel.is_aborted();
-        let outcome = send_outcome(result, active);
+        let (_, deadline) = caller.admission();
+        let result = wait_for_chat_call(&runtime, deadline, caller.send(text.as_str()));
+        let active = self.current_chat_revision().is_some();
+        let outcome = result.map_or(ChannelSendOutcome::Uncertain, |result| {
+            send_outcome(result, active)
+        });
         if !active || outcome == ChannelSendOutcome::Uncertain {
             self.cancel.abort();
             *state = State::Closed;
@@ -253,7 +276,7 @@ impl ChatCalls {
     }
 
     fn take_channel(&self) -> ChannelReadOutcome {
-        let Some(runtime) = caller_runtime() else {
+        let Some(runtime) = chat_caller_runtime() else {
             return ChannelReadOutcome::Unavailable;
         };
         let Some(mut state) = self.active_state() else {
@@ -262,8 +285,11 @@ impl ChatCalls {
         let State::Live(caller) = &mut *state else {
             return ChannelReadOutcome::Unavailable;
         };
-        let result = runtime.block_on(caller.take());
-        let outcome = read_outcome(result, !self.cancel.is_aborted());
+        let (_, deadline) = caller.admission();
+        let result = wait_for_chat_call(&runtime, deadline, caller.take());
+        let outcome = result.map_or(ChannelReadOutcome::Unavailable, |result| {
+            read_outcome(result, self.current_chat_revision().is_some())
+        });
         if outcome == ChannelReadOutcome::Unavailable {
             self.cancel.abort();
             *state = State::Closed;
@@ -286,11 +312,35 @@ impl Drop for ChatCalls {
 }
 
 fn caller_runtime() -> Option<Runtime> {
+    caller_runtime_builder()?.build().ok()
+}
+
+fn chat_caller_runtime() -> Option<Runtime> {
+    caller_runtime_builder()?.enable_time().build().ok()
+}
+
+fn caller_runtime_builder() -> Option<Builder> {
     if Handle::try_current().is_ok() {
         return None;
     }
     // Poll the Rust caller on this foreign thread. The SDK runs on its owner.
-    Builder::new_current_thread().build().ok()
+    Some(Builder::new_current_thread())
+}
+
+fn wait_for_chat_call<T>(
+    runtime: &Runtime,
+    deadline: Instant,
+    call: impl Future<Output = T>,
+) -> Option<T> {
+    runtime.block_on(async {
+        tokio::select! {
+            biased;
+            // Preserve a definitive pre-dispatch error if it is already available.
+            result = call => Some(result),
+            // Dropping an enqueued call closes its reply and revokes chat.
+            () = sleep_until(deadline) => None,
+        }
+    })
 }
 
 fn read_outcome(
@@ -317,7 +367,9 @@ fn send_outcome(
             InteractiveChatError::Send(
                 SendError::InvalidPayload | SendError::SendUsed | SendError::Stopped(_),
             )
-            | InteractiveChatError::Busy,
+            | InteractiveChatError::Busy
+            | InteractiveChatError::QueueClosed
+            | InteractiveChatError::Stopped(_),
         ) => ChannelSendOutcome::Unavailable,
         _ => ChannelSendOutcome::Uncertain,
     }
@@ -327,7 +379,7 @@ fn send_outcome(
 mod tests {
     use super::*;
     use crate::{
-        admitted::updates,
+        admitted::{chat::cancel_on_drop, updates},
         local::{interactive, new_local_input},
     };
     use std::{sync::mpsc, thread, time::Duration};
@@ -434,6 +486,29 @@ mod tests {
     }
 
     #[test]
+    fn chat_wait_expires_and_revokes_with_a_held_publisher() {
+        let (publisher, response) = tokio::sync::oneshot::channel::<()>();
+        let (send, finished) = mpsc::channel();
+        let waiter = thread::spawn(move || {
+            let runtime = chat_caller_runtime().unwrap();
+            let cancel = AbortSignal::new();
+            let deadline = Instant::now() + Duration::from_millis(25);
+            let call = cancel_on_drop(&cancel, response);
+
+            assert!(wait_for_chat_call(&runtime, deadline, call).is_none());
+            assert!(Instant::now() >= deadline);
+            assert!(cancel.is_aborted());
+            send.send(()).unwrap();
+        });
+
+        finished
+            .recv_timeout(Duration::from_secs(2))
+            .expect("chat wait did not finish while its publisher was held");
+        assert!(publisher.is_closed());
+        waiter.join().unwrap();
+    }
+
+    #[test]
     fn an_empty_inbox_is_distinct_from_lost_read_authority() {
         use ChannelReadOutcome::{Empty, Message, Unavailable};
         let received = || Ok(Some(Zeroizing::new(String::from("synthetic"))));
@@ -466,6 +541,12 @@ mod tests {
             assert_eq!(
                 send_outcome(Ok(receipt), false),
                 ChannelSendOutcome::Uncertain
+            );
+        }
+        for active in [false, true] {
+            assert_eq!(
+                send_outcome(Err(InteractiveChatError::QueueClosed), active),
+                ChannelSendOutcome::Unavailable
             );
         }
         assert_eq!(
