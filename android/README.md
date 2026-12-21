@@ -64,6 +64,11 @@ From `android/`, substitute the generated directory name and native hash togethe
 Omit the retained binding and lab flags. This debug build stages the binding
 without enabling a network manifest or starting a session.
 
+Set `ANDROID_HOME` to the absolute SDK path containing Windows NDK
+`30.0.16248370`. Interactive staging uses that NDK's `llvm-readelf.exe` to
+check that each external function in the pinned staged Kotlin has a defined,
+visible dynamic function export in the staged x86_64 library.
+
 ```powershell
 .\gradlew.bat --offline --dependency-verification strict `
     '-PinteractiveBinding=interactive-chat-binding-<unique>' `

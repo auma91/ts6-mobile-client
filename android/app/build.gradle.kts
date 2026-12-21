@@ -2,6 +2,7 @@ import com.android.build.api.variant.DeviceTestBuilder
 import com.android.build.api.variant.HostTestBuilder
 import java.nio.file.Files
 import java.nio.file.Path
+import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -13,6 +14,7 @@ import java.security.MessageDigest
 import java.util.HexFormat
 import javax.inject.Inject
 import org.gradle.api.file.FileSystemOperations
+import org.gradle.process.ExecOperations
 
 plugins {
     id("com.android.application")
@@ -112,6 +114,21 @@ selectedBinding?.let { selection ->
     stageSources.configure {
         bindingDirectory.set(stage.toFile())
         interactiveAbi.set(interactive)
+        if (interactive) {
+            require(System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) {
+                "Use the Windows Android build host for interactive binding staging"
+            }
+            val ndkVersion = "30.0.16248370"
+            val sdk = providers.environmentVariable("ANDROID_HOME").orNull
+            require(!sdk.isNullOrBlank() && Path.of(sdk).isAbsolute) {
+                "Set ANDROID_HOME to the Android SDK containing NDK $ndkVersion"
+            }
+            llvmReadelf.fileValue(
+                Path.of(sdk).normalize()
+                    .resolve("ndk/$ndkVersion/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-readelf.exe")
+                    .toFile(),
+            )
+        }
         if (arm64Digest != null) arm64Sha256.set(arm64Digest)
         x86_64Sha256.set(x86_64Digest)
         jnaOutput.set(outputRoot.map { it.dir("jna") })
@@ -157,9 +174,13 @@ fun bindingDigest(property: String, value: String?): String {
     return value.lowercase()
 }
 
-abstract class StageRetainedBinding @Inject constructor(private val fileSystem: FileSystemOperations) : DefaultTask() {
+abstract class StageRetainedBinding @Inject constructor(
+    private val fileSystem: FileSystemOperations,
+    private val execOperations: ExecOperations,
+) : DefaultTask() {
     @get:InputDirectory abstract val bindingDirectory: DirectoryProperty
     @get:Input abstract val interactiveAbi: Property<Boolean>
+    @get:InputFile @get:Optional abstract val llvmReadelf: RegularFileProperty
     @get:Input @get:Optional abstract val arm64Sha256: Property<String>
     @get:Input abstract val x86_64Sha256: Property<String>
     @get:OutputDirectory abstract val kotlinOutput: DirectoryProperty
@@ -208,6 +229,50 @@ abstract class StageRetainedBinding @Inject constructor(private val fileSystem: 
                 into(destination.toFile())
             }
             verifyFiles(destination, files)
+        }
+        if (interactive) {
+            requireInteractiveExports(
+                kotlinOutput.file("windows_compat.kt").get().asFile.toPath(),
+                jniOutput.file("x86_64/libwindows_compat.so").get().asFile.toPath(),
+                kotlinDigest,
+            )
+        }
+    }
+
+    private fun requireInteractiveExports(kotlinFile: Path, library: Path, kotlinDigest: String) {
+        requireLocalFile(kotlinFile)
+        requireLocalFile(library)
+        val declarations = Files.newInputStream(kotlinFile, LinkOption.NOFOLLOW_LINKS).use { it.readAllBytes() }
+        val actualDigest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(declarations))
+        require(actualDigest == kotlinDigest) { "Unexpected staged interactive Kotlin SHA-256" }
+        val externalFunction = Regex("""\bexternal\s+fun\s+(`[^`\r\n]+`|[A-Za-z_][A-Za-z0-9_]*)\s*\(""")
+        val required = externalFunction.findAll(declarations.toString(Charsets.UTF_8))
+            .map { it.groupValues[1].trim('`') }.toSet()
+        require(required.isNotEmpty()) { "No external functions found in the pinned interactive Kotlin" }
+
+        val readelf = llvmReadelf.get().asFile.toPath()
+        requireLocalFile(readelf)
+        val output = ByteArrayOutputStream()
+        val errors = ByteArrayOutputStream()
+        val inspection = execOperations.exec {
+            commandLine(readelf.toString(), "--dyn-syms", "--wide", library.toString())
+            standardOutput = output
+            errorOutput = errors
+            isIgnoreExitValue = true
+        }
+        require(inspection.exitValue == 0 && errors.size() == 0) {
+            "Pinned NDK llvm-readelf failed to inspect the staged interactive library"
+        }
+        // A numeric section index excludes undefined symbols. Only visible dynamic functions can satisfy JNA.
+        val exportedFunction = Regex(
+            """\s*\d+:\s+[0-9A-Fa-f]+\s+\d+\s+FUNC\s+(?:GLOBAL|WEAK)\s+(?:DEFAULT|PROTECTED)\s+[1-9]\d*\s+([A-Za-z_][A-Za-z0-9_]*)\s*""",
+        )
+        val exported = output.toString(Charsets.UTF_8).lineSequence()
+            .mapNotNull { exportedFunction.matchEntire(it)?.groupValues?.get(1) }.toSet()
+        require(exported.isNotEmpty()) { "No defined exported functions found in the staged interactive library" }
+        val missing = required - exported
+        require(missing.isEmpty()) {
+            "Interactive library is missing ${missing.size} required dynamic function exports (first: ${missing.minOrNull()})"
         }
     }
 
