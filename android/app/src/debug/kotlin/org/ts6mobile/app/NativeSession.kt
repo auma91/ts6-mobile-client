@@ -61,6 +61,12 @@ internal class NativeSession(
         else -> null
     }
 
+    /** The exact event sink passed to the port for this connected Stop action. */
+    fun connectedEvents(disconnect: () -> Unit): NativeSessionPort.Events? =
+        current?.takeIf {
+            state.phase == LinkPhase.Connected && it.disconnectAction === disconnect && it.isAdmitted()
+        }
+
     /** Identity of the last delivered placement, used to reconcile selection on the UI thread. */
     fun deliveredSelectionFence(): Any? = deliveredPlacement
 
@@ -178,6 +184,8 @@ internal class NativeSession(
         val retirement = CompletableFuture<CloseResult>()
         var closeOutcome: LinkPhase? = null // UI thread only.
         val disconnectAction: () -> Unit = { if (current === this) disconnect() }
+
+        fun isAdmitted(): Boolean = synchronized(lock) { !ended && ownership is Ownership.Admitted }
 
         fun hasSelectionFence(placement: LocalPlacement): Boolean = synchronized(lock) {
             latestPlacement === placement && validatingRosters == 0 &&
