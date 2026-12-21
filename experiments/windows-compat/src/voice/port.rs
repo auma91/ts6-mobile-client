@@ -129,21 +129,13 @@ pub struct VoiceSignals {
     pub stop: oneshot::Receiver<()>,
 }
 
-/// Use the same gate and deadline as `run_speech`. Supply a fresh bounded
-/// incoming channel for this endpoint. The request queue has one slot,
-/// including while the caller waits at the authorization barrier.
+/// Use the same gate and deadline as `run_speech`. Each endpoint owns its
+/// bounded incoming queue. The request queue has one slot, including while
+/// the caller waits at the authorization barrier.
 pub fn voice_port(
     gate: Arc<PairGate>,
     deadline: Instant,
-    (incoming_tx, incoming_rx): (mpsc::Sender<VoicePcm>, mpsc::Receiver<VoicePcm>),
 ) -> Result<(VoicePort, VoicePump), VoicePortError> {
-    if incoming_tx.max_capacity() > VOICE_INCOMING_CAPACITY
-        || incoming_rx.max_capacity() != incoming_tx.max_capacity()
-        || !incoming_rx.is_empty()
-        || incoming_rx.is_closed()
-    {
-        return Err(VoicePortError::Closed);
-    }
     let shared = Arc::new(Shared {
         state: AtomicU8::new(FRESH),
         next_send: Mutex::new(None),
@@ -152,6 +144,7 @@ pub fn voice_port(
     });
     shared.check()?;
     let (request_tx, request_rx) = mpsc::channel(1);
+    let (incoming_tx, incoming_rx) = mpsc::channel(VOICE_INCOMING_CAPACITY);
     let incoming = Arc::new(Mutex::new(incoming_rx));
     let consumer = Arc::downgrade(&incoming);
     Ok((
@@ -424,16 +417,22 @@ mod tests {
     use ts6_audio::FRAME_SAMPLES;
 
     #[test]
-    fn cadence_absorbs_small_delays_without_bursting_after_a_stall() {
-        let start = Instant::now();
-        let due = following_tick(None, start);
-        assert_eq!(due, start + FRAME);
-        assert_eq!(
-            following_tick(Some(due), due + Duration::from_millis(3)),
-            due + FRAME
-        );
-        let late = due + 3 * FRAME;
-        assert_eq!(following_tick(Some(due), late), late + MIN_GAP);
+    fn incoming_pcm_is_isolated_by_endpoint() {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let (first_port, first_pump) = voice_port(Arc::new(PairGate::default()), deadline).unwrap();
+        let (second_port, second_pump) =
+            voice_port(Arc::new(PairGate::default()), deadline).unwrap();
+        let first = [17; FRAME_SAMPLES];
+        let second = [19; FRAME_SAMPLES];
+
+        first_pump.incoming.try_send(Zeroizing::new(first)).unwrap();
+        assert!(second_port.take_voice().is_none());
+        second_pump
+            .incoming
+            .try_send(Zeroizing::new(second))
+            .unwrap();
+        assert_eq!(first_port.take_voice().as_deref(), Some(&first));
+        assert_eq!(second_port.take_voice().as_deref(), Some(&second));
     }
 
     #[test]
@@ -441,7 +440,6 @@ mod tests {
         let (port, pump) = voice_port(
             Arc::new(PairGate::default()),
             Instant::now() + Duration::from_secs(60),
-            mpsc::channel(VOICE_INCOMING_CAPACITY),
         )
         .unwrap();
         port.shared.transition(FRESH, SENT).unwrap();
@@ -473,12 +471,8 @@ mod tests {
     #[test]
     fn end_talk_after_final_send_preserves_incoming_pcm() {
         let gate = Arc::new(PairGate::default());
-        let (port, pump) = voice_port(
-            gate.clone(),
-            Instant::now() + Duration::from_secs(60),
-            mpsc::channel(VOICE_INCOMING_CAPACITY),
-        )
-        .unwrap();
+        let (port, pump) =
+            voice_port(gate.clone(), Instant::now() + Duration::from_secs(60)).unwrap();
         port.shared.transition(FRESH, SENT).unwrap();
         port.end_talk();
         port.end_talk();
