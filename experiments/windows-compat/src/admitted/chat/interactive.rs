@@ -119,10 +119,10 @@ impl InteractiveChatCaller {
                 mpsc::error::TrySendError::Full(_) => InteractiveChatError::Busy,
                 mpsc::error::TrySendError::Closed(_) => InteractiveChatError::Closed,
             })?;
-        let mut abandoned = CancelOnDrop(Some(&self.cancel));
-        let result = response.await;
-        abandoned.0 = None;
-        result.ok().transpose()
+        cancel_on_drop(&self.cancel, response)
+            .await
+            .ok()
+            .transpose()
     }
 }
 
@@ -133,6 +133,13 @@ impl Drop for InteractiveChatCaller {
 }
 
 struct CancelOnDrop<'a>(Option<&'a AbortSignal>);
+
+pub(crate) async fn cancel_on_drop<T>(cancel: &AbortSignal, wait: impl Future<Output = T>) -> T {
+    let mut abandoned = CancelOnDrop(Some(cancel));
+    let result = wait.await;
+    abandoned.0 = None;
+    result
+}
 
 impl Drop for CancelOnDrop<'_> {
     fn drop(&mut self) {
