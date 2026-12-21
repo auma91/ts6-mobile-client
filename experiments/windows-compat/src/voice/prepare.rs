@@ -10,8 +10,10 @@ use crate::{
     projection::project,
 };
 use std::{
+    future::poll_fn,
     num::{NonZeroU16, NonZeroU64},
     sync::Arc,
+    task::Poll,
     time::{Duration, Instant},
 };
 use tokio::time::{sleep, timeout, timeout_at};
@@ -20,6 +22,7 @@ use tsclient_rs::ClientUpdateProperties;
 use zeroize::Zeroizing;
 
 const TALK: &str = "i_client_talk_power";
+const CHECK_INTERVAL: Duration = Duration::from_millis(20);
 
 pub struct Pair<'a> {
     pub placement: &'a Placement<'a>,
@@ -44,6 +47,9 @@ use SpeechSessionError::{Deadline, Scope};
 impl<'a> Pair<'a> {
     /// Call only after independent peer proof, while both rows are muted.
     pub async fn prepare(self) -> Result<Prepared<'a>> {
+        if !self.placement.owns_speech_dispatch() {
+            return Err(Scope);
+        }
         let reservation = SpeechReservation::claim(&self.gate)?;
         let client = self.placement.client();
         let slot = self.placement.current_local_slot().ok_or(Scope)?;
@@ -150,7 +156,8 @@ impl Prepared<'_> {
         let reservation = self.reservation.take().ok_or(Scope)?;
         let pair = &self.pair;
         let client = pair.placement.client();
-        if !pair.placement.current_muted_loopback()
+        if !pair.placement.owns_speech_dispatch()
+            || !pair.placement.current_muted_loopback()
             || client.view_revision() != self.revision
             || !pair.gate.admit()
             || Instant::now() >= pair.deadline
@@ -158,7 +165,7 @@ impl Prepared<'_> {
             pair.gate.revoke();
             return Err(Scope);
         }
-        let result = async {
+        let run = async {
             if timeout_at(pair.deadline.into(), peer_policy)
                 .await
                 .map_err(|_| Deadline)??
@@ -168,25 +175,28 @@ impl Prepared<'_> {
             }
             self.current()?;
             // Only memory-backed generated input and output are attached.
-            timeout_at(
-                pair.deadline.into(),
-                client.update_client(&ClientUpdateProperties {
-                    input_muted: Some(false),
-                    output_muted: Some(false),
-                    input_hardware: Some(true),
-                    output_hardware: Some(true),
-                    ..Default::default()
-                }),
-            )
-            .await
-            .map_err(|_| Deadline)?
-            .map_err(|_| Scope)?;
+            unmute_while_admitted(&pair.gate, pair.deadline, async {
+                if !pair.placement.owns_speech_dispatch() {
+                    return Err(Scope);
+                }
+                client
+                    .update_client(&ClientUpdateProperties {
+                        input_muted: Some(false),
+                        output_muted: Some(false),
+                        input_hardware: Some(true),
+                        output_hardware: Some(true),
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(|_| Scope)
+            })
+            .await?;
             loop {
                 let rows = self.current()?;
                 if rows.iter().all(super::session::speech_online) {
                     break;
                 }
-                sleep(Duration::from_millis(20)).await;
+                sleep(CHECK_INTERVAL).await;
             }
             let projection = project(client, handle).map_err(|_| Scope)?;
             let grant = SpeechSessionGrant {
@@ -204,17 +214,169 @@ impl Prepared<'_> {
                 .await
                 .map_err(|_| Deadline)??;
             Ok(done)
+        };
+        restore_after(&pair.gate, run, async {
+            if !pair.placement.owns_speech_dispatch() {
+                return Err(Scope);
+            }
+            let restored = timeout(
+                Duration::from_secs(4),
+                mute.observe(client, self.local.0.get().into(), self.room, |_| {}),
+            )
+            .await;
+            if !matches!(restored, Ok(Ok(()))) || !pair.placement.current_muted_loopback() {
+                return Err(SpeechSessionError::Retire(crate::native::Error::Teardown));
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+async fn unmute_while_admitted(
+    gate: &PairGate,
+    deadline: Instant,
+    update: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    let mut update = std::pin::pin!(update);
+    let checked = poll_fn(|cx| {
+        if !gate.admit() {
+            return Poll::Ready(Err(Scope));
         }
-        .await;
-        pair.gate.revoke();
-        let restored = timeout(
-            Duration::from_secs(4),
-            mute.observe(client, self.local.0.get().into(), self.room, |_| {}),
-        )
-        .await;
-        if !matches!(restored, Ok(Ok(()))) || !pair.placement.current_muted_loopback() {
-            return Err(SpeechSessionError::Retire(crate::native::Error::Teardown));
+        let result = update.as_mut().poll(cx);
+        if !gate.admit() {
+            return Poll::Ready(Err(Scope));
         }
         result
+    });
+    tokio::select! {
+        biased;
+        // The SDK update may stay pending without waking on gate loss.
+        () = async {
+            while gate.admit() {
+                sleep(CHECK_INTERVAL).await;
+            }
+        } => Err(Scope),
+        result = timeout_at(deadline.into(), checked) => result.map_err(|_| Deadline)?,
+    }
+}
+
+async fn restore_after<T>(
+    gate: &PairGate,
+    run: impl Future<Output = Result<T>>,
+    restore: impl Future<Output = Result<()>>,
+) -> Result<T> {
+    let result = run.await;
+    gate.revoke();
+    restore.await?;
+    let done = result?;
+    // Normal retirement has already revoked the gate. Permission withdrawal
+    // stays latched across the release barrier and SDK mute restoration.
+    gate.revoked_and_idle().then_some(done).ok_or(Scope)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, future::pending};
+    use tsclient_rs::{Client, generate_identity};
+
+    #[tokio::test]
+    async fn normal_client_cannot_reserve_speech_preparation() {
+        let client = Client::new(
+            generate_identity(8),
+            String::from("127.0.0.1:9987"),
+            String::from("synthetic"),
+            Default::default(),
+        );
+        let placement = Placement::direct(&client, "synthetic", NonZeroU64::MIN);
+        let gate = Arc::new(PairGate::default());
+        let pair = Pair {
+            placement: &placement,
+            peer: (NonZeroU16::MIN, "peer"),
+            gate: gate.clone(),
+            deadline: Instant::now() + Duration::from_secs(1),
+        };
+        assert!(matches!(pair.prepare().await, Err(Scope)));
+        // Dropping a claimed reservation would revoke this gate.
+        assert!(gate.admit());
+    }
+
+    #[tokio::test]
+    async fn withdrawal_during_pending_unmute_restores_mute_promptly() {
+        let gate = PairGate::default();
+        let muted = Cell::new(true);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let unmute = unmute_while_admitted(&gate, deadline, async {
+            muted.set(false);
+            pending().await
+        });
+        let restore = async {
+            assert!(!muted.replace(true));
+            Ok(())
+        };
+        let withdraw = async {
+            assert!(!muted.get());
+            gate.permissions_changed();
+        };
+        let (result, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(biased; restore_after(&gate, unmute, restore), withdraw)
+        })
+        .await
+        .expect("mute restoration should not wait for the update deadline");
+        assert_eq!(result, Err(Scope));
+        assert!(muted.get());
+    }
+
+    #[tokio::test]
+    async fn withdrawal_as_unmute_completes_blocks_speech() {
+        let gate = PairGate::default();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let result = unmute_while_admitted(&gate, deadline, async {
+            gate.permissions_changed();
+            Ok(())
+        })
+        .await;
+        assert_eq!(result, Err(Scope));
+    }
+
+    #[tokio::test]
+    async fn only_clean_retirement_and_restoration_can_succeed() {
+        enum Withdrawal {
+            None,
+            Release,
+            Restore,
+        }
+        for withdrawal in [Withdrawal::None, Withdrawal::Release, Withdrawal::Restore] {
+            let gate = PairGate::default();
+            let restored = Cell::new(false);
+            let run = async {
+                gate.revoke();
+                tokio::task::yield_now().await;
+                if matches!(withdrawal, Withdrawal::Release) {
+                    gate.permissions_changed();
+                }
+                Ok(7)
+            };
+            let restore = async {
+                assert!(!gate.admit());
+                tokio::task::yield_now().await;
+                if matches!(withdrawal, Withdrawal::Restore) {
+                    gate.permissions_changed();
+                }
+                restored.set(true);
+                Ok(())
+            };
+            let result = restore_after(&gate, run, restore).await;
+            assert!(restored.get());
+            assert_eq!(
+                result,
+                if matches!(withdrawal, Withdrawal::None) {
+                    Ok(7)
+                } else {
+                    Err(Scope)
+                }
+            );
+        }
     }
 }
