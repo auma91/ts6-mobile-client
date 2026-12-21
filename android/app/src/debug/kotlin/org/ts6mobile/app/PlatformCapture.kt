@@ -1,5 +1,13 @@
 package org.ts6mobile.app
 
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import androidx.annotation.RequiresPermission
+
 internal interface PlatformCaptureRecord {
     fun start()
     /** Read available samples without waiting for more data, stop, or release. */
@@ -253,5 +261,56 @@ internal class PlatformCapture(
             // A failed teardown leaves capture closed for this attempt.
             requestClose()
         }
+    }
+
+    companion object {
+        @RequiresPermission(Manifest.permission.RECORD_AUDIO)
+        fun forAndroid(
+            context: Context,
+            playback: MutedPlayback,
+            closePlayback: () -> Unit = playback::close,
+        ): PlatformCapture {
+            val appContext = context.applicationContext
+            return PlatformCapture(
+                playback,
+                hasMicPermission = {
+                    appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                },
+                closePlayback = closePlayback,
+                openRecord = { openAndroidRecord(appContext) },
+            )
+        }
+    }
+}
+
+@RequiresPermission(Manifest.permission.RECORD_AUDIO)
+private fun openAndroidRecord(context: Context): PlatformCaptureRecord {
+    val sampleRate = 48_000
+    val mono = AudioFormat.CHANNEL_IN_MONO
+    val pcm16 = AudioFormat.ENCODING_PCM_16BIT
+    val minimum = AudioRecord.getMinBufferSize(sampleRate, mono, pcm16)
+    check(minimum > 0)
+    if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        throw SecurityException()
+    }
+    val record = AudioRecord(
+        MediaRecorder.AudioSource.MIC, sampleRate, mono, pcm16,
+        maxOf(minimum, MutedPlayback.FrameSamples * Short.SIZE_BYTES),
+    )
+    return object : PlatformCaptureRecord {
+        override fun start() {
+            check(record.state == AudioRecord.STATE_INITIALIZED)
+            record.startRecording()
+            check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+        }
+
+        override fun read(samples: ShortArray, offset: Int, count: Int): Int =
+            record.read(samples, offset, count, AudioRecord.READ_NON_BLOCKING)
+
+        override fun stop() {
+            if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) record.stop()
+        }
+
+        override fun release() = record.release()
     }
 }
