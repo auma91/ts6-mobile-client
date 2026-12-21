@@ -5,6 +5,7 @@ import java.util.ArrayDeque
 import java.util.concurrent.Executor
 import java.util.concurrent.FutureTask
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -687,9 +688,10 @@ class InteractiveChannelChatTest {
                 duringLookup()
                 owner.connection.session
             }
-            val active = requireNotNull(InteractiveChannelChat.admit(
+            lateinit var active: InteractiveChannelChat
+            active = requireNotNull(InteractiveChannelChat.admit(
                 owner, currentSession, owner.scope.channel, worker, ui, sendEnabled = true,
-                onConversationChanged = { conversations.add(it) },
+                onConversationChanged = { conversations.add(active.conversation) },
             ))
             val grant = requireNotNull(active.conversation?.requestId)
             val count = conversations.size
@@ -722,6 +724,65 @@ class InteractiveChannelChatTest {
                 assertTrue(active.onEvent(Stop(active.scope)))
                 assertFalse(active.onEvent(Stop(active.scope)))
             }
+        }
+    }
+
+    @Test
+    fun invalidationPullSeesWorkerDenialOrRevocationBeforeObservation() {
+        val uiThread = Thread.currentThread()
+        for (revokeRead in listOf(false, true)) {
+            val owner = TestPort()
+            val allowed = requireNotNull(owner.destination).copy(sendAccess = TextAccess.Allowed)
+            owner.destination = allowed
+            var beforePull: () -> Unit = {}
+            lateinit var active: InteractiveChannelChat
+            val observed = mutableListOf<LiveChatConversation?>()
+            active = requireNotNull(InteractiveChannelChat.admit(
+                owner, { owner.connection.session }, owner.scope.channel, worker, ui, sendEnabled = true,
+                onConversationChanged = {
+                    assertSame(uiThread, Thread.currentThread())
+                    beforePull()
+                    observed.add(active.conversation)
+                },
+            ))
+            val grant = grant(active)
+            val incoming = VerifiedRemote("sample before denial")
+            owner.incoming.addLast(incoming.text)
+            assertTrue(active.poll(active.scope))
+            worker.runNext()
+            beforePull = {
+                beforePull = {}
+                assertEquals(listOf(incoming), active.conversation?.messages)
+                assertEquals(grant.requestId, active.conversation?.requestId)
+                owner.destination = if (revokeRead) null else allowed.copy(sendAccess = TextAccess.Denied)
+                assertTrue(active.poll(active.scope))
+                ui.reject = revokeRead
+                try {
+                    val delivery = FutureTask<Unit> { worker.runNext() }
+                    Thread(delivery).start()
+                    delivery.get(5, TimeUnit.SECONDS)
+                } finally {
+                    ui.reject = false
+                }
+            }
+            ui.runNext()
+
+            val pulled = observed.single()
+            if (revokeRead) {
+                assertNull(pulled)
+            } else {
+                val readable = requireNotNull(pulled)
+                assertSame(owner.session, readable.session)
+                assertEquals(active.scope, readable.scope)
+                assertEquals(listOf(incoming), readable.messages)
+                assertNull(readable.requestId)
+            }
+            assertFalse(active.onEvent(grant))
+            ui.runNext()
+            assertEquals(if (revokeRead) listOf(null) else listOf(pulled, pulled), observed)
+            assertTrue(active.onEvent(Stop(active.scope)))
+            assertFalse(active.onEvent(Stop(active.scope)))
+            assertNull(observed.last())
         }
     }
 
@@ -797,9 +858,14 @@ class InteractiveChannelChatTest {
         selectedChannel: LiveChatChannel = LiveChatChannel(5),
         sendEnabled: Boolean = false,
         connection: TestConnection? = (owner as? TestPort)?.connection,
-    ) = InteractiveChannelChat.admit(owner, { connection?.session }, selectedChannel, worker, ui, sendEnabled) {
-        conversations.add(it)
-        observe(it)
+    ): InteractiveChannelChat? {
+        lateinit var active: InteractiveChannelChat
+        active = InteractiveChannelChat.admit(owner, { connection?.session }, selectedChannel, worker, ui, sendEnabled) {
+            val projection = active.conversation
+            conversations.add(projection)
+            observe(projection)
+        } ?: return null
+        return active
     }
 
     private fun enableSending(owner: TestPort = port): InteractiveChannelChat {

@@ -47,7 +47,7 @@ internal class InteractiveChannelChat private constructor(
     initialSendAccess: TextAccess,
     private val serialWorker: Executor,
     private val ui: Executor,
-    private val onConversationChanged: (LiveChatConversation?) -> Unit,
+    private val onConversationChanged: () -> Unit,
 ) : AutoCloseable {
     /**
      * Bound to one session and selected channel. The owner verifies the remote author against
@@ -119,6 +119,7 @@ internal class InteractiveChannelChat private constructor(
     private var failedDraft: LiveChannelChatEvent.Send? = null
     private var clearPending = false
     private var retired = false
+    private var invalidationVersion = 0L
     private val uiDeliveryRejected = mutableStateOf(false)
 
     val conversation: LiveChatConversation?
@@ -510,18 +511,18 @@ internal class InteractiveChannelChat private constructor(
     }
 
     private fun publish(changed: Boolean = true, currentIssuerOnly: Boolean = false) {
-        synchronized(lock) {
+        val version = synchronized(lock) {
             if (!changed && !sendAccessChanged) return
             sendAccessChanged = false
+            ++invalidationVersion
         }
         try {
-            val current = conversation
             if (currentIssuerOnly) {
                 if (!issuerIsCurrent()) return
-                // The issuer lookup may have synchronously published a revocation on this session.
-                if (synchronized(lock) { retired || current !== (projection ?: revokedSendNotice) }) return
+                // A reentrant invalidation already notified the observer of the newer state.
+                if (synchronized(lock) { retired || invalidationVersion != version }) return
             }
-            onConversationChanged(current)
+            onConversationChanged()
         } catch (failure: Exception) {
             // Observer failures cannot interrupt dispatch or the owner's Stop acknowledgement.
             if (failure is InterruptedException) Thread.currentThread().interrupt()
@@ -538,7 +539,7 @@ internal class InteractiveChannelChat private constructor(
             selectedChannel: LiveChatChannel,
             serialWorker: Executor,
             ui: Executor,
-            onConversationChanged: (LiveChatConversation?) -> Unit,
+            onConversationChanged: () -> Unit,
         ): InteractiveChannelChat? =
             admit(
                 owner, currentSession, selectedChannel, serialWorker, ui,
@@ -550,6 +551,8 @@ internal class InteractiveChannelChat private constructor(
          * The lookup must be thread-safe and nonblocking on both the worker and UI threads.
          * Keep it independent of text access and free of references to the text owner or its native
          * handles. Each replacement connection must publish a new issuer.
+         * [onConversationChanged] invalidates the UI. Read [conversation] from the current bridge
+         * when handling the signal.
          */
         fun admit(
             owner: VerifiedInteractiveOwner?,
@@ -558,7 +561,7 @@ internal class InteractiveChannelChat private constructor(
             serialWorker: Executor,
             ui: Executor,
             sendEnabled: Boolean,
-            onConversationChanged: (LiveChatConversation?) -> Unit,
+            onConversationChanged: () -> Unit,
         ): InteractiveChannelChat? {
             if (owner == null) return null
             val session = owner.session
