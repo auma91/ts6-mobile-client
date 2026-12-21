@@ -110,6 +110,9 @@ private fun LiveChannelBrowser(
     onChannelSelected: (Long) -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
+    val term = query.trim()
+    val browseListState = remember { LazyListState() }
+    val listState = if (term.isEmpty()) browseListState else remember(term) { LazyListState() }
     val current = remember(channels) {
         channels.firstOrNull { channel -> channel.members.any(LiveMember::self) }
     }
@@ -152,7 +155,7 @@ private fun LiveChannelBrowser(
                     BoxWithConstraints(Modifier.fillMaxWidth()) {
                         if (maxHeight >= DesignTokens.spaceSection) {
                             LiveChannelTree(
-                                rows, byId, current, location, query.trim(), selectableChannel, onChannelSelected,
+                                rows, byId, current, location, term, listState, selectableChannel, onChannelSelected,
                             )
                         }
                     }
@@ -384,6 +387,7 @@ private fun LiveChannelTree(
     current: LiveChannel?,
     location: String,
     term: String,
+    listState: LazyListState,
     selectableChannel: () -> LiveChannelSelection?,
     onChannelSelected: (Long) -> Unit,
 ) {
@@ -391,11 +395,9 @@ private fun LiveChannelTree(
     val renderedSelection = selectableChannel()
     val matches = remember(rows, term) { if (term.isEmpty()) null else searchTree(rows, term) }
 
-    val list = remember(term) { LazyListState() }
-
     LazyColumn(
         Modifier.fillMaxSize(),
-        state = list,
+        state = listState,
         contentPadding = PaddingValues(horizontal = DesignTokens.spaceRelated, vertical = DesignTokens.spaceCompact),
     ) {
         if (current != null) {
