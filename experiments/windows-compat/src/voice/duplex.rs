@@ -664,37 +664,51 @@ mod caller_tests {
     #[test]
     fn deadline_releases_waiters_and_refuses_observed_authorization() {
         let deadline = Instant::now() + Duration::from_secs(1);
-        let (caller, peer) = pair_with_deadline(deadline);
+        let (proof_caller, proof_peer) = pair_with_deadline(deadline);
+        let (report_caller, report_peer) = pair_with_deadline(deadline);
         thread::scope(|scope| {
-            // Hold both publishers until the waiters return, and drop them before joining on panic.
-            let proof = peer.identity.send;
-            let done = peer.done;
-            peer.start.send.send(()).unwrap();
-            assert!(caller.ready());
+            // Hold the publishers until the waiters return. Drop them before joining on panic.
+            let proof = proof_peer.identity.send;
+            let late_report = proof_peer.done;
+            let done = report_peer.done;
+            let late_proof = report_peer.identity.send;
+            proof_peer.start.send.send(()).unwrap();
+            assert!(proof_caller.ready());
 
             let (proof_finished, proof_result) = thread_channel::channel();
             let (report_finished, report_result) = thread_channel::channel();
-            let caller = &caller;
+            let proof_caller = &proof_caller;
+            let report_caller = &report_caller;
+            // Each caller expires on its first wait. Its second wait sees
+            // cancellation before taking the receiver.
             scope.spawn(move || {
-                let _ = proof_finished.send((caller.proof().is_none(), Instant::now()));
+                let no_proof = proof_caller.proof().is_none();
+                let finished_at = Instant::now();
+                let no_late_report = proof_caller.report().is_none();
+                let _ = proof_finished.send((no_proof, finished_at, no_late_report));
             });
             scope.spawn(move || {
-                let _ = report_finished.send((caller.report().is_none(), Instant::now()));
+                let no_report = report_caller.report().is_none();
+                let finished_at = Instant::now();
+                let no_late_proof = report_caller.proof().is_none();
+                let _ = report_finished.send((no_report, finished_at, no_late_proof));
             });
 
             let timeout = Duration::from_secs(5);
-            let (no_proof, proof_finished_at) = proof_result
+            let (no_proof, proof_finished_at, no_late_report) = proof_result
                 .recv_timeout(timeout)
-                .expect("proof was blocked");
-            let (no_report, report_finished_at) = report_result
+                .expect("proof or late report was blocked");
+            let (no_report, report_finished_at, no_late_proof) = report_result
                 .recv_timeout(timeout)
-                .expect("report was blocked");
+                .expect("report or late proof was blocked");
             assert!(no_proof && proof_finished_at >= deadline);
             assert!(no_report && report_finished_at >= deadline);
             assert!(proof.is_closed());
             assert!(done.is_closed());
-            assert!(!caller.authorize());
-            assert!(!peer.gate.admit());
+            assert!(no_late_report && !late_report.is_closed());
+            assert!(no_late_proof && !late_proof.is_closed());
+            assert!(!proof_caller.authorize());
+            assert!(!proof_peer.gate.admit());
         });
     }
 
