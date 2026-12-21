@@ -150,6 +150,7 @@ mod tests {
         let attempt = Attempt {
             stop: StdMutex::new(Some(stop)),
             ready: StdMutex::new(None),
+            ready_stopped: Default::default(),
             chat: None,
             worker: StdMutex::new(None),
             retired: Arc::new(AtomicBool::new(false)),

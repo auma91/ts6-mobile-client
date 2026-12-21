@@ -193,6 +193,7 @@ mod tests {
         let attempt = Attempt {
             stop: Mutex::new(Some(stop)),
             ready: Mutex::new(None),
+            ready_stopped: Default::default(),
             chat: Some(caller),
             worker: Mutex::new(None),
             retired: Arc::new(AtomicBool::new(false)),
