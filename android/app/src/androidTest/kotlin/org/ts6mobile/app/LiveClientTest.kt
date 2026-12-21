@@ -51,7 +51,9 @@ class LiveClientTest {
         val port = TestPort()
         compose.setContent { LiveClient(port) }
         val first = connect(port)
-        compose.onNodeWithText("Cancel connection").performClick()
+        val cancel = compose.onNodeWithText("Cancel connection")
+        val staleCancel = checkNotNull(cancel.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+        cancel.performClick()
         assertEquals(1, compose.runOnIdle { first.cancels })
         val late = TestOwner()
         first.events.connected(late, snapshot("Cancelled listener"))
@@ -59,6 +61,10 @@ class LiveClientTest {
         compose.assertRosterHidden("Cancelled listener")
 
         val second = connect(port)
+        compose.runOnIdle {
+            staleCancel()
+            assertEquals(0, second.cancels)
+        }
         val owner = TestOwner()
         second.events.connected(owner, snapshot("Initial listener"))
         compose.assertRosterRowsDisplayed("Sample room", "Initial listener")
@@ -221,6 +227,8 @@ class LiveClientTest {
         val secondOwner = TestOwner()
         second.events.connected(secondOwner, snapshot("Replacement listener"))
         compose.onNode(liveRosterList).performScrollToNode(selectable)
+        compose.runOnIdle { stopClick() }
+        assertEquals(0, secondOwner.closes.get())
         compose.onNode(selectable).performClick()
         assertEquals(listOf(1L), compose.runOnIdle { selections.toList() })
         compose.onNodeWithText("Stop connection").performClick()

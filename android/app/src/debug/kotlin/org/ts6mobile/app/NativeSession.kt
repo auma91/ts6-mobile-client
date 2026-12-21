@@ -51,8 +51,11 @@ internal class NativeSession(
     private var closed = false
     private var deliveredPlacement: LocalPlacement? = null
 
-    /** Capture the connected attempt for a UI action that can outlive the current render. */
-    fun connectedStop(): (() -> Unit)? = if (state.phase == LinkPhase.Connected) current?.stop else null
+    /** Capture the attempt for a Cancel or Stop action that can outlive the current render. */
+    fun disconnectAction(): (() -> Unit)? = when (state.phase) {
+        LinkPhase.Connecting, LinkPhase.Connected -> current?.disconnectAction
+        else -> null
+    }
 
     /** The delivered roster can authorize selection only while its local placement is continuous. */
     fun selectionFence(): Any? = deliveredPlacement?.takeIf { current?.hasPlacement(it) == true }
@@ -133,7 +136,7 @@ internal class NativeSession(
         private var pendingUpdate: Roster? = null
         private var deliveryScheduled = false
         var admission: NativeSessionPort.Admission? = null
-        val stop: () -> Unit = { if (current === this) disconnect() }
+        val disconnectAction: () -> Unit = { if (current === this) disconnect() }
 
         fun hasPlacement(placement: LocalPlacement): Boolean = synchronized(lock) {
             latestPlacement === placement

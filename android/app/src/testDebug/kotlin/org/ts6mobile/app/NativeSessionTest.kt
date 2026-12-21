@@ -26,7 +26,9 @@ class NativeSessionTest {
 
     @Test
     fun deliversMutedSnapshotsAndWaitsForExplicitCloseAcknowledgement() {
+        assertNull(session.disconnectAction())
         session.connect()
+        val cancel = checkNotNull(session.disconnectAction())
         session.connect()
         val request = port.requests.single()
         val owner = TestOwner()
@@ -34,6 +36,7 @@ class NativeSessionTest {
         assertPhase(LinkPhase.Connecting)
         drain()
         assertEquals(connected, session.state)
+        assertSame(cancel, session.disconnectAction())
 
         val updated = connected.copy(channels = listOf(root, child.copy(name = "updated")))
         request.events.snapshot(updated)
@@ -44,6 +47,7 @@ class NativeSessionTest {
         session.disconnect()
         session.connect()
         assertEquals(LiveSessionState(LinkPhase.Disconnecting), session.state)
+        assertNull(session.disconnectAction())
         assertEquals(1, port.requests.size)
         assertEquals(0, request.cancels)
         assertEquals(1, owner.closes)
@@ -151,7 +155,10 @@ class NativeSessionTest {
     fun lifecycleCloseCancelsPendingAdmissionAndPermanentlyFencesCallbacks() {
         session.connect()
         val request = port.requests.single()
+        val cancel = checkNotNull(session.disconnectAction())
         session.close()
+        cancel()
+        assertNull(session.disconnectAction())
         session.close()
         val late = TestOwner()
         request.events.connected(late, connected)

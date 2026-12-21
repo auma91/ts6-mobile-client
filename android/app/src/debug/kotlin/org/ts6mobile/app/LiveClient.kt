@@ -53,12 +53,12 @@ internal fun LiveClient(
     }
 
     val state = client.state
-    val stop = client.connectedStop()
-    if (state.isConnectedMuted && connectedContent != null && stop != null) {
-        connectedContent(stop)
+    val disconnect = client.disconnectAction()
+    if (state.isConnectedMuted && connectedContent != null && disconnect != null) {
+        connectedContent(disconnect)
     } else {
         LiveSessionScreen(
-            state, client::connect, client::disconnect, modifier,
+            state, client::connect, disconnect ?: {}, modifier,
             selectableChannel = client::currentSelection,
             onChannelSelected = { channel ->
                 if (client.currentSelection()?.channel == channel) dispatchSelection(channel)
@@ -92,7 +92,7 @@ private class LiveClientSession(
     var state by mutableStateOf(LiveSessionState(LinkPhase.Disconnected))
         private set
 
-    fun connectedStop(): (() -> Unit)? = session?.connectedStop()
+    fun disconnectAction(): (() -> Unit)? = session?.disconnectAction()
 
     fun currentSelection(): LiveChannelSelection? {
         val channel = eligibleChannel(state)
@@ -123,7 +123,7 @@ private class LiveClientSession(
         active.connect()
     }
 
-    fun disconnect() {
+    private fun disconnect() {
         selection = null
         session?.disconnect()
     }
