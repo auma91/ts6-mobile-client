@@ -177,6 +177,43 @@ class InteractiveChannelChatTest {
     }
 
     @Test
+    fun reentrantFirstOwnerLookupCannotDispatchStopTwice() {
+        val state = mutableStateOf(projection())
+        val sends = mutableListOf<Pair<LiveChatSession, LiveChannelChatEvent.Send>>()
+        val stops = mutableListOf<LiveChatSession>()
+        var duringLookup: () -> Unit = {}
+        show(
+            state, sends,
+            onStop = { issuer ->
+                stops.add(issuer)
+                stops.size == 2
+            },
+            beforeStopOwnerLookup = { duringLookup() },
+        )
+
+        field().performTextInput("Keep this draft")
+        val firstStop = stop().assertIsEnabled().clickAction()
+        compose.runOnIdle {
+            duringLookup = {
+                duringLookup = {}
+                firstStop()
+            }
+            firstStop()
+            assertEquals(listOf(session), stops)
+        }
+        field().assertTextContains("Keep this draft")
+
+        val freshStop = stop().assertIsEnabled().clickAction()
+        compose.runOnIdle {
+            freshStop()
+            freshStop()
+            assertEquals(listOf(session, session), stops)
+            assertTrue(sends.isEmpty())
+        }
+        field().assertDoesNotExist()
+    }
+
+    @Test
     fun sameIssuerReplacementDuringKeyboardDismissalCanStillStop() =
         checkSameIssuerReplacement(replaceDuringDispatch = false)
 
@@ -255,6 +292,7 @@ class InteractiveChannelChatTest {
         onStop: (LiveChatSession) -> Boolean = { true },
         recoverFailedDraft: (LiveChatSession, LiveChatScope, LiveChatRequestId) -> String? = { _, _, _ -> null },
         keyboard: SoftwareKeyboardController? = null,
+        beforeStopOwnerLookup: () -> Unit = {},
     ) {
         compose.setContent {
             val projection = state.value
@@ -276,7 +314,10 @@ class InteractiveChannelChatTest {
                         sends.add(issuer to event)
                         queued
                     },
-                    isStopOwnerCurrent = { state.value.stopOwner === projection.stopOwner },
+                    isStopOwnerCurrent = {
+                        beforeStopOwnerLookup()
+                        state.value.stopOwner === projection.stopOwner
+                    },
                     onStop = onStop,
                     recoverFailedDraft = recoverFailedDraft,
                 )

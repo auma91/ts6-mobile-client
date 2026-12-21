@@ -255,18 +255,19 @@ internal fun rememberInteractiveChat(
         conversation = access?.disclosed,
         requestId = requestId,
         revokedSendStatus = revokedSendStatus,
-        stop = { dismissKeyboard ->
-            if (!memory.stopping && stopIsCurrent()) {
-                memory.stopping = true
-                try {
-                    dismissKeyboard()
-                    if (stopIsCurrent() && onStop(trustedSession)) {
-                        memory.stopped = true
-                        memory.drafts.clear()
-                    }
-                } finally {
-                    memory.stopping = false
+        stop = stop@{ dismissKeyboard ->
+            if (memory.stopping) return@stop
+            // Issuer and owner lookups can synchronously reenter Stop.
+            memory.stopping = true
+            try {
+                if (!stopIsCurrent()) return@stop
+                dismissKeyboard()
+                if (stopIsCurrent() && onStop(trustedSession)) {
+                    memory.stopped = true
+                    memory.drafts.clear()
                 }
+            } finally {
+                memory.stopping = false
             }
         },
         send = send@{ dismissKeyboard ->
