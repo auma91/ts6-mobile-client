@@ -1,7 +1,9 @@
 use std::net::SocketAddr;
 use std::task::Poll;
 
-use ts6_session::control::{Command, Context, Phase, Update, View};
+use ts6_session::control::{
+    Capability, Command, Context, Evidence, Intent, Permissions, Phase, Update, View, SCHEMA,
+};
 use ts6_session::ports::mock::{FakeClock, MockAudio};
 use ts6_session::transport::{
     Attempt, AuthenticatedPeer, Authentication, Backend, Driver, Event, FailureOrigin, Frame,
@@ -14,6 +16,8 @@ struct Wire {
     peer: PeerFingerprint,
     authentications: Cell<usize>,
     quits: Cell<usize>,
+    channel: Cell<NonZeroU64>,
+    update: Cell<Option<Update>>,
     contender: Option<RefCell<CheckpointOwner<MemoryPort>>>,
 }
 
@@ -97,8 +101,11 @@ impl Backend for &Wire {
     ) -> Poll<Result<Frame, (FailureOrigin, Failure)>> {
         let incoming = match connection.sequence {
             0 => Incoming::Admitted,
-            1 => Incoming::Synchronized(id(5)),
-            _ => return Poll::Pending,
+            1 => Incoming::Synchronized(self.channel.get()),
+            _ => match self.update.take() {
+                Some(update) => Incoming::Update(update),
+                None => return Poll::Pending,
+            },
         };
         connection.sequence += 1;
         Poll::Ready(Ok(Frame {
@@ -135,6 +142,8 @@ fn wire(peer: PeerFingerprint) -> Wire {
         peer,
         authentications: Cell::new(0),
         quits: Cell::new(0),
+        channel: Cell::new(id(5)),
+        update: Cell::new(None),
         contender: None,
     }
 }
@@ -170,6 +179,20 @@ fn synchronized(mut driver: Driver<&Wire, FakeClock>) -> RefCell<Driver<&Wire, F
 fn synchronize(driver: &mut Driver<&Wire, FakeClock>) {
     assert!(matches!(driver.poll(), Some((_, Event::Admitted))));
     assert!(matches!(driver.poll(), Some((_, Event::Ready(_)))));
+}
+
+fn deliver_update(
+    wire: &Wire,
+    driver: &RefCell<Driver<&Wire, FakeClock>>,
+    control: &mut Control<&RefCell<Driver<&Wire, FakeClock>>, MockAudio, FakeClock>,
+    update: Update,
+) {
+    assert_eq!(wire.update.replace(Some(update)), None);
+    let Some((context, Event::Update(sequence, observed))) = driver.borrow_mut().poll() else {
+        panic!();
+    };
+    assert_eq!(observed, update);
+    control.update(context, sequence, observed).unwrap();
 }
 
 struct ExternalKeys<'a>(&'a VerifiedPeer);
@@ -428,6 +451,144 @@ fn reconnect_rejects_external_authentication_and_a_login_for_another_driver() {
     assert_eq!(driver.borrow().phase(), DriverPhase::AwaitingControl);
     assert_eq!(control.snapshot(), reconnecting);
     assert_eq!(port.0.borrow().lookups.get(), 4);
+}
+
+#[test]
+fn reconnect_replaces_the_lost_context_and_ignores_late_stop() {
+    let (mut owner, port) = pinned_owner();
+    owner.unlock_profile(scope(), pin()).unwrap();
+    let wire = wire(pin());
+    let initial = Context::new(scope().server, scope().identity, id(1));
+    let (mut driver, peer) = verified(&wire, initial);
+    let mut login = owner.connection_login(peer);
+    login.authenticate(&mut driver).unwrap();
+    let driver = synchronized(driver);
+    let mut control = login
+        .ready(&driver, MockAudio::default(), FakeClock::default())
+        .unwrap();
+    let old = control.snapshot().context;
+    control.update(old, 1, Update::MicPermission(true)).unwrap();
+    let permissions = Permissions {
+        talk: Capability::Available(Evidence::Synthetic),
+        ..Permissions::default()
+    };
+    deliver_update(
+        &wire,
+        &driver,
+        &mut control,
+        Update::Permissions(id(5), permissions),
+    );
+    let press = Command {
+        schema: SCHEMA,
+        context: old,
+        id: id(1),
+        intent: Intent::Press(control.snapshot().view.capture_generation),
+    };
+    control.submit(press).unwrap();
+    assert!(control.snapshot().view.microphone_open);
+
+    deliver_update(&wire, &driver, &mut control, Update::Lost);
+    let lost = control.snapshot();
+    assert_eq!(lost.context, old);
+    assert_eq!(lost.view.phase, Phase::Reconnecting);
+    assert!(!lost.view.microphone_open);
+    assert_eq!(driver.borrow().phase(), DriverPhase::Closed);
+
+    wire.channel.set(id(6));
+    let candidate = Context::new(old.server, old.identity, id(2));
+    let peer = verify(&mut driver.borrow_mut(), candidate);
+    assert_eq!(
+        login.cancel_setup(&mut driver.borrow_mut()),
+        Err(Failure::Stale)
+    );
+    assert_eq!(driver.borrow().phase(), DriverPhase::Verified);
+    let mut login = owner.connection_login(peer);
+    login.authenticate(&mut driver.borrow_mut()).unwrap();
+    synchronize(&mut driver.borrow_mut());
+    assert_eq!(port.0.borrow().lookups.get(), 4);
+    login.reconnect(&driver, &mut control).unwrap();
+    assert_eq!(port.0.borrow().lookups.get(), 5);
+    assert_eq!(wire.authentications.get(), 2);
+
+    let rejoined = control.snapshot();
+    assert_eq!(rejoined.context.server, candidate.server);
+    assert_eq!(rejoined.context.identity, candidate.identity);
+    assert_eq!(rejoined.context.epoch, candidate.epoch);
+    assert_ne!(rejoined.context, candidate);
+    assert_eq!(rejoined.view.phase, Phase::Ready);
+    assert_eq!(rejoined.view.channel, Some(id(6)));
+    assert!(!rejoined.view.microphone_open);
+    assert!(!rejoined.view.mic_allowed);
+    assert_eq!(control.submit(press), Err(KeyError::Stale));
+    assert_eq!(
+        control.update(old, u64::MAX, Update::Lost),
+        Err(KeyError::Stale)
+    );
+    {
+        let _native_state = port.0.borrow_mut();
+        assert_eq!(
+            login.cancel_setup(&mut driver.borrow_mut()),
+            Err(Failure::Stale)
+        );
+    }
+    assert_eq!(driver.borrow().phase(), DriverPhase::Ready);
+    assert_eq!(control.snapshot(), rejoined);
+    assert_eq!(wire.quits.get(), 0);
+    deliver_update(
+        &wire,
+        &driver,
+        &mut control,
+        Update::Permissions(id(6), permissions),
+    );
+    assert_eq!(control.snapshot().view.permissions, permissions);
+    assert!(!control.snapshot().view.microphone_open);
+
+    control.close();
+    assert_eq!(driver.borrow().phase(), DriverPhase::Closing);
+    assert_eq!(wire.quits.get(), 1);
+    assert!(driver.borrow_mut().poll().is_none());
+    assert_eq!(driver.borrow().phase(), DriverPhase::Closed);
+}
+
+#[test]
+fn reconnect_refuses_a_newly_committed_pin_before_key_lookup() {
+    let (mut owner, port) = pinned_owner();
+    owner.unlock_profile(scope(), pin()).unwrap();
+    let wire = wire(pin());
+    let initial = Context::new(scope().server, scope().identity, id(1));
+    let (mut driver, peer) = verified(&wire, initial);
+    let mut login = owner.connection_login(peer);
+    login.authenticate(&mut driver).unwrap();
+    let driver = synchronized(driver);
+    let mut control = login
+        .ready(&driver, MockAudio::default(), FakeClock::default())
+        .unwrap();
+    deliver_update(&wire, &driver, &mut control, Update::Lost);
+    let lost = control.snapshot();
+    assert_eq!(lost.view.phase, Phase::Reconnecting);
+
+    let candidate = Context::new(scope().server, scope().identity, id(2));
+    let peer = verify(&mut driver.borrow_mut(), candidate);
+    let mut login = owner.connection_login(peer);
+    login.authenticate(&mut driver.borrow_mut()).unwrap();
+    synchronize(&mut driver.borrow_mut());
+    assert_eq!(port.0.borrow().lookups.get(), 4);
+
+    let mut writer = CheckpointOwner::open(port.clone()).unwrap();
+    set_pin(&mut writer, scope(), PeerFingerprint::new([8; 32]));
+    writer.checkpoint().unwrap();
+
+    assert_eq!(
+        login.reconnect(&driver, &mut control),
+        Err(KeyError::KeyUnavailable)
+    );
+    assert_eq!(port.0.borrow().lookups.get(), 4);
+    assert_eq!(control.snapshot(), lost);
+    assert_eq!(driver.borrow().phase(), DriverPhase::Closing);
+    assert_eq!(wire.quits.get(), 1);
+    assert!(driver.borrow_mut().poll().is_none());
+    assert_eq!(driver.borrow().phase(), DriverPhase::Closed);
+    assert_eq!(owner.checkpoint(), Err(Retired));
 }
 
 #[test]
