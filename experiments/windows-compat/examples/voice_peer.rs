@@ -10,7 +10,10 @@ mod lab {
     use windows_compat::{
         local::{Attempt, End},
         text::PairSide,
-        voice::duplex::VoiceCaller,
+        voice::{
+            ObservationError, SpeechSendError, SpeechSessionError, VoicePortError,
+            duplex::VoiceCaller,
+        },
     };
     use zeroize::Zeroizing;
 
@@ -21,6 +24,8 @@ mod lab {
         code: &'static str,
         admission: &'static str,
         first: Option<&'static str>,
+        pump: Option<VoicePortError>,
+        acknowledged: Option<usize>,
     }
 
     impl PeerError {
@@ -29,7 +34,19 @@ mod lab {
                 code,
                 admission,
                 first: None,
+                pump: None,
+                acknowledged: None,
             }
+        }
+
+        fn with_voice_evidence(
+            mut self,
+            pump: Option<VoicePortError>,
+            acknowledged: Option<usize>,
+        ) -> Self {
+            self.pump = pump;
+            self.acknowledged = acknowledged;
+            self
         }
     }
 
@@ -48,6 +65,12 @@ mod lab {
             )?;
             if let Some(first) = self.first {
                 write!(f, " first={first}")?;
+            }
+            if let Some(pump) = self.pump {
+                write!(f, " pump={}", pump_code(pump))?;
+            }
+            if let Some(acknowledged) = self.acknowledged {
+                write!(f, " sent={acknowledged}")?;
             }
             Ok(())
         }
@@ -68,10 +91,37 @@ mod lab {
             End::UnverifiedRelease => "unverified_release",
         };
         Err(PeerError {
-            code,
-            admission,
             first: result.err(),
+            ..PeerError::at(code, admission)
         })
+    }
+
+    fn pump_code(error: VoicePortError) -> &'static str {
+        match error {
+            VoicePortError::Closed => "closed",
+            VoicePortError::Stopped => "stopped",
+            VoicePortError::Deadline | VoicePortError::Speech(SpeechSessionError::Deadline) => {
+                "deadline"
+            }
+            VoicePortError::OutOfOrder => "out_of_order",
+            VoicePortError::InvalidFrame => "invalid_frame",
+            VoicePortError::IncompleteSend => "send_incomplete",
+            VoicePortError::IncompleteReceive => "receive_incomplete",
+            VoicePortError::IncomingFull => "incoming_full",
+            VoicePortError::Speech(SpeechSessionError::Send(error)) => match error {
+                SpeechSendError::Scope => "send_scope",
+                SpeechSendError::Capture => "capture",
+                SpeechSendError::Encode => "encode",
+                SpeechSendError::Enqueue => "enqueue",
+            },
+            VoicePortError::Speech(SpeechSessionError::Receive(error)) => match error {
+                ObservationError::Invalidated => "receive_invalidated",
+                ObservationError::Contended => "receive_contended",
+                ObservationError::Dropped => "receive_dropped",
+            },
+            VoicePortError::Speech(SpeechSessionError::Scope) => "scope",
+            VoicePortError::Speech(_) => "speech",
+        }
     }
 
     fn read<const N: usize>() -> Result<[u8; N]> {
@@ -86,7 +136,12 @@ mod lab {
             .map_err(|_| "output")
     }
 
-    fn exchange(voice: &VoiceCaller, side: PairSide, staged: &[u8]) -> Result<()> {
+    fn exchange(
+        voice: &VoiceCaller,
+        side: PairSide,
+        staged: &[u8],
+        acknowledged: &mut Option<usize>,
+    ) -> Result<()> {
         let [a, b] = parse_sources(staged).ok_or("fixture")?;
         let (frames, expected) = match side {
             PairSide::Android => (a, b.len()),
@@ -106,6 +161,7 @@ mod lab {
         }
         let port = voice.port();
         port.begin_talk().map_err(|_| "press")?;
+        let sent = acknowledged.insert(0);
         let mut heard = 0;
         let mut active = 0;
         let mut drain = || {
@@ -122,6 +178,7 @@ mod lab {
             drain();
             // The port paces and acknowledges every frame before accepting more.
             port.send_voice(pcm).map_err(|_| "frame")?;
+            *sent += 1;
         }
         port.end_talk();
         // The owner still delivers the tail of the other phrase after PTT
@@ -188,15 +245,19 @@ mod lab {
         check_codec(has_paired_reference_codec())?;
         let owner = Attempt::open_speech(&input, side, &staged).ok_or("open")?;
         drop(input);
-        let result = owner
-            .voice_caller()
+        let voice = owner.voice_caller();
+        let mut acknowledged = None;
+        let result = voice
             .ok_or("missing_owner")
-            .and_then(|voice| exchange(voice, side, &staged));
+            .and_then(|voice| exchange(voice, side, &staged, &mut acknowledged));
         owner.request_stop();
         let end = owner.await_end();
         let admission = owner.speech_admission_code().unwrap_or(PRE_WORKER);
-        check_completion(result, end, admission)?;
-        reply(b"X").map_err(|code| PeerError::at(code, admission))
+        check_completion(result, end, admission)
+            .and_then(|()| reply(b"X").map_err(|code| PeerError::at(code, admission)))
+            .map_err(|error| {
+                error.with_voice_evidence(voice.and_then(VoiceCaller::pump_failure), acknowledged)
+            })
     }
 
     #[cfg(test)]
@@ -238,6 +299,36 @@ mod lab {
                 format!("voice_peer code={code} admission=mute_update first=proof")
             );
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn frame_failure_reports_pump_cause_and_acknowledged_sends() {
+        let failed = check_completion(Err("frame"), End::Failed, "mute_seen")
+            .unwrap_err()
+            .with_voice_evidence(
+                Some(VoicePortError::Speech(SpeechSessionError::Send(
+                    SpeechSendError::Capture,
+                ))),
+                Some(0),
+            );
+        assert_eq!(
+            failed.to_string(),
+            "voice_peer code=failed admission=mute_seen first=frame pump=capture sent=0"
+        );
+
+        let failed = check_completion(Err("frame"), End::UnverifiedRelease, "mute_seen")
+            .unwrap_err()
+            .with_voice_evidence(
+                Some(VoicePortError::Speech(SpeechSessionError::Receive(
+                    ObservationError::Dropped,
+                ))),
+                Some(17),
+            );
+        assert_eq!(
+            failed.to_string(),
+            "voice_peer code=unverified_release admission=mute_seen first=frame pump=receive_dropped sent=17"
+        );
     }
 }
 

@@ -1,7 +1,7 @@
 //! One local participant in a two-process synthetic speech check.
 use super::{
-    PairGate, SpeechSessionError as Error, VoicePort, VoicePump, VoiceSignals, port::Shared,
-    prepare::Pair, voice_port,
+    PairGate, SpeechSessionError as Error, VoicePort, VoicePortError, VoicePump, VoiceSignals,
+    port::Shared, prepare::Pair, voice_port,
 };
 use crate::{
     admitted::chat::{ChatControlError, bind_pair},
@@ -11,7 +11,7 @@ use crate::{
 };
 use std::{
     num::{NonZeroU16, NonZeroU64},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -61,6 +61,7 @@ pub struct VoiceCaller {
     start: Link<(), ()>,
     release: Link<(), ()>,
     done: Mutex<Option<oneshot::Receiver<(usize, ReceiverReport)>>>,
+    pump_failure: Arc<OnceLock<VoicePortError>>,
     deadline: Instant,
 }
 
@@ -74,6 +75,7 @@ pub struct VoiceOwner {
     outgoing: Track,
     reference: Receiver,
     done: oneshot::Sender<(usize, ReceiverReport)>,
+    pump_failure: Arc<OnceLock<VoicePortError>>,
     deadline: Instant,
 }
 
@@ -125,6 +127,7 @@ pub fn duplex(side: PairSide, staged: &[u8]) -> Option<(VoiceCaller, VoiceOwner)
     let (start, launch) = link();
     let (release, released) = link();
     let (done, report) = oneshot::channel();
+    let pump_failure = Arc::new(OnceLock::new());
     Some((
         VoiceCaller {
             port,
@@ -133,6 +136,7 @@ pub fn duplex(side: PairSide, staged: &[u8]) -> Option<(VoiceCaller, VoiceOwner)
             start,
             release,
             done: Mutex::new(Some(report)),
+            pump_failure: pump_failure.clone(),
             deadline,
         },
         VoiceOwner {
@@ -148,6 +152,7 @@ pub fn duplex(side: PairSide, staged: &[u8]) -> Option<(VoiceCaller, VoiceOwner)
             outgoing,
             reference,
             done,
+            pump_failure,
             deadline,
         },
     ))
@@ -178,6 +183,10 @@ impl VoiceCaller {
     }
     pub fn port(&self) -> &VoicePort {
         &self.port
+    }
+    /// The first error returned by the worker's pump, including after retirement.
+    pub fn pump_failure(&self) -> Option<VoicePortError> {
+        self.pump_failure.get().copied()
     }
     pub fn released(&self) -> bool {
         self.observe(&self.release).is_some()
@@ -305,7 +314,7 @@ impl VoiceOwner {
                     self.pump
                         .run(io, self.reference, self.signals)
                         .await
-                        .map_err(|_| Error::Pump)
+                        .map_err(|error| record_pump_failure(&self.pump_failure, error))
                 },
                 released,
             )
@@ -317,6 +326,11 @@ impl VoiceOwner {
         handoff.send_handoff(self.done, (sent, report))?;
         Ok(VoiceHold { deadline, handoff })
     }
+}
+
+fn record_pump_failure(slot: &OnceLock<VoicePortError>, error: VoicePortError) -> Error {
+    let _ = slot.set(error);
+    Error::Pump
 }
 
 fn owner_deadline(deadline: Instant, bound: tokio::time::Instant) -> Result<Instant, Error> {
@@ -345,6 +359,20 @@ mod tests {
         future::poll_fn,
         task::{Context, Poll, Waker},
     };
+
+    #[test]
+    fn first_pump_failure_survives_a_later_stop() {
+        let slot = OnceLock::new();
+        let first = VoicePortError::Speech(Error::Send(crate::voice::SpeechSendError::Capture));
+
+        assert_eq!(slot.get(), None);
+        assert_eq!(record_pump_failure(&slot, first), Error::Pump);
+        assert_eq!(
+            record_pump_failure(&slot, VoicePortError::Stopped),
+            Error::Pump
+        );
+        assert_eq!(slot.get(), Some(&first));
+    }
 
     #[tokio::test]
     async fn muted_hold_expires_at_the_duplex_deadline_after_clean_retirement() {
