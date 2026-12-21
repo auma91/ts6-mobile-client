@@ -1,5 +1,6 @@
 //! Local Session ownership for the verified generated-speech lab.
 
+use super::send::CaptureClaim;
 use super::{
     CaptureRevocation, GeneratedPtt, NativeSpeechSender, ObservationError, PairGate,
     PairedSpeechConsent, SpeakerConsent, SpeechSendError, matches_client, matches_pair,
@@ -118,7 +119,7 @@ pub async fn run_speech<R>(
     track: Track,
     pump: impl AsyncFnOnce(&mut dyn SpeechIo) -> Result<R, SpeechSessionError>,
 ) -> Result<(R, usize), SpeechSessionError> {
-    let _revoke = RevokeOnDrop(grant.gate.as_ref());
+    let (_revoke, claim) = RevokeOnDrop::claim(&grant.gate)?;
     let active = &projection.active;
     let slot = u16::try_from(active.own)
         .ok()
@@ -220,10 +221,10 @@ pub async fn run_speech<R>(
             agreed_policy: grant.agreed_policy,
             effective_talk: grant.effective_talk,
         };
-        NativeSpeechSender::with_generated(
+        NativeSpeechSender::with_claim(
             &mut session,
             &mut registrations,
-            (placement, &consent, grant.gate.clone()),
+            (placement, &consent, claim),
             (NonZeroU64::MIN, NonZeroU64::new(2).unwrap()),
             track,
             &clock,
@@ -250,6 +251,26 @@ pub async fn run_speech<R>(
 }
 
 struct RevokeOnDrop<'a>(&'a PairGate);
+
+impl<'a> RevokeOnDrop<'a> {
+    // Claim before installing cleanup. A rejected duplicate owns neither
+    // the live press nor the right to interrupt it.
+    fn claim(gate: &'a Arc<PairGate>) -> Result<(Self, CaptureClaim), SpeechSendError> {
+        let claim = CaptureClaim::take(Arc::clone(gate))?;
+        Ok((Self(gate), claim))
+    }
+}
+
+#[test]
+fn rejected_session_never_installs_cleanup_for_the_active_press() {
+    let gate = Arc::new(PairGate::default());
+    let owner = RevokeOnDrop::claim(&gate).unwrap();
+    assert!(RevokeOnDrop::claim(&gate).is_err());
+    assert!(gate.admit());
+    drop(owner);
+    assert!(!gate.admit());
+    assert!(RevokeOnDrop::claim(&gate).is_err());
+}
 
 impl Drop for RevokeOnDrop<'_> {
     fn drop(&mut self) {
