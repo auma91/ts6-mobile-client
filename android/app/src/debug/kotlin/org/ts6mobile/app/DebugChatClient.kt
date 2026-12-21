@@ -30,10 +30,7 @@ internal class DebugChatPort(
 @Composable
 @NonSkippableComposable
 internal fun DebugChatClient(port: NativeSessionPort) {
-    if (port !is DebugChatPort) {
-        LiveClient(port)
-        return
-    }
+    if (port !is DebugChatPort) return LiveClient(port)
 
     LiveClient(
         port = port,
@@ -61,10 +58,7 @@ internal fun DebugChatClient(port: NativeSessionPort) {
                 }?.copy(requestId = null),
                 admittedScope = admitted.scope,
                 session = issuer,
-                isStopOwnerCurrent = {
-                    currentEvents() === events && port.sessionForEvents(events) === issuer &&
-                        port.currentSession() === issuer && port.renderedChat() === admitted && currentEvents() === events
-                },
+                isStopOwnerCurrent = { currentSession() === issuer },
                 currentSession = ::currentSession,
                 currentText = { LiveChatTextSnapshot(null, null, null) },
                 textDestination = destination,
