@@ -23,7 +23,7 @@ use std::{
 };
 use tokio::{
     runtime::Builder,
-    sync::oneshot,
+    sync::{Notify, oneshot},
     time::{Instant, timeout},
 };
 use tsclient_rs::{Client, ClientStatus};
@@ -66,6 +66,7 @@ pub enum End {
 pub struct Attempt {
     stop: Mutex<Option<oneshot::Sender<()>>>,
     ready: Mutex<Option<oneshot::Receiver<MutedSnapshot>>>,
+    ready_stopped: Notify,
     chat: Option<ChatCaller>,
     worker: Mutex<Option<JoinHandle<End>>>,
     retired: Arc<AtomicBool>,
@@ -139,6 +140,7 @@ impl Attempt {
         Some(Self {
             stop: Mutex::new(Some(stop)),
             ready: Mutex::new(ready),
+            ready_stopped: Notify::new(),
             chat,
             worker: Mutex::new(Some(worker)),
             retired,
@@ -155,11 +157,19 @@ impl Attempt {
     /// Call once off the UI thread and outside any async runtime.
     pub fn await_ready(&self) -> Option<MutedSnapshot> {
         let ready = self.ready.lock().ok()?.take()?;
-        self.current_view(ready.blocking_recv().ok()?)
+        Builder::new_current_thread().build().ok()?.block_on(async {
+            tokio::select! {
+                biased;
+                _ = self.ready_stopped.notified() => None,
+                view = ready => self.current_view(view.ok()?),
+            }
+        })
     }
 
     pub fn request_stop(&self) {
         self.retired.store(true, Ordering::Release);
+        // Retain the wakeup if stop races the waiter before it starts waiting.
+        self.ready_stopped.notify_one();
         if let Some(chat) = &self.chat {
             chat.request_stop();
         }
@@ -552,6 +562,7 @@ mod tests {
         let attempt = Attempt {
             stop: Mutex::new(Some(stop)),
             ready: Mutex::new(Some(ready)),
+            ready_stopped: Notify::new(),
             chat: None,
             worker: Mutex::new(Some(worker)),
             retired,
@@ -572,6 +583,44 @@ mod tests {
         attempt.request_stop();
         attempt.request_stop();
         assert_eq!(attempt.await_end(), End::UnverifiedRelease);
+    }
+
+    #[test]
+    fn stop_wakes_in_flight_readiness_before_publisher_drops() {
+        let (publish, ready) = oneshot::channel();
+        let (stop, mut cancelled) = oneshot::channel();
+        let attempt = Arc::new(Attempt {
+            stop: Mutex::new(Some(stop)),
+            ready: Mutex::new(Some(ready)),
+            ready_stopped: Notify::new(),
+            chat: None,
+            worker: Mutex::new(None),
+            retired: Arc::new(AtomicBool::new(false)),
+        });
+        let (completed, completion) = std::sync::mpsc::channel();
+        let consumer = {
+            let attempt = Arc::clone(&attempt);
+            thread::spawn(move || {
+                let _ = completed.send(attempt.await_ready().is_none());
+            })
+        };
+
+        let limit = Duration::from_secs(3);
+        let deadline = Instant::now() + limit;
+        while !attempt.ready.try_lock().is_ok_and(|ready| ready.is_none()) {
+            assert!(Instant::now() < deadline, "consumer did not take readiness");
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        attempt.request_stop();
+        assert_eq!(
+            completion.recv_timeout(limit),
+            Ok(true),
+            "readiness did not return without a view while the publisher was open",
+        );
+        drop(publish);
+        assert!(cancelled.try_recv().is_ok());
+        consumer.join().unwrap();
     }
 
     #[tokio::test]
