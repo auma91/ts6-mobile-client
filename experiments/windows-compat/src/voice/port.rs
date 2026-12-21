@@ -271,16 +271,30 @@ pub fn voice_port(
     ))
 }
 
-fn pcm_settle_budget() -> impl FnMut() -> bool {
+enum PcmSettleStep {
+    Retry,
+    Cleared,
+}
+
+fn pcm_settle_budget(
+    mut now: impl FnMut() -> Instant,
+    mut retry: impl FnMut(),
+) -> impl FnMut(PcmSettleStep) -> bool {
     let mut until = None;
-    move || {
-        let now = Instant::now();
+    move |step| {
+        let now = now();
         if now >= *until.get_or_insert_with(|| now + PCM_SETTLE_LIMIT) {
             return false;
         }
-        std::hint::spin_loop();
+        if matches!(step, PcmSettleStep::Retry) {
+            retry();
+        }
         true
     }
+}
+
+fn spin_pcm_settle_budget() -> impl FnMut(PcmSettleStep) -> bool {
+    pcm_settle_budget(Instant::now, std::hint::spin_loop)
 }
 
 impl VoicePort {
@@ -299,13 +313,25 @@ impl VoicePort {
     /// Keep `consume` immediate and bounded. Publish effects only from an
     /// accepted result, and use a zeroizing result for derived private data.
     pub fn consume_voice<T>(&self, consume: impl FnOnce(&PcmFrame) -> T) -> Option<T> {
-        self.consume_voice_with_settle(consume, pcm_settle_budget())
+        self.consume_voice_with_budget(consume, spin_pcm_settle_budget())
     }
 
+    #[cfg(test)]
     fn consume_voice_with_settle<T>(
         &self,
         consume: impl FnOnce(&PcmFrame) -> T,
         mut settle: impl FnMut() -> bool,
+    ) -> Option<T> {
+        self.consume_voice_with_budget(consume, |step| match step {
+            PcmSettleStep::Retry => settle(),
+            PcmSettleStep::Cleared => true,
+        })
+    }
+
+    fn consume_voice_with_budget<T>(
+        &self,
+        consume: impl FnOnce(&PcmFrame) -> T,
+        mut settle: impl FnMut(PcmSettleStep) -> bool,
     ) -> Option<T> {
         self.shared.check().ok()?;
         let _turn = self.shared.try_receive_turn()?;
@@ -316,11 +342,12 @@ impl VoicePort {
         if let Some(cause) = self.shared.gate.pcm_admission_failure() {
             // The receive turn keeps the front frame queued during settlement.
             drop(incoming);
-            if !matches!(cause, PcmCancelCause::PendingReservation) || !settle() {
+            if !matches!(cause, PcmCancelCause::PendingReservation) || !settle(PcmSettleStep::Retry)
+            {
                 self.cancel_pcm(PcmCancelStage::BeforeDequeue, cause);
                 return None;
             }
-            self.check_pcm_admission(None, PcmCancelStage::BeforeDequeue, &mut settle)?;
+            self.check_pcm_admission(None, PcmCancelStage::BeforeDequeue, true, &mut settle)?;
             incoming = self.incoming.try_lock().ok()?;
         }
         let (received_at, pcm) = incoming.try_recv().ok()?;
@@ -329,27 +356,34 @@ impl VoicePort {
         self.check_pcm_admission(
             Some(received_at),
             PcmCancelStage::BeforeCompute,
+            false,
             &mut settle,
         )?;
         let result = consume(&pcm);
         // A failed observation revokes the gate before releasing its reservation.
         // A successful one can finish before this admission.
-        self.check_pcm_admission(Some(received_at), PcmCancelStage::AfterCompute, &mut settle)?;
+        self.check_pcm_admission(
+            Some(received_at),
+            PcmCancelStage::AfterCompute,
+            false,
+            &mut settle,
+        )?;
         Some(result)
     }
 
     #[cfg(test)]
     fn check_pcm(&self, received_at: Instant, stage: PcmCancelStage) -> Option<()> {
-        self.check_pcm_admission(Some(received_at), stage, pcm_settle_budget())
+        self.check_pcm_admission(Some(received_at), stage, false, spin_pcm_settle_budget())
     }
 
     fn check_pcm_admission(
         &self,
         received_at: Option<Instant>,
         stage: PcmCancelStage,
-        mut settle: impl FnMut() -> bool,
+        mut was_pending: bool,
+        mut settle: impl FnMut(PcmSettleStep) -> bool,
     ) -> Option<()> {
-        loop {
+        let cause = loop {
             let permission = self.shared.check();
             let cause = if received_at.is_some_and(|at| !super::is_recent(at)) {
                 Some(PcmCancelCause::StaleTiming)
@@ -360,15 +394,23 @@ impl VoicePort {
                 self.shared.gate.pcm_admission_failure()
             };
             match cause {
-                Some(PcmCancelCause::PendingReservation) if permission.is_ok() && settle() => {}
-                Some(cause) => {
-                    // Revoke while the consumer still excludes quiet completion.
-                    self.cancel_pcm(stage, cause);
-                    return None;
+                Some(PcmCancelCause::PendingReservation)
+                    if permission.is_ok() && settle(PcmSettleStep::Retry) =>
+                {
+                    was_pending = true;
+                }
+                Some(cause) => break cause,
+                // Check after the gate snapshot so scheduling delays during
+                // settlement cannot turn a late clearance into admission.
+                None if was_pending && permission.is_ok() && !settle(PcmSettleStep::Cleared) => {
+                    break PcmCancelCause::PendingReservation;
                 }
                 None => return permission.ok(),
             }
-        }
+        };
+        // Revoke while the consumer still excludes quiet completion.
+        self.cancel_pcm(stage, cause);
+        None
     }
 
     fn cancel_pcm(&self, stage: PcmCancelStage, cause: PcmCancelCause) {
@@ -1279,6 +1321,80 @@ mod tests {
             assert_eq!(gate.admit(), !lost);
             assert_eq!(port.handoff().abort_signal().is_aborted(), lost);
             assert_eq!(port.first_pcm_cancel_code(), lost.then_some(0x11));
+        }
+    }
+
+    #[test]
+    fn settlement_cap_rejects_late_clearance_at_dequeue_and_publication() {
+        for (pending_before_dequeue, clears_at_cap) in [(true, true), (false, true), (true, false)]
+        {
+            let gate = Arc::new(PairGate::default());
+            let started_at = Instant::now();
+            let now = std::cell::Cell::new(started_at);
+            let (port, pump) =
+                voice_port(gate.clone(), started_at + Duration::from_secs(60)).unwrap();
+
+            let result = std::thread::scope(|scope| {
+                let (begin, observe) = replies::channel();
+                let (entered, pending) = replies::channel();
+                let (resume, release) = replies::channel();
+                let wait = Duration::from_secs(5);
+                let observer_gate = &gate;
+                let observer = scope.spawn(move || {
+                    observe.recv_timeout(wait).unwrap();
+                    observer_gate.record(|| {
+                        entered.send(()).unwrap();
+                        release.recv_timeout(wait).unwrap();
+                        true
+                    });
+                });
+                let mut finish_observation = Some(move || {
+                    resume.send(()).unwrap();
+                    observer.join().unwrap();
+                });
+                let start_observation = || {
+                    begin.send(()).unwrap();
+                    pending.recv_timeout(wait).unwrap();
+                };
+                if pending_before_dequeue {
+                    start_observation();
+                }
+                pump.incoming
+                    .try_send((Instant::now(), Zeroizing::new([17; FRAME_SAMPLES])))
+                    .unwrap();
+
+                let result = port.consume_voice_with_budget(
+                    |pcm| {
+                        if pending_before_dequeue {
+                            assert!(!clears_at_cap, "late clearance allowed dequeue");
+                            // An uncontended publication may follow a longer computation.
+                            now.set(started_at + 2 * PCM_SETTLE_LIMIT);
+                        } else {
+                            start_observation();
+                        }
+                        pcm[0]
+                    },
+                    pcm_settle_budget(
+                        || now.get(),
+                        || {
+                            if clears_at_cap {
+                                now.set(started_at + PCM_SETTLE_LIMIT);
+                            }
+                            finish_observation.take().unwrap()();
+                        },
+                    ),
+                );
+                assert!(finish_observation.is_none());
+                result
+            });
+
+            assert_eq!(result, (!clears_at_cap).then_some(17));
+            let queued = usize::from(pending_before_dequeue && clears_at_cap);
+            assert_eq!(port.incoming.lock().unwrap().len(), queued);
+            assert_eq!(gate.revoked_and_idle(), clears_at_cap);
+            assert_eq!(port.handoff().abort_signal().is_aborted(), clears_at_cap);
+            let code = if pending_before_dequeue { 0x12 } else { 0x32 };
+            assert_eq!(port.first_pcm_cancel_code(), clears_at_cap.then_some(code));
         }
     }
 
