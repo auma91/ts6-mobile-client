@@ -154,6 +154,7 @@ fun InteractiveChannelChat(
                     blockedMessage = chat.blockedMessage,
                     draft = chat.draft,
                     editDraft = chat.editDraft,
+                    revokedSendStatus = chat.revokedSendStatus,
                 )
             }
         }
@@ -169,6 +170,7 @@ internal class InteractiveChatPresentation(
     val blockedMessage: String?,
     val draft: String,
     val editDraft: (String) -> Unit,
+    val revokedSendStatus: LiveChatSendStatus?,
 )
 
 @Composable
@@ -208,6 +210,9 @@ internal fun rememberInteractiveChat(
     fun issuerIsCurrent() = readSession() === trustedSession
 
     val access = if (memory.stopped) null else destination?.project(scope, conversation)
+    val revokedSendStatus = conversation?.revokedSendStatus(trustedSession, scope)?.takeIf {
+        !memory.stopped && issuerIsCurrent() && isStopOwnerCurrent()
+    }
     val requestId = access?.sendGrant?.takeIf { grants?.canSend(it) == true }
     SideEffect {
         if (grants != null) {
@@ -249,6 +254,7 @@ internal fun rememberInteractiveChat(
         scope = scope,
         conversation = access?.disclosed,
         requestId = requestId,
+        revokedSendStatus = revokedSendStatus,
         stop = { dismissKeyboard ->
             if (!memory.stopping && stopIsCurrent()) {
                 memory.stopping = true
@@ -334,6 +340,7 @@ private fun ChannelChatLayout(
     blockedMessage: String? = null,
     draft: String? = null,
     editDraft: ((String) -> Unit)? = null,
+    revokedSendStatus: LiveChatSendStatus? = null,
 ) {
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
@@ -389,6 +396,9 @@ private fun ChannelChatLayout(
                 }
                 when {
                     conversation != null -> ChatTranscript(conversation, compact, blockedMessage)
+                    revokedSendStatus != null -> Box(Modifier.padding(horizontal = 4.dp, vertical = 8.dp)) {
+                        ChatSendStatus(revokedSendStatus)
+                    }
                     blockedMessage != null -> Box(Modifier.padding(horizontal = 4.dp, vertical = 8.dp)) {
                         ChatAccessStatus(blockedMessage)
                     }
@@ -474,20 +484,24 @@ private fun ChatTranscript(conversation: LiveChatConversation, compact: Boolean,
                 }
                 Text(sender, style = MaterialTheme.typography.titleMedium)
                 Text(message.text, style = MaterialTheme.typography.bodyLarge)
-                if (message is LiveChatMessage.Outgoing) {
-                    val status = when (message.status) {
-                        LiveChatSendStatus.Pending -> "Pending"
-                        LiveChatSendStatus.AcceptedLocally -> "Accepted locally"
-                        LiveChatSendStatus.Failed -> "Send failed"
-                        LiveChatSendStatus.Uncertain -> "Send outcome uncertain"
-                    }
-                    Text(status, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                        color = if (message.status == LiveChatSendStatus.Failed) p.danger else p.secondary,
-                        style = MaterialTheme.typography.labelLarge)
-                }
+                if (message is LiveChatMessage.Outgoing) ChatSendStatus(message.status)
             }
         }
     }
+}
+
+@Composable
+private fun ChatSendStatus(status: LiveChatSendStatus) {
+    val p = LocalPalette.current
+    val label = when (status) {
+        LiveChatSendStatus.Pending -> "Pending"
+        LiveChatSendStatus.AcceptedLocally -> "Accepted locally"
+        LiveChatSendStatus.Failed -> "Send failed"
+        LiveChatSendStatus.Uncertain -> "Send outcome uncertain"
+    }
+    Text(label, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        color = if (status == LiveChatSendStatus.Failed) p.danger else p.secondary,
+        style = MaterialTheme.typography.labelLarge)
 }
 
 @Composable

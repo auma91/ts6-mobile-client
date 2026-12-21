@@ -45,6 +45,8 @@ data class LiveChatConversation(
     val messages: List<LiveChatMessage> = emptyList(),
     /** Set to the issuing session at creation and retain it on updates. Legacy paired chat may omit it. */
     val session: LiveChatSession? = null,
+    /** A revoked admission can carry its uncertain send outcome without a transcript or grant. */
+    val revokedSendUncertain: Boolean = false,
 ) {
     override fun toString() = "LiveChatConversation(redacted)"
 }
@@ -85,6 +87,8 @@ internal class AdmittedLiveChat(
 /** Admission preserves the Stop scope independently of chat disclosure. */
 internal fun LiveChannelChatState.admittedChat(): AdmittedLiveChat? {
     val scope = admittedScope ?: return null
-    val disclosed = conversation?.takeIf { confirmedMuted && isolatedPairEnabled && it.scope == scope }
+    val disclosed = conversation?.takeIf {
+        confirmedMuted && isolatedPairEnabled && it.scope == scope && !it.revokedSendUncertain
+    }
     return AdmittedLiveChat(scope, disclosed)
 }

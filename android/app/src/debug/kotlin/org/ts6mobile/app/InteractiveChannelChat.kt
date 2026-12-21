@@ -1,5 +1,7 @@
 package org.ts6mobile.app
 
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshots.Snapshot
 import java.nio.CharBuffer
 import java.nio.charset.CharacterCodingException
 import java.util.Collections
@@ -45,7 +47,7 @@ internal class InteractiveChannelChat private constructor(
     initialSendAccess: TextAccess,
     private val serialWorker: Executor,
     private val ui: Executor,
-    private val onConversationChanged: (LiveChatConversation?) -> Unit,
+    private val onConversationChanged: () -> Unit,
 ) : AutoCloseable {
     /**
      * Bound to one session and selected channel. The owner verifies the remote author against
@@ -82,6 +84,9 @@ internal class InteractiveChannelChat private constructor(
         fun sendChannel(scope: LiveChatScope, target: LiveChatChannel, text: String): Boolean
     }
 
+    /** A submitted send became uncertain and its owner lost the chat route. */
+    internal class RevokedSendUncertain : IllegalStateException("Chat send outcome uncertain")
+
     private sealed class Work {
         var claimed = false
 
@@ -108,12 +113,24 @@ internal class InteractiveChannelChat private constructor(
     )
     private var pendingRead: Work.Read? = null
     private var pendingSend: Work.Send? = null
+    // Keep only the request identity if text is revoked before the native result returns.
+    private var dispatchedRequest: LiveChatRequestId? = null
+    private var revokedSendNotice: LiveChatConversation? = null
     private var failedDraft: LiveChannelChatEvent.Send? = null
     private var clearPending = false
     private var retired = false
+    private var invalidationVersion = 0L
+    private val uiDeliveryRejected = mutableStateOf(false)
 
     val conversation: LiveChatConversation?
-        get() = synchronized(lock) { projection }
+        get() {
+            // A rejected UI post withdraws the projection without notifying the UI observer.
+            uiDeliveryRejected.value
+            val current = synchronized(lock) { projection ?: revokedSendNotice } ?: return null
+            return current.takeIf {
+                issuerIsCurrent() && synchronized(lock) { !retired && (projection ?: revokedSendNotice) === it }
+            }
+        }
 
     /**
      * A true Stop acknowledges this scope once. The session owner must target [session]
@@ -264,7 +281,10 @@ internal class InteractiveChannelChat private constructor(
 
     private fun retireLocked(): Boolean {
         retired = true
-        return revokeLocked()
+        dispatchedRequest = null
+        val hadNotice = revokedSendNotice != null
+        revokedSendNotice = null
+        return revokeLocked() || hadNotice
     }
 
     private fun sessionLookup(): (() -> LiveChatSession?)? =
@@ -335,8 +355,14 @@ internal class InteractiveChannelChat private constructor(
             return
         }
         val allowed = destination.sendAccess == TextAccess.Allowed
+        val requestId = work.event.requestId
         val current = synchronized(lock) {
-            isCurrentLocked(work).also { if (it) work.dispatched = allowed }
+            isCurrentLocked(work).also {
+                if (it && allowed) {
+                    work.dispatched = true
+                    dispatchedRequest = requestId
+                }
+            }
         }
         if (!current) {
             post(work) { false }
@@ -349,6 +375,9 @@ internal class InteractiveChannelChat private constructor(
                 } else {
                     LiveChatSendStatus.Failed
                 }
+            } catch (_: RevokedSendUncertain) {
+                postRevokedSendUncertain(requestId, owner.session === session && owner.scope == ownerScope)
+                return
             } catch (failure: Exception) {
                 if (failure is InterruptedException) Thread.currentThread().interrupt()
                 LiveChatSendStatus.Uncertain
@@ -356,9 +385,45 @@ internal class InteractiveChannelChat private constructor(
         } else {
             LiveChatSendStatus.Failed
         }
+        synchronized(lock) {
+            if (dispatchedRequest == requestId) dispatchedRequest = null
+        }
         post(work) {
             finishSendLocked(work, status)
             true
+        }
+    }
+
+    private fun postRevokedSendUncertain(requestId: LiveChatRequestId, ownerMatches: Boolean) {
+        val current = ownerMatches && issuerIsCurrent()
+        synchronized(lock) {
+            if (dispatchedRequest != requestId) return
+            clearPending = revokeLocked() || current
+            if (current) {
+                revokedSendNotice = LiveChatConversation(
+                    scope, "", "", "",
+                    session = session,
+                    revokedSendUncertain = true,
+                )
+            }
+        }
+        try {
+            ui.execute {
+                val sameIssuer = issuerIsCurrent()
+                val changed = synchronized(lock) {
+                    if (dispatchedRequest != requestId) return@execute
+                    dispatchedRequest = null
+                    if (!sameIssuer) revokedSendNotice = null
+                    clearPending.also { clearPending = false }
+                }
+                if (sameIssuer) publish(changed, currentIssuerOnly = true)
+            }
+        } catch (_: RejectedExecutionException) {
+            synchronized(lock) {
+                if (dispatchedRequest != requestId) return
+                dispatchedRequest = null
+            }
+            Snapshot.withMutableSnapshot { uiDeliveryRejected.value = true }
         }
     }
 
@@ -403,7 +468,7 @@ internal class InteractiveChannelChat private constructor(
                         else -> false
                     }
                 }
-                publish(changed)
+                publish(changed, currentIssuerOnly = true)
             }
         } catch (_: RejectedExecutionException) {
             synchronized(lock) {
@@ -411,6 +476,7 @@ internal class InteractiveChannelChat private constructor(
                 // Fence even a callback retained by the executor. Only the UI may publish the clear.
                 clearPending = revokeLocked()
             }
+            Snapshot.withMutableSnapshot { uiDeliveryRejected.value = true }
         }
     }
 
@@ -444,14 +510,19 @@ internal class InteractiveChannelChat private constructor(
         return Collections.unmodifiableList(updated)
     }
 
-    private fun publish(changed: Boolean = true) {
-        val current = synchronized(lock) {
+    private fun publish(changed: Boolean = true, currentIssuerOnly: Boolean = false) {
+        val version = synchronized(lock) {
             if (!changed && !sendAccessChanged) return
             sendAccessChanged = false
-            projection
+            ++invalidationVersion
         }
         try {
-            onConversationChanged(current)
+            if (currentIssuerOnly) {
+                if (!issuerIsCurrent()) return
+                // A reentrant invalidation already notified the observer of the newer state.
+                if (synchronized(lock) { retired || invalidationVersion != version }) return
+            }
+            onConversationChanged()
         } catch (failure: Exception) {
             // Observer failures cannot interrupt dispatch or the owner's Stop acknowledgement.
             if (failure is InterruptedException) Thread.currentThread().interrupt()
@@ -468,7 +539,7 @@ internal class InteractiveChannelChat private constructor(
             selectedChannel: LiveChatChannel,
             serialWorker: Executor,
             ui: Executor,
-            onConversationChanged: (LiveChatConversation?) -> Unit,
+            onConversationChanged: () -> Unit,
         ): InteractiveChannelChat? =
             admit(
                 owner, currentSession, selectedChannel, serialWorker, ui,
@@ -480,6 +551,8 @@ internal class InteractiveChannelChat private constructor(
          * The lookup must be thread-safe and nonblocking on both the worker and UI threads.
          * Keep it independent of text access and free of references to the text owner or its native
          * handles. Each replacement connection must publish a new issuer.
+         * [onConversationChanged] invalidates the UI. Read [conversation] from the current bridge
+         * when handling the signal.
          */
         fun admit(
             owner: VerifiedInteractiveOwner?,
@@ -488,7 +561,7 @@ internal class InteractiveChannelChat private constructor(
             serialWorker: Executor,
             ui: Executor,
             sendEnabled: Boolean,
-            onConversationChanged: (LiveChatConversation?) -> Unit,
+            onConversationChanged: () -> Unit,
         ): InteractiveChannelChat? {
             if (owner == null) return null
             val session = owner.session

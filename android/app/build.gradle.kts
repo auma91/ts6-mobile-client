@@ -2,6 +2,7 @@ import com.android.build.api.variant.DeviceTestBuilder
 import com.android.build.api.variant.HostTestBuilder
 import java.nio.file.Files
 import java.nio.file.Path
+import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -13,6 +14,7 @@ import java.security.MessageDigest
 import java.util.HexFormat
 import javax.inject.Inject
 import org.gradle.api.file.FileSystemOperations
+import org.gradle.process.ExecOperations
 
 plugins {
     id("com.android.application")
@@ -40,13 +42,25 @@ androidComponents {
     beforeVariants(selector().withBuildType("release")) { it.enable = false }
 }
 
-val retainedProperties = gradle.startParameter.projectProperties
-val retainedArm64Sha256 = retainedProperties["retainedArm64Sha256"]
-val retainedX86_64Sha256 = retainedProperties["retainedX86_64Sha256"]
-val retainedPropertyCount = listOf(retainedProperties["retainedBinding"], retainedArm64Sha256, retainedX86_64Sha256)
+val commandLineProperties = gradle.startParameter.projectProperties
+val retainedBinding = commandLineProperties["retainedBinding"]
+val retainedArm64Sha256 = commandLineProperties["retainedArm64Sha256"]
+val retainedX86_64Sha256 = commandLineProperties["retainedX86_64Sha256"]
+val interactiveBinding = commandLineProperties["interactiveBinding"]
+val interactiveX86_64Sha256 = commandLineProperties["interactiveX86_64Sha256"]
+val retainedPropertyCount = listOf(retainedBinding, retainedArm64Sha256, retainedX86_64Sha256)
     .count { it != null }
 require(retainedPropertyCount == 0 || retainedPropertyCount == 3) {
     "Use -PretainedBinding, -PretainedArm64Sha256 and -PretainedX86_64Sha256 together"
+}
+require((interactiveBinding == null) == (interactiveX86_64Sha256 == null)) {
+    "Use -PinteractiveBinding and -PinteractiveX86_64Sha256 together"
+}
+require(interactiveBinding == null || retainedPropertyCount == 0) {
+    "Use interactive binding properties separately from retained binding properties"
+}
+require("interactiveArm64Sha256" !in commandLineProperties && "interactiveLab" !in commandLineProperties) {
+    "Interactive bindings support only x86_64 staging and do not accept -PinteractiveArm64Sha256 or -PinteractiveLab"
 }
 
 dependencies {
@@ -64,8 +78,6 @@ dependencies {
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
 }
 
-val commandLineProperties = gradle.startParameter.projectProperties
-val retainedBinding = commandLineProperties["retainedBinding"]
 val retainedLab = commandLineProperties["retainedLab"]?.let {
     require(it == "true" && retainedBinding != null) {
         "Use -PretainedLab=true only with -PretainedBinding=retained-binding-<unique>"
@@ -73,31 +85,62 @@ val retainedLab = commandLineProperties["retainedLab"]?.let {
     true
 } ?: false
 
-retainedBinding?.let { selection ->
-    require(selection.matches(Regex("retained-binding-[A-Za-z0-9][A-Za-z0-9_-]*"))) {
-        "Use -PretainedBinding=retained-binding-<unique>"
+val selectedBinding = interactiveBinding ?: retainedBinding
+selectedBinding?.let { selection ->
+    val interactive = interactiveBinding != null
+    val bindingType = if (interactive) "interactive" else "retained"
+    val bindingPrefix = if (interactive) "interactive-chat-binding" else "retained-binding"
+    require(selection.matches(Regex("$bindingPrefix-[A-Za-z0-9][A-Za-z0-9_-]*"))) {
+        "Use -P${bindingType}Binding=$bindingPrefix-<unique>"
     }
-    val arm64Digest = retainedDigest("retainedArm64Sha256", retainedArm64Sha256)
-    val x86_64Digest = retainedDigest("retainedX86_64Sha256", retainedX86_64Sha256)
+    val arm64Digest = if (interactive) null else bindingDigest("retainedArm64Sha256", retainedArm64Sha256)
+    val x86_64Digest = bindingDigest(
+        "${bindingType}X86_64Sha256",
+        if (interactive) interactiveX86_64Sha256 else retainedX86_64Sha256,
+    )
     val audit = rootDir.toPath().toRealPath().parent.resolve(".audit")
     val stage = audit.resolve(selection)
-    StageRetainedBinding.requireSourceLayout(stage)
-    val retainedOutputRoot = layout.buildDirectory.dir("generated/retainedBinding").get()
+    val abis = StageRetainedBinding.bindingAbis(interactive)
+    StageRetainedBinding.requireSourceLayout(stage, abis)
+    val outputRoot = layout.buildDirectory.dir("generated/${bindingType}Binding")
     StageRetainedBinding.requireSafeOutputTrees(
-        listOf("kotlin", "jniLibs", "jna").map { retainedOutputRoot.dir(it).asFile.toPath() },
+        listOf("kotlin", "jniLibs", "jna").map { outputRoot.get().dir(it).asFile.toPath() },
     )
 
-    val stageSources = tasks.register<StageRetainedBinding>("stageRetainedBinding")
+    val stageSources = tasks.register<StageRetainedBinding>(
+        if (interactive) "stageInteractiveBinding" else "stageRetainedBinding",
+    )
     val jna = files(stageSources.flatMap { it.jnaOutput.file("jna.aar") }).builtBy(stageSources)
     stageSources.configure {
         bindingDirectory.set(stage.toFile())
-        arm64Sha256.set(arm64Digest)
+        interactiveAbi.set(interactive)
+        if (interactive) {
+            require(System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) {
+                "Use the Windows Android build host for interactive binding staging"
+            }
+            val ndkVersion = "30.0.16248370"
+            val sdk = providers.environmentVariable("ANDROID_HOME").orNull
+            require(!sdk.isNullOrBlank() && Path.of(sdk).isAbsolute) {
+                "Set ANDROID_HOME to the Android SDK containing NDK $ndkVersion"
+            }
+            llvmReadelf.fileValue(
+                Path.of(sdk).normalize()
+                    .resolve("ndk/$ndkVersion/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-readelf.exe")
+                    .toFile(),
+            )
+        }
+        if (arm64Digest != null) arm64Sha256.set(arm64Digest)
         x86_64Sha256.set(x86_64Digest)
-        jnaOutput.set(layout.buildDirectory.dir("generated/retainedBinding/jna"))
-        kotlinOutput.set(layout.buildDirectory.dir("generated/retainedBinding/kotlin"))
-        jniOutput.set(layout.buildDirectory.dir("generated/retainedBinding/jniLibs"))
+        jnaOutput.set(outputRoot.map { it.dir("jna") })
+        kotlinOutput.set(outputRoot.map { it.dir("kotlin") })
+        jniOutput.set(outputRoot.map { it.dir("jniLibs") })
     }
-    android.buildTypes.named("debug") { ndk { abiFilters += listOf("arm64-v8a", "x86_64") } }
+    android.buildTypes.named("debug") {
+        ndk {
+            if (interactive) abiFilters.clear()
+            abiFilters += abis
+        }
+    }
     if (retainedLab) {
         android.sourceSets.named("debug") { manifest.srcFile("src/retainedLab/AndroidManifest.xml") }
     }
@@ -105,29 +148,40 @@ retainedBinding?.let { selection ->
     androidComponents.onVariants(androidComponents.selector().withBuildType("debug")) { variant ->
         checkNotNull(variant.sources.kotlin).apply {
             addStaticSourceDirectory("src/retained/kotlin")
+            if (interactive) addStaticSourceDirectory("src/interactiveLab/kotlin")
             addGeneratedSourceDirectory(stageSources, StageRetainedBinding::kotlinOutput)
         }
         checkNotNull(variant.sources.jniLibs).addGeneratedSourceDirectory(stageSources, StageRetainedBinding::jniOutput)
         val unitTest = checkNotNull(variant.hostTests[HostTestBuilder.UNIT_TEST_TYPE])
-        checkNotNull(unitTest.sources.kotlin).addStaticSourceDirectory("src/testRetained/kotlin")
-        val instrumentation = checkNotNull(variant.deviceTests[DeviceTestBuilder.ANDROID_TEST_TYPE])
-        checkNotNull(instrumentation.sources.kotlin).apply {
-            addStaticSourceDirectory("src/androidTestRetained/kotlin")
-            if (retainedLab) addStaticSourceDirectory("src/androidTestRetainedLab/kotlin")
+        checkNotNull(unitTest.sources.kotlin).apply {
+            addStaticSourceDirectory("src/testRetained/kotlin")
+            if (interactive) addStaticSourceDirectory("src/testInteractive/kotlin")
+        }
+        if (!interactive) {
+            val instrumentation = checkNotNull(variant.deviceTests[DeviceTestBuilder.ANDROID_TEST_TYPE])
+            checkNotNull(instrumentation.sources.kotlin).apply {
+                addStaticSourceDirectory("src/androidTestRetained/kotlin")
+                if (retainedLab) addStaticSourceDirectory("src/androidTestRetainedLab/kotlin")
+            }
         }
     }
 }
 
-fun retainedDigest(property: String, value: String?): String {
+fun bindingDigest(property: String, value: String?): String {
     require(value != null && value.matches(Regex("[0-9a-fA-F]{64}"))) {
         "Use -P$property with exactly 64 hexadecimal characters"
     }
     return value.lowercase()
 }
 
-abstract class StageRetainedBinding @Inject constructor(private val fileSystem: FileSystemOperations) : DefaultTask() {
+abstract class StageRetainedBinding @Inject constructor(
+    private val fileSystem: FileSystemOperations,
+    private val execOperations: ExecOperations,
+) : DefaultTask() {
     @get:InputDirectory abstract val bindingDirectory: DirectoryProperty
-    @get:Input abstract val arm64Sha256: Property<String>
+    @get:Input abstract val interactiveAbi: Property<Boolean>
+    @get:InputFile @get:Optional abstract val llvmReadelf: RegularFileProperty
+    @get:Input @get:Optional abstract val arm64Sha256: Property<String>
     @get:Input abstract val x86_64Sha256: Property<String>
     @get:OutputDirectory abstract val kotlinOutput: DirectoryProperty
     @get:OutputDirectory abstract val jniOutput: DirectoryProperty
@@ -145,16 +199,23 @@ abstract class StageRetainedBinding @Inject constructor(private val fileSystem: 
     @TaskAction
     fun stage() {
         val source = bindingDirectory.get().asFile.toPath()
-        requireSourceLayout(source)
+        val interactive = interactiveAbi.get()
+        requireSourceLayout(source, bindingAbis(interactive))
         // Keep the Kotlin and JNA digests in sync with generate_lab.py and verify.py, respectively.
+        val kotlinDigest = if (interactive) {
+            "eccdf5ec68d4de5f4f81d6001bdffe6f05e0d4792ad42ba1ca1ee48a768f6472"
+        } else {
+            "b9b850ae73c967ae9d4268129e9d9d88e018ffd795fd4e6e8a3b163750860011"
+        }
+        val nativeFiles = buildMap {
+            if (!interactive) put("arm64-v8a/libwindows_compat.so", BindingFile(arm64Sha256.get(), elfMachine = 183))
+            put("x86_64/libwindows_compat.so", BindingFile(x86_64Sha256.get(), elfMachine = 62))
+        }
         val outputs = listOf(
             kotlinOutput.get().asFile.toPath() to mapOf(
-                "windows_compat.kt" to BindingFile("b9b850ae73c967ae9d4268129e9d9d88e018ffd795fd4e6e8a3b163750860011"),
+                "windows_compat.kt" to BindingFile(kotlinDigest),
             ),
-            jniOutput.get().asFile.toPath() to mapOf(
-                "arm64-v8a/libwindows_compat.so" to BindingFile(arm64Sha256.get(), elfMachine = 183),
-                "x86_64/libwindows_compat.so" to BindingFile(x86_64Sha256.get(), elfMachine = 62),
-            ),
+            jniOutput.get().asFile.toPath() to nativeFiles,
             jnaOutput.get().asFile.toPath() to mapOf(
                 "jna.aar" to BindingFile("4dbeffffa665d97ad5aa7eee297531d3c841a86716ab7f774fd6956422b3cf38"),
             ),
@@ -168,6 +229,50 @@ abstract class StageRetainedBinding @Inject constructor(private val fileSystem: 
                 into(destination.toFile())
             }
             verifyFiles(destination, files)
+        }
+        if (interactive) {
+            requireInteractiveExports(
+                kotlinOutput.file("windows_compat.kt").get().asFile.toPath(),
+                jniOutput.file("x86_64/libwindows_compat.so").get().asFile.toPath(),
+                kotlinDigest,
+            )
+        }
+    }
+
+    private fun requireInteractiveExports(kotlinFile: Path, library: Path, kotlinDigest: String) {
+        requireLocalFile(kotlinFile)
+        requireLocalFile(library)
+        val declarations = Files.newInputStream(kotlinFile, LinkOption.NOFOLLOW_LINKS).use { it.readAllBytes() }
+        val actualDigest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(declarations))
+        require(actualDigest == kotlinDigest) { "Unexpected staged interactive Kotlin SHA-256" }
+        val externalFunction = Regex("""\bexternal\s+fun\s+(`[^`\r\n]+`|[A-Za-z_][A-Za-z0-9_]*)\s*\(""")
+        val required = externalFunction.findAll(declarations.toString(Charsets.UTF_8))
+            .map { it.groupValues[1].trim('`') }.toSet()
+        require(required.isNotEmpty()) { "No external functions found in the pinned interactive Kotlin" }
+
+        val readelf = llvmReadelf.get().asFile.toPath()
+        requireLocalFile(readelf)
+        val output = ByteArrayOutputStream()
+        val errors = ByteArrayOutputStream()
+        val inspection = execOperations.exec {
+            commandLine(readelf.toString(), "--dyn-syms", "--wide", library.toString())
+            standardOutput = output
+            errorOutput = errors
+            isIgnoreExitValue = true
+        }
+        require(inspection.exitValue == 0 && errors.size() == 0) {
+            "Pinned NDK llvm-readelf failed to inspect the staged interactive library"
+        }
+        // A numeric section index excludes undefined symbols. Only visible dynamic functions can satisfy JNA.
+        val exportedFunction = Regex(
+            """\s*\d+:\s+[0-9A-Fa-f]+\s+\d+\s+FUNC\s+(?:GLOBAL|WEAK)\s+(?:DEFAULT|PROTECTED)\s+[1-9]\d*\s+([A-Za-z_][A-Za-z0-9_]*)\s*""",
+        )
+        val exported = output.toString(Charsets.UTF_8).lineSequence()
+            .mapNotNull { exportedFunction.matchEntire(it)?.groupValues?.get(1) }.toSet()
+        require(exported.isNotEmpty()) { "No defined exported functions found in the staged interactive library" }
+        val missing = required - exported
+        require(missing.isEmpty()) {
+            "Interactive library is missing ${missing.size} required dynamic function exports (first: ${missing.minOrNull()})"
         }
     }
 
@@ -255,10 +360,12 @@ abstract class StageRetainedBinding @Inject constructor(private val fileSystem: 
             }
         }
 
-        fun requireSourceLayout(stage: Path) {
+        fun bindingAbis(interactive: Boolean): List<String> =
+            if (interactive) listOf("x86_64") else listOf("arm64-v8a", "x86_64")
+
+        fun requireSourceLayout(stage: Path, abis: List<String>) {
             val audit = stage.parent
             require(Files.isDirectory(audit) && audit.toRealPath() == audit) { "Expected repository .audit directory" }
-            val abis = listOf("arm64-v8a", "x86_64")
             requireExactDirectory(stage, setOf("windows_compat.kt", "jna.aar") + abis)
             abis.forEach { abi ->
                 requireExactDirectory(stage.resolve(abi), setOf("libwindows_compat.so"))
