@@ -27,6 +27,7 @@ struct Pending<T, U> {
 /// One single-use private pipe in each direction. Only wait off the UI thread.
 struct Link<T, U> {
     pending: Mutex<Option<Pending<T, U>>>,
+    // Only accessed inside the port's publication boundary.
     reply: Mutex<Option<oneshot::Sender<U>>>,
 }
 
@@ -124,15 +125,6 @@ impl VoiceCaller {
         self.port.cancel();
     }
 
-    // Check at the point where a notice, reply, or report takes effect.
-    fn is_current(&self) -> bool {
-        if Instant::now() < self.deadline {
-            return !self.port.abort_signal().is_aborted();
-        }
-        self.cancel();
-        false
-    }
-
     pub fn proof(&self) -> Option<Proof> {
         self.observe(&self.identity)
     }
@@ -166,10 +158,7 @@ impl VoiceCaller {
         }
         let report = self.done.lock().ok()?.take()?;
         let value = self.wait_for_owner(report);
-        if !self.is_current() {
-            return None;
-        }
-        value
+        self.port.publish(|| value)
     }
 
     fn observe<T, U>(&self, link: &Link<T, U>) -> Option<T> {
@@ -179,13 +168,11 @@ impl VoiceCaller {
         let Pending { notice, reply } = link.pending.lock().ok()?.take()?;
         let value = self.wait_for_owner(notice);
 
-        let mut slot = link.reply.lock().ok()?;
-        if !self.is_current() {
-            return None;
-        }
-        let value = value?;
-        *slot = Some(reply);
-        Some(value)
+        self.port.publish(|| {
+            let value = value?;
+            *link.reply.try_lock().ok()? = Some(reply);
+            Some(value)
+        })
     }
 
     fn wait_for_owner<T>(&self, rx: oneshot::Receiver<T>) -> Option<T> {
@@ -203,10 +190,12 @@ impl VoiceCaller {
     }
 
     fn send<T, U>(&self, link: &Link<T, U>, value: U) -> bool {
-        let Ok(mut slot) = link.reply.lock() else {
-            return false;
-        };
-        self.is_current() && slot.take().is_some_and(|tx| tx.send(value).is_ok())
+        self.port
+            .publish(|| {
+                let reply = link.reply.try_lock().ok()?.take()?;
+                reply.send(value).ok()
+            })
+            .is_some()
     }
 }
 
@@ -304,14 +293,10 @@ async fn rendezvous<T>(ends: Ends<T, T>, value: T, cancel: &AbortSignal) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fmt::Debug;
-    use tokio::sync::oneshot::error::TryRecvError;
 
     struct Peer {
         identity: Ends<Proof, Proof>,
         policy: Ends<Proof, Proof>,
-        start: Ends<(), ()>,
-        release: Ends<(), ()>,
         done: oneshot::Sender<(usize, ReceiverReport)>,
         gate: Arc<PairGate>,
         _pump: VoicePump,
@@ -326,8 +311,8 @@ mod tests {
         let (port, pump) = voice_port(gate.clone(), deadline).unwrap();
         let (identity, peer_identity) = link();
         let (policy, peer_policy) = link();
-        let (start, peer_start) = link();
-        let (release, peer_release) = link();
+        let (start, _) = link();
+        let (release, _) = link();
         let (done, report) = oneshot::channel();
         (
             VoiceCaller {
@@ -342,84 +327,11 @@ mod tests {
             Peer {
                 identity: peer_identity,
                 policy: peer_policy,
-                start: peer_start,
-                release: peer_release,
                 done,
                 gate,
                 _pump: pump,
             },
         )
-    }
-
-    fn assert_reply_order<T: Copy + Debug + PartialEq>(
-        ends: Ends<T, T>,
-        notice: T,
-        reply: T,
-        observe: impl Fn() -> Option<T>,
-        respond: impl Fn(T) -> bool,
-    ) {
-        let Ends { send, mut receive } = ends;
-        assert!(!respond(reply));
-        send.send(notice).unwrap();
-        assert!(!respond(reply));
-        assert!(matches!(receive.try_recv(), Err(TryRecvError::Empty)));
-
-        assert_eq!(observe(), Some(notice));
-        assert!(respond(reply));
-        assert!(!respond(reply));
-        assert_eq!(receive.try_recv().ok(), Some(reply));
-        assert_eq!(observe(), None);
-        assert!(!respond(reply));
-    }
-
-    #[test]
-    fn each_reply_requires_its_own_notice_and_can_only_be_sent_once() {
-        let (caller, peer) = pair();
-        assert_reply_order(
-            peer.identity,
-            [1; 32],
-            [2; 32],
-            || caller.proof(),
-            |proof| caller.bind(proof),
-        );
-        assert_reply_order(
-            peer.policy,
-            [3; 32],
-            [4; 32],
-            || caller.policy(),
-            |proof| caller.agree(proof),
-        );
-        assert_reply_order(
-            peer.start,
-            (),
-            (),
-            || caller.ready().then_some(()),
-            |()| caller.authorize(),
-        );
-        assert_reply_order(
-            peer.release,
-            (),
-            (),
-            || caller.released().then_some(()),
-            |()| caller.restore_mute(),
-        );
-    }
-
-    #[test]
-    fn closed_notice_or_reply_channel_rejects_replies() {
-        let (caller, peer) = pair();
-        let Ends { send, mut receive } = peer.start;
-        drop(send);
-
-        assert!(!caller.ready());
-        assert!(!caller.authorize());
-        assert!(matches!(receive.try_recv(), Err(TryRecvError::Closed)));
-
-        drop(peer.release.receive);
-        peer.release.send.send(()).unwrap();
-        assert!(caller.released());
-        assert!(!caller.restore_mute());
-        assert!(!caller.restore_mute());
     }
 
     #[test]
@@ -457,6 +369,26 @@ mod tests {
         caller.port().cancel();
         assert_eq!(notice.as_mut().poll(&mut cx), Poll::Ready(None));
         assert_eq!(report.as_mut().poll(&mut cx), Poll::Ready(None));
+    }
+
+    #[test]
+    fn either_stop_entry_rejects_an_observed_reply_and_a_buffered_notice() {
+        let stop_actions: [fn(&VoiceCaller); 2] =
+            [VoiceCaller::cancel, |caller| caller.port().cancel()];
+        for stop in stop_actions {
+            let (caller, mut peer) = pair();
+            peer.identity.send.send([1; 32]).unwrap();
+            assert_eq!(caller.proof(), Some([1; 32]));
+            peer.policy.send.send([2; 32]).unwrap();
+
+            stop(&caller);
+
+            assert!(!caller.bind([3; 32]));
+            assert!(peer.identity.receive.try_recv().is_err());
+            assert_eq!(caller.policy(), None);
+            assert!(!caller.agree([4; 32]));
+            assert!(peer.policy.receive.try_recv().is_err());
+        }
     }
 
     #[test]

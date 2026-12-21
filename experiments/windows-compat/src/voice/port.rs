@@ -66,6 +66,7 @@ struct Shared {
     next_send: Mutex<Option<Instant>>,
     gate: Arc<PairGate>,
     deadline: Instant,
+    publication: Mutex<()>,
     abort_signal: AbortSignal,
     stopped: Notify,
 }
@@ -104,8 +105,15 @@ impl Shared {
     }
 
     fn cancel(&self) {
-        self.gate.revoke();
-        self.state.fetch_or(CANCELLED, Ordering::AcqRel);
+        {
+            let _publication = self
+                .publication
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.gate.revoke();
+            self.state.fetch_or(CANCELLED, Ordering::AcqRel);
+        }
+        // Waking waiters can reenter the port.
         self.abort_signal.abort();
         self.stopped.notify_one();
     }
@@ -146,6 +154,7 @@ pub fn voice_port(
         next_send: Mutex::new(None),
         gate,
         deadline,
+        publication: Mutex::new(()),
         abort_signal: AbortSignal::new(),
         stopped: Notify::new(),
     });
@@ -219,6 +228,22 @@ impl VoicePort {
     /// Revoke authorization and wake the pump and duplex waiters from any thread.
     pub fn cancel(&self) {
         self.shared.cancel();
+    }
+
+    /// Commit a caller notice, reply, or report against Stop. The action must
+    /// finish immediately without calling back into the port.
+    pub(super) fn publish<T>(&self, commit: impl FnOnce() -> Option<T>) -> Option<T> {
+        let publication = self.shared.publication.lock().ok()?;
+        // Stop latches this bit before releasing the lock and waking waiters.
+        if self.shared.state() & CANCELLED != 0 {
+            return None;
+        }
+        if Instant::now() >= self.shared.deadline {
+            drop(publication);
+            self.cancel();
+            return None;
+        }
+        commit()
     }
 
     pub(super) fn abort_signal(&self) -> &AbortSignal {
@@ -890,6 +915,49 @@ mod tests {
             pump.shared.transition(RELEASED, FINISHED),
             Err(VoicePortError::Stopped)
         );
+    }
+
+    #[test]
+    fn stop_and_reply_share_the_final_publication_boundary() {
+        let gate = Arc::new(PairGate::default());
+        let (port, _pump) = voice_port(gate, Instant::now() + Duration::from_secs(60)).unwrap();
+        let (reply, mut receive) = oneshot::channel();
+        assert_eq!(
+            port.publish(|| {
+                assert!(matches!(
+                    port.shared.publication.try_lock(),
+                    Err(TryLockError::WouldBlock)
+                ));
+                reply.send(()).ok()
+            }),
+            Some(())
+        );
+        assert_eq!(receive.try_recv().ok(), Some(()));
+
+        let (reply, mut receive) = oneshot::channel();
+        let (prepared, ready) = replies::sync_channel(0);
+        let (resume, stopped) = replies::sync_channel(0);
+
+        std::thread::scope(|scope| {
+            let port = &port;
+            let publisher = scope.spawn(move || {
+                // Force Stop between the worker's early check and final commit.
+                assert!(!port.abort_signal().is_aborted());
+                prepared.send(()).unwrap();
+                stopped.recv().unwrap();
+                port.publish(|| reply.send(()).ok())
+            });
+
+            ready.recv().unwrap();
+            port.cancel();
+            resume.send(()).unwrap();
+            assert_eq!(publisher.join().unwrap(), None);
+        });
+
+        assert!(matches!(
+            receive.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
     }
 
     #[tokio::test]
