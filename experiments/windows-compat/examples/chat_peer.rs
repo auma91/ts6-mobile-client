@@ -1,12 +1,26 @@
-//! Windows loopback peer for one explicitly coordinated Android channel check.
+//! Windows loopback peer for explicitly coordinated Android channel checks.
 //! The host must use private pipes, drain each reply, bound the child lifetime
 //! and release both participants only after checking both readiness markers.
 #[cfg(windows)]
-use std::io::{self, IsTerminal, Read, Write};
+use std::{
+    convert::identity,
+    fmt,
+    future::Future,
+    io::{self, IsTerminal, Read, Write},
+    time::Duration,
+};
+#[cfg(windows)]
+use tokio::{
+    runtime::{Builder, Runtime},
+    time::{Instant, sleep, timeout_at},
+};
 #[cfg(windows)]
 use windows_compat::{
-    admitted::chat::{ChatCaller, ChatControlError},
-    local::{Attempt, End},
+    admitted::{
+        MutedSnapshot,
+        chat::{ChatCaller, ChatControlError, InteractiveChatCaller, InteractiveSendOutcome},
+    },
+    local::{Attempt, End, LocalProfile, RetainedAttempt, RetainedChat},
     text::PairSide,
 };
 #[cfg(windows)]
@@ -64,13 +78,7 @@ fn exchange(chat: &ChatCaller) -> Result<(), ChatControlError> {
 }
 
 #[cfg(windows)]
-fn main() -> Result<(), ChatControlError> {
-    if io::stdin().is_terminal()
-        || io::stdout().is_terminal()
-        || std::env::args_os().skip(1).collect::<Vec<_>>() != ["--isolated-android-chat"]
-    {
-        return Err(ChatControlError::Scope);
-    }
+fn read_profile() -> Result<Zeroizing<Vec<u8>>, ChatControlError> {
     let size = usize::from(u16::from_le_bytes(read()?));
     if !(1..=1280).contains(&size) {
         return Err(ChatControlError::Scope);
@@ -79,6 +87,11 @@ fn main() -> Result<(), ChatControlError> {
     io::stdin()
         .read_exact(&mut profile)
         .map_err(|_| ChatControlError::Closed)?;
+    Ok(profile)
+}
+
+#[cfg(windows)]
+fn run_paired(profile: Zeroizing<Vec<u8>>) -> Result<(), ChatControlError> {
     let owner = Attempt::open_paired(&profile, PairSide::Windows).ok_or(ChatControlError::Scope)?;
     drop(profile);
     let result = owner
@@ -89,11 +102,253 @@ fn main() -> Result<(), ChatControlError> {
     if owner.await_end() != End::Stopped {
         return Err(ChatControlError::Closed);
     }
-    result?;
-    reply(b"X")
+    result
+}
+
+#[cfg(windows)]
+type StagedError = (&'static str, ChatControlError);
+
+#[cfg(windows)]
+#[derive(PartialEq, Eq)]
+enum PeerError {
+    Control(ChatControlError),
+    Retained {
+        first: Option<StagedError>,
+        end: Option<End>,
+    },
+}
+
+#[cfg(windows)]
+impl From<ChatControlError> for PeerError {
+    fn from(error: ChatControlError) -> Self {
+        Self::Control(error)
+    }
+}
+
+#[cfg(windows)]
+impl fmt::Debug for PeerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Only static stages and control error codes reach the exit diagnostic.
+        let code = |error| match error {
+            ChatControlError::Stopped => "Stopped",
+            ChatControlError::Deadline => "Deadline",
+            ChatControlError::Closed => "Closed",
+            ChatControlError::OutOfOrder => "OutOfOrder",
+            ChatControlError::InvalidPeer => "InvalidPeer",
+            ChatControlError::InvalidMessage => "InvalidMessage",
+            ChatControlError::Scope => "Scope",
+            ChatControlError::Pair(_) => "Pair",
+        };
+        match self {
+            Self::Control(error) => f.write_str(code(*error)),
+            Self::Retained { first, end } => f
+                .debug_struct("RetainedFailure")
+                .field("first", &first.map(|(stage, error)| (stage, code(error))))
+                .field("end", end)
+                .finish(),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn retained_result(result: Result<(), StagedError>, end: End) -> Result<(), PeerError> {
+    if result.is_ok() && end == End::Stopped {
+        Ok(())
+    } else {
+        Err(PeerError::Retained {
+            first: result.err(),
+            end: Some(end),
+        })
+    }
+}
+
+#[cfg(windows)]
+fn run_retained(frame: Zeroizing<Vec<u8>>) -> Result<(), PeerError> {
+    let before_open = |stage, error| PeerError::Retained {
+        first: Some((stage, error)),
+        end: None,
+    };
+    let profile = frame
+        .strip_prefix(b"isolated-two-party-text-only-v1\n")
+        .and_then(LocalProfile::parse)
+        .ok_or(before_open("profile", ChatControlError::Scope))?;
+    drop(frame);
+    let runtime = Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .map_err(|_| before_open("runtime", ChatControlError::Closed))?;
+    let (owner, chat) = RetainedAttempt::open_interactive(profile)
+        .ok_or(before_open("open", ChatControlError::Scope))?;
+    let result = exchange_retained(&runtime, &owner, chat);
+    owner.request_stop();
+    retained_result(result, owner.await_end())
+}
+
+#[cfg(windows)]
+fn exchange_retained(
+    runtime: &Runtime,
+    owner: &RetainedAttempt,
+    mut setup: RetainedChat,
+) -> Result<(), StagedError> {
+    let at = |stage: &'static str| move |error| (stage, error);
+    let proof = Zeroizing::new(
+        runtime
+            .block_on(setup.await_pair_proof())
+            .map_err(at("await-proof"))?,
+    );
+    reply(&proof[..]).map_err(at("write-proof"))?;
+    drop(proof);
+    // The parent bounds the blocking pipe reads and the child lifetime.
+    let peer = Zeroizing::new(read::<32>().map_err(at("read-peer"))?);
+    setup.supply_peer(*peer).map_err(at("supply-peer"))?;
+    drop(peer);
+    let cancel = setup.stop_signal();
+    let mut chat = runtime
+        .block_on(setup.await_ready())
+        .map_err(at("await-ready"))?;
+    let (revision, deadline) = chat.admission();
+    let view = before_deadline(runtime, deadline, owner.next_snapshot())
+        .map_err(at("await-snapshot"))?
+        .ok_or(("await-snapshot", ChatControlError::Closed))?;
+    if view.revision() != revision || !muted_pair(view.view()) {
+        return Err(("verify-muted-pair", ChatControlError::Scope));
+    }
+    drop(view);
+    let check_live = || {
+        if Instant::now() >= deadline {
+            return Err(ChatControlError::Deadline);
+        }
+        if cancel.is_aborted() {
+            return Err(ChatControlError::Stopped);
+        }
+        Ok(())
+    };
+    check_live().map_err(at("before-ready"))?;
+    reply(b"R").map_err(at("write-ready"))?;
+    if read::<1>().map_err(at("read-go"))? != *b"G" {
+        return Err(("read-go", ChatControlError::Stopped));
+    }
+    check_live().map_err(at("after-go"))?;
+    before_deadline(runtime, deadline, retained_rounds(&mut chat))
+        .and_then(identity)
+        .map_err(at("chat-rounds"))?;
+    check_live().map_err(at("before-verified"))?;
+    reply(b"V").map_err(at("write-verified"))?;
+    if read::<1>().map_err(at("read-finish"))? != *b"F" {
+        return Err(("read-finish", ChatControlError::Stopped));
+    }
+    check_live().map_err(at("after-finish"))?;
+    // Take revalidates the pinned SDK view after the blocking finish read.
+    before_deadline(runtime, deadline, verify_idle(&mut chat))
+        .and_then(identity)
+        .map_err(at("verify-idle"))?;
+    check_live().map_err(at("after-idle"))
+}
+
+#[cfg(windows)]
+fn muted_pair(view: &MutedSnapshot) -> bool {
+    let [first, second] = view.members.as_slice() else {
+        return false;
+    };
+    view.muted
+        && first.id != second.id
+        && (first.id == view.local || second.id == view.local)
+        && [first, second]
+            .into_iter()
+            .all(|member| member.channel == view.channel && !member.name.is_empty())
+}
+
+#[cfg(windows)]
+fn before_deadline<T>(
+    runtime: &Runtime,
+    deadline: Instant,
+    operation: impl Future<Output = T>,
+) -> Result<T, ChatControlError> {
+    let result = runtime.block_on(async { timeout_at(deadline, operation).await });
+    if Instant::now() >= deadline {
+        return Err(ChatControlError::Deadline);
+    }
+    result.map_err(|_| ChatControlError::Deadline)
+}
+
+#[cfg(windows)]
+async fn retained_rounds(chat: &mut InteractiveChatCaller) -> Result<(), ChatControlError> {
+    for (expected, response) in [
+        ("TS6 Android one", "TS6 Windows one"),
+        ("TS6 Android two", "TS6 Windows two"),
+    ] {
+        loop {
+            match chat.take().await.map_err(|_| ChatControlError::Closed)? {
+                Some(text) if text.as_str() == expected => break,
+                Some(_) => return Err(ChatControlError::InvalidMessage),
+                None => sleep(Duration::from_millis(25)).await,
+            }
+        }
+        if chat.send(response).await != Ok(InteractiveSendOutcome::Accepted) {
+            return Err(ChatControlError::Closed);
+        }
+    }
+    verify_idle(chat).await
+}
+
+#[cfg(windows)]
+async fn verify_idle(chat: &mut InteractiveChatCaller) -> Result<(), ChatControlError> {
+    match chat.take().await {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => Err(ChatControlError::InvalidMessage),
+        Err(_) => Err(ChatControlError::Closed),
+    }
+}
+
+#[cfg(windows)]
+fn main() -> Result<(), PeerError> {
+    if io::stdin().is_terminal() || io::stdout().is_terminal() {
+        return Err(ChatControlError::Scope.into());
+    }
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let [mode] = args.as_slice() else {
+        return Err(ChatControlError::Scope.into());
+    };
+    match mode.to_str() {
+        Some("--isolated-android-chat") => run_paired(read_profile()?)?,
+        Some("--isolated-retained-chat") => run_retained(read_profile()?)?,
+        _ => return Err(ChatControlError::Scope.into()),
+    }
+    reply(b"X").map_err(PeerError::from)
 }
 
 #[cfg(not(windows))]
 fn main() {
     std::process::exit(1);
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn retained_result_preserves_first_failure_and_requires_verified_release() {
+    let first = ("await-ready", ChatControlError::Deadline);
+    for end in [End::Stopped, End::Failed, End::UnverifiedRelease] {
+        let completed = retained_result(Ok(()), end);
+        if end == End::Stopped {
+            assert_eq!(completed, Ok(()));
+        } else {
+            assert_eq!(
+                completed,
+                Err(PeerError::Retained {
+                    first: None,
+                    end: Some(end)
+                })
+            );
+        }
+        let failed = retained_result(Err(first), end).unwrap_err();
+        assert_eq!(
+            failed,
+            PeerError::Retained {
+                first: Some(first),
+                end: Some(end)
+            }
+        );
+        let diagnostic = format!("{failed:?}");
+        assert!(diagnostic.contains("await-ready") && diagnostic.contains("Deadline"));
+        assert!(diagnostic.contains(&format!("{end:?}")));
+    }
 }
