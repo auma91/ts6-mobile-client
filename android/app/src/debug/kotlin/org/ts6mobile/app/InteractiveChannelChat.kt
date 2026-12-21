@@ -32,6 +32,7 @@ internal class InteractiveChannelChat private constructor(
     val scope: LiveChatScope,
     val session: LiveChatSession,
     owner: VerifiedInteractiveOwner,
+    currentSession: () -> LiveChatSession?,
     private val ownerScope: LiveChatScope,
     private val serialWorker: Executor,
     private val ui: Executor,
@@ -63,6 +64,7 @@ internal class InteractiveChannelChat private constructor(
 
     private val lock = Any()
     private var activeOwner: VerifiedInteractiveOwner? = owner
+    private var currentSessionLookup: (() -> LiveChatSession?)? = currentSession
     private var projection: LiveChatConversation? = LiveChatConversation(
         scope, owner.channelName, owner.localName, owner.remoteName, session = session,
     )
@@ -73,14 +75,33 @@ internal class InteractiveChannelChat private constructor(
     val conversation: LiveChatConversation?
         get() = synchronized(lock) { projection }
 
-    /** A true Stop lets the session owner stop the current connection once. */
-    fun onEvent(event: LiveChannelChatEvent): Boolean =
-        event is LiveChannelChatEvent.Stop && event.scope == scope && retire()
+    /**
+     * A true Stop acknowledges this scope once. The session owner must target [session]
+     * and verify it is still current when applying the stop.
+     */
+    fun onEvent(event: LiveChannelChatEvent): Boolean {
+        if (event !is LiveChannelChatEvent.Stop || event.scope != scope) return false
+        val lookup = sessionLookup() ?: return false
+        val wasCurrent = lookup.matchesSession(session)
+        val changed = synchronized(lock) {
+            if (retired) return false
+            retireLocked()
+        }
+        try {
+            if (changed) publish()
+            // The clear observer may replace the connection or invalidate the scope.
+            return wasCurrent && lookup.matchesSession(session) &&
+                synchronized(lock) { currentSessionLookup != null }
+        } finally {
+            synchronized(lock) { currentSessionLookup = null }
+        }
+    }
 
     /** Queue one independent read. Poll again explicitly after delivery. */
     fun poll(expectedScope: LiveChatScope): Boolean {
+        if (expectedScope != scope || !issuerIsCurrent()) return false
         val read = synchronized(lock) {
-            if (expectedScope != scope || activeOwner == null || pendingRead != null) return false
+            if (activeOwner == null || pendingRead != null) return false
             Read().also { pendingRead = it }
         }
         return try {
@@ -104,18 +125,23 @@ internal class InteractiveChannelChat private constructor(
     }
 
     override fun close() {
-        retire()
-    }
-
-    private fun retire(): Boolean {
         val changed = synchronized(lock) {
-            if (retired) return false
-            retired = true
-            revokeLocked()
+            currentSessionLookup = null
+            if (retired) return
+            retireLocked()
         }
         if (changed) publish()
-        return true
     }
+
+    private fun retireLocked(): Boolean {
+        retired = true
+        return revokeLocked()
+    }
+
+    private fun sessionLookup(): (() -> LiveChatSession?)? =
+        synchronized(lock) { if (retired) null else currentSessionLookup }
+
+    private fun issuerIsCurrent(): Boolean = sessionLookup()?.matchesSession(session) == true
 
     private fun revokeLocked(keepRead: Read? = null): Boolean {
         val changed = projection != null || pendingRead != null || clearPending
@@ -169,7 +195,7 @@ internal class InteractiveChannelChat private constructor(
     }
 
     private fun canRead(owner: VerifiedInteractiveOwner): Boolean =
-        owner.session === session && owner.canRead(ownerScope)
+        issuerIsCurrent() && owner.canRead(ownerScope, session) && issuerIsCurrent()
 
     private fun revokeRead(read: Read) = synchronized(lock) {
         // Keep the pending read to deliver the null notification unless it is retired first.
@@ -200,25 +226,50 @@ internal class InteractiveChannelChat private constructor(
         private const val HistoryLimit = 64
         private val epochs = AtomicLong()
 
+        /**
+         * [currentSession] reads the trusted connection issuer, or null when disconnected.
+         * The lookup must be thread-safe and nonblocking on both the worker and UI threads.
+         * Keep it independent of text access and free of references to the text owner or its native
+         * handles. Each replacement connection must publish a new issuer.
+         */
         fun admit(
             owner: VerifiedInteractiveOwner?,
+            currentSession: () -> LiveChatSession?,
             selectedChannel: LiveChatChannel,
             serialWorker: Executor,
             ui: Executor,
             onConversationChanged: (LiveChatConversation?) -> Unit,
         ): InteractiveChannelChat? {
             if (owner == null) return null
+            val session = owner.session
             val ownerScope = owner.scope
-            if (ownerScope.channel != selectedChannel || !owner.canRead(ownerScope)) return null
+            if (ownerScope.channel != selectedChannel || !currentSession.matchesSession(session) ||
+                !owner.canRead(ownerScope, session) ||
+                !currentSession.matchesSession(session)
+            ) return null
             val scope = LiveChatScope(LiveChatEpoch(epochs.updateAndGet { Math.addExact(it, 1L) }), selectedChannel)
-            return InteractiveChannelChat(scope, owner.session, owner, ownerScope, serialWorker, ui, onConversationChanged)
+            return InteractiveChannelChat(
+                scope, session, owner, currentSession, ownerScope, serialWorker, ui, onConversationChanged,
+            )
         }
     }
 }
 
-private fun InteractiveChannelChat.VerifiedInteractiveOwner.canRead(expectedScope: LiveChatScope): Boolean = try {
-    val destination = if (scope == expectedScope) textDestination(expectedScope, expectedScope.channel) else null
-    destination != null && destination.selectedChannel == expectedScope.channel &&
+private fun (() -> LiveChatSession?).matchesSession(expectedSession: LiveChatSession): Boolean = try {
+    this() === expectedSession
+} catch (failure: Exception) {
+    if (failure is InterruptedException) Thread.currentThread().interrupt()
+    false
+}
+
+private fun InteractiveChannelChat.VerifiedInteractiveOwner.canRead(
+    expectedScope: LiveChatScope,
+    expectedSession: LiveChatSession,
+): Boolean = try {
+    val destination = if (session === expectedSession && scope == expectedScope) {
+        textDestination(expectedScope, expectedScope.channel)
+    } else null
+    destination != null && session === expectedSession && destination.selectedChannel == expectedScope.channel &&
         destination.actualSettledChannel != null && destination.access == TextAccess.Allowed
 } catch (failure: Exception) {
     if (failure is InterruptedException) Thread.currentThread().interrupt()
