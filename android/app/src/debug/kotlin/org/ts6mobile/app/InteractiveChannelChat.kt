@@ -126,9 +126,9 @@ internal class InteractiveChannelChat private constructor(
         get() {
             // A rejected UI post withdraws the projection without notifying the UI observer.
             uiDeliveryRejected.value
-            val (current, notice) = synchronized(lock) { projection to revokedSendNotice }
-            return current ?: notice?.takeIf {
-                issuerIsCurrent() && synchronized(lock) { revokedSendNotice === it }
+            val current = synchronized(lock) { projection ?: revokedSendNotice } ?: return null
+            return current.takeIf {
+                issuerIsCurrent() && synchronized(lock) { !retired && (projection ?: revokedSendNotice) === it }
             }
         }
 

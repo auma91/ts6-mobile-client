@@ -62,7 +62,6 @@ class InteractiveChannelChatTest {
             for (stage in IssuerChange.values()) {
                 val owner = TestPort()
                 val active = requireNotNull(admit(owner))
-                val initial = active.conversation
                 val count = conversations.size
                 owner.incoming.addLast("old message")
                 if (stage == IssuerChange.Scheduling) owner.connection.session = newIssuer
@@ -73,11 +72,10 @@ class InteractiveChannelChatTest {
                     worker.runNext()
                     if (stage == IssuerChange.Delivery) owner.connection.session = newIssuer
                     assertEquals(count, conversations.size)
-                    ui.runNext()
                     assertNull(active.conversation)
-                } else {
-                    assertSame(initial, active.conversation)
+                    ui.runNext()
                 }
+                assertNull(active.conversation)
                 assertSame(active.session, owner.session)
                 assertEquals(if (stage == IssuerChange.Delivery) 1 else 0, owner.takes)
                 assertEquals(count, conversations.size)
@@ -671,6 +669,7 @@ class InteractiveChannelChatTest {
                 enableSending(TestPort(owner.connection))
             }
             val replacementProjection = replacement.conversation
+            assertNull(active.conversation)
             ui.runNext()
             assertNull(active.conversation)
             assertEquals(if (sameIssuer) listOf<LiveChatConversation?>(null) else emptyList(), conversations.drop(count))
@@ -683,9 +682,10 @@ class InteractiveChannelChatTest {
         for (replaceIssuer in listOf(false, true)) {
             val owner = TestPort()
             owner.destination = requireNotNull(owner.destination).copy(sendAccess = TextAccess.Allowed)
+            var checksUntilPublication = 0
             var duringLookup: () -> Unit = {}
             val currentSession = {
-                duringLookup()
+                if (checksUntilPublication > 0 && --checksUntilPublication == 0) duringLookup()
                 owner.connection.session
             }
             lateinit var active: InteractiveChannelChat
@@ -693,24 +693,22 @@ class InteractiveChannelChatTest {
                 owner, currentSession, owner.scope.channel, worker, ui, sendEnabled = true,
                 onConversationChanged = { conversations.add(active.conversation) },
             ))
-            val grant = requireNotNull(active.conversation?.requestId)
             val count = conversations.size
-            val incoming = VerifiedRemote("sample message")
-            owner.incoming.addLast(incoming.text)
+            owner.incoming.addLast("sample message")
             assertTrue(active.poll(active.scope))
             worker.runNext()
+            owner.beforeDestination = {
+                owner.beforeDestination = {}
+                // Reenter at publication, after the issuer check that follows authorization.
+                checksUntilPublication = 2
+            }
             var lookedUpAfterDelivery = false
             duringLookup = {
-                val delivered = active.conversation
-                if (delivered != null && delivered.messages == listOf(incoming)) {
-                    duringLookup = {}
-                    lookedUpAfterDelivery = true
-                    assertEquals(grant, delivered.requestId)
-                    if (replaceIssuer) {
-                        owner.connection.session = LiveChatSession()
-                    } else {
-                        active.updateScope(active.scope, rosterChanged = true)
-                    }
+                lookedUpAfterDelivery = true
+                if (replaceIssuer) {
+                    owner.connection.session = LiveChatSession()
+                } else {
+                    active.updateScope(active.scope, rosterChanged = true)
                 }
             }
             ui.runNext()
@@ -725,6 +723,84 @@ class InteractiveChannelChatTest {
                 assertFalse(active.onEvent(Stop(active.scope)))
             }
         }
+    }
+
+    @Test
+    fun replacementBetweenInvalidationAndPullCannotDiscloseTextOrGrant() {
+        val owner = port
+        owner.destination = requireNotNull(owner.destination).copy(sendAccess = TextAccess.Allowed)
+        val replacementIssuer = LiveChatSession()
+        var replaceOnInvalidation = false
+        lateinit var active: InteractiveChannelChat
+        active = requireNotNull(InteractiveChannelChat.admit(
+            owner, { owner.connection.session }, owner.scope.channel, worker, ui, sendEnabled = true,
+            onConversationChanged = {
+                if (replaceOnInvalidation) owner.connection.session = replacementIssuer
+                conversations.add(active.conversation)
+            },
+        ))
+        poll("visible sample", active)
+        val visible = requireNotNull(conversations.single())
+        val grant = grant(active)
+        assertSame(owner.session, visible.session)
+        assertEquals(listOf(VerifiedRemote("visible sample")), visible.messages)
+        assertEquals(grant.requestId, visible.requestId)
+
+        owner.incoming.addLast("queued sample")
+        assertTrue(active.poll(active.scope))
+        worker.runNext()
+        assertSame(owner.session, owner.connection.session)
+        replaceOnInvalidation = true
+        ui.runNext()
+
+        assertSame(replacementIssuer, owner.connection.session)
+        assertEquals(listOf(visible, null), conversations)
+        assertNull(active.conversation)
+        assertFalse(active.onEvent(grant))
+        assertTrue(owner.sent.isEmpty())
+        val replacement = requireNotNull(admit(TestPort(owner.connection)))
+        assertSame(replacementIssuer, replacement.conversation?.session)
+        assertEquals(emptyList<LiveChatMessage>(), replacement.conversation?.messages)
+    }
+
+    @Test
+    fun pullFailsClosedOnLookupExceptionsAndReentrantRevocationWithoutConsumingStop() {
+        port.destination = requireNotNull(port.destination).copy(sendAccess = TextAccess.Allowed)
+        var beforeLookup: () -> Unit = {}
+        val currentSession = {
+            beforeLookup()
+            port.connection.session
+        }
+        val active = requireNotNull(InteractiveChannelChat.admit(
+            port, currentSession, port.scope.channel, worker, ui, sendEnabled = true,
+            onConversationChanged = {},
+        ))
+        poll("same-session sample", active)
+        val visible = requireNotNull(active.conversation)
+        assertEquals(listOf(VerifiedRemote("same-session sample")), visible.messages)
+        val grant = grant(active)
+
+        beforeLookup = { error("synthetic lookup failure") }
+        assertNull(active.conversation)
+        beforeLookup = { throw InterruptedException() }
+        try {
+            assertNull(active.conversation)
+            assertTrue(Thread.currentThread().isInterrupted)
+        } finally {
+            Thread.interrupted()
+        }
+        beforeLookup = {}
+        assertSame(visible, active.conversation)
+
+        beforeLookup = {
+            beforeLookup = {}
+            active.updateScope(active.scope, rosterChanged = true)
+        }
+        assertNull(active.conversation)
+        assertFalse(active.onEvent(grant))
+        assertFalse(active.poll(active.scope))
+        assertTrue(active.onEvent(Stop(active.scope)))
+        assertFalse(active.onEvent(Stop(active.scope)))
     }
 
     @Test
