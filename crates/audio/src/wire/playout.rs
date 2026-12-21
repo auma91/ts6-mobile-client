@@ -208,6 +208,8 @@ struct Speaker {
     mapped: MappedSpeaker,
     timeline: Timeline,
     last_decoded: Option<u16>,
+    // None until a packet is queued for this speaker on the current binding.
+    gain: Option<SpeakerGain>,
 }
 
 impl Speaker {
@@ -224,6 +226,9 @@ impl Speaker {
     }
 
     fn prepare_tick(&mut self, tick_ms: u64, decoder: &mut impl Decoder, mixer: &mut Mixer) {
+        let Some(gain) = self.gain else {
+            return;
+        };
         let Some(offset) = self
             .timeline
             .schedule
@@ -268,7 +273,7 @@ impl Speaker {
             self.reset_decoder(decoder);
             return;
         }
-        mixer.set_gain(member.0, SpeakerGain::UNITY);
+        mixer.set_gain(member.0, gain);
         // Encoded admission already applied the jitter delay and deadline.
         // Seed a new PCM playhead at this aligned tick, without a second delay.
         let admission = mixer.push(
@@ -350,7 +355,36 @@ impl<D: Decoder> Playout<D> {
         for speaker in &mut self.speakers {
             speaker.clear(&mut self.decoder, &mut self.mixer);
             speaker.timeline.retire_schedule(now_ms);
+            speaker.gain = None;
         }
+    }
+
+    /// Set gain for an exact speaker already admitted on the active binding.
+    /// The target and route must be the ones observed when the intent was made.
+    pub fn set_gain(
+        &mut self,
+        target: MappedSpeaker,
+        route: NonZeroU64,
+        gain: SpeakerGain,
+    ) -> bool {
+        if self.blocked || self.binding != Some((target.scope, route)) {
+            return false;
+        }
+        let Some(current) = self
+            .speakers
+            .iter_mut()
+            .find(|speaker| speaker.mapped == target)
+            .and_then(|speaker| speaker.gain.as_mut())
+        else {
+            return false;
+        };
+        *current = gain;
+        // Apply to existing PCM history too, including the next concealed frame.
+        // Leave PCM registration to the first successful decode.
+        if self.mixer.stats(target.member.0).is_some() {
+            self.mixer.set_gain(target.member.0, gain);
+        }
+        true
     }
 
     pub fn receive(
@@ -406,6 +440,7 @@ impl<D: Decoder> Playout<D> {
                 mapped,
                 timeline: Timeline::new(burst),
                 last_decoded: None,
+                gain: None,
             });
             self.speakers.last_mut().expect("speaker registered above")
         };
@@ -426,6 +461,9 @@ impl<D: Decoder> Playout<D> {
         if result == Err(Error::AmbiguousBurst) {
             speaker.clear(&mut self.decoder, &mut self.mixer);
             speaker.timeline.invalid = true;
+        }
+        if result == Ok(PacketAdmission::Queued) {
+            speaker.gain.get_or_insert(SpeakerGain::UNITY);
         }
         result
     }

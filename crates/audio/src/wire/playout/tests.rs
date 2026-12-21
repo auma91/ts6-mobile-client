@@ -60,6 +60,10 @@ impl Source {
         }
     }
 
+    fn mapped(self) -> MappedSpeaker {
+        mapping(self.scope, NonZeroU16::new(self.slot).unwrap(), self.member)
+    }
+
     fn input(
         self,
         playout: &mut Playout<SyntheticDecoder>,
@@ -378,6 +382,63 @@ fn stalls_drop_encoded_backlog_and_decode_failure_has_no_pcm() {
 }
 
 #[test]
+fn encoded_playout_applies_gain_to_one_speaker_across_frames_and_concealment() {
+    let mut fixture = Fixture::new();
+    fixture.replace(2, &[member(100, 10), member(200, 10), member(300, 10)]);
+    let room = Room::current(&fixture.control, &mut fixture.roster, fixture.local).unwrap();
+    let mut playout = Playout::new(SyntheticDecoder::default());
+    let first = Source::new(&room, 200, 1, 10);
+    let second = Source {
+        member: 300,
+        slot: 0x1235,
+        ..first
+    };
+    playout.sync(Some(&room), first.route, 0).unwrap();
+    let half = SpeakerGain::from_percent(50).unwrap();
+    assert!(!playout.set_gain(first.mapped(), first.route, half));
+    for sequence in [10, 11, 13] {
+        assert_eq!(
+            first.input(&mut playout, &room, sequence, Some(80), 0),
+            Ok(PacketAdmission::Queued)
+        );
+    }
+    assert!(playout.set_gain(first.mapped(), first.route, half));
+    assert!(!playout.set_gain(second.mapped(), second.route, SpeakerGain::MUTED));
+    for sequence in 10..=13 {
+        assert_eq!(
+            second.input(&mut playout, &room, sequence, Some(30), 0),
+            Ok(PacketAdmission::Queued)
+        );
+    }
+    let wrong_slot = Source {
+        slot: second.slot,
+        ..first
+    };
+    assert!(!playout.set_gain(wrong_slot.mapped(), first.route, SpeakerGain::MUTED));
+    mix(&mut playout, &room, 40, 70);
+    mix(&mut playout, &room, 60, 70);
+
+    assert!(playout.set_gain(first.mapped(), first.route, SpeakerGain::MUTED));
+    mix(&mut playout, &room, 80, 30);
+    let boosted = SpeakerGain::from_percent(150).unwrap();
+    assert!(playout.set_gain(first.mapped(), first.route, boosted));
+    mix(&mut playout, &room, 100, 150);
+
+    let next_burst = Source {
+        burst: Burst {
+            generation: id(2),
+            first_sequence: 50,
+        },
+        ..first
+    };
+    assert_eq!(
+        next_burst.input(&mut playout, &room, 50, Some(80), 101),
+        Ok(PacketAdmission::Queued)
+    );
+    mix(&mut playout, &room, 160, 120);
+}
+
+#[test]
 fn scope_route_and_deafen_revoke_queued_audio_and_slot_reuse() {
     let mut fixture = Fixture::new();
     let mut playout = Playout::new(SyntheticDecoder::default());
@@ -393,7 +454,9 @@ fn scope_route_and_deafen_revoke_queued_audio_and_slot_reuse() {
             source.input(&mut playout, &room, 11, Some(99), 1),
             Ok(PacketAdmission::Queued)
         );
-        mix(&mut playout, &room, 40, 20);
+        let half = SpeakerGain::from_percent(50).unwrap();
+        assert!(playout.set_gain(source.mapped(), source.route, half));
+        mix(&mut playout, &room, 40, 10);
         source
     };
     fixture.replace(2, &[member(100, 10), member(300, 10)]);
@@ -418,7 +481,14 @@ fn scope_route_and_deafen_revoke_queued_audio_and_slot_reuse() {
             replacement.input(&mut playout, &room, 10, Some(30), 62),
             Ok(PacketAdmission::Queued)
         );
+        assert!(!playout.set_gain(old.mapped(), old.route, SpeakerGain::MUTED));
+        let stale_scope = Source {
+            scope: old.scope,
+            ..replacement
+        };
+        assert!(!playout.set_gain(stale_scope.mapped(), replacement.route, SpeakerGain::MUTED));
         mix(&mut playout, &room, 121, 30);
+        assert!(playout.set_gain(replacement.mapped(), replacement.route, SpeakerGain::MUTED));
         assert_eq!(
             replacement.input(&mut playout, &room, 11, Some(99), 122),
             Ok(PacketAdmission::Queued)
@@ -437,10 +507,12 @@ fn scope_route_and_deafen_revoke_queued_audio_and_slot_reuse() {
             new_route.input(&mut playout, &room, 10, Some(99), 144),
             Ok(PacketAdmission::Late)
         );
+        assert!(!playout.set_gain(new_route.mapped(), new_route.route, SpeakerGain::MUTED));
         assert_eq!(
             new_route.input(&mut playout, &room, 12, Some(40), 144),
             Ok(PacketAdmission::Queued)
         );
+        assert!(!playout.set_gain(replacement.mapped(), replacement.route, SpeakerGain::MUTED));
         mix(&mut playout, &room, 203, 40);
         assert_eq!(
             new_route.input(&mut playout, &room, 13, Some(99), 204),
@@ -460,6 +532,7 @@ fn scope_route_and_deafen_revoke_queued_audio_and_slot_reuse() {
     ));
     writer.stop();
     playout.sync(None, replacement.route, 205).unwrap();
+    assert!(!playout.set_gain(replacement.mapped(), replacement.route, SpeakerGain::MUTED));
     assert_eq!(callback.render(&mut output), 0);
     assert_eq!(output, [0; 3]);
     fixture.command(2, Intent::Deafen(false));
@@ -525,6 +598,7 @@ fn simultaneous_speakers_mix_and_conflicting_slot_evidence_retires_the_binding()
         first.input(&mut playout, &room, 12, Some(20), 42),
         Err(Error::SlotConflict)
     );
+    assert!(!playout.set_gain(first.mapped(), first.route, SpeakerGain::MUTED));
     mix(&mut playout, &room, 60, 0);
     assert_eq!(
         playout.decoder.calls,
