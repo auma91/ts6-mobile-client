@@ -97,6 +97,9 @@ internal class InteractiveChannelChat private constructor(
     private var currentSessionLookup: (() -> LiveChatSession?)? = currentSession
     private var nextRequestId = if (sendEnabled) LiveChatRequestId(1) else null
     private var sendDenied = false
+    private var sendAccessRevision = 0L
+    // Apply worker observations immediately and publish them on the UI thread.
+    private var sendAccessChanged = false
     private var projection: LiveChatConversation? = LiveChatConversation(
         scope, owner.channelName, owner.localName, owner.remoteName,
         requestId = nextRequestId,
@@ -146,7 +149,7 @@ internal class InteractiveChannelChat private constructor(
             if (current.requestId != requestId) return null
             (activeOwner ?: return null) to current
         }
-        if (readableDestination(owner) == null) return null
+        if (readableDestinationOnUi(owner) == null) return null
         return synchronized(lock) { draft.text.takeIf { failedDraft === draft } }
     }
 
@@ -166,7 +169,7 @@ internal class InteractiveChannelChat private constructor(
             if (projection?.requestId != event.requestId) return false
             activeOwner as? VerifiedInteractiveSender ?: return false
         }
-        if (readableDestination(sender)?.sendAccess != TextAccess.Allowed) return false
+        if (readableDestinationOnUi(sender)?.sendAccess != TextAccess.Allowed) return false
         val send = synchronized(lock) {
             val current = projection ?: return false
             if (activeOwner !== sender || current.requestId != event.requestId) return false
@@ -180,7 +183,7 @@ internal class InteractiveChannelChat private constructor(
 
         // The observer may stop or revoke the admission, or the owner's route may have changed.
         if (!synchronized(lock) { isCurrentLocked(send) }) return false
-        val destination = readableDestination(sender)
+        val destination = readableDestinationOnUi(sender)
         if (destination?.sendAccess != TextAccess.Allowed) {
             synchronized(lock) {
                 if (!isCurrentLocked(send)) return false
@@ -219,27 +222,27 @@ internal class InteractiveChannelChat private constructor(
             close()
             return
         }
-        val (owner, send) = synchronized(lock) { activeOwner to pendingSend }
-        val destination = if (rosterChanged) null else owner?.let(::readableDestination)
-        val revoke = rosterChanged || (owner != null && destination == null)
+        val owner = synchronized(lock) { activeOwner }
+        val revoke = rosterChanged || (owner != null && readableDestination(owner) == null)
         val changed = synchronized(lock) {
-            when {
-                revoke || clearPending -> revokeLocked()
-                destination != null -> updateSendAccessLocked(destination.sendAccess, send)
-                else -> false
-            }
+            (revoke || clearPending) && revokeLocked()
         }
-        if (changed) publish()
+        publish(changed)
     }
 
-    private fun updateSendAccessLocked(access: TextAccess, send: Work.Send?): Boolean {
+    private fun updateSendAccessLocked(access: TextAccess): Boolean {
         val current = projection ?: return false
-        sendDenied = access != TextAccess.Allowed
-        if (sendDenied && send != null && pendingSend === send && !send.dispatched) {
+        val denied = access != TextAccess.Allowed
+        if (denied != sendDenied) {
+            sendDenied = denied
+            sendAccessRevision++
+        }
+        val send = pendingSend
+        if (sendDenied && send != null && !send.dispatched) {
             finishSendLocked(send, LiveChatSendStatus.Failed)
             return true
         }
-        if (pendingSend != null) return false
+        if (send != null) return false
         // Retire an unused grant once and withhold its successor until regrant.
         val offered = current.requestId
         if (sendDenied && offered != null) nextRequestId = offered.next()
@@ -268,10 +271,27 @@ internal class InteractiveChannelChat private constructor(
 
     private fun issuerIsCurrent(): Boolean = sessionLookup()?.matchesSession(session) == true
 
+    private fun readableDestinationOnUi(owner: VerifiedInteractiveOwner): TextDestination? {
+        val destination = readableDestination(owner) ?: return null
+        publish(changed = false)
+        return destination.takeIf { issuerIsCurrent() && owner.scope == ownerScope }
+    }
+
     private fun readableDestination(owner: VerifiedInteractiveOwner): TextDestination? {
+        val revision = synchronized(lock) {
+            if (activeOwner !== owner) return null
+            sendAccessRevision
+        }
         if (!issuerIsCurrent()) return null
         val destination = owner.readableDestination(ownerScope, session) ?: return null
-        return destination.takeIf { issuerIsCurrent() }
+        if (!issuerIsCurrent()) return null
+        return synchronized(lock) {
+            if (activeOwner !== owner) return null
+            // A reentrant or concurrent observation can supersede this send evidence.
+            if (revision != sendAccessRevision) return@synchronized destination.copy(sendAccess = TextAccess.Unknown)
+            sendAccessChanged = updateSendAccessLocked(destination.sendAccess) || sendAccessChanged
+            destination
+        }
     }
 
     private fun revokeLocked(failedWork: Work? = null): Boolean {
@@ -282,6 +302,7 @@ internal class InteractiveChannelChat private constructor(
         pendingSend = failedWork as? Work.Send
         failedDraft = null
         clearPending = false
+        sendAccessChanged = false
         return changed
     }
 
@@ -311,9 +332,12 @@ internal class InteractiveChannelChat private constructor(
             return
         }
         val allowed = destination.sendAccess == TextAccess.Allowed
-        synchronized(lock) {
-            if (!isCurrentLocked(work)) return
-            work.dispatched = allowed
+        val current = synchronized(lock) {
+            isCurrentLocked(work).also { if (it) work.dispatched = allowed }
+        }
+        if (!current) {
+            post(work) { false }
+            return
         }
         val status = if (allowed) {
             try {
@@ -360,23 +384,27 @@ internal class InteractiveChannelChat private constructor(
     }
 
     private fun post(work: Work, applyLocked: () -> Boolean) {
-        if (!synchronized(lock) { isCurrentLocked(work) }) return
+        if (!synchronized(lock) { isCurrentLocked(work) || sendAccessChanged }) return
         try {
             ui.execute {
                 val deliveringOwner = synchronized(lock) {
-                    if (!isCurrentLocked(work)) return@execute
+                    if (!isCurrentLocked(work) && !sendAccessChanged) return@execute
                     activeOwner
                 }
                 val authorized = deliveringOwner?.let(::readableDestination) != null
                 val changed = synchronized(lock) {
-                    if (!isCurrentLocked(work)) return@execute
-                    if (authorized) applyLocked() else revokeLocked()
+                    if (!isCurrentLocked(work) && !sendAccessChanged) return@execute
+                    when {
+                        !authorized -> revokeLocked()
+                        isCurrentLocked(work) -> applyLocked()
+                        else -> false
+                    }
                 }
-                if (changed) publish()
+                publish(changed)
             }
         } catch (_: RejectedExecutionException) {
             synchronized(lock) {
-                if (!isCurrentLocked(work)) return
+                if (!isCurrentLocked(work) && !sendAccessChanged) return
                 // Fence even a callback retained by the executor. Only the UI may publish the clear.
                 clearPending = revokeLocked()
             }
@@ -413,9 +441,14 @@ internal class InteractiveChannelChat private constructor(
         return Collections.unmodifiableList(updated)
     }
 
-    private fun publish() {
+    private fun publish(changed: Boolean = true) {
+        val current = synchronized(lock) {
+            if (!changed && !sendAccessChanged) return
+            sendAccessChanged = false
+            projection
+        }
         try {
-            onConversationChanged(conversation)
+            onConversationChanged(current)
         } catch (failure: Exception) {
             // Observer failures cannot interrupt dispatch or the owner's Stop acknowledgement.
             if (failure is InterruptedException) Thread.currentThread().interrupt()
@@ -487,7 +520,7 @@ private fun InteractiveChannelChat.VerifiedInteractiveOwner.readableDestination(
         textDestination(expectedScope, expectedScope.channel)
     } else null
     destination?.takeIf {
-        session === expectedSession && it.selectedChannel == expectedScope.channel &&
+        session === expectedSession && scope == expectedScope && it.selectedChannel == expectedScope.channel &&
             it.actualSettledChannel != null && it.readAccess == TextAccess.Allowed
     }
 } catch (failure: Exception) {

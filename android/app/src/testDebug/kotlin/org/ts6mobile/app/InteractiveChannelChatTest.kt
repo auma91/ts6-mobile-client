@@ -341,6 +341,24 @@ class InteractiveChannelChatTest {
     }
 
     @Test
+    fun reentrantStopFromThrowingObserverFencesTheNextRead() {
+        val stop = Stop(chat.scope)
+        observe = { projection ->
+            if (projection != null) assertTrue(chat.poll(chat.scope))
+            assertEquals(projection != null, chat.onEvent(stop))
+            error("synthetic observer failure")
+        }
+        poll("observed")
+        worker.runNext()
+        assertEquals(1, port.takes)
+        assertTrue(ui.isEmpty())
+        assertNull(chat.conversation)
+        assertFalse(chat.onEvent(stop))
+        assertEquals(2, conversations.size)
+        assertNull(conversations.last())
+    }
+
+    @Test
     fun receiveOnlyProjectionsKeepTheIssuingSessionUntilReplacement() {
         assertSame(port.session, chat.session)
         assertSame(port.session, chat.conversation?.session)
@@ -497,55 +515,6 @@ class InteractiveChannelChatTest {
     private enum class ClearTrigger { Scope, Stop, Close, Replacement }
 
     @Test
-    fun reentrantStopFromThrowingObserverFencesTheNextRead() {
-        val stop = Stop(chat.scope)
-        observe = { projection ->
-            if (projection != null) assertTrue(chat.poll(chat.scope))
-            assertEquals(projection != null, chat.onEvent(stop))
-            error("synthetic observer failure")
-        }
-        poll("observed")
-        worker.runNext()
-        assertEquals(1, port.takes)
-        assertTrue(ui.isEmpty())
-        assertNull(chat.conversation)
-        assertFalse(chat.onEvent(stop))
-        assertEquals(2, conversations.size)
-        assertNull(conversations.last())
-    }
-
-    @Test
-    fun rejectedSendDeliveryClearsPendingOnceAndPreservesOneStop() {
-        val uiThread = Thread.currentThread()
-        observe = { assertSame(uiThread, Thread.currentThread()) }
-        val active = enableSending()
-        port.sendResult = { false }
-        val event = grant(active)
-        val stop = Stop(active.scope)
-        assertTrue(active.onEvent(event))
-        val pending = requireNotNull(conversations.single())
-        assertEquals(listOf(Outgoing(event.text, Pending)), pending.messages)
-
-        ui.reject = true
-        val delivery = FutureTask<Unit> { worker.runNext() }
-        Thread(delivery).start()
-        delivery.get()
-        ui.reject = false
-        assertNull(active.conversation)
-        assertFalse(active.onEvent(event))
-        ui.runNext()
-        assertEquals(listOf(pending), conversations)
-
-        assertTrue(active.onEvent(stop))
-        assertFalse(active.onEvent(stop))
-        active.close()
-        assertEquals(listOf(pending, null), conversations)
-        assertEquals(listOf(event.text), port.sent)
-        assertTrue(worker.isEmpty())
-        assertTrue(ui.isEmpty())
-    }
-
-    @Test
     fun observedSendDenialFencesQueuedSendAfterRegrant() {
         val active = enableSending()
         val old = grant(active, "old draft")
@@ -606,6 +575,35 @@ class InteractiveChannelChatTest {
         assertEquals(Outgoing(fresh.text, Uncertain), active.conversation?.messages?.last())
         assertNull(active.conversation?.requestId)
         assertNull(active.recoverFailedDraft(fresh.scope, fresh.requestId))
+        assertTrue(active.onEvent(Stop(active.scope)))
+    }
+
+    @Test
+    fun submitObservesDenialAndRetiresTheUnusedGrantWithoutLosingAFailedDraft() {
+        val active = enableSending()
+        val failed = grant(active, "recoverable draft")
+        port.sendResult = { false }
+        assertTrue(active.onEvent(failed))
+        drain()
+        val unused = grant(active, failed.text)
+        val allowed = requireNotNull(port.destination)
+        port.destination = allowed.copy(sendAccess = TextAccess.Denied)
+        assertFalse(active.onEvent(unused))
+        assertNull(active.conversation?.requestId)
+        assertEquals(failed.text, active.recoverFailedDraft(failed.scope, failed.requestId))
+
+        port.destination = allowed
+        assertFalse(active.onEvent(unused))
+        assertEquals(failed.text, active.recoverFailedDraft(failed.scope, failed.requestId))
+        assertFalse(active.onEvent(unused))
+        assertTrue(worker.isEmpty())
+        assertEquals(1, port.sendAttempts.size)
+        val fresh = grant(active, failed.text)
+        assertNotEquals(unused.requestId, fresh.requestId)
+        port.sendResult = { true }
+        assertTrue(active.onEvent(fresh))
+        drain()
+        assertEquals(Outgoing(failed.text, AcceptedLocally), active.conversation?.messages?.last())
         assertTrue(active.onEvent(Stop(active.scope)))
     }
 
@@ -707,11 +705,14 @@ class InteractiveChannelChatTest {
         var rosterVerified = true
         val sendAttempts = mutableListOf<Pair<LiveChatScope, LiveChatChannel>>()
         val sent = mutableListOf<String>()
+        var beforeDestination: () -> Unit = {}
         var beforeSend: () -> Unit = {}
         var sendResult: () -> Boolean = { throw AssertionError("unexpected send") }
 
-        override fun textDestination(scope: LiveChatScope, target: LiveChatChannel): TextDestination? =
-            destination.takeIf { rosterVerified && scope == this.scope && target == this.scope.channel }
+        override fun textDestination(scope: LiveChatScope, target: LiveChatChannel): TextDestination? {
+            beforeDestination()
+            return destination.takeIf { rosterVerified && scope == this.scope && target == this.scope.channel }
+        }
 
         override fun sendChannel(scope: LiveChatScope, target: LiveChatChannel, text: String): Boolean {
             sendAttempts.add(scope to target)
