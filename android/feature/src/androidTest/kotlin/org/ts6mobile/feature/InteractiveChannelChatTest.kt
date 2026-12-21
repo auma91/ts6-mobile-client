@@ -8,7 +8,6 @@ import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -18,6 +17,7 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -26,39 +26,12 @@ class InteractiveChannelChatTest {
     val compose = createComposeRule()
 
     @Test
-    fun replacementGrantKeepsDraftAndDeclinesOlderProjection() {
-        val initial = projection()
-        val state = mutableStateOf(initial)
-        val events = mutableListOf<LiveChannelChatEvent>()
-        show(state, events)
-
-        field().performTextInput("Text for first grant")
-        send().assertIsEnabled()
-        val replacement = projection(grant = secondRequest)
-        update(state, replacement.copy(textDestination = replacement.textDestination.copy(
-            sendAccess = LiveChatTextAccess.Denied,
-        )))
-        field().assertDoesNotExist()
-        update(state, initial)
-        field().assertDoesNotExist()
-        update(state, replacement)
-        field().assertTextContains("Text for first grant")
-        send().assertIsEnabled()
-        update(state, initial)
-        field().assertDoesNotExist()
-        update(state, replacement)
-        field().assertTextContains("Text for first grant")
-        send().assertIsEnabled()
-        assertEquals(emptyList<LiveChannelChatEvent>(), compose.runOnIdle { events.toList() })
-    }
-
-    @Test
     fun textWorksWithoutMicOrCallAndSelectionLeavesCallUnchanged() {
         val reply = LiveChatMessage.VerifiedRemote("Text without microphone access")
         val initial = projection(messages = listOf(reply)).copy(activeCall = null)
         val state = mutableStateOf(initial)
-        val events = mutableListOf<LiveChannelChatEvent>()
-        show(state, events)
+        val sends = mutableListOf<Pair<LiveChatSession, LiveChannelChatEvent.Send>>()
+        show(state, sends)
 
         transcriptText(reply.text)
         compose.onNodeWithText("Mic muted").assertDoesNotExist()
@@ -78,10 +51,10 @@ class InteractiveChannelChatTest {
         compose.onNodeWithText("Join muted").assertDoesNotExist()
         transcript().assertDoesNotExist()
         field().assertDoesNotExist()
-        assertEquals(listOf(sent), compose.runOnIdle { events.toList() })
+        assertEquals(listOf(session to sent), compose.runOnIdle { sends.toList() })
 
         val allowed = projection(at = otherRoom, messages = listOf(reply)).copy(activeCall = call)
-        val receiveOnly = allowed.copy(textDestination = allowed.textDestination.copy(
+        val receiveOnly = allowed.copy(textDestination = checkNotNull(allowed.textDestination).copy(
             sendAccess = LiveChatTextAccess.MembershipRequired,
         ))
         update(state, receiveOnly)
@@ -98,54 +71,66 @@ class InteractiveChannelChatTest {
         compose.onNodeWithText("Mic muted").assertDoesNotExist()
         transcriptText(reply.text)
         field().assertIsDisplayed()
-        assertEquals(listOf(sent), compose.runOnIdle { events.toList() })
+        assertEquals(listOf(session to sent), compose.runOnIdle { sends.toList() })
     }
 
     @Test
-    fun stopCancelsImmediatelyAndWorksWithoutGrantOrTranscript() {
-        val messages = listOf(LiveChatMessage.VerifiedRemote("Private transcript"))
-        val state = mutableStateOf(projection(messages = messages))
-        val events = mutableListOf<LiveChannelChatEvent>()
-        show(state, events)
+    fun retainedSendAndStopCannotTargetReplacementBeforeRecomposition() {
+        val state = mutableStateOf(projection())
+        val sends = mutableListOf<Pair<LiveChatSession, LiveChannelChatEvent.Send>>()
+        val stops = mutableListOf<LiveChatSession>()
+        show(state, sends, onStop = { stops.add(it) })
 
-        field().performTextInput("Discard on stop")
-        transcriptText("Private transcript")
-        val lateSend = send().assertIsEnabled().clickAction()
+        field().performTextInput("Previous draft")
+        val oldSend = send().assertIsEnabled().clickAction()
+        val oldStop = stop().clickAction()
+        val replacement = LiveChatSession()
+        compose.runOnIdle {
+            state.value = projection(session = replacement) // Same scope and request numbers.
+            oldSend()
+            oldStop()
+            assertTrue(sends.isEmpty())
+            assertTrue(stops.isEmpty())
+        }
+
+        send().assertIsNotEnabled()
+        field().performTextInput("Replacement draft")
+        send().performClick()
+        stop().performClick()
+        val sent = LiveChannelChatEvent.Send(scope, firstRequest, "Replacement draft")
+        assertEquals(listOf(replacement to sent), compose.runOnIdle { sends.toList() })
+        assertEquals(listOf(replacement), compose.runOnIdle { stops.toList() })
+    }
+
+    @Test
+    fun mutedSessionCanStopOnceDuringMembershipDenialWithoutTextAdmission() {
+        val otherRoom = LiveChatScope(LiveChatEpoch(2), LiveChatChannel(8))
+        val blocked = projection(at = otherRoom)
+            .withAccess(LiveChatTextAccess.MembershipRequired)
+            .copy(admittedScope = null, conversation = null)
+        val state = mutableStateOf(blocked)
+        val sends = mutableListOf<Pair<LiveChatSession, LiveChannelChatEvent.Send>>()
+        val stops = mutableListOf<LiveChatSession>()
+        show(state, sends, onStop = { stops.add(it) })
+
+        compose.onNodeWithText("To send here, you need to choose to switch to this room on the server.").assertIsDisplayed()
+        compose.onNodeWithText("Mic muted").assertIsDisplayed()
+        field().assertDoesNotExist()
+        stop().assertIsDisplayed().assertIsEnabled()
+
+        update(state, blocked.copy(textDestination = null))
+        compose.onNodeWithText("Mic muted").assertIsDisplayed()
+        field().assertDoesNotExist()
+        stop().assertIsDisplayed().assertIsEnabled()
+
+        update(state, blocked)
         val stopCurrent = stop().clickAction()
         compose.runOnIdle {
             stopCurrent()
-            lateSend()
             stopCurrent()
         }
-        assertEquals(listOf(LiveChannelChatEvent.Stop(scope)), compose.runOnIdle { events.toList() })
-        assertStoppedContentHidden()
-        update(state, projection(grant = secondRequest, messages = messages))
-        assertStoppedContentHidden()
-
-        val withoutGrant = scope.copy(epoch = LiveChatEpoch(2))
-        val undisclosed = scope.copy(epoch = LiveChatEpoch(3))
-        val nextSession = LiveChatSession()
-        update(state, projection(at = withoutGrant, grant = null, session = nextSession))
-        field().assertDoesNotExist()
-        update(state, projection(at = withoutGrant, session = nextSession))
-        send().assertIsNotEnabled()
-        update(state, projection(at = withoutGrant, grant = null, session = nextSession))
-        stop().assertIsDisplayed().assertIsEnabled().performClick()
-        update(state, projection(at = undisclosed, session = LiveChatSession()).copy(conversation = null))
-        field().assertDoesNotExist()
-        stop().assertIsDisplayed().assertIsEnabled().performClick()
-
-        assertEquals(
-            listOf(scope, withoutGrant, undisclosed).map { LiveChannelChatEvent.Stop(it) },
-            compose.runOnIdle { events.toList() },
-        )
-    }
-
-    private fun assertStoppedContentHidden() {
-        field().assertDoesNotExist()
-        transcript().assertDoesNotExist()
-        compose.onNodeWithText("Atrium").assertDoesNotExist()
-        stop().assertIsDisplayed().assertIsEnabled()
+        assertEquals(listOf(session), compose.runOnIdle { stops.toList() })
+        assertTrue(compose.runOnIdle { sends.isEmpty() })
     }
 
     private fun transcriptText(text: String) {
@@ -157,9 +142,11 @@ class InteractiveChannelChatTest {
 
     private fun show(
         state: MutableState<Projection>,
-        events: MutableList<LiveChannelChatEvent>,
+        sends: MutableList<Pair<LiveChatSession, LiveChannelChatEvent.Send>>,
         queued: Boolean = true,
-        recoverFailedDraft: (LiveChatScope, LiveChatRequestId) -> String? = { _, _ -> null },
+        currentSession: () -> LiveChatSession? = { state.value.session },
+        onStop: (LiveChatSession) -> Unit = {},
+        recoverFailedDraft: (LiveChatSession, LiveChatScope, LiveChatRequestId) -> String? = { _, _, _ -> null },
     ) {
         compose.setContent {
             val projection = state.value
@@ -167,12 +154,14 @@ class InteractiveChannelChatTest {
                 conversation = projection.conversation,
                 admittedScope = projection.admittedScope,
                 session = projection.session,
+                currentSession = currentSession,
                 textDestination = projection.textDestination,
                 activeCall = projection.activeCall,
-                onEvent = {
-                    events.add(it)
+                onSend = { issuer, event ->
+                    sends.add(issuer to event)
                     queued
                 },
+                onStop = onStop,
                 recoverFailedDraft = recoverFailedDraft,
             )
         }
@@ -193,18 +182,17 @@ class InteractiveChannelChatTest {
         val session: LiveChatSession?,
         val admittedScope: LiveChatScope?,
         val conversation: LiveChatConversation?,
-        val textDestination: LiveChatTextDestination,
+        val textDestination: LiveChatTextDestination?,
         val activeCall: LiveChatCall?,
     ) {
         fun withAccess(access: LiveChatTextAccess) = copy(
-            textDestination = textDestination.copy(readAccess = access, sendAccess = access),
+            textDestination = checkNotNull(textDestination).copy(readAccess = access, sendAccess = access),
         )
     }
 
     private val session = LiveChatSession()
     private val scope = LiveChatScope(LiveChatEpoch(1), LiveChatChannel(3))
     private val firstRequest = LiveChatRequestId(7)
-    private val secondRequest = LiveChatRequestId(8)
 
     private fun projection(
         at: LiveChatScope = scope,

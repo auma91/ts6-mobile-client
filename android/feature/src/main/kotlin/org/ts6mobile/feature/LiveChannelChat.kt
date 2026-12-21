@@ -106,24 +106,29 @@ fun LiveChannelChat(
 
 /**
  * Shows the owner's interactive projection. Pass null for [session] on disconnect and use a
- * fresh identity on reconnect. A true send result means the owner queued it. Publish an updated
- * projection when the outcome changes. [recoverFailedDraft] is nonblocking and returns the exact
- * submitted text only for the current admission's last definitely failed queued request.
+ * fresh identity on reconnect. [currentSession] reads the owner directly, including between
+ * compositions. Each consumer must compare the supplied issuer with the current session by
+ * reference before acting. [onSend] returns true when the owner queues the request. Publish an
+ * updated projection when the outcome changes. [onStop] stops the connection independently of
+ * text admission. [recoverFailedDraft] is nonblocking and returns the exact submitted text for
+ * the current admission's last definitely failed queued request.
  */
 @Composable
 fun InteractiveChannelChat(
     conversation: LiveChatConversation?,
     admittedScope: LiveChatScope?,
     session: LiveChatSession?,
+    currentSession: () -> LiveChatSession?,
     textDestination: LiveChatTextDestination?,
     activeCall: LiveChatCall?,
-    onEvent: (LiveChannelChatEvent) -> Boolean,
-    recoverFailedDraft: (LiveChatScope, LiveChatRequestId) -> String?,
+    onSend: (LiveChatSession, LiveChannelChatEvent.Send) -> Boolean,
+    onStop: (LiveChatSession) -> Unit,
+    recoverFailedDraft: (LiveChatSession, LiveChatScope, LiveChatRequestId) -> String?,
     modifier: Modifier = Modifier,
     dark: Boolean = isSystemInDarkTheme(),
 ) {
     val chat = rememberInteractiveChat(
-        conversation, admittedScope, session, textDestination, onEvent, recoverFailedDraft,
+        conversation, admittedScope, session, currentSession, textDestination, onSend, onStop, recoverFailedDraft,
     ) ?: return
     ClientTheme(dark) {
         Surface(modifier, color = LocalPalette.current.canvas, contentColor = LocalPalette.current.ink) {
@@ -159,9 +164,11 @@ internal fun rememberInteractiveChat(
     conversation: LiveChatConversation?,
     admittedScope: LiveChatScope?,
     session: LiveChatSession?,
+    currentSession: () -> LiveChatSession?,
     textDestination: LiveChatTextDestination?,
-    onEvent: (LiveChannelChatEvent) -> Boolean,
-    recoverFailedDraft: (LiveChatScope, LiveChatRequestId) -> String?,
+    onSend: (LiveChatSession, LiveChannelChatEvent.Send) -> Boolean,
+    onStop: (LiveChatSession) -> Unit,
+    recoverFailedDraft: (LiveChatSession, LiveChatScope, LiveChatRequestId) -> String?,
 ): InteractiveChatPresentation? {
     // Admission epochs advance within a session. Keep the newest grant fence even during gaps.
     var latest by remember { mutableStateOf<InteractiveChatGrants?>(null) }
@@ -170,21 +177,22 @@ internal fun rememberInteractiveChat(
     DisposableEffect(memory) {
         onDispose { memory.drafts.clear() }
     }
-    val scope = admittedScope
     val previous = latest?.takeIf { it.session === trustedSession }
-    val sameAdmission = previous?.scope == scope
-    if (scope != null && previous != null && !sameAdmission && scope.epoch.value <= previous.scope.epoch.value) {
-        return null
+    val scope = admittedScope?.takeIf {
+        previous == null || it == previous.scope || it.epoch.value > previous.scope.epoch.value
     }
     val grants = if (scope != null) {
         remember(trustedSession, scope) {
-            if (sameAdmission) previous else InteractiveChatGrants(trustedSession, scope)
+            previous?.takeIf { it.scope == scope } ?: InteractiveChatGrants(trustedSession, scope)
         }
     } else null
 
-    val destination = textDestination?.takeIf { it.session === trustedSession }
-    if (scope == null && destination == null) return null
-    val dispatch by rememberUpdatedState(onEvent)
+    val destination = textDestination?.takeIf { it.session === trustedSession && scope == admittedScope }
+    val readSession by rememberUpdatedState(currentSession)
+    val dispatchSend by rememberUpdatedState(onSend)
+    val dispatchStop by rememberUpdatedState(onStop)
+    fun issuerIsCurrent() = readSession() === trustedSession
+
     val access = if (memory.stopped) null else destination?.project(scope, conversation)
     val requestId = access?.sendGrant?.takeIf { grants?.canSend(it) == true }
     SideEffect {
@@ -195,8 +203,10 @@ internal fun rememberInteractiveChat(
                 grants.latestObserved = offered.value
             }
         }
-        if (!memory.stopped && scope != null && destination?.matches(scope) == true) {
-            memory.drafts.recoverFailed(trustedSession, scope, recoverFailedDraft)
+        if (!memory.stopped && scope != null && destination?.matches(scope) == true && issuerIsCurrent()) {
+            memory.drafts.recoverFailed(trustedSession, scope) { failedScope, failedRequest ->
+                recoverFailedDraft(trustedSession, failedScope, failedRequest).takeIf { issuerIsCurrent() }
+            }
         }
     }
 
@@ -213,22 +223,22 @@ internal fun rememberInteractiveChat(
         scope = scope,
         conversation = access?.disclosed,
         requestId = requestId,
-        stop = if (scope == null) null else { dismissKeyboard ->
-            if (admission.active && !memory.stopped) {
+        stop = { dismissKeyboard ->
+            if (admission.active && !memory.stopped && issuerIsCurrent()) {
                 memory.stopped = true
                 memory.drafts.clear()
                 dismissKeyboard()
-                dispatch(LiveChannelChatEvent.Stop(scope))
+                if (issuerIsCurrent()) dispatchStop(trustedSession)
             }
         },
         send = { dismissKeyboard ->
             if (editor.active && !memory.stopped && scope != null &&
-                requestId != null && grants != null && grants.canSend(requestId)
+                requestId != null && grants != null && grants.canSend(requestId) && issuerIsCurrent()
             ) {
                 memory.drafts.submit(trustedSession, scope, requestId) { text ->
                     grants.lastSubmitted = requestId.value
                     dismissKeyboard()
-                    dispatch(LiveChannelChatEvent.Send(scope, requestId, text))
+                    issuerIsCurrent() && dispatchSend(trustedSession, LiveChannelChatEvent.Send(scope, requestId, text))
                 }
             }
         },
@@ -236,7 +246,7 @@ internal fun rememberInteractiveChat(
         draft = if (requestId == null || scope == null) "" else memory.drafts[trustedSession, scope.channel],
         editDraft = { text ->
             if (editor.active && !memory.stopped && scope != null && requestId != null &&
-                grants?.canSend(requestId) == true
+                grants?.canSend(requestId) == true && issuerIsCurrent()
             ) {
                 memory.drafts[trustedSession, scope.channel] = text
             }
