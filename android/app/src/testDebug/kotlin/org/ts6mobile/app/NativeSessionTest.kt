@@ -2,6 +2,7 @@ package org.ts6mobile.app
 
 import java.util.ArrayDeque
 import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -17,9 +18,18 @@ import org.ts6mobile.feature.LiveSessionState
 
 class NativeSessionTest {
     private val tasks = ArrayDeque<Runnable>()
+    private val rejectedTasks = ArrayDeque<Runnable>()
+    private var rejectUi = false
+    private val ui = Executor {
+        if (rejectUi) {
+            rejectedTasks.addLast(it)
+            throw RejectedExecutionException()
+        }
+        tasks.addLast(it)
+    }
     private val delivered = mutableListOf<LiveSessionState>()
     private val port = TestPort()
-    private val session = NativeSession(port, Executor { tasks.addLast(it) }) { delivered.add(it) }
+    private val session = NativeSession(port, ui) { delivered.add(it) }
     private val self = LiveMember(401, "synthetic self", true)
     private val root = LiveChannel(121, null, "synthetic root", emptyList())
     private val child = LiveChannel(122, root.id, "synthetic child", listOf(self))
@@ -107,6 +117,146 @@ class NativeSessionTest {
         second.finishClose()
         drain()
         assertPhase(LinkPhase.Disconnected)
+    }
+
+    @Test
+    fun rejectedInitialDeliveryStopsTheSerializedRetainedAttempt() {
+        val roster = MutedRoster(
+            listOf(MutedRoster.Room(child.id, null, child.name)),
+            listOf(MutedRoster.Member(self.id, child.id, self.name)),
+            self.id, child.id, muted = true,
+        )
+        var reads = 0
+        var stops = 0
+        val native = object : SerializedAdmission.RetainedAttempt {
+            override fun nextRoster(): SerializedAdmission.RosterUpdate? =
+                if (reads++ == 0) SerializedAdmission.RosterUpdate(1uL, roster) else null
+
+            override fun requestStop() { stops++ }
+
+            override fun awaitEnd(): CloseResult = CloseResult.STOPPED
+        }
+        val worker = ArrayDeque<Runnable>()
+        val port = SerializedAdmission.retained({ native }, Executor { worker.addLast(it) })
+        val session = NativeSession(port, ui) { delivered.add(it) }
+        session.connect()
+        val cancel = checkNotNull(session.disconnectAction())
+        rejectUi = true
+
+        worker.removeFirst().run()
+
+        assertEquals(1, reads)
+        assertEquals(1, stops)
+        assertEquals(listOf(LinkPhase.Connecting), delivered.map { it.phase })
+        assertSame(cancel, session.disconnectAction())
+        rejectedTasks.removeFirst().run()
+        assertEquals(LinkPhase.Connecting, session.state.phase)
+        cancel()
+        assertEquals(LinkPhase.Disconnected, session.state.phase)
+        assertEquals(1, stops)
+    }
+
+    @Test
+    fun rejectedFailureClosesAdmissionReturnedAfterTheCallback() {
+        port.beforeReturning = { it.events.failed() }
+        rejectUi = true
+        session.connect()
+
+        assertEquals(1, port.requests.single().cancels)
+        assertEquals(listOf(LinkPhase.Connecting), delivered.map { it.phase })
+        checkNotNull(session.disconnectAction()).invoke()
+        assertPhase(LinkPhase.Disconnected)
+        assertEquals(1, port.requests.single().cancels)
+    }
+
+    @Test
+    fun rejectedRosterHandoffKeepsStopAndFencesRejectedCallbacksAcrossReplacement() {
+        session.connect()
+        val request = port.requests.single()
+        val owner = TestOwner()
+        request.events.connected(owner, connected)
+        request.events.snapshot(connected.copy(channels = listOf(root, child.copy(name = "queued"))))
+        rejectUi = true
+        tasks.removeFirst().run()
+
+        assertEquals(connected, session.state)
+        assertNull(session.selectionFence())
+        assertEquals(1, owner.closes)
+        assertEquals(0, request.cancels)
+        request.events.connected(owner, connected)
+        request.events.snapshot(connected)
+        request.events.failed()
+        assertEquals(1, rejectedTasks.size)
+
+        val stop = checkNotNull(session.disconnectAction())
+        stop()
+        session.connect()
+        assertEquals(1, port.requests.size)
+        owner.finishClose()
+        assertSame(stop, session.disconnectAction())
+        assertEquals(2, rejectedTasks.size)
+        rejectUi = false
+        stop()
+        assertPhase(LinkPhase.Disconnected)
+
+        val replacement = admit()
+        while (rejectedTasks.isNotEmpty()) rejectedTasks.removeFirst().run()
+        stop()
+        assertEquals(connected, session.state)
+        assertEquals(0, replacement.closes)
+        assertEquals(1, owner.closes)
+    }
+
+    @Test
+    fun rejectedCloseAcknowledgementReconcilesTheOriginalOutcomeOnUi() {
+        val owner = admit()
+        val oldStop = checkNotNull(session.disconnectAction())
+        oldStop()
+        session.disconnect()
+        session.connect()
+        assertPhase(LinkPhase.Disconnecting)
+        assertEquals(1, port.requests.size)
+        assertEquals(1, owner.closes)
+
+        rejectUi = true
+        owner.finishClose()
+        assertPhase(LinkPhase.Disconnecting)
+        session.disconnect()
+        assertPhase(LinkPhase.Disconnected)
+        assertEquals(1, owner.closes)
+        assertEquals(1, rejectedTasks.size)
+
+        rejectUi = false
+        val replacement = admit()
+        rejectedTasks.removeFirst().run()
+        oldStop()
+        assertPhase(LinkPhase.Connected)
+        assertEquals(0, replacement.closes)
+
+        port.requests.last().events.failed()
+        drain()
+        rejectUi = true
+        replacement.finishClose()
+        assertPhase(LinkPhase.Disconnecting)
+        session.reconcileClose()
+        assertPhase(LinkPhase.Failed)
+        assertEquals(1, replacement.closes)
+    }
+
+    @Test
+    fun lifecycleReconcilesCompletedRetirementAfterRejectedRoster() {
+        val owner = admit()
+        rejectUi = true
+        port.requests.single().events.snapshot(connected)
+        owner.finishClose()
+        assertPhase(LinkPhase.Connected)
+        assertEquals(1, owner.closes)
+
+        session.reconcileClose()
+
+        assertPhase(LinkPhase.Failed)
+        assertEquals(1, rejectedTasks.size)
+        assertEquals(1, port.requests.size)
     }
 
     @Test
@@ -369,8 +519,10 @@ class NativeSessionTest {
     }
 
     private fun admit(): TestOwner = TestOwner().also { owner ->
+        val previousRequests = port.requests.size
         session.connect()
-        port.requests.single().events.connected(owner, connected)
+        assertEquals(previousRequests + 1, port.requests.size)
+        port.requests.last().events.connected(owner, connected)
         drain()
     }
 
@@ -382,9 +534,13 @@ class NativeSessionTest {
 
     private class TestPort : NativeSessionPort {
         val requests = mutableListOf<Request>()
+        var beforeReturning: ((Request) -> Unit)? = null
 
         override fun connectMuted(events: NativeSessionPort.Events): NativeSessionPort.Admission =
-            Request(events).also { requests.add(it) }
+            Request(events).also {
+                requests.add(it)
+                beforeReturning?.invoke(it)
+            }
 
         class Request(val events: NativeSessionPort.Events) : NativeSessionPort.Admission {
             var cancels = 0

@@ -1,6 +1,8 @@
 package org.ts6mobile.app
 
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
@@ -16,6 +18,40 @@ import uniffi.windows_compat.RetainedAttemptInterface
 import uniffi.windows_compat.RetainedUpdate
 
 class RetainedLabRetirementTest {
+    @Test
+    fun restoresInterruptOnEntryAndDuringWait() {
+        for (interruptOnEntry in listOf(false, true)) {
+            val cleanup = RetainedLabCleanup()
+            var waits = 0
+            val retired = object : CompletableFuture<Unit>() {
+                override fun get(timeout: Long, unit: TimeUnit) {
+                    assertFalse(Thread.currentThread().isInterrupted)
+                    if (++waits == 1 && !interruptOnEntry) throw InterruptedException("Synthetic wait interruption")
+                    complete(Unit)
+                }
+            }
+            try {
+                if (interruptOnEntry) {
+                    val failure = assertThrows(AssertionError::class.java) {
+                        retainedPhase("Verify fixture") {
+                            throw IllegalStateException("Synthetic wrapper", InterruptedException("Synthetic interruption"))
+                        }
+                    }
+                    assertEquals("Verify fixture", failure.message)
+                    assertNull(failure.cause)
+                    assertTrue(Thread.currentThread().isInterrupted)
+                }
+                assertEquals(Unit, cleanup.awaitUntil(retired, journeyDeadline()))
+                assertEquals(if (interruptOnEntry) 1 else 2, waits)
+                assertFalse(Thread.currentThread().isInterrupted)
+                cleanup.restoreInterrupt()
+                assertTrue(Thread.currentThread().isInterrupted)
+            } finally {
+                Thread.interrupted()
+            }
+        }
+    }
+
     private fun journeyDeadline() = System.nanoTime() + MILLISECONDS.toNanos(JourneyTimeoutMillis)
 
     @Test
@@ -25,30 +61,72 @@ class RetainedLabRetirementTest {
         val phase = attempts.next()
         val ui = java.util.concurrent.LinkedBlockingQueue<Runnable>()
         val delivered = mutableListOf<LiveSessionState>()
-        val cleanup = RetainedLabCleanup()
+        val notifying = CountDownLatch(1)
+        val finishNotification = CountDownLatch(1)
+        val notified = CountDownLatch(1)
+        val stopping = CountDownLatch(1)
+        val failStop = CountDownLatch(1)
+        val retirement = java.util.concurrent.CompletableFuture<Result<Unit>>()
+        val port = object : NativeSessionPort {
+            override fun connectMuted(events: NativeSessionPort.Events): NativeSessionPort.Admission =
+                attempts.adapter.port.connectMuted(object : NativeSessionPort.Events by events {
+                    override fun failed() {
+                        notifying.countDown()
+                        check(finishNotification.await(JourneyTimeoutMillis, MILLISECONDS))
+                        events.failed()
+                        notified.countDown()
+                    }
+                })
+        }
 
-        NativeSession(attempts.adapter.port, { ui.add(it) }) { delivered.add(it) }.use { session ->
+        NativeSession(port, { ui.add(it) }) { delivered.add(it) }.use { session ->
             session.connect()
             val deliverRoster = checkNotNull(ui.poll(JourneyTimeoutMillis, MILLISECONDS))
             assertTrue(fixture.reading.await(JourneyTimeoutMillis, MILLISECONDS))
             assertEquals(LinkPhase.Connecting, session.state.phase)
 
-            val failure = assertThrows(AssertionError::class.java) {
-                attempts.retire(cleanup, timeoutMillis = JourneyTimeoutMillis) { error("Synthetic dispatch detail") }
+            Thread({
+                val result = runCatching {
+                    attempts.retire(RetainedLabCleanup(), timeoutMillis = JourneyTimeoutMillis) {
+                        stopping.countDown()
+                        check(failStop.await(JourneyTimeoutMillis, MILLISECONDS))
+                        error("Synthetic dispatch detail")
+                    }
+                }
+                retirement.complete(result)
+            }, "retained-lab-test-retire").apply { isDaemon = true }.start()
+
+            try {
+                assertTrue(notifying.await(JourneyTimeoutMillis, MILLISECONDS))
+                assertFalse(retirement.isDone)
+                deliverRoster.run()
+                assertEquals(LinkPhase.Disconnecting, session.state.phase)
+
+                assertTrue(stopping.await(JourneyTimeoutMillis, MILLISECONDS))
+                failStop.countDown()
+                val result = retirement.get(JourneyTimeoutMillis, MILLISECONDS)
+                val failure = assertThrows(AssertionError::class.java) { result.getOrThrow() }
+                assertEquals("Stop retained Activity", failure.message)
+                assertTrue(failure.suppressed.isEmpty())
+                assertEquals(LabRetirement.VERIFIED, phase.retired.getNow(null))
+
+                checkNotNull(ui.poll(JourneyTimeoutMillis, MILLISECONDS)).run()
+                assertEquals(
+                    listOf(LinkPhase.Connecting, LinkPhase.Disconnecting, LinkPhase.Failed),
+                    delivered.map { it.phase },
+                )
+                assertTrue(delivered.all { it.channels.isEmpty() })
+                fixture.assertRetiredOnce()
+
+                var inputsClosed = 0
+                attempts.closeInputs { inputsClosed++ }
+                assertEquals(1, inputsClosed)
+            } finally {
+                failStop.countDown()
+                finishNotification.countDown()
             }
-            assertEquals("Stop retained Activity", failure.message)
-            assertEquals(LabRetirement.VERIFIED, phase.retired.getNow(null))
-
-            deliverRoster.run()
-            assertEquals(LinkPhase.Disconnecting, session.state.phase)
-            checkNotNull(ui.poll(JourneyTimeoutMillis, MILLISECONDS)).run()
-            assertEquals(listOf(LinkPhase.Connecting, LinkPhase.Disconnecting, LinkPhase.Failed), delivered.map { it.phase })
-            assertTrue(delivered.all { it.channels.isEmpty() })
-            fixture.assertRetiredOnce()
-
-            var inputsClosed = 0
-            attempts.closeInputs { inputsClosed++ }
-            assertEquals(1, inputsClosed)
+            assertTrue(notified.await(JourneyTimeoutMillis, MILLISECONDS))
+            assertTrue(ui.isEmpty())
         }
     }
 

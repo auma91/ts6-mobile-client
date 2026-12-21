@@ -38,14 +38,16 @@ internal class RetainedLabAttempts(
 
     inner class Adapter {
         val port: NativeSessionPort = object : NativeSessionPort {
-            override fun connectMuted(events: NativeSessionPort.Events): NativeSessionPort.Admission =
-                synchronized(lock) {
+            override fun connectMuted(events: NativeSessionPort.Events): NativeSessionPort.Admission {
+                val deliveryGate = events.rosterDeliveryGate
+                return synchronized(lock) {
                     if (sealed) return@synchronized SealedAdmission
                     val attempt = checkNotNull(current)
                     check(attempt.admission == null && !demanded)
                     // The admission worker must acquire this lock before consuming the record.
-                    retained.port.connectMuted(attempt.guard(events)).also { attempt.admission = it }
+                    retained.port.connectMuted(attempt.guard(events, deliveryGate)).also { attempt.admission = it }
                 }
+            }
         }
 
         // Direct access for synthetic record and allocation probes.
@@ -61,14 +63,22 @@ internal class RetainedLabAttempts(
 
     private fun seal() = synchronized(lock) {
         val admission = if (sealed) null else current?.admission
+        val consumer = current?.seal()
         sealed = true
-        Triple(current.takeIf { demanded }, admission, current?.seal())
+        Triple(current.takeIf { demanded }, admission, consumer)
     }
 
-    private fun invalidate(consumer: NativeSessionPort.Events?) {
-        // NativeSession clears pending rosters before posting any follow-up UI work.
-        if (consumer != null && runCatching(consumer::failed).isFailure) {
-            Log.e("RetainedLabTest", "Retained event invalidation failed")
+    private fun notifyFailure(consumer: NativeSessionPort.Events?) {
+        if (consumer == null) return
+        val dispatch = runCatching {
+            Thread({
+                if (runCatching(consumer::failed).isFailure) {
+                    Log.e("RetainedLabTest", "Retained failure notification failed")
+                }
+            }, "retained-lab-failed").apply { isDaemon = true }.start()
+        }
+        if (dispatch.isFailure) {
+            Log.e("RetainedLabTest", "Dispatching retained failure notification failed")
         }
     }
 
@@ -77,7 +87,7 @@ internal class RetainedLabAttempts(
         val deadline = System.nanoTime() + MILLISECONDS.toNanos(timeoutMillis)
         val (attempt, admission, consumer) = seal()
         val stopNeeded = attempt != null && !attempt.retired.isDone
-        cleanup.step { invalidate(consumer) }
+        notifyFailure(consumer)
         AutoCloseable {
             if (attempt == null) return@AutoCloseable
             var timedOut = false
@@ -120,7 +130,7 @@ internal class RetainedLabAttempts(
 
     fun closeInputs(close: () -> Unit) {
         val (attempt, admission, consumer) = seal()
-        invalidate(consumer)
+        notifyFailure(consumer)
         AutoCloseable { removeInputs(attempt?.retired, close) }.use { cancelAdmission(admission) }
     }
 
@@ -206,6 +216,7 @@ internal class LabAttemptPhases {
     // Set under the adapter lock before the worker can claim a record.
     var admission: NativeSessionPort.Admission? = null
     private var consumer: NativeSessionPort.Events? = null
+    private var deliveryGate: RosterDeliveryGate? = null
     val retired = CompletableFuture<LabRetirement>()
     val stopped: Boolean get() = retired.isDone && end.complete
 
@@ -224,6 +235,7 @@ internal class LabAttemptPhases {
     fun retirementFailure(): String = if (opening.complete) end.failure() else opening.failure()
 
     fun seal(): NativeSessionPort.Events? {
+        deliveryGate?.invalidate()
         openState.set(OpenState.SEALED)
         return consumer.also { consumer = null }
     }
@@ -234,8 +246,9 @@ internal class LabAttemptPhases {
         return true
     }
 
-    fun guard(events: NativeSessionPort.Events): NativeSessionPort.Events {
+    fun guard(events: NativeSessionPort.Events, deliveryGate: RosterDeliveryGate?): NativeSessionPort.Events {
         consumer = events
+        this.deliveryGate = deliveryGate
         return object : NativeSessionPort.Events {
             override fun connected(owner: NativeSessionPort.Owner, snapshot: org.ts6mobile.feature.LiveSessionState) {
                 if (!sealed) events.connected(owner, snapshot)
