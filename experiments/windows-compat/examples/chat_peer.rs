@@ -18,10 +18,13 @@ use tokio::{
 use windows_compat::{
     admitted::{
         MutedSnapshot,
-        chat::{ChatCaller, ChatControlError, InteractiveChatCaller, InteractiveSendOutcome},
+        chat::{
+            ChatCaller, ChatControlError, InteractiveChatCaller, InteractiveChatError,
+            InteractiveSendOutcome,
+        },
     },
     local::{Attempt, End, LocalProfile, RetainedAttempt, RetainedChat},
-    text::PairSide,
+    text::{PairSide, SendError},
 };
 #[cfg(windows)]
 use zeroize::Zeroizing;
@@ -229,9 +232,7 @@ fn exchange_retained(
         return Err(("read-go", ChatControlError::Stopped));
     }
     check_live().map_err(at("after-go"))?;
-    before_deadline(runtime, deadline, retained_rounds(&mut chat))
-        .and_then(identity)
-        .map_err(at("chat-rounds"))?;
+    retained_rounds(runtime, deadline, &mut chat)?;
     check_live().map_err(at("before-verified"))?;
     reply(b"V").map_err(at("write-verified"))?;
     if read::<1>().map_err(at("read-finish"))? != *b"F" {
@@ -272,23 +273,55 @@ fn before_deadline<T>(
 }
 
 #[cfg(windows)]
-async fn retained_rounds(chat: &mut InteractiveChatCaller) -> Result<(), ChatControlError> {
+fn retained_rounds(
+    runtime: &Runtime,
+    deadline: Instant,
+    chat: &mut InteractiveChatCaller,
+) -> Result<(), StagedError> {
+    let at_rounds = |error| ("chat-rounds", error);
     for (expected, response) in [
         ("TS6 Android one", "TS6 Windows one"),
         ("TS6 Android two", "TS6 Windows two"),
     ] {
-        loop {
-            match chat.take().await.map_err(|_| ChatControlError::Closed)? {
-                Some(text) if text.as_str() == expected => break,
-                Some(_) => return Err(ChatControlError::InvalidMessage),
-                None => sleep(Duration::from_millis(25)).await,
+        before_deadline(runtime, deadline, async {
+            loop {
+                match chat.take().await.map_err(|_| ChatControlError::Closed)? {
+                    Some(text) if text.as_str() == expected => return Ok(()),
+                    Some(_) => return Err(ChatControlError::InvalidMessage),
+                    None => sleep(Duration::from_millis(25)).await,
+                }
             }
-        }
-        if chat.send(response).await != Ok(InteractiveSendOutcome::Accepted) {
-            return Err(ChatControlError::Closed);
-        }
+        })
+        .and_then(identity)
+        .map_err(at_rounds)?;
+        let outcome = before_deadline(runtime, deadline, chat.send(response))
+            .map_err(|error| ("send-uncertain", error))?;
+        retained_send_result(outcome)?;
     }
-    verify_idle(chat).await
+    before_deadline(runtime, deadline, verify_idle(chat))
+        .and_then(identity)
+        .map_err(at_rounds)
+}
+
+#[cfg(windows)]
+fn retained_send_result(
+    outcome: Result<InteractiveSendOutcome, InteractiveChatError>,
+) -> Result<(), StagedError> {
+    let stage = match outcome {
+        Ok(InteractiveSendOutcome::Accepted) => return Ok(()),
+        Ok(InteractiveSendOutcome::Denied) => "send-denied",
+        Err(
+            InteractiveChatError::Busy
+            | InteractiveChatError::QueueClosed
+            | InteractiveChatError::Stopped(_),
+        ) => "send-not-queued",
+        // The owner can reject an already queued request before dispatch.
+        Err(InteractiveChatError::Send(
+            SendError::InvalidPayload | SendError::SendUsed | SendError::Stopped(_),
+        )) => "send-unavailable",
+        _ => "send-uncertain",
+    };
+    Err((stage, ChatControlError::Closed))
 }
 
 #[cfg(windows)]
@@ -323,6 +356,40 @@ fn main() -> Result<(), PeerError> {
 #[cfg(not(windows))]
 fn main() {
     std::process::exit(1);
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn retained_send_results_survive_cleanup() {
+    use InteractiveChatError::{Busy, Closed, QueueClosed, Send, Stopped};
+    use InteractiveSendOutcome::{Accepted, Denied, Uncertain};
+    use windows_compat::text::Stop;
+
+    assert_eq!(retained_send_result(Ok(Accepted)), Ok(()));
+    for (outcome, stage) in [
+        (Ok(Denied), "send-denied"),
+        (Ok(Uncertain), "send-uncertain"),
+        (Err(Closed), "send-uncertain"),
+        (Err(Send(SendError::Unconfirmed)), "send-uncertain"),
+        (Err(QueueClosed), "send-not-queued"),
+        (Err(Busy), "send-not-queued"),
+        (Err(Stopped(Stop::Cancelled)), "send-not-queued"),
+        (
+            Err(Send(SendError::Stopped(Stop::Permission))),
+            "send-unavailable",
+        ),
+    ] {
+        let first = (stage, ChatControlError::Closed);
+        let result = retained_send_result(outcome);
+        assert_eq!(result, Err(first));
+        assert_eq!(
+            retained_result(result, End::UnverifiedRelease),
+            Err(PeerError::Retained {
+                first: Some(first),
+                end: Some(End::UnverifiedRelease),
+            })
+        );
+    }
 }
 
 #[cfg(all(windows, test))]
