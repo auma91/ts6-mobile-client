@@ -12,6 +12,7 @@ import org.ts6mobile.feature.LiveChatConversation
 import org.ts6mobile.feature.LiveChatEpoch
 import org.ts6mobile.feature.LiveChatMessage.VerifiedRemote
 import org.ts6mobile.feature.LiveChatScope
+import org.ts6mobile.feature.LiveChatSession
 
 internal enum class TextAccess { Allowed, MembershipRequired, Denied, Unknown }
 
@@ -60,11 +61,17 @@ internal class InteractiveChannelChat private constructor(
         var claimed = false
     }
 
+    val session: LiveChatSession = LiveChatSession()
+
     private val lock = Any()
     private var activeOwner: VerifiedInteractiveOwner? = owner
-    private var projection: LiveChatConversation? =
-        LiveChatConversation(scope, owner.channelName, owner.localName, owner.remoteName, requestId = null)
+    private var projection: LiveChatConversation? = LiveChatConversation(
+        scope, owner.channelName, owner.localName, owner.remoteName,
+        requestId = null,
+        session = session,
+    )
     private var pendingRead: Read? = null
+    private var clearPending = false
     private var retired = false
 
     val conversation: LiveChatConversation?
@@ -99,9 +106,11 @@ internal class InteractiveChannelChat private constructor(
             return
         }
         val owner = synchronized(lock) { activeOwner }
-        if (rosterChanged || owner?.canRead(ownerScope) == false) {
-            if (synchronized(lock) { revokeLocked() }) publish()
+        val revoke = rosterChanged || owner?.canRead(ownerScope) == false
+        val changed = synchronized(lock) {
+            (revoke || clearPending) && revokeLocked()
         }
+        if (changed) publish()
     }
 
     override fun close() {
@@ -119,10 +128,11 @@ internal class InteractiveChannelChat private constructor(
     }
 
     private fun revokeLocked(): Boolean {
-        val changed = projection != null || pendingRead != null
+        val changed = projection != null || pendingRead != null || clearPending
         activeOwner = null
         projection = null
         pendingRead = null
+        clearPending = false
         return changed
     }
 
@@ -164,7 +174,8 @@ internal class InteractiveChannelChat private constructor(
         } catch (_: RejectedExecutionException) {
             synchronized(lock) {
                 if (pendingRead !== read) return
-                revokeLocked()
+                // Fence even a callback retained by the executor. Only the UI may publish the clear.
+                clearPending = revokeLocked()
             }
         }
     }
