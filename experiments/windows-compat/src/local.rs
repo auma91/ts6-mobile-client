@@ -168,8 +168,6 @@ impl Attempt {
 
     pub fn request_stop(&self) {
         self.retired.store(true, Ordering::Release);
-        // Retain the wakeup if stop races the waiter before it starts waiting.
-        self.ready_stopped.notify_one();
         if let Some(chat) = &self.chat {
             chat.request_stop();
         }
@@ -178,6 +176,8 @@ impl Attempt {
         {
             let _ = stop.send(());
         }
+        // Signal the owner before waking a waiter that can drop the ready receiver.
+        self.ready_stopped.notify_one();
     }
 
     /// Call once on the consumer thread, including after a failed admission.
