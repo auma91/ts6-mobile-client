@@ -87,7 +87,7 @@ private class LiveClientSession(
     private var disposed = false
     // Main-thread grant identity. Resolving it during rendering does not invalidate composition.
     private var selection: LiveChannelSelection? = null
-    private var publishedPlacement by mutableStateOf<Any?>(null)
+    private var publishedFence by mutableStateOf<Any?>(null)
 
     var state by mutableStateOf(LiveSessionState(LinkPhase.Disconnected))
         private set
@@ -96,8 +96,8 @@ private class LiveClientSession(
 
     fun currentSelection(): LiveChannelSelection? {
         val channel = eligibleChannel(state)
-        val placement = publishedPlacement
-        if (placement == null || session?.selectionFence() !== placement) return null
+        val fence = publishedFence
+        if (fence == null || session?.selectionFence() !== fence) return null
         val current = selection
         if (current?.channel == channel) return current
         return channel?.let(::LiveChannelSelection).also { selection = it }
@@ -107,13 +107,13 @@ private class LiveClientSession(
         if (!disposed && snapshot.isConnectedMuted) selectableChannel(snapshot) else null
 
     private fun publish(snapshot: LiveSessionState) {
-        val placement = session?.selectionFence()
+        val fence = session?.selectionFence()
         val current = selection
-        if (placement !== publishedPlacement || (current != null && eligibleChannel(snapshot) != current.channel)) {
+        if (fence !== publishedFence || (current != null && eligibleChannel(snapshot) != current.channel)) {
             selection = null
         }
         // A coalesced return to an identical roster can still require a new rendered selection.
-        publishedPlacement = placement
+        publishedFence = fence
         state = snapshot
     }
 
@@ -140,7 +140,7 @@ private class LiveClientSession(
     fun dispose() {
         disposed = true
         selection = null
-        publishedPlacement = null
+        publishedFence = null
         val active = session ?: return
         session = null
         active.close()

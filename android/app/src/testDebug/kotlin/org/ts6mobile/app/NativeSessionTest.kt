@@ -4,6 +4,7 @@ import java.util.ArrayDeque
 import java.util.concurrent.Executor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -120,12 +121,31 @@ class NativeSessionTest {
         val latest = connected.copy(channels = listOf(root, child.copy(name = "snapshot 499")))
         tasks.addLast(Runnable {
             assertEquals(connected, session.state)
+            assertNull(session.selectionFence())
             assertEquals(1, tasks.size)
         })
 
         drain()
 
         assertEquals(listOf(LiveSessionState(LinkPhase.Connecting), connected, latest), delivered)
+        assertNotNull(session.selectionFence())
+    }
+
+    @Test
+    fun initialAndSinglePendingUpdateKeepSelectionFence() {
+        session.connect()
+        val events = port.requests.single().events
+        events.connected(TestOwner(), connected)
+        val renamed = connected.copy(channels = listOf(root, child.copy(name = "Renamed room")))
+        events.snapshot(renamed)
+
+        tasks.removeFirst().run()
+        assertEquals(connected, session.state)
+        val initialFence = checkNotNull(session.selectionFence())
+        drain()
+
+        assertEquals(renamed, session.state)
+        assertSame(initialFence, session.selectionFence())
     }
 
     @Test

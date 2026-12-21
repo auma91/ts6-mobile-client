@@ -57,8 +57,8 @@ internal class NativeSession(
         else -> null
     }
 
-    /** The delivered roster can authorize selection only while its local placement is continuous. */
-    fun selectionFence(): Any? = deliveredPlacement?.takeIf { current?.hasPlacement(it) == true }
+    /** Selection requires continuous local placement and no skipped roster since this fence. */
+    fun selectionFence(): Any? = deliveredPlacement?.takeIf { current?.hasSelectionFence(it) == true }
 
     fun connect() {
         if (closed || current != null) return
@@ -138,7 +138,7 @@ internal class NativeSession(
         var admission: NativeSessionPort.Admission? = null
         val disconnectAction: () -> Unit = { if (current === this) disconnect() }
 
-        fun hasPlacement(placement: LocalPlacement): Boolean = synchronized(lock) {
+        fun hasSelectionFence(placement: LocalPlacement): Boolean = synchronized(lock) {
             latestPlacement === placement
         }
 
@@ -191,9 +191,10 @@ internal class NativeSession(
                     pendingInitial = null
                     pendingUpdate = null
                 } else {
-                    // Record placement changes even if this roster is replaced before delivery.
                     val previous = latestPlacement
-                    val roster = if (previous != null && previous.matches(next.placement)) {
+                    val skippedRoster = (if (initial) pendingInitial else pendingUpdate) != null
+                    // A skipped roster could revoke eligibility without changing local placement.
+                    val roster = if (!skippedRoster && previous != null && previous.matches(next.placement)) {
                         next.copy(placement = previous)
                     } else next
                     latestPlacement = roster.placement
