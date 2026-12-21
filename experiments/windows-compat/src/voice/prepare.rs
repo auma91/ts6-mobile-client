@@ -12,13 +12,13 @@ use crate::{
 use std::{
     future::poll_fn,
     num::{NonZeroU16, NonZeroU64},
-    sync::Arc,
+    sync::{Arc, Weak},
     task::Poll,
     time::{Duration, Instant},
 };
 use tokio::time::{sleep, timeout, timeout_at};
 use ts6_codec_probe::track::Track;
-use tsclient_rs::ClientUpdateProperties;
+use tsclient_rs::{ClientInfo, ClientUpdateProperties};
 use zeroize::Zeroizing;
 
 const TALK: &str = "i_client_talk_power";
@@ -45,7 +45,7 @@ type Result<T> = std::result::Result<T, SpeechSessionError>;
 use SpeechSessionError::{Deadline, Scope};
 
 impl<'a> Pair<'a> {
-    /// Call only after independent peer proof, while both rows are muted.
+    /// Call only after independent peer proof, while both inputs are muted.
     pub async fn prepare(self) -> Result<Prepared<'a>> {
         if !self.placement.owns_speech_dispatch() {
             return Err(Scope);
@@ -69,24 +69,16 @@ impl<'a> Pair<'a> {
             return Err(Scope);
         }
         let gate = Arc::downgrade(&self.gate);
-        client.on_own_permissions_changed(Arc::new(move |_| {
-            if let Some(gate) = gate.upgrade() {
-                gate.permissions_changed()
-            }
-        }));
-        // The other endpoint's expected mute change advances the SDK revision
-        // during the barrier. Latch membership loss even if it is later undone.
+        client.on_own_permissions_changed(Arc::new(move |_| latch_scope_loss(&gate)));
+        // The peer's expected input change advances the SDK revision. Latch
+        // membership and channel changes separately from normal retirement.
         let gate = Arc::downgrade(&self.gate);
-        let revoke = Arc::new(move |_| {
-            if let Some(gate) = gate.upgrade() {
-                gate.revoke()
-            }
-        });
-        client.on_client_enter(revoke.clone());
-        client.on_client_leave(revoke.clone());
-        client.on_client_moved(revoke.clone());
-        client.on_channel_edited(revoke.clone());
-        client.on_channel_deleted(revoke);
+        let scope_lost = Arc::new(move |_| latch_scope_loss(&gate));
+        client.on_client_enter(scope_lost.clone());
+        client.on_client_leave(scope_lost.clone());
+        client.on_client_moved(scope_lost.clone());
+        client.on_channel_edited(scope_lost.clone());
+        client.on_channel_deleted(scope_lost);
         let permission = timeout_at(self.deadline.into(), client.get_own_permission(TALK))
             .await
             .map_err(|_| Deadline)?
@@ -102,6 +94,7 @@ impl<'a> Pair<'a> {
         if revision != client.view_revision()
             || !self.gate.admit()
             || !rows.iter().all(|row| row.input_muted == Some(true))
+            || !outputs_unmuted(&rows)
         {
             return Err(Scope);
         }
@@ -122,7 +115,7 @@ impl Prepared<'_> {
         self.policy.fingerprint()
     }
 
-    fn current(&self) -> Result<Vec<tsclient_rs::ClientInfo>> {
+    fn current(&self) -> Result<Vec<ClientInfo>> {
         if Instant::now() >= self.pair.deadline {
             return Err(Deadline);
         }
@@ -173,22 +166,13 @@ impl Prepared<'_> {
             {
                 return Err(Scope);
             }
-            self.current()?;
             // Only memory-backed generated input and output are attached.
             unmute_while_admitted(&pair.gate, pair.deadline, async {
                 if !pair.placement.owns_speech_dispatch() {
                     return Err(Scope);
                 }
-                client
-                    .update_client(&ClientUpdateProperties {
-                        input_muted: Some(false),
-                        output_muted: Some(false),
-                        input_hardware: Some(true),
-                        output_hardware: Some(true),
-                        ..Default::default()
-                    })
-                    .await
-                    .map_err(|_| Scope)
+                let update = unmute_properties(&self.current()?)?;
+                client.update_client(&update).await.map_err(|_| Scope)
             })
             .await?;
             loop {
@@ -233,6 +217,27 @@ impl Prepared<'_> {
     }
 }
 
+fn latch_scope_loss(gate: &Weak<PairGate>) {
+    if let Some(gate) = gate.upgrade() {
+        gate.permissions_changed();
+    }
+}
+
+fn outputs_unmuted(rows: &[ClientInfo]) -> bool {
+    rows.iter().all(|row| row.output_muted == Some(false))
+}
+
+fn unmute_properties(rows: &[ClientInfo]) -> Result<ClientUpdateProperties> {
+    outputs_unmuted(rows)
+        .then(|| ClientUpdateProperties {
+            input_muted: Some(false),
+            input_hardware: Some(true),
+            output_hardware: Some(true),
+            ..Default::default()
+        })
+        .ok_or(Scope)
+}
+
 async fn unmute_while_admitted(
     gate: &PairGate,
     deadline: Instant,
@@ -270,8 +275,8 @@ async fn restore_after<T>(
     gate.revoke();
     restore.await?;
     let done = result?;
-    // Normal retirement has already revoked the gate. Permission withdrawal
-    // stays latched across the release barrier and SDK mute restoration.
+    // Normal retirement has already revoked the gate. Scope loss stays
+    // latched across the release barrier and SDK mute restoration.
     gate.revoked_and_idle().then_some(done).ok_or(Scope)
 }
 
@@ -340,6 +345,23 @@ mod tests {
         assert_eq!(result, Err(Scope));
     }
 
+    #[test]
+    fn unmute_preserves_output_mute_and_accepts_the_peers_input_transition() {
+        let mut rows = [Some(true), Some(false)].map(|input_muted| ClientInfo {
+            input_muted,
+            output_muted: Some(false),
+            ..Default::default()
+        });
+        let update = unmute_properties(&rows).unwrap();
+        assert_eq!(update.input_muted, Some(false));
+        assert_eq!(update.output_muted, None);
+        for (index, output_muted) in [(0, Some(true)), (1, Some(true)), (0, None), (1, None)] {
+            rows[index].output_muted = output_muted;
+            assert!(matches!(unmute_properties(&rows), Err(Scope)));
+            rows[index].output_muted = Some(false);
+        }
+    }
+
     #[tokio::test]
     async fn only_clean_retirement_and_restoration_can_succeed() {
         enum Withdrawal {
@@ -348,13 +370,14 @@ mod tests {
             Restore,
         }
         for withdrawal in [Withdrawal::None, Withdrawal::Release, Withdrawal::Restore] {
-            let gate = PairGate::default();
+            let gate = Arc::new(PairGate::default());
+            let listener_gate = Arc::downgrade(&gate);
             let restored = Cell::new(false);
             let run = async {
                 gate.revoke();
                 tokio::task::yield_now().await;
                 if matches!(withdrawal, Withdrawal::Release) {
-                    gate.permissions_changed();
+                    latch_scope_loss(&listener_gate);
                 }
                 Ok(7)
             };
@@ -362,7 +385,7 @@ mod tests {
                 assert!(!gate.admit());
                 tokio::task::yield_now().await;
                 if matches!(withdrawal, Withdrawal::Restore) {
-                    gate.permissions_changed();
+                    latch_scope_loss(&listener_gate);
                 }
                 restored.set(true);
                 Ok(())
