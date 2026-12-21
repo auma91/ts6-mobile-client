@@ -115,7 +115,21 @@ impl AdmissionStage {
         self.0.store(4, Ordering::Relaxed);
     }
 
-    #[cfg(any(test, all(windows, feature = "lab-speech")))]
+    #[cfg(any(
+        test,
+        all(
+            feature = "lab-speech",
+            any(
+                windows,
+                all(
+                    feature = "paired-ffi",
+                    target_os = "android",
+                    target_arch = "x86_64",
+                    debug_assertions
+                )
+            )
+        )
+    ))]
     fn code(&self) -> &'static str {
         match self.0.load(Ordering::Relaxed) {
             1 => "connecting",

@@ -15,7 +15,15 @@ use tokio::{sync::oneshot, time::Instant};
 
 pub(super) struct SpeechCaller {
     voice: VoiceCaller,
-    #[cfg(windows)]
+    #[cfg(any(
+        windows,
+        all(
+            feature = "paired-ffi",
+            target_os = "android",
+            target_arch = "x86_64",
+            debug_assertions
+        )
+    ))]
     admission: super::AdmissionStage,
 }
 
@@ -86,7 +94,7 @@ use super::LocalInput;
 impl LocalInput {
     /// Consume the framed profile and the Rust copy of the staged speech.
     pub fn open_paired_speech(&self, staged: Vec<u8>) -> Option<std::sync::Arc<Attempt>> {
-        use super::{LocalProfile, LocalRoute, Owner};
+        use super::{AdmissionStage, LocalProfile, LocalRoute, Owner};
         use crate::{text::PairSide, voice::duplex::duplex};
         use zeroize::Zeroizing;
 
@@ -100,14 +108,18 @@ impl LocalInput {
         drop(input);
         let (caller, owner) = duplex(PairSide::Android, &staged)?;
         drop(staged);
+        let admission = AdmissionStage::default();
         let mut attempt = Attempt::spawn_owner(
             route,
             profile,
-            Owner::Speech(Box::new(owner), None),
+            Owner::Speech(Box::new(owner), Some(admission.clone())),
             None,
             None,
         )?;
-        attempt.voice = Some(Box::new(SpeechCaller { voice: caller }));
+        attempt.voice = Some(Box::new(SpeechCaller {
+            voice: caller,
+            admission,
+        }));
         Some(std::sync::Arc::new(attempt))
     }
 }
@@ -208,8 +220,12 @@ impl Attempt {
     /// Call only after `await_end` returns, before disposing of the attempt.
     /// Reports the recorded pump failure and PCM cancellation code, when present.
     pub fn voice_failure_code(&self) -> Option<String> {
-        let voice = self.voice_caller()?;
-        format_voice_failure(voice.pump_failure(), voice.port().first_pcm_cancel_code())
+        let caller = self.voice.as_ref()?;
+        Some(format_voice_failure(
+            caller.voice.pump_failure(),
+            caller.voice.port().first_pcm_cancel_code(),
+            &caller.admission,
+        ))
     }
 }
 
@@ -225,14 +241,15 @@ impl Attempt {
 fn format_voice_failure(
     pump: Option<crate::voice::VoicePortError>,
     pcm: Option<u8>,
-) -> Option<String> {
+    admission: &super::AdmissionStage,
+) -> String {
     use crate::voice::duplex::pump_code;
 
     match (pump.map(pump_code), pcm) {
-        (Some(pump), Some(pcm)) => Some(format!("pump={pump} pcm={pcm}")),
-        (Some(pump), None) => Some(format!("pump={pump}")),
-        (None, Some(pcm)) => Some(format!("pcm={pcm}")),
-        (None, None) => None,
+        (Some(pump), Some(pcm)) => format!("pump={pump} pcm={pcm}"),
+        (Some(pump), None) => format!("pump={pump}"),
+        (None, Some(pcm)) => format!("pcm={pcm}"),
+        (None, None) => format!("admission={}", admission.code()),
     }
 }
 
@@ -272,27 +289,34 @@ async fn await_owner(
 mod tests {
     use super::*;
     use crate::{
-        local::{LocalProfile, LocalRoute, verify_shutdown},
+        local::{AdmissionStage, LocalProfile, LocalRoute, verify_shutdown},
         native,
     };
     use std::task::{Context, Poll, Waker};
     use tsclient_rs::ClientStatus;
 
     #[test]
-    fn voice_failure_formats_independent_pump_and_pcm_evidence() {
+    fn voice_failure_uses_admission_only_without_pump_or_pcm_evidence() {
         use crate::voice::VoicePortError;
 
+        let admission = AdmissionStage::default();
+        assert_eq!(
+            format_voice_failure(None, None, &admission),
+            "admission=pre_worker"
+        );
+
+        admission.placement_verified();
         for (pump, pcm, expected) in [
-            (None, None, None),
-            (None, Some(0), Some("pcm=0")),
-            (Some(VoicePortError::Stopped), None, Some("pump=stopped")),
+            (None, None, "admission=placement"),
+            (None, Some(0), "pcm=0"),
+            (Some(VoicePortError::Stopped), None, "pump=stopped"),
             (
                 Some(VoicePortError::Speech(SpeechSessionError::Deadline)),
                 Some(u8::MAX),
-                Some("pump=deadline pcm=255"),
+                "pump=deadline pcm=255",
             ),
         ] {
-            assert_eq!(format_voice_failure(pump, pcm).as_deref(), expected);
+            assert_eq!(format_voice_failure(pump, pcm, &admission), expected);
         }
     }
 
