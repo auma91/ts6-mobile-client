@@ -264,8 +264,10 @@ impl ChatCalls {
             return self.reject_bind(BindFailure::StateRejected);
         };
         if let Some(failure) = BindFailure::after_supply(chat.supply_peer(digest), &self.cancel) {
+            // Dropping the retained chat can synchronously wake another bind.
+            self.reject_bind(failure);
             *state = State::Closed;
-            return self.reject_bind(failure);
+            return false;
         }
         *stage = SetupStage::WaitReady;
         true
@@ -506,33 +508,45 @@ mod tests {
     }
 
     #[test]
-    fn malformed_proof_is_recorded_before_revocation_wakes_a_rejection() {
-        struct RejectOnAbort(Arc<ChatCalls>, mpsc::Sender<()>);
+    fn bind_rejection_is_recorded_before_cancellation_wakes_another_bind() {
+        struct BindOnAbort(Arc<ChatCalls>, mpsc::Sender<()>);
 
-        impl Wake for RejectOnAbort {
+        impl Wake for BindOnAbort {
             fn wake(self: Arc<Self>) {
-                self.0.reject_bind(BindFailure::CancelledBeforeSupply);
+                assert!(!self.0.bind_pair_proof(vec![3; 32]));
                 let _ = self.1.send(());
             }
         }
 
+        let assert_rejection = |calls: ChatCalls, proof, expected: BindFailure| {
+            let calls = Arc::new(calls);
+            let (notify, notified) = mpsc::channel();
+            let waker = Waker::from(Arc::new(BindOnAbort(Arc::clone(&calls), notify)));
+            let mut cx = Context::from_waker(&waker);
+            let mut abort = pin!(calls.cancel.wait_for_abort());
+            assert!(abort.as_mut().poll(&mut cx).is_pending());
+
+            assert!(!calls.bind_pair_proof(proof));
+            notified
+                .try_recv()
+                .expect("cancellation did not wake the waiter");
+            assert_eq!(calls.bind_failure.load(Ordering::Relaxed), expected as u8);
+        };
+
         let (reader, roster) = updates::channel();
         let (chat, _owner) = interactive::channel(roster, reader.stop_handle());
-        let calls = Arc::new(ChatCalls::new(chat));
-        let (notify, notified) = mpsc::channel();
-        let waker = Waker::from(Arc::new(RejectOnAbort(Arc::clone(&calls), notify)));
-        let mut cx = Context::from_waker(&waker);
-        let mut abort = pin!(calls.cancel.wait_for_abort());
-        assert!(abort.as_mut().poll(&mut cx).is_pending());
+        assert_rejection(ChatCalls::new(chat), vec![1], BindFailure::MalformedProof);
 
-        assert!(!calls.bind_pair_proof(vec![1]));
-        notified
-            .try_recv()
-            .expect("revocation did not wake the waiter");
-        assert_eq!(
-            calls.bind_failure.load(Ordering::Relaxed),
-            BindFailure::MalformedProof as u8,
-        );
+        #[cfg(windows)]
+        {
+            let (reader, roster) = updates::channel();
+            let (chat, owner) = interactive::channel(roster, reader.stop_handle());
+            let peer = owner.publish_test_proof();
+            let calls = ChatCalls::new(chat);
+            assert!(calls.await_pair_proof().is_some());
+            drop(peer);
+            assert_rejection(calls, vec![2; 32], BindFailure::ReceiverClosed);
+        }
     }
 
     #[cfg(windows)]
