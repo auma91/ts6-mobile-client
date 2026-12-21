@@ -61,6 +61,10 @@ pub struct Stop(Weak<watch::Sender<State>>);
 /// Producer endpoint, driven by the existing connection owner.
 pub struct Owner(Arc<watch::Sender<State>>);
 
+/// Read-only revision checks against the original feed. No snapshots or Stop
+/// handles are retained or returned by the observer.
+pub(crate) struct Observer(watch::Receiver<State>);
+
 pub fn channel() -> (Caller, Owner) {
     let (feed, reader) = watch::channel(State::Pending);
     let feed = Arc::new(feed);
@@ -92,6 +96,55 @@ impl Caller {
             let _ = retire(&feed, Err(Error::Deadline));
         }
         None
+    }
+}
+
+impl Observer {
+    pub(crate) async fn wait_for_revision(
+        &mut self,
+        expected: u64,
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        loop {
+            let (revision, expires) = self.revision(deadline)?;
+            if let Some(revision) = revision {
+                if revision == expected {
+                    return Ok(());
+                }
+                if revision > expected {
+                    return Err(Error::Scope);
+                }
+            }
+            self.changed_before(expires).await?;
+        }
+    }
+
+    pub(crate) async fn wait_for_loss(&mut self, expected: u64, deadline: Instant) {
+        while let Ok((Some(revision), expires)) = self.revision(deadline) {
+            if revision != expected || self.changed_before(expires).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    fn revision(&mut self, deadline: Instant) -> Result<(Option<u64>, Instant), Error> {
+        let (revision, expires) = match &*self.0.borrow_and_update() {
+            State::Pending => (None, deadline),
+            State::Live(view) => (Some(view.revision), deadline.min(view.deadline)),
+            State::Retired(result) => return Err(result.err().unwrap_or(Error::Closed)),
+        };
+        if Instant::now() >= expires {
+            return Err(Error::Deadline);
+        }
+        Ok((revision, expires))
+    }
+
+    async fn changed_before(&mut self, deadline: Instant) -> Result<(), Error> {
+        tokio::select! {
+            biased;
+            _ = sleep_until(deadline) => Err(Error::Deadline),
+            changed = self.0.changed() => changed.map_err(|_| Error::Closed),
+        }
     }
 }
 
@@ -132,6 +185,10 @@ fn retire(feed: &watch::Sender<State>, mut result: Result<(), Error>) -> Result<
 }
 
 impl Owner {
+    pub(crate) fn observe(&self) -> Observer {
+        Observer(self.0.subscribe())
+    }
+
     /// Poll on the runtime that owns the admitted SDK view. Pass the existing
     /// absolute deadline and keep driving until this returns. The existing
     /// owner remains responsible for SDK disconnect and clearing its UI state.
