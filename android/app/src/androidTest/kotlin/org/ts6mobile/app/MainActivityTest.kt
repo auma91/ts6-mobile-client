@@ -51,8 +51,8 @@ class MainActivityTest {
 
     @Test
     fun configuredActivityKeepsItsPortAcrossRecreationAndReconnectsWithoutStaleData() {
-        val application = ApplicationProvider.getApplicationContext<Application>()
         val port = TestPort()
+        val application = ApplicationProvider.getApplicationContext<Application>()
         val registration = compose.runOnUiThread { MainActivity.installNativeSessionPort(application, port) }
         try {
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
@@ -103,7 +103,6 @@ class MainActivityTest {
 
     @Test
     fun stopDuringRosterEligibilityKeepsDisconnectingPublicationOffline() {
-        val application = ApplicationProvider.getApplicationContext<Application>()
         val port = TestPort()
         val issuer = LiveChatSession()
         lateinit var stop: () -> Boolean
@@ -111,7 +110,10 @@ class MainActivityTest {
         val chatPort = DebugChatPort(
             port = port,
             selectableChannel = { roster ->
-                if (roster.channels.single().members.single().name == "Updated listener") stop()
+                if (roster.channels.single().members.single().name == "Updated listener") {
+                    assertSame(Looper.getMainLooper(), Looper.myLooper())
+                    stop()
+                }
                 1L
             },
             onChannelSelected = {},
@@ -119,29 +121,24 @@ class MainActivityTest {
             textDestination = { null }, onStop = { _, _, _ -> error("Expected browser Stop") },
             sessionForEvents = { events -> issuer.takeIf { port.requests.singleOrNull() === events } },
         )
-        val registration = compose.runOnUiThread { MainActivity.installNativeSessionPort(application, chatPort) }
-        try {
-            ActivityScenario.launch(MainActivity::class.java).use {
-                val events = connect(port, 1)
-                events.connected(NativeSessionPort.Owner { acknowledge = it }, snapshot("Initial listener"))
-                compose.onNodeWithTag("live-selectable-channel").assertIsDisplayed()
-                stop = checkNotNull(compose.onNodeWithText("Stop connection").fetchSemanticsNode()
-                    .config[SemanticsActions.OnClick].action)
-                events.snapshot(snapshot("Updated listener"))
-                compose.onNodeWithText("Disconnecting").assertIsDisplayed()
-                compose.assertRosterHidden("Initial listener", "Updated listener")
-                compose.onNodeWithText("Stop connection").assertDoesNotExist()
-                compose.runOnIdle { acknowledge(CloseResult.STOPPED) }
-                compose.onNodeWithText("Disconnected").assertIsDisplayed()
-            }
-        } finally {
-            compose.runOnUiThread { registration.close() }
+        withRegisteredActivity(chatPort) {
+            val events = connect(port, 1)
+            events.connected(NativeSessionPort.Owner { acknowledge = it }, snapshot("Sample room", "Initial listener"))
+            assertRosterDisplayed("Sample room", "Initial listener")
+            compose.onNodeWithTag("live-selectable-channel").assertIsDisplayed()
+            stop = checkNotNull(compose.onNodeWithText("Stop connection").fetchSemanticsNode()
+                .config[SemanticsActions.OnClick].action)
+            events.snapshot(snapshot("Sample room", "Updated listener"))
+            compose.onNodeWithText("Disconnecting").assertIsDisplayed()
+            compose.assertRosterHidden("Sample room", "Initial listener", "Updated listener")
+            compose.onNodeWithText("Stop connection").assertDoesNotExist()
+            compose.runOnIdle { acknowledge(CloseResult.STOPPED) }
+            compose.onNodeWithText("Disconnected").assertIsDisplayed()
         }
     }
 
     @Test
     fun registeredChatPortUsesAdmittedChatAndOnlyStopsTheCurrentRenderOffline() {
-        val application = ApplicationProvider.getApplicationContext<Application>()
         val port = TestPort()
         val currentIssuer = AtomicReference<LiveChatSession?>()
         val chat = mutableStateOf<InteractiveChannelChat?>(null)
@@ -189,51 +186,46 @@ class MainActivityTest {
             },
             sessionForEvents = { events -> currentIssuer.get().takeIf { port.requests.singleOrNull() === events } },
         )
-        val registration = compose.runOnUiThread { MainActivity.installNativeSessionPort(application, chatPort) }
-        try {
-            ActivityScenario.launch(MainActivity::class.java).use {
-                val events = connect(port, 1)
-                currentIssuer.set(owner.session)
-                events.connected(owner, snapshot("Sample room", "Sample listener"))
-                assertRosterDisplayed("Sample room", "Sample listener")
-                compose.onNodeWithText(owner.channelName).assertDoesNotExist()
+        withRegisteredActivity(chatPort) {
+            val events = connect(port, 1)
+            currentIssuer.set(owner.session)
+            events.connected(owner, snapshot("Sample room", "Sample listener"))
+            assertRosterDisplayed("Sample room", "Sample listener")
+            compose.onNodeWithText(owner.channelName).assertDoesNotExist()
 
-                compose.onNodeWithTag("live-selectable-channel").performClick()
-                assertReadOnlyChat()
-                val nextDraft = "Second failed draft"
-                compose.runOnIdle { published.value = offeredText(checkNotNull(chat.value), nextDraft) }
-                assertReadOnlyChat(nextDraft)
-                compose.runOnIdle {
-                    val admitted = checkNotNull(chat.value)
-                    admitted.updateScope(admitted.scope, rosterChanged = true)
-                    sendAccess.value = LiveChatTextAccess.Denied
-                }
-                compose.onNodeWithText(failedDraft).assertDoesNotExist()
-                compose.onNodeWithText(nextDraft).assertDoesNotExist()
-                val stop = compose.onNodeWithContentDescription("Stop connection")
-                val staleStop = checkNotNull(stop.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
-                compose.runOnIdle {
-                    val rendered = checkNotNull(chat.value)
-                    chat.value = null
-                    staleStop()
-                    assertEquals(0, stops)
-                    rendered.close()
-                }
-
-                compose.onNodeWithTag("live-selectable-channel").performClick()
-                compose.onNodeWithText(owner.channelName).assertDoesNotExist()
-                stop.assertIsEnabled()
-                compose.runOnIdle {
-                    sendAccess.value = LiveChatTextAccess.Allowed
-                    published.value = offeredText(checkNotNull(chat.value))
-                }
-                assertReadOnlyChat()
-                stop.performClick()
-                compose.onNodeWithText("Disconnected").assertIsDisplayed()
-                assertEquals(1, compose.runOnIdle { stops })
+            compose.onNodeWithTag("live-selectable-channel").performClick()
+            assertReadOnlyChat()
+            val nextDraft = "Second failed draft"
+            compose.runOnIdle { published.value = offeredText(checkNotNull(chat.value), nextDraft) }
+            assertReadOnlyChat(nextDraft)
+            compose.runOnIdle {
+                val admitted = checkNotNull(chat.value)
+                admitted.updateScope(admitted.scope, rosterChanged = true)
+                sendAccess.value = LiveChatTextAccess.Denied
             }
-        } finally {
-            compose.runOnUiThread { registration.close() }
+            compose.onNodeWithText(failedDraft).assertDoesNotExist()
+            compose.onNodeWithText(nextDraft).assertDoesNotExist()
+            val stop = compose.onNodeWithContentDescription("Stop connection")
+            val staleStop = checkNotNull(stop.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+            compose.runOnIdle {
+                val rendered = checkNotNull(chat.value)
+                chat.value = null
+                staleStop()
+                assertEquals(0, stops)
+                rendered.close()
+            }
+
+            compose.onNodeWithTag("live-selectable-channel").performClick()
+            compose.onNodeWithText(owner.channelName).assertDoesNotExist()
+            stop.assertIsEnabled()
+            compose.runOnIdle {
+                sendAccess.value = LiveChatTextAccess.Allowed
+                published.value = offeredText(checkNotNull(chat.value))
+            }
+            assertReadOnlyChat()
+            stop.performClick()
+            compose.onNodeWithText("Disconnected").assertIsDisplayed()
+            assertEquals(1, compose.runOnIdle { stops })
         }
     }
 
@@ -246,7 +238,6 @@ class MainActivityTest {
         checkChatReconnect(latePriorIssuer = true)
 
     private fun checkChatReconnect(latePriorIssuer: Boolean) {
-        val application = ApplicationProvider.getApplicationContext<Application>()
         val port = TestPort()
         val stopped = mutableListOf<LiveChatSession>()
         val first = TestChatOwner("First verified room") { stopped += it }
@@ -303,88 +294,92 @@ class MainActivityTest {
                 owner?.session?.takeIf { events === port.requests.getOrNull(index) }
             },
         )
-        val registration = compose.runOnUiThread { MainActivity.installNativeSessionPort(application, chatPort) }
-        try {
-            ActivityScenario.launch(MainActivity::class.java).use {
-                val mutedCall = compose.onNode(hasText("Mic muted") or hasContentDescription("Mic muted"))
-                val stop = compose.onNodeWithContentDescription("Stop connection")
-                val browserStop = compose.onNodeWithText("Stop connection")
-                val row = compose.onNodeWithTag("live-selectable-channel")
-                val initial = connect(port, 1)
-                if (!latePriorIssuer) {
-                    currentOwner.value = first
-                    currentCall.value = DebugChatCallEvidence(first.session, call)
-                }
-                initial.connected(first, snapshot("First room", "First listener"))
-                if (latePriorIssuer) {
-                    browserStop.performClick()
-                } else {
-                    val priorClick = checkNotNull(row.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
-                    compose.runOnIdle {
-                        val before = eligibilityCalls to selectionCalls
-                        currentOwner.value = second
-                        priorClick()
-                        assertEquals(before, eligibilityCalls to selectionCalls)
-                        currentOwner.value = first
-                    }
-                    row.performClick()
-                    compose.onNodeWithText(priorMessage).assertIsDisplayed()
-                    mutedCall.assertIsDisplayed()
-                    stop.performClick()
-                }
-                compose.onNodeWithText("Disconnected").assertIsDisplayed()
-                val beforeReconnect = compose.runOnIdle { eligibilityCalls to selectionCalls }
-
-                val reconnect = connect(port, 2)
-                reconnect.connected(second, snapshot("Second room", "Second listener"))
-                if (latePriorIssuer) compose.runOnIdle {
-                    currentOwner.value = first
-                    currentCall.value = DebugChatCallEvidence(first.session, call)
-                    publishChat(first)
-                }
-                assertRosterDisplayed("Second room", "Second listener", first.channelName, priorMessage)
-                browserStop.assertIsEnabled()
-                row.assertDoesNotExist()
+        withRegisteredActivity(chatPort) {
+            val mutedCall = compose.onNode(hasText("Mic muted") or hasContentDescription("Mic muted"))
+            val stop = compose.onNodeWithContentDescription("Stop connection")
+            val browserStop = compose.onNodeWithText("Stop connection")
+            val row = compose.onNodeWithTag("live-selectable-channel")
+            val initial = connect(port, 1)
+            if (!latePriorIssuer) {
+                currentOwner.value = first
+                currentCall.value = DebugChatCallEvidence(first.session, call)
+            }
+            initial.connected(first, snapshot("First room", "First listener"))
+            if (latePriorIssuer) {
+                browserStop.performClick()
+            } else {
+                val priorClick = checkNotNull(row.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
                 compose.runOnIdle {
-                    assertEquals(beforeReconnect, eligibilityCalls to selectionCalls)
+                    val before = eligibilityCalls to selectionCalls
                     currentOwner.value = second
-                }
-
-                val replacementClick = checkNotNull(row.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
-                compose.runOnIdle {
-                    val checks = eligibilityCalls
-                    val selections = selectionCalls
+                    priorClick()
+                    assertEquals(before, eligibilityCalls to selectionCalls)
                     currentOwner.value = first
-                    replacementClick()
-                    assertEquals(checks, eligibilityCalls)
-                    currentOwner.value = second
-                    replaceIssuerDuringEligibility = true
-                    replacementClick()
-                    assertEquals(checks + 1, eligibilityCalls)
-                    assertEquals(selections, selectionCalls)
-                    replaceIssuerDuringEligibility = false
-                    currentOwner.value = second
                 }
                 row.performClick()
-                compose.onNodeWithText(second.channelName).assertIsDisplayed()
-                compose.onNodeWithText(priorMessage).assertDoesNotExist()
-                mutedCall.assertDoesNotExist()
-                compose.runOnIdle { currentCall.value = DebugChatCallEvidence(second.session, call) }
+                compose.onNodeWithText(priorMessage).assertIsDisplayed()
                 mutedCall.assertIsDisplayed()
-                if (latePriorIssuer) {
-                    compose.runOnIdle {
-                        currentOwner.value = first
-                        publishChat(first)
-                    }
-                    browserStop.performClick()
-                } else {
-                    stop.performClick()
-                }
-                compose.onNodeWithText("Disconnected").assertIsDisplayed()
-                assertEquals(listOf(first.session, second.session), compose.runOnIdle { stopped.toList() })
+                stop.performClick()
             }
-        } finally {
-            compose.runOnUiThread { registration.close() }
+            compose.onNodeWithText("Disconnected").assertIsDisplayed()
+            val beforeReconnect = compose.runOnIdle { eligibilityCalls to selectionCalls }
+
+            val reconnect = connect(port, 2)
+            reconnect.connected(second, snapshot("Second room", "Second listener"))
+            if (latePriorIssuer) compose.runOnIdle {
+                currentOwner.value = first
+                currentCall.value = DebugChatCallEvidence(first.session, call)
+                publishChat(first)
+            }
+            assertRosterDisplayed("Second room", "Second listener", first.channelName, priorMessage)
+            browserStop.assertIsEnabled()
+            row.assertDoesNotExist()
+            compose.runOnIdle {
+                assertEquals(beforeReconnect, eligibilityCalls to selectionCalls)
+                currentOwner.value = second
+            }
+
+            val replacementClick = checkNotNull(row.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+            compose.runOnIdle {
+                val checks = eligibilityCalls
+                val selections = selectionCalls
+                currentOwner.value = first
+                replacementClick()
+                assertEquals(checks, eligibilityCalls)
+                currentOwner.value = second
+                replaceIssuerDuringEligibility = true
+                replacementClick()
+                assertEquals(checks + 1, eligibilityCalls)
+                assertEquals(selections, selectionCalls)
+                replaceIssuerDuringEligibility = false
+                currentOwner.value = second
+            }
+            row.performClick()
+            compose.onNodeWithText(second.channelName).assertIsDisplayed()
+            compose.onNodeWithText(priorMessage).assertDoesNotExist()
+            mutedCall.assertDoesNotExist()
+            compose.runOnIdle { currentCall.value = DebugChatCallEvidence(second.session, call) }
+            mutedCall.assertIsDisplayed()
+            if (latePriorIssuer) {
+                compose.runOnIdle {
+                    currentOwner.value = first
+                    publishChat(first)
+                }
+                browserStop.performClick()
+            } else {
+                stop.performClick()
+            }
+            compose.onNodeWithText("Disconnected").assertIsDisplayed()
+            assertEquals(listOf(first.session, second.session), compose.runOnIdle { stopped.toList() })
+        }
+    }
+
+    private fun withRegisteredActivity(port: NativeSessionPort, run: () -> Unit) {
+        val registration = compose.runOnUiThread {
+            MainActivity.installNativeSessionPort(ApplicationProvider.getApplicationContext<Application>(), port)
+        }
+        AutoCloseable { compose.runOnUiThread { registration.close() } }.use {
+            ActivityScenario.launch(MainActivity::class.java).use { run() }
         }
     }
 
