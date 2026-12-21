@@ -5,6 +5,9 @@ import kotlin.concurrent.withLock
 
 /** Platform operations are called only by the playback worker. */
 internal interface PlatformPlaybackOutput {
+    /** Validate startup after the worker has taken ownership for cleanup. */
+    fun checkInitialized() = Unit
+
     fun play()
 
     /**
@@ -20,8 +23,11 @@ internal interface PlatformPlaybackOutput {
 
 /** One attempt's playout, driven by drain requests with independent flush and close wakeups. */
 internal class PlatformPlayback(
+    private val onFailure: () -> Unit,
     private val openOutput: () -> PlatformPlaybackOutput,
 ) : PlaybackSink, AutoCloseable {
+    constructor(openOutput: () -> PlatformPlaybackOutput) : this({}, openOutput)
+
     private class Frame(val epoch: Long, val pcm: ShortArray) {
         var offset = 0
     }
@@ -96,8 +102,9 @@ internal class PlatformPlayback(
                     discardOutput(requestedEpoch)
                 }
             }
-        } catch (_: RuntimeException) {
-            // Retire a failed output for this attempt.
+        } catch (_: Throwable) {
+            // Platform locks have unwound. The owner can seal transmit before output cleanup.
+            onFailure()
         } finally {
             close()
             releaseOutput()
@@ -113,7 +120,10 @@ internal class PlatformPlayback(
             }
         } ?: return
 
-        val target = output ?: openOutput().also { output = it }
+        val target = output ?: openOutput().also {
+            output = it
+            it.checkInitialized()
+        }
         if (!playing) {
             if (lock.withLock { closed || epoch != frame.epoch }) return
             // Cleanup must discard even if play throws after starting the output.

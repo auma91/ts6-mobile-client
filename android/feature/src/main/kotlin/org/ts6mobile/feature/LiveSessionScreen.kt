@@ -1,5 +1,6 @@
 package org.ts6mobile.feature
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -10,11 +11,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
@@ -32,6 +36,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.Layout
@@ -39,6 +44,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -87,17 +93,7 @@ fun LiveSessionScreen(
             Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
                 // A stopping, failed, or unconfirmed session can still carry a previous snapshot.
                 if (state.phase == LinkPhase.Connected && state.muted) {
-                    var query by remember { mutableStateOf("") }
-                    LiveSearchControls(query, { query = it }, onConnect, onDisconnect)
-                    Rule()
-                    BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-                        // With only the keyboard and controls visible, there is no scrollable page.
-                        if (maxHeight >= 24.dp) {
-                            LiveChannelTree(
-                                state.channels, query.trim(), Modifier.fillMaxSize(), selectableChannel, onChannelSelected,
-                            )
-                        }
-                    }
+                    LiveChannelBrowser(state.channels, onDisconnect, selectableChannel, onChannelSelected)
                 } else {
                     LiveConnectionControls(state.phase, state.muted, onConnect, onDisconnect)
                 }
@@ -107,82 +103,167 @@ fun LiveSessionScreen(
 }
 
 @Composable
-private fun LiveSearchControls(
-    query: String,
-    onQueryChange: (String) -> Unit,
-    onConnect: () -> Unit,
+private fun LiveChannelBrowser(
+    channels: List<LiveChannel>,
     onDisconnect: () -> Unit,
+    selectableChannel: () -> LiveChannelSelection?,
+    onChannelSelected: (Long) -> Unit,
 ) {
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
+    var query by remember { mutableStateOf("") }
+    val current = remember(channels) {
+        channels.firstOrNull { channel -> channel.members.any(LiveMember::self) }
+    }
+    val byId = remember(channels) { channels.associateBy(LiveChannel::id) }
+    val rows = remember(channels) { channelRows(channels) }
+    val location = remember(channels, current) {
+        generateSequence(current) { channel -> channel.parent?.let(byId::get) }.take(channels.size)
+            .toList().asReversed().joinToString(" › ") { it.name }
+    }
+    val channelPosition = remember(rows, current) {
+        val channel = current ?: return@remember null
+        val name = channel.name
+        // Reserve the position prefix even for unique names that start with it.
+        val hasPositionPrefix = name.length > 1 && name[0] == '#' && name[1] in '0'..'9'
+        val index = rows.indexOfFirst { it.channel.id == channel.id }
+        (index + 1).takeIf { index >= 0 && (hasPositionPrefix || rows.count { it.channel.name == name } > 1) }
+    }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
         val compact = maxHeight < 240.dp
         val wide = maxWidth >= 480.dp
         val beside = compact && (wide || maxHeight < 96.dp)
-        Layout(content = {
-            if (compact) {
-                CompactMutedControls(onDisconnect, wide)
-            } else {
-                LiveConnectionControls(LinkPhase.Connected, true, onConnect, onDisconnect)
-            }
-            LiveChannelSearch(
-                query, onQueryChange, Modifier.padding(horizontal = if (beside) 4.dp else 16.dp),
-            )
-        }) { (connection, search), limits ->
-            // Keep the editor mounted when the keyboard changes the arrangement.
-            val width = limits.maxWidth
-            val height = limits.maxHeight
-            // When two rows cannot fit, share the width. Leave 48 dp each for
-            // editing and Clear plus padding where possible, without squeezing Stop.
-            val connectionWidth = if (beside) {
-                (width - 120.dp.roundToPx()).coerceAtLeast(width / 2).coerceAtMost(240.dp.roundToPx())
-            } else width
-            val searchWidth = if (beside) width - connectionWidth else width
-            val stopHeight = if (compact) 48.dp.roundToPx() else 64.dp.roundToPx()
-            val field = search.measure(
-                limits.copy(
-                    minWidth = 0, maxWidth = searchWidth, minHeight = 0,
-                    maxHeight = if (beside) height else (height - stopHeight).coerceAtLeast(0),
-                ),
-            )
-            val controls = connection.measure(
-                limits.copy(
-                    minWidth = 0, maxWidth = connectionWidth, minHeight = 0,
-                    maxHeight = if (beside) height else height - field.height,
-                ),
-            )
-            layout(width, if (beside) maxOf(controls.height, field.height) else controls.height + field.height) {
-                controls.placeRelative(0, 0)
-                if (beside) field.placeRelative(connectionWidth, 0) else field.placeRelative(0, controls.height)
+        val showRail = !compact && maxWidth >= 300.dp
+        Row(Modifier.fillMaxSize()) {
+            if (showRail) CurrentServerRail()
+            Layout(
+                modifier = Modifier.weight(1f).fillMaxHeight(),
+                content = {
+                    Box {
+                        if (!compact) {
+                            Text(
+                                "Server",
+                                Modifier.padding(
+                                    horizontal = DesignTokens.spaceMargin, vertical = DesignTokens.spaceCompact,
+                                ).semantics { heading() },
+                                style = MaterialTheme.typography.headlineSmall,
+                            )
+                        }
+                    }
+                    LiveChannelSearch(query, { query = it }, beside)
+                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                        if (maxHeight >= DesignTokens.spaceSection) {
+                            LiveChannelTree(
+                                rows, byId, current, location, query.trim(), selectableChannel, onChannelSelected,
+                            )
+                        }
+                    }
+                    LiveMutedBar(current?.name, location, channelPosition, onDisconnect, compact, wide)
+                },
+            ) { measurables, limits ->
+                val (heading, search, roster, connection) = measurables
+                // Keep the editor mounted through IME resize, and reserve Stop before the roster.
+                val width = limits.maxWidth
+                val height = limits.maxHeight
+                val connectionWidth = if (beside) {
+                    (width - 120.dp.roundToPx()).coerceAtLeast(width / 2).coerceAtMost(240.dp.roundToPx())
+                } else width
+                val loose = limits.copy(minWidth = 0, minHeight = 0)
+                val controls = connection.measure(loose.copy(maxWidth = connectionWidth))
+                val field = search.measure(
+                    loose.copy(
+                        maxWidth = if (beside) width - connectionWidth else width,
+                        maxHeight = if (beside) height else height - controls.height,
+                    ),
+                )
+                val sharedHeight = maxOf(controls.height, field.height)
+                val remaining = height - if (beside) sharedHeight else controls.height + field.height
+                val title = heading.measure(loose.copy(maxHeight = remaining))
+                val rosterHeight = remaining - title.height
+                val tree = roster.measure(loose.copy(minHeight = rosterHeight, maxHeight = rosterHeight))
+                layout(width, height) {
+                    if (compact) {
+                        // Keep the controls at the top of the visible pane while the IME resizes it.
+                        controls.placeRelative(0, 0)
+                        if (beside) field.placeRelative(connectionWidth, 0) else field.placeRelative(0, controls.height)
+                        tree.placeRelative(0, height - rosterHeight)
+                    } else {
+                        title.placeRelative(0, 0)
+                        field.placeRelative(0, title.height)
+                        tree.placeRelative(0, title.height + field.height)
+                        controls.placeRelative(0, height - controls.height)
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun CompactMutedControls(onDisconnect: () -> Unit, wide: Boolean) {
+private fun CurrentServerRail() {
+    val palette = LocalPalette.current
+    Box(
+        Modifier.width(DesignTokens.sizeRail).fillMaxHeight().background(palette.rail)
+            .padding(top = DesignTokens.spaceCompact),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        RidgeArt(
+            Modifier.size(DesignTokens.targetAndroid).clip(corners)
+                .border(DesignTokens.sizeStroke, palette.accent, corners)
+                .semantics { contentDescription = "Current server" },
+        )
+    }
+}
+
+@Composable
+private fun LiveMutedBar(
+    room: String?,
+    location: String,
+    channelPosition: Int?,
+    onDisconnect: () -> Unit,
+    compact: Boolean,
+    wide: Boolean,
+) {
     val palette = LocalPalette.current
     val style = MaterialTheme.typography.labelLarge.copy(lineHeight = TextUnit.Unspecified)
+    val inset = if (compact) Modifier else Modifier.padding(
+        start = DesignTokens.spaceRelated, end = DesignTokens.spaceRelated, bottom = DesignTokens.spaceCompact,
+    )
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        Modifier.fillMaxWidth().then(inset).background(palette.raised, corners)
+            .padding(horizontal = DesignTokens.spaceCompact),
+        horizontalArrangement = Arrangement.spacedBy(DesignTokens.spaceUnit),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            if (wide) "Mic muted" else "Muted",
-            modifier = Modifier.weight(1f).semantics {
-                contentDescription = "Microphone muted"
-                liveRegion = LiveRegionMode.Polite
-            },
-            color = palette.ink,
-            style = if (wide) style else MaterialTheme.typography.labelMedium.copy(lineHeight = TextUnit.Unspecified),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        if (!compact) Symbol(Glyph.MicOff, tint = palette.danger)
+        Column(Modifier.weight(1f).padding(vertical = if (compact) 0.dp else DesignTokens.spaceUnit)) {
+            if (!compact && room != null) {
+                val placement = if (channelPosition == null) room else "#$channelPosition $location"
+                Box(Modifier.clearAndSetSemantics { contentDescription = "Current channel: $placement" }) {
+                    Text(
+                        placement,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = if (channelPosition == null) 1 else 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Text(
+                if (wide) "Mic muted" else "Muted",
+                modifier = Modifier.semantics {
+                    contentDescription = "Microphone muted"
+                    liveRegion = LiveRegionMode.Polite
+                },
+                color = palette.secondary,
+                style = if (wide) style else MaterialTheme.typography.labelMedium.copy(lineHeight = TextUnit.Unspecified),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
         TextButton(
             onClick = onDisconnect,
-            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+            modifier = Modifier.defaultMinSize(DesignTokens.targetAndroid, DesignTokens.targetAndroid)
                 .semantics { text = AnnotatedString("Stop connection") },
             shape = corners,
-            contentPadding = PaddingValues(horizontal = 8.dp),
+            contentPadding = PaddingValues(horizontal = DesignTokens.spaceCompact),
         ) {
             Text(
                 "Stop", Modifier.clearAndSetSemantics {},
@@ -195,7 +276,7 @@ private fun CompactMutedControls(onDisconnect: () -> Unit, wide: Boolean) {
 }
 
 @Composable
-private fun LiveChannelSearch(query: String, onQueryChange: (String) -> Unit, modifier: Modifier) {
+private fun LiveChannelSearch(query: String, onQueryChange: (String) -> Unit, beside: Boolean) {
     val palette = LocalPalette.current
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -205,9 +286,11 @@ private fun LiveChannelSearch(query: String, onQueryChange: (String) -> Unit, mo
     BasicTextField(
         value = query,
         onValueChange = onQueryChange,
-        modifier = modifier.fillMaxWidth()
+        modifier = Modifier.fillMaxWidth()
+            .padding(horizontal = if (beside) DesignTokens.spaceUnit else DesignTokens.spaceRelated)
             .onFocusChanged { focused = it.isFocused }
             .semantics { contentDescription = "Search channels and members" }
+            .background(palette.raised, corners)
             .border(if (focused) 2.dp else 1.dp, if (focused) palette.accent else palette.secondary, corners),
         textStyle = style,
         cursorBrush = SolidColor(palette.accent),
@@ -219,9 +302,12 @@ private fun LiveChannelSearch(query: String, onQueryChange: (String) -> Unit, mo
         }),
         decorationBox = { editor ->
             Row(
-                Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp),
+                Modifier.fillMaxWidth().defaultMinSize(minHeight = DesignTokens.targetAndroid),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                if (!beside) {
+                    Symbol(Glyph.Search, Modifier.padding(start = DesignTokens.spaceRelated))
+                }
                 Box(
                     Modifier.weight(1f)
                         .padding(start = 12.dp, end = if (query.isEmpty()) 12.dp else 4.dp)
@@ -229,7 +315,8 @@ private fun LiveChannelSearch(query: String, onQueryChange: (String) -> Unit, mo
                 ) {
                     if (query.isEmpty()) {
                         Text(
-                            "Search", Modifier.clearAndSetSemantics {},
+                            if (beside) "Search" else "Find a person or channel",
+                            Modifier.clearAndSetSemantics {},
                             color = palette.secondary,
                             style = style,
                             maxLines = 1,
@@ -292,96 +379,110 @@ private fun LiveConnectionControls(
 
 @Composable
 private fun LiveChannelTree(
-    channels: List<LiveChannel>,
+    rows: List<LiveChannelRow>,
+    byId: Map<Long, LiveChannel>,
+    current: LiveChannel?,
+    location: String,
     term: String,
-    modifier: Modifier,
     selectableChannel: () -> LiveChannelSelection?,
     onChannelSelected: (Long) -> Unit,
 ) {
     val palette = LocalPalette.current
     val renderedSelection = selectableChannel()
-    val byId = remember(channels) { channels.associateBy(LiveChannel::id) }
-    val rows = remember(channels) { channelRows(channels) }
     val matches = remember(rows, term) { if (term.isEmpty()) null else searchTree(rows, term) }
-    val current = remember(channels) {
-        channels.firstOrNull { channel -> channel.members.any(LiveMember::self) }
-    }
-    val location = remember(channels) {
-        generateSequence(current) { channel -> channel.parent?.let(byId::get) }.take(channels.size)
-            .toList().asReversed().joinToString(" › ") { it.name }
-    }
 
     val list = remember(term) { LazyListState() }
 
-    LazyColumn(modifier.fillMaxWidth(), state = list, contentPadding = PaddingValues(vertical = 8.dp)) {
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        state = list,
+        contentPadding = PaddingValues(horizontal = DesignTokens.spaceRelated, vertical = DesignTokens.spaceCompact),
+    ) {
         if (current != null) {
             item(key = "location") {
                 val locationModifier = if (renderedSelection == null) Modifier else Modifier.testTag("live-location")
-                Column(locationModifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-                    Text("Your location", color = palette.secondary, style = MaterialTheme.typography.labelLarge)
-                    Text(location, style = MaterialTheme.typography.bodyLarge)
+                Column(locationModifier.fillMaxWidth().padding(DesignTokens.spaceCompact)) {
+                    SectionLabel("Your location")
+                    Text(location, style = MaterialTheme.typography.bodyMedium)
                 }
             }
         }
         item(key = "channels") {
-            Text(
+            SectionLabel(
                 "Channels",
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).semantics { heading() },
-                style = MaterialTheme.typography.headlineSmall,
+                Modifier.padding(DesignTokens.spaceCompact).semantics { heading() },
             )
         }
         if (matches?.isEmpty() == true) {
             item(key = "no-matches") {
                 SectionLabel(
                     "No matching channels or members",
-                    Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                    Modifier.padding(DesignTokens.spaceCompact)
                         .semantics { liveRegion = LiveRegionMode.Polite },
                 )
             }
         } else if (rows.isEmpty()) {
-            item { SectionLabel("No channels available", Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) }
+            item { SectionLabel("No channels available", Modifier.padding(DesignTokens.spaceCompact)) }
         }
         for (row in rows) {
             val channel = row.channel
             val members = if (matches == null) channel.members else matches[channel.id] ?: continue
             val depth = row.depth
             val parentName = channel.parent?.let(byId::get)?.name
-            val indent = minOf(depth, MaxChannelIndent) * 12
+            val indent = DesignTokens.spaceRelated * minOf(depth, MaxChannelIndent)
+            val here = channel.id == current?.id
             item(key = "channel:${channel.id}", contentType = "channel") {
                 val selection = if (channel.id == renderedSelection?.channel) {
-                    Modifier.testTag("live-selectable-channel").clickable {
-                        val currentSelection = selectableChannel()
-                        if (currentSelection === renderedSelection && currentSelection.channel == channel.id) {
-                            onChannelSelected(channel.id)
+                    Modifier.testTag("live-selectable-channel")
+                        .clickable(role = Role.Button, onClickLabel = "Open channel chat") {
+                            val currentSelection = selectableChannel()
+                            if (currentSelection === renderedSelection && currentSelection.channel == channel.id) {
+                                onChannelSelected(channel.id)
+                            }
                         }
-                    }
                 } else Modifier
-                Column(
+                val highlight = if (here) Modifier.background(palette.live.copy(alpha = 0.12f)) else Modifier
+                Row(
                     Modifier.fillMaxWidth()
+                        .padding(start = indent)
+                        .clip(corners)
+                        .then(highlight)
                         .then(selection)
-                        .padding(start = (16 + indent).dp, end = 16.dp, top = 8.dp, bottom = 4.dp)
+                        .defaultMinSize(minHeight = DesignTokens.sizeRoomRow)
+                        .padding(DesignTokens.spaceCompact)
                         .semantics(mergeDescendants = true) {
                             heading()
                             if (parentName != null && depth <= MaxChannelIndent) {
                                 stateDescription = "Inside $parentName"
                             }
                         },
+                    horizontalArrangement = Arrangement.spacedBy(DesignTokens.spaceRelated),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(channel.name, style = MaterialTheme.typography.titleMedium)
-                    if (channel.id == current?.id) {
-                        Text("Current channel", color = palette.live, style = MaterialTheme.typography.labelLarge)
-                    }
-                    if (depth > MaxChannelIndent && parentName != null) {
-                        Text("Inside $parentName", color = palette.secondary, style = MaterialTheme.typography.bodyMedium)
+                    Symbol(Glyph.Headphones, tint = if (here) palette.live else palette.secondary)
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            channel.name,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = if (here) palette.live else palette.ink,
+                        )
+                        if (here) {
+                            Text("Current channel", color = palette.live, style = MaterialTheme.typography.labelMedium)
+                        }
+                        if (depth > MaxChannelIndent && parentName != null) {
+                            Text("Inside $parentName", color = palette.secondary, style = MaterialTheme.typography.bodyMedium)
+                        }
                     }
                 }
             }
-            val memberIndent = (32 + indent).dp
+            val memberIndent = DesignTokens.spaceSection + indent
             if (matches == null && members.isEmpty()) {
                 item(key = "empty:${channel.id}", contentType = "empty") {
                     Text(
                         "No visible members",
-                        modifier = Modifier.padding(start = memberIndent, end = 16.dp, top = 4.dp, bottom = 4.dp),
+                        modifier = Modifier.padding(
+                            start = memberIndent, end = DesignTokens.spaceCompact, bottom = DesignTokens.spaceUnit,
+                        ),
                         color = palette.secondary,
                         style = MaterialTheme.typography.bodyMedium,
                     )
@@ -389,7 +490,7 @@ private fun LiveChannelTree(
             }
             items(members, key = { "member:${channel.id}:${it.id}" }, contentType = { "member" }) { member ->
                 val marker = if (renderedSelection != null && member.self) Modifier.testTag("live-self") else Modifier
-                LiveMemberRow(member, marker.padding(start = memberIndent, end = 16.dp, top = 4.dp, bottom = 4.dp))
+                LiveMemberRow(member, marker.padding(start = memberIndent, end = DesignTokens.spaceCompact))
             }
         }
     }
@@ -397,11 +498,23 @@ private fun LiveChannelTree(
 
 @Composable
 private fun LiveMemberRow(member: LiveMember, modifier: Modifier) {
-    Column(modifier.fillMaxWidth().semantics(mergeDescendants = true) {}) {
-        Text(member.name, style = MaterialTheme.typography.bodyLarge)
-        if (member.self) {
-            Text("You", color = LocalPalette.current.live, style = MaterialTheme.typography.labelLarge)
+    val palette = LocalPalette.current
+    val portrait = Portrait.entries[(member.id % Portrait.entries.size).toInt()]
+    Row(
+        modifier.fillMaxWidth().padding(vertical = DesignTokens.spaceUnit).semantics(mergeDescendants = true) {
+            if (member.self) stateDescription = "Microphone muted"
+        },
+        horizontalArrangement = Arrangement.spacedBy(DesignTokens.spaceRelated),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Avatar(portrait, Modifier.size(DesignTokens.radiusSheet))
+        Column(Modifier.weight(1f)) {
+            Text(member.name, style = MaterialTheme.typography.bodyLarge)
+            if (member.self) {
+                Text("You", color = palette.live, style = MaterialTheme.typography.labelMedium)
+            }
         }
+        if (member.self) Symbol(Glyph.MicOff, tint = palette.danger)
     }
 }
 
