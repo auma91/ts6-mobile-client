@@ -368,6 +368,7 @@ fn send_outcome(
                 SendError::InvalidPayload | SendError::SendUsed | SendError::Stopped(_),
             )
             | InteractiveChatError::Busy
+            | InteractiveChatError::QueueClosed
             | InteractiveChatError::Stopped(_),
         ) => ChannelSendOutcome::Unavailable,
         _ => ChannelSendOutcome::Uncertain,
@@ -540,6 +541,12 @@ mod tests {
             assert_eq!(
                 send_outcome(Ok(receipt), false),
                 ChannelSendOutcome::Uncertain
+            );
+        }
+        for active in [false, true] {
+            assert_eq!(
+                send_outcome(Err(InteractiveChatError::QueueClosed), active),
+                ChannelSendOutcome::Unavailable
             );
         }
         assert_eq!(
