@@ -25,7 +25,6 @@ import org.ts6mobile.feature.LiveChatScope
 import org.ts6mobile.feature.LiveChatSendStatus.AcceptedLocally
 import org.ts6mobile.feature.LiveChatSendStatus.Failed
 import org.ts6mobile.feature.LiveChatSendStatus.Pending
-import org.ts6mobile.feature.LiveChatSendStatus.Uncertain
 import org.ts6mobile.feature.LiveChatSession
 
 class InteractiveChannelChatTest {
@@ -79,7 +78,7 @@ class InteractiveChannelChatTest {
                 }
                 assertSame(active.session, owner.session)
                 assertEquals(if (stage == IssuerChange.Delivery) 1 else 0, owner.takes)
-                assertEquals(if (queued) listOf<LiveChatConversation?>(null) else emptyList(), conversations.drop(count))
+                assertEquals(count, conversations.size)
                 assertTrue(worker.isEmpty())
                 assertTrue(ui.isEmpty())
             }
@@ -633,8 +632,8 @@ class InteractiveChannelChatTest {
         assertNull(conversations.last())
         val notice = LiveChatConversation(
             active.scope, "", "", "",
-            messages = listOf(Outgoing("", Uncertain)),
             session = active.session,
+            revokedSendUncertain = true,
         )
         assertEquals(notice, active.conversation)
         ui.runNext()
@@ -672,7 +671,7 @@ class InteractiveChannelChatTest {
             val replacementProjection = replacement.conversation
             ui.runNext()
             assertNull(active.conversation)
-            assertEquals(listOf<LiveChatConversation?>(null), conversations.drop(count))
+            assertEquals(if (sameIssuer) listOf<LiveChatConversation?>(null) else emptyList(), conversations.drop(count))
             assertSame(replacementProjection, replacement.conversation)
         }
     }

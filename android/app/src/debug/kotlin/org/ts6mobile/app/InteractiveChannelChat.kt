@@ -396,19 +396,21 @@ internal class InteractiveChannelChat private constructor(
             if (current) {
                 revokedSendNotice = LiveChatConversation(
                     scope, "", "", "",
-                    messages = listOf(Outgoing("", LiveChatSendStatus.Uncertain)),
                     session = session,
+                    revokedSendUncertain = true,
                 )
             }
         }
         try {
             ui.execute {
+                val sameIssuer = issuerIsCurrent()
                 val changed = synchronized(lock) {
                     if (dispatchedRequest != requestId) return@execute
                     dispatchedRequest = null
+                    if (!sameIssuer) revokedSendNotice = null
                     clearPending.also { clearPending = false }
                 }
-                if (changed) publish()
+                if (sameIssuer) publish(changed, currentIssuerOnly = true)
             }
         } catch (_: RejectedExecutionException) {
             synchronized(lock) {
@@ -458,7 +460,7 @@ internal class InteractiveChannelChat private constructor(
                         else -> false
                     }
                 }
-                publish(changed)
+                publish(changed, currentIssuerOnly = true)
             }
         } catch (_: RejectedExecutionException) {
             synchronized(lock) {
@@ -499,13 +501,15 @@ internal class InteractiveChannelChat private constructor(
         return Collections.unmodifiableList(updated)
     }
 
-    private fun publish(changed: Boolean = true) {
+    private fun publish(changed: Boolean = true, currentIssuerOnly: Boolean = false) {
         synchronized(lock) {
             if (!changed && !sendAccessChanged) return
             sendAccessChanged = false
         }
         try {
-            onConversationChanged(conversation)
+            val current = conversation
+            if (currentIssuerOnly && (!issuerIsCurrent() || synchronized(lock) { retired })) return
+            onConversationChanged(current)
         } catch (failure: Exception) {
             // Observer failures cannot interrupt dispatch or the owner's Stop acknowledgement.
             if (failure is InterruptedException) Thread.currentThread().interrupt()

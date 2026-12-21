@@ -22,7 +22,7 @@ data class LiveChatTextDestination(
         conversation: LiveChatConversation?,
     ): InteractiveChatAccess? {
         val verified = conversation?.takeIf {
-            it.session === session && it.scope == admittedScope && matches(it.scope)
+            !it.revokedSendUncertain && it.session === session && it.scope == admittedScope && matches(it.scope)
         } ?: return null
         return InteractiveChatAccess(
             disclosed = verified.takeIf { readAccess == LiveChatTextAccess.Allowed },
@@ -31,6 +31,12 @@ data class LiveChatTextDestination(
         )
     }
 }
+
+internal fun LiveChatConversation.revokedSendStatus(
+    issuer: LiveChatSession,
+    admittedScope: LiveChatScope?,
+): LiveChatSendStatus? =
+    LiveChatSendStatus.Uncertain.takeIf { revokedSendUncertain && session === issuer && scope == admittedScope }
 
 internal class InteractiveChatAccess(
     val disclosed: LiveChatConversation?,

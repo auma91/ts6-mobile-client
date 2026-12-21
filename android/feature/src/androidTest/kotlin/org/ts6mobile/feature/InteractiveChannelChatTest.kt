@@ -27,6 +27,45 @@ class InteractiveChannelChatTest {
     val compose = createComposeRule()
 
     @Test
+    fun revokedSendStatusSurvivesLostReadOnlyForItsIssuerAndScope() {
+        val original = projection(messages = listOf(LiveChatMessage.VerifiedRemote("Previous transcript")))
+        val notice = LiveChatConversation(scope, "", "", "", session = session, revokedSendUncertain = true)
+        val staleEnvelope = checkNotNull(original.conversation).copy(revokedSendUncertain = true)
+        val state = mutableStateOf(original)
+        val sends = mutableListOf<Pair<LiveChatSession, LiveChannelChatEvent.Send>>()
+        show(state, sends)
+
+        compose.onNodeWithText("Previous transcript").assertIsDisplayed()
+        val lostRead = original.withAccess(LiveChatTextAccess.Denied).copy(conversation = notice)
+        val cachedAccess = original.copy(conversation = staleEnvelope)
+        for (render in listOf(lostRead, lostRead.copy(textDestination = null), cachedAccess)) {
+            update(state, render)
+            compose.onNodeWithText("Send outcome uncertain").assertIsDisplayed()
+            compose.onNodeWithText("Previous transcript").assertDoesNotExist()
+            compose.onNodeWithText("Atrium").assertDoesNotExist()
+            compose.onNodeWithText("Channel members").assertDoesNotExist()
+            compose.onNodeWithText("Listener (you)").assertDoesNotExist()
+            compose.onNodeWithText("Peer").assertDoesNotExist()
+            field().assertDoesNotExist()
+            send().assertDoesNotExist()
+            stop().assertIsEnabled()
+        }
+
+        update(state, lostRead.copy(admittedScope = scope.copy(epoch = LiveChatEpoch(2))))
+        compose.onNodeWithText("Send outcome uncertain").assertDoesNotExist()
+        val replacement = projection(session = LiveChatSession())
+        update(state, replacement.copy(conversation = notice))
+        compose.onNodeWithText("Send outcome uncertain").assertDoesNotExist()
+        field().assertDoesNotExist()
+        assertTrue(compose.runOnIdle { sends.isEmpty() })
+        update(state, replacement)
+        field().performTextInput("Replacement draft")
+        send().performClick()
+        val sent = LiveChannelChatEvent.Send(scope, firstRequest, "Replacement draft")
+        assertEquals(listOf(replacement.session to sent), compose.runOnIdle { sends.toList() })
+    }
+
+    @Test
     fun retainedSendRequiresCurrentTextBeforeAndAfterKeyboardDismissal() {
         val initial = projection()
         val conversation = checkNotNull(initial.conversation)
