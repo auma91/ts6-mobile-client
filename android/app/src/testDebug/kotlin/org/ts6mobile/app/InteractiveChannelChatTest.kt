@@ -53,6 +53,100 @@ class InteractiveChannelChatTest {
         assertTrue(chat.onEvent(Stop(chat.scope)))
     }
 
+    @Test
+    fun conversationKeepsItsIssuingSessionThroughReceiveSendAndRegrant() {
+        val active = enableSending()
+        assertSame(port.session, active.session)
+        assertSame(port.session, active.conversation?.session)
+
+        poll("remote message", active)
+        val event = grant(active)
+        assertTrue(active.onEvent(event))
+        drain()
+
+        assertEquals(3, conversations.size)
+        for (projection in conversations) assertSame(active.session, projection?.session)
+        assertEquals(
+            listOf(VerifiedRemote("remote message"), Outgoing(event.text, AcceptedLocally)),
+            active.conversation?.messages,
+        )
+
+        val route = port.destination
+        port.destination = null
+        active.updateScope(active.scope, rosterChanged = false)
+        assertNull(active.conversation)
+        assertNull(admit(port, sendEnabled = true))
+        active.close()
+
+        port.destination = route
+        val readmitted = enableSending()
+        val fresh = grant(readmitted, "fresh failed draft")
+        assertSame(active.session, readmitted.session)
+        assertSame(port.session, readmitted.conversation?.session)
+        assertNotEquals(event.scope, fresh.scope)
+        assertEquals(event.scope.channel, fresh.scope.channel)
+        assertEquals(event.requestId, fresh.requestId)
+        assertFalse(readmitted.onEvent(Stop(event.scope)))
+        assertFalse(readmitted.onEvent(event))
+        assertTrue(worker.isEmpty())
+
+        port.sendResult = { false }
+        assertTrue(readmitted.onEvent(fresh))
+        drain()
+        assertNull(readmitted.recoverFailedDraft(event.scope, event.requestId))
+        assertEquals(fresh.text, readmitted.recoverFailedDraft(fresh.scope, fresh.requestId))
+        assertTrue(readmitted.onEvent(Stop(fresh.scope)))
+
+        val replacementOwner = TestPort()
+        val replacement = enableSending(replacementOwner)
+        assertNotSame(active.session, replacement.session)
+        assertSame(replacementOwner.session, replacement.conversation?.session)
+    }
+
+    @Test
+    fun changedIssuerFencesSubmissionDispatchDeliveryAndDraftRecovery() {
+        for (stage in SendIssuerChange.values()) {
+            val owner = TestPort()
+            val active = enableSending(owner)
+            val event = grant(active)
+            val initial = active.conversation
+            val replaceIssuer = { owner.connection.session = LiveChatSession() }
+            owner.sendResult = { false }
+            if (stage == SendIssuerChange.Submission) replaceIssuer()
+            if (stage == SendIssuerChange.PendingObserver) {
+                observe = {
+                    observe = {}
+                    replaceIssuer()
+                }
+            }
+
+            val queued = stage != SendIssuerChange.Submission && stage != SendIssuerChange.PendingObserver
+            assertEquals(queued, active.onEvent(event))
+            if (queued) {
+                if (stage == SendIssuerChange.Worker) replaceIssuer()
+                worker.runNext()
+                if (stage == SendIssuerChange.Delivery) replaceIssuer()
+                ui.runNext()
+            }
+
+            when (stage) {
+                SendIssuerChange.Submission -> assertSame(initial, active.conversation)
+                SendIssuerChange.DraftRecovery -> {
+                    assertEquals(event.text, active.recoverFailedDraft(event.scope, event.requestId))
+                    replaceIssuer()
+                }
+                else -> assertNull(active.conversation)
+            }
+            assertNull(active.recoverFailedDraft(event.scope, event.requestId))
+            val reachedOwner = stage == SendIssuerChange.Delivery || stage == SendIssuerChange.DraftRecovery
+            assertEquals(if (reachedOwner) listOf(event.text) else emptyList(), owner.sent)
+            assertTrue(worker.isEmpty())
+            assertTrue(ui.isEmpty())
+        }
+    }
+
+    private enum class SendIssuerChange { Submission, PendingObserver, Worker, Delivery, DraftRecovery }
+
     private enum class IssuerChange { Scheduling, Worker, Delivery }
 
     @Test
@@ -369,24 +463,6 @@ class InteractiveChannelChatTest {
     }
 
     @Test
-    fun reentrantStopFromThrowingObserverFencesTheNextRead() {
-        val stop = Stop(chat.scope)
-        observe = { projection ->
-            if (projection != null) assertTrue(chat.poll(chat.scope))
-            assertEquals(projection != null, chat.onEvent(stop))
-            error("synthetic observer failure")
-        }
-        poll("observed")
-        worker.runNext()
-        assertEquals(1, port.takes)
-        assertTrue(ui.isEmpty())
-        assertNull(chat.conversation)
-        assertFalse(chat.onEvent(stop))
-        assertEquals(2, conversations.size)
-        assertNull(conversations.last())
-    }
-
-    @Test
     fun receiveOnlyProjectionsKeepTheIssuingSessionUntilReplacement() {
         assertSame(port.session, chat.session)
         assertSame(port.session, chat.conversation?.session)
@@ -543,6 +619,344 @@ class InteractiveChannelChatTest {
     private enum class ClearTrigger { Scope, Stop, Close, Replacement }
 
     @Test
+    fun reentrantStopFromThrowingObserverFencesTheNextRead() {
+        val stop = Stop(chat.scope)
+        observe = { projection ->
+            if (projection != null) assertTrue(chat.poll(chat.scope))
+            assertEquals(projection != null, chat.onEvent(stop))
+            error("synthetic observer failure")
+        }
+        poll("observed")
+        worker.runNext()
+        assertEquals(1, port.takes)
+        assertTrue(ui.isEmpty())
+        assertNull(chat.conversation)
+        assertFalse(chat.onEvent(stop))
+        assertEquals(2, conversations.size)
+        assertNull(conversations.last())
+    }
+
+    @Test
+    fun rejectedSendDeliveryClearsPendingOnceAndPreservesOneStop() {
+        val uiThread = Thread.currentThread()
+        observe = { assertSame(uiThread, Thread.currentThread()) }
+        val active = enableSending()
+        port.sendResult = { false }
+        val event = grant(active)
+        val stop = Stop(active.scope)
+        assertTrue(active.onEvent(event))
+        val pending = requireNotNull(conversations.single())
+        assertEquals(listOf(Outgoing(event.text, Pending)), pending.messages)
+
+        ui.reject = true
+        val delivery = FutureTask<Unit> { worker.runNext() }
+        Thread(delivery).start()
+        delivery.get()
+        ui.reject = false
+        assertNull(active.conversation)
+        assertFalse(active.onEvent(event))
+        ui.runNext()
+        assertEquals(listOf(pending), conversations)
+
+        assertTrue(active.onEvent(stop))
+        assertFalse(active.onEvent(stop))
+        active.close()
+        assertEquals(listOf(pending, null), conversations)
+        assertEquals(listOf(event.text), port.sent)
+        assertTrue(worker.isEmpty())
+        assertTrue(ui.isEmpty())
+    }
+
+    @Test
+    fun sendGrantsRequireOptInAndExplicitAuthorityFromTheVerifiedOwner() {
+        assertNull(admit(null, sendEnabled = true))
+        assertNull(admit(port, selectedChannel = LiveChatChannel(6), sendEnabled = true))
+        val allowed = requireNotNull(port.destination).copy(sendAccess = TextAccess.Allowed)
+        port.destination = allowed
+        val receiveOnlyOwner = object : InteractiveChannelChat.VerifiedInteractiveOwner by port {}
+        assertNull(admit(receiveOnlyOwner, sendEnabled = true, connection = port.connection)?.conversation?.requestId)
+        assertNull(admit(port)?.conversation?.requestId)
+        for (access in listOf(TextAccess.Unknown, TextAccess.Denied, TextAccess.MembershipRequired)) {
+            port.destination = allowed.copy(sendAccess = access)
+            val active = requireNotNull(admit(port, sendEnabled = true))
+            assertNull(active.conversation?.requestId)
+            assertFalse(active.onEvent(send(active)))
+        }
+        assertTrue(worker.isEmpty())
+        assertTrue(conversations.isEmpty())
+    }
+
+    @Test
+    fun verifiedReadStaysReadableWhenSendIsDenied() {
+        port.destination = requireNotNull(port.destination).copy(sendAccess = TextAccess.Denied)
+        val active = requireNotNull(admit(port, sendEnabled = true))
+        assertNull(active.conversation?.requestId)
+        assertFalse(active.onEvent(send(active)))
+        assertTrue(worker.isEmpty())
+
+        poll("verified read with sending denied", active)
+        assertEquals(listOf(VerifiedRemote("verified read with sending denied")), active.conversation?.messages)
+        assertNull(active.conversation?.requestId)
+        assertFalse(active.onEvent(send(active)))
+        assertTrue(port.sendAttempts.isEmpty())
+        assertTrue(worker.isEmpty())
+        assertTrue(ui.isEmpty())
+    }
+
+    @Test
+    fun repeatedExplicitSendsTargetTheAllowedSelectionAndReportEachLocalOutcome() {
+        val active = enableSending()
+        val actual = LiveChatChannel(6)
+        port.destination = requireNotNull(port.destination).copy(actualSettledChannel = actual)
+        val outcomes = listOf(
+            Failed to { false },
+            Uncertain to { error("synthetic send failure") },
+            AcceptedLocally to { true },
+        )
+        val consumed = outcomes.mapIndexed { index, (status, result) ->
+            port.sendResult = result
+            val event = grant(active)
+            assertEquals(index + 1L, event.requestId.value)
+            val future = event.copy(requestId = LiveChatRequestId(index + 2L))
+            assertFalse(active.onEvent(future))
+            assertFalse(active.onEvent(event.copy(scope = event.scope.copy(channel = actual))))
+            assertTrue(active.onEvent(event))
+            val pending = requireNotNull(active.conversation)
+            assertEquals(Outgoing(event.text, Pending), pending.messages.last())
+            assertNull(pending.requestId)
+            assertEquals(index, port.sent.size)
+            assertFalse(active.onEvent(event))
+            assertFalse(active.onEvent(future))
+            worker.runNextTwice()
+            assertEquals(index + 1, port.sent.size)
+            assertEquals(pending, active.conversation)
+            ui.runNextTwice()
+            assertEquals(Outgoing(event.text, status), active.conversation?.messages?.last())
+            assertEquals(Outgoing(event.text, Pending), pending.messages.last())
+            assertTrue(worker.isEmpty())
+            assertTrue(ui.isEmpty())
+            event
+        }
+        for (event in consumed) assertFalse(active.onEvent(event))
+        assertEquals(consumed.map { it.text }, port.sent)
+        assertEquals(List(3) { port.scope to active.scope.channel }, port.sendAttempts)
+        poll("independent verified message", active)
+        assertEquals(
+            outcomes.map { Outgoing(consumed.first().text, it.first) } + VerifiedRemote("independent verified message"),
+            active.conversation?.messages,
+        )
+        assertEquals(LiveChatRequestId(4), active.conversation?.requestId)
+    }
+
+    @Test
+    fun readDeliveryWhileSendIsPendingPreservesTheMessageAndWithholdsTheNextGrant() {
+        val active = enableSending()
+        port.incoming.addLast("remote before send completion")
+        assertTrue(active.poll(active.scope))
+        worker.runNext()
+        val event = grant(active)
+        assertTrue(active.onEvent(event))
+        worker.runNext()
+        ui.runNext()
+        assertEquals(
+            listOf(Outgoing(event.text, Pending), VerifiedRemote("remote before send completion")),
+            active.conversation?.messages,
+        )
+        assertNull(active.conversation?.requestId)
+        assertFalse(active.onEvent(event))
+        ui.runNext()
+        assertEquals(
+            listOf(Outgoing(event.text, AcceptedLocally), VerifiedRemote("remote before send completion")),
+            active.conversation?.messages,
+        )
+    }
+
+    @Test
+    fun deniedOrStaleEventsLeaveTheDraftAndQueueUntouched() {
+        val invalidations = listOf<(TestPort, TextDestination) -> Unit>(
+            { owner, _ -> owner.scope = owner.scope.copy(epoch = LiveChatEpoch(20)) },
+            { owner, _ -> owner.scope = owner.scope.copy(channel = LiveChatChannel(6)) },
+            { owner, _ -> owner.rosterVerified = false },
+            { owner, _ -> owner.destination = null },
+            { owner, route -> owner.destination = route.copy(selectedChannel = LiveChatChannel(6)) },
+            { owner, route -> owner.destination = route.copy(actualSettledChannel = null) },
+        ) + TextAccess.values().filter { it != TextAccess.Allowed }.flatMap { denied ->
+            listOf<(TestPort, TextDestination) -> Unit>(
+                { owner, route -> owner.destination = route.copy(readAccess = denied) },
+                { owner, route -> owner.destination = route.copy(sendAccess = denied) },
+            )
+        }
+        for (invalidate in invalidations) {
+            val owner = TestPort()
+            val active = enableSending(owner)
+            val event = grant(active)
+            val initial = requireNotNull(active.conversation)
+            val count = conversations.size
+            invalidate(owner, requireNotNull(owner.destination))
+            assertFalse(active.onEvent(event))
+            val sendDenied = owner.destination?.sendAccess?.let { it != TextAccess.Allowed } == true
+            val expected = if (sendDenied) initial.copy(requestId = null) else initial
+            assertEquals(expected, active.conversation)
+            assertEquals(if (sendDenied) listOf(expected) else emptyList(), conversations.drop(count))
+            assertNull(active.recoverFailedDraft(event.scope, event.requestId))
+            assertTrue(owner.sendAttempts.isEmpty())
+            assertTrue(worker.isEmpty())
+            assertTrue(ui.isEmpty())
+        }
+    }
+
+    @Test
+    fun sendPermissionIsRecheckedAfterThePendingObserverOnTheWorkerAndAtOwnerSubmission() {
+        for (stage in SendCheck.values()) {
+            val owner = TestPort()
+            val active = enableSending(owner)
+            val route = requireNotNull(owner.destination)
+            val event = grant(active, "recoverable after denial")
+            val deny = { owner.destination = route.copy(sendAccess = TextAccess.Denied) }
+            if (stage == SendCheck.BeforeDispatch) {
+                observe = {
+                    observe = {}
+                    deny()
+                }
+            }
+            if (stage == SendCheck.OwnerSubmission) owner.beforeSend = deny
+
+            assertEquals(stage != SendCheck.BeforeDispatch, active.onEvent(event))
+            if (stage != SendCheck.BeforeDispatch) {
+                assertEquals(Outgoing(event.text, Pending), active.conversation?.messages?.last())
+                if (stage == SendCheck.Queued) deny()
+                drain()
+            }
+
+            assertEquals(Outgoing(event.text, Failed), active.conversation?.messages?.last())
+            assertEquals(event.text, active.recoverFailedDraft(event.scope, event.requestId))
+            val attempts = if (stage == SendCheck.OwnerSubmission) {
+                listOf(owner.scope to event.scope.channel)
+            } else {
+                emptyList()
+            }
+            assertEquals(attempts, owner.sendAttempts)
+            assertTrue(owner.sent.isEmpty())
+            assertNull(active.conversation?.requestId)
+            assertFalse(active.onEvent(event))
+
+            owner.beforeSend = {}
+            owner.destination = route
+            active.updateScope(active.scope, rosterChanged = false)
+            val replacement = requireNotNull(admit(owner, sendEnabled = true))
+            assertNull(active.recoverFailedDraft(replacement.scope, event.requestId))
+            assertNull(replacement.recoverFailedDraft(event.scope, event.requestId))
+            assertEquals(event.text, active.recoverFailedDraft(event.scope, event.requestId))
+            assertFalse(active.onEvent(event))
+            assertFalse(replacement.onEvent(event))
+            assertEquals(attempts, owner.sendAttempts)
+            assertTrue(owner.sent.isEmpty())
+            val fresh = grant(active, event.text)
+            assertNotEquals(event.requestId, fresh.requestId)
+            assertTrue(active.onEvent(fresh))
+            drain()
+            assertEquals(attempts + (owner.scope to fresh.scope.channel), owner.sendAttempts)
+            assertEquals(listOf(fresh.text), owner.sent)
+            assertEquals(Outgoing(fresh.text, AcceptedLocally), active.conversation?.messages?.last())
+            assertTrue(worker.isEmpty())
+            assertTrue(ui.isEmpty())
+        }
+    }
+
+    @Test
+    fun observedSendDenialFencesQueuedSendAfterRegrant() {
+        val active = enableSending()
+        val old = grant(active, "old draft")
+        val allowed = requireNotNull(port.destination)
+        assertTrue(active.onEvent(old))
+        port.destination = allowed.copy(sendAccess = TextAccess.Denied)
+        active.updateScope(active.scope, rosterChanged = false)
+        assertEquals(listOf(Outgoing(old.text, Failed)), active.conversation?.messages)
+        assertEquals(old.text, active.recoverFailedDraft(old.scope, old.requestId))
+        port.incoming.addLast("read while denied")
+        assertTrue(active.poll(active.scope))
+
+        port.destination = allowed
+        active.updateScope(active.scope, rosterChanged = false)
+        worker.runNext()
+        assertTrue(port.sendAttempts.isEmpty())
+        assertTrue(ui.isEmpty())
+        drain()
+        assertEquals(VerifiedRemote("read while denied"), active.conversation?.messages?.last())
+        assertFalse(active.onEvent(old))
+        val fresh = grant(active, "fresh draft")
+        assertTrue(active.onEvent(fresh))
+        drain()
+        assertEquals(listOf(fresh.text), port.sent)
+        assertEquals(Outgoing(fresh.text, AcceptedLocally), active.conversation?.messages?.last())
+        assertTrue(active.onEvent(Stop(active.scope)))
+    }
+
+    @Test
+    fun observedSendDenialRetiresUnusedGrantUntilRegrant() {
+        val active = enableSending()
+        val unused = grant(active, "unsent draft")
+        val allowed = requireNotNull(port.destination)
+        val denied = allowed.copy(sendAccess = TextAccess.Denied)
+        port.destination = denied
+        active.updateScope(active.scope, rosterChanged = false)
+        assertNull(active.conversation?.requestId)
+        poll("read while denied", active)
+        assertEquals(listOf(VerifiedRemote("read while denied")), active.conversation?.messages)
+
+        port.destination = allowed
+        active.updateScope(active.scope, rosterChanged = false)
+        assertFalse(active.onEvent(unused))
+        assertTrue(worker.isEmpty())
+        assertTrue(port.sendAttempts.isEmpty())
+        val fresh = grant(active, unused.text)
+        assertNotEquals(unused.requestId, fresh.requestId)
+        port.sendResult = {
+            port.destination = denied
+            active.updateScope(active.scope, rosterChanged = false)
+            error("synthetic uncertain send")
+        }
+        assertTrue(active.onEvent(fresh))
+        worker.runNext()
+        active.updateScope(active.scope, rosterChanged = false)
+        ui.runNext()
+        assertEquals(listOf(fresh.text), port.sent)
+        assertEquals(Outgoing(fresh.text, Uncertain), active.conversation?.messages?.last())
+        assertNull(active.conversation?.requestId)
+        assertNull(active.recoverFailedDraft(fresh.scope, fresh.requestId))
+        assertTrue(active.onEvent(Stop(active.scope)))
+    }
+
+    @Test
+    fun denialFencesSendQueuedReentrantlyDuringDestinationLookup() {
+        val active = enableSending()
+        val queued = grant(active, "queued during lookup")
+        val allowed = requireNotNull(port.destination)
+        port.beforeDestination = {
+            port.beforeDestination = {}
+            assertTrue(active.onEvent(queued))
+            port.destination = allowed.copy(sendAccess = TextAccess.Denied)
+        }
+        active.updateScope(active.scope, rosterChanged = false)
+        assertEquals(listOf(Outgoing(queued.text, Failed)), active.conversation?.messages)
+        assertNull(active.conversation?.requestId)
+        assertEquals(queued.text, active.recoverFailedDraft(queued.scope, queued.requestId))
+
+        port.destination = allowed
+        active.updateScope(active.scope, rosterChanged = false)
+        worker.runNext()
+        assertTrue(port.sendAttempts.isEmpty())
+        assertTrue(ui.isEmpty())
+        assertFalse(active.onEvent(queued))
+        val fresh = grant(active, "fresh after denial")
+        assertNotEquals(queued.requestId, fresh.requestId)
+        assertTrue(active.onEvent(fresh))
+        drain()
+        assertEquals(listOf(fresh.text), port.sent)
+        assertEquals(Outgoing(fresh.text, AcceptedLocally), active.conversation?.messages?.last())
+    }
+
+    @Test
     fun denialCrossingRegrantFencesUnusedAndQueuedSends() {
         for (queued in listOf(false, true)) {
             val owner = TestPort()
@@ -590,6 +1004,25 @@ class InteractiveChannelChatTest {
     }
 
     @Test
+    fun allowanceCrossingDenialDoesNotRenewTheGrant() {
+        val active = enableSending()
+        val old = grant(active)
+        val allowed = requireNotNull(port.destination)
+        port.beforeDestination = {
+            port.beforeDestination = {}
+            port.destination = allowed.copy(sendAccess = TextAccess.Denied)
+            active.updateScope(active.scope, rosterChanged = false)
+            port.destination = allowed
+        }
+        active.updateScope(active.scope, rosterChanged = false)
+        assertNull(active.conversation?.requestId)
+        assertFalse(active.onEvent(old))
+        assertTrue(worker.isEmpty())
+        active.updateScope(active.scope, rosterChanged = false)
+        assertNotEquals(old.requestId, grant(active).requestId)
+    }
+
+    @Test
     fun submitObservesDenialAndRetiresTheUnusedGrantWithoutLosingAFailedDraft() {
         val active = enableSending()
         val failed = grant(active, "recoverable draft")
@@ -616,6 +1049,42 @@ class InteractiveChannelChatTest {
         drain()
         assertEquals(Outgoing(failed.text, AcceptedLocally), active.conversation?.messages?.last())
         assertTrue(active.onEvent(Stop(active.scope)))
+    }
+
+    @Test
+    fun readObservationsRetireUnusedGrantsAndPublishOnUi() {
+        val uiThread = Thread.currentThread()
+        observe = { assertSame(uiThread, Thread.currentThread()) }
+        for (denyAtDelivery in listOf(false, true)) {
+            val owner = TestPort()
+            val active = enableSending(owner)
+            val unused = grant(active)
+            val count = conversations.size
+            val allowed = requireNotNull(owner.destination)
+            val denied = allowed.copy(sendAccess = TextAccess.Denied)
+            owner.incoming.addLast("remote")
+            assertTrue(active.poll(active.scope))
+            if (!denyAtDelivery) owner.destination = denied
+            val work = FutureTask<Unit> { worker.runNext() }
+            Thread(work).start()
+            work.get()
+            assertEquals(count, conversations.size)
+            if (denyAtDelivery) {
+                owner.destination = denied
+            } else {
+                assertNull(active.conversation?.requestId)
+                owner.destination = allowed
+            }
+            ui.runNext()
+            if (denyAtDelivery) assertNull(active.conversation?.requestId)
+            assertEquals(listOf(VerifiedRemote("remote")), active.conversation?.messages)
+            assertEquals(count + 1, conversations.size)
+            assertTrue(ui.isEmpty())
+            owner.destination = allowed
+            active.updateScope(active.scope, rosterChanged = false)
+            assertFalse(active.onEvent(unused))
+            assertNotEquals(unused.requestId, grant(active).requestId)
+        }
     }
 
     private enum class SendCheck { BeforeDispatch, Queued, OwnerSubmission }
