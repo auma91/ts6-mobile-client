@@ -78,7 +78,7 @@ class PlatformPlaybackTest {
     @Test(timeout = 15000)
     fun flushAndCloseWakeTheOwnedWorkerWithoutAnotherDrain() {
         val output = TestOutput()
-        val session = session(output)
+        val session = session(output, onFailure = { output.events.add("failed") })
         val sink = session.sink
         sink.offer(0, pcm(10))
         sink.drain()
@@ -93,6 +93,27 @@ class PlatformPlaybackTest {
         sink.offer(1, pcm(30))
         sink.close()
         session.expectStopped("discard", "release")
+    }
+
+    @Test(timeout = 15000)
+    fun startupValidationFailureNotifiesBeforeReleaseEvenIfOpeningOverlapsFlush() {
+        val opening = Gate()
+        val output = TestOutput(onCheckInitialized = { error("Invalid output") })
+        val session = session(
+            output, onOpen = opening::block, onFailure = { output.events.add("failed") },
+        )
+        val sink = session.sink
+        sink.offer(0, pcm(10))
+        sink.drain()
+        try {
+            opening.awaitEntry()
+            sink.flush(1)
+        } finally {
+            opening.open()
+        }
+
+        session.expectStopped("failed", "release")
+        opening.assertOpenedInTime()
     }
 
     @Test(timeout = 15000)
@@ -184,12 +205,12 @@ class PlatformPlaybackTest {
                 sink.drain()
                 failure(it)
             })
-            val session = session(output)
+            val session = session(output, onFailure = { output.events.add("failed") })
             sink = session.sink
             sink.offer(0, pcm(10))
             sink.drain()
 
-            output.expect("play", "write:10:0:960", "discard", "release")
+            output.expect("play", "write:10:0:960", "failed", "discard", "release")
             sink.offer(1, pcm(30))
             sink.drain()
             session.expectStopped()
@@ -199,7 +220,7 @@ class PlatformPlaybackTest {
     @Test(timeout = 15000)
     fun discardFailureStillReleasesAndPreventsResuming() {
         val output = TestOutput(onDiscard = { error("Discard failed") })
-        val session = session(output)
+        val session = session(output, onFailure = { output.events.add("failed") })
         val sink = session.sink
         sink.offer(0, pcm(10))
         sink.drain()
@@ -209,7 +230,7 @@ class PlatformPlaybackTest {
         sink.offer(1, pcm(20))
         sink.drain()
 
-        output.expect("discard", "release")
+        output.expect("discard", "failed", "release")
         session.expectStopped()
     }
 
@@ -238,11 +259,14 @@ class PlatformPlaybackTest {
 
     private fun pcm(sample: Short) = ShortArray(MutedPlayback.FrameSamples) { sample }
 
-    private fun session(output: TestOutput, onOpen: () -> Unit = {}): Session =
-        Session(output, onOpen).also { sessions.add(it) }
+    private fun session(
+        output: TestOutput,
+        onOpen: () -> Unit = {},
+        onFailure: () -> Unit = {},
+    ): Session = Session(output, onOpen, onFailure).also { sessions.add(it) }
 
-    private class Session(private val output: TestOutput, onOpen: () -> Unit) {
-        val sink = PlatformPlayback {
+    private class Session(private val output: TestOutput, onOpen: () -> Unit, onFailure: () -> Unit) {
+        val sink = PlatformPlayback(onFailure = onFailure) {
             output.worker = Thread.currentThread()
             onOpen()
             output
@@ -287,6 +311,7 @@ class PlatformPlaybackTest {
     }
 
     private class TestOutput(
+        private val onCheckInitialized: () -> Unit = {},
         private val writeResult: (Int) -> Int = { it },
         private val onPlay: () -> Unit = {},
         private val onDiscard: () -> Unit = {},
@@ -304,6 +329,8 @@ class PlatformPlaybackTest {
             check(Thread.currentThread() === worker)
             events.add(event)
         }
+
+        override fun checkInitialized() = onCheckInitialized()
 
         override fun play() {
             record("play")
