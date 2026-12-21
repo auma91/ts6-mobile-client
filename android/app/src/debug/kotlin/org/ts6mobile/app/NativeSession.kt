@@ -1,7 +1,11 @@
 package org.ts6mobile.app
 
 import java.util.Collections
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
+import org.ts6mobile.app.NativeSessionPort.CloseResult
 import org.ts6mobile.feature.LinkPhase
 import org.ts6mobile.feature.LiveSessionState
 
@@ -12,12 +16,12 @@ internal interface NativeSessionPort {
 
     /** Close can verify retirement even before ownership reaches the UI. */
     interface Admission : Owner {
-        /** Abort pending Rust admission directly. Idempotent, nonblocking and nonthrowing. */
+        /** Abort pending Rust admission directly. Thread-safe, idempotent, nonblocking and nonthrowing. */
         fun cancel()
     }
 
     fun interface Owner {
-        /** Request stop and report retirement. Idempotent, nonblocking and nonthrowing. */
+        /** Request stop and report retirement. Thread-safe, idempotent, nonblocking and nonthrowing. */
         fun close(onClosed: (CloseResult) -> Unit)
     }
 
@@ -38,7 +42,7 @@ internal interface NativeSessionPort {
 
 /**
  * Construct and use on the UI thread. [ui] must enqueue callbacks in order onto that thread,
- * including when invoked from it, and remain available for close acknowledgements.
+ * including when invoked from it, or signal rejection with [RejectedExecutionException].
  */
 internal class NativeSession(
     private val port: NativeSessionPort,
@@ -71,7 +75,7 @@ internal class NativeSession(
         if (current !== attempt) return
 
         try {
-            attempt.admission = port.connectMuted(attempt)
+            attempt.attachAdmission(port.connectMuted(attempt))
         } catch (_: Exception) {
             fail(attempt)
         }
@@ -79,29 +83,58 @@ internal class NativeSession(
 
     fun disconnect() {
         val attempt = current ?: return
-        if (state.phase == LinkPhase.Disconnecting) return
+        if (attempt.awaitingClose) {
+            reconcileClose()
+            return
+        }
 
         finish(attempt, LinkPhase.Disconnected)
     }
 
+    /** Consume a completed close whose acknowledgement could not be posted to the UI. */
+    fun reconcileClose() {
+        val attempt = current ?: return
+        val complete = attempt.rejectedClose ?: return
+        attempt.rejectedClose = null
+        complete()
+    }
+
     private fun finish(attempt: Attempt, outcome: LinkPhase) {
-        val owner = attempt.retire()
-        if (owner == null) {
-            current = null
-            publish(LiveSessionState(outcome))
+        if (attempt.awaitingClose) return
+        if (!attempt.retire()) {
+            finishOnUi(attempt, outcome, CloseResult.STOPPED)
             return
         }
 
-        owner.close { result ->
-            val phase = if (result == NativeSessionPort.CloseResult.STOPPED) outcome else LinkPhase.Failed
-            ui.execute {
-                if (current === attempt) {
-                    current = null
-                    publish(LiveSessionState(phase))
-                }
-            }
+        val rejected = attempt.hasRejectedDelivery()
+        val result = if (rejected) attempt.retirement.getNow(null) else null
+        if (result != null) {
+            finishOnUi(attempt, outcome, result)
+            return
         }
-        publish(LiveSessionState(LinkPhase.Disconnecting))
+        attempt.awaitingClose = true
+        attempt.retirement.thenAccept { closed ->
+            val complete = { finishOnUi(attempt, outcome, closed) }
+            postUi(complete) { attempt.rejectedClose = complete }
+        }
+        // After a roster rejection, keep Stop available if the close acknowledgement is also rejected.
+        if (!rejected) publish(LiveSessionState(LinkPhase.Disconnecting))
+    }
+
+    private fun finishOnUi(attempt: Attempt, outcome: LinkPhase, result: CloseResult) {
+        if (current !== attempt) return
+        current = null
+        val phase = if (result == CloseResult.STOPPED) outcome else LinkPhase.Failed
+        publish(LiveSessionState(phase))
+    }
+
+    private fun postUi(task: () -> Unit, onRejected: () -> Unit) {
+        val claimed = AtomicBoolean()
+        try {
+            ui.execute { if (claimed.compareAndSet(false, true)) task() }
+        } catch (_: RejectedExecutionException) {
+            if (claimed.compareAndSet(false, true)) onRejected()
+        }
     }
 
     override fun close() {
@@ -111,7 +144,7 @@ internal class NativeSession(
         current = null
         deliveredPlacement = null
         state = LiveSessionState(LinkPhase.Disconnected)
-        attempt?.retire()?.close {}
+        attempt?.retire()
     }
 
     private fun fail(attempt: Attempt) {
@@ -124,10 +157,10 @@ internal class NativeSession(
         onState(next)
     }
 
-    private sealed interface Ownership {
-        data object Pending : Ownership
-        class Admitted(val owner: NativeSessionPort.Owner) : Ownership
-        data object Retired : Ownership
+    private sealed class Ownership(val owner: NativeSessionPort.Owner?) {
+        data object Pending : Ownership(null)
+        class Admitted(owner: NativeSessionPort.Owner) : Ownership(owner)
+        class Retired(owner: NativeSessionPort.Owner?) : Ownership(owner)
     }
 
     private inner class Attempt : NativeSessionPort.Events {
@@ -139,7 +172,13 @@ internal class NativeSession(
         private var pendingInitial: Roster? = null
         private var pendingUpdate: Roster? = null
         private var deliveryScheduled = false
-        var admission: NativeSessionPort.Admission? = null
+        private var deliveryRejected = false
+        private var admissionAttached = false
+        private var admission: NativeSessionPort.Admission? = null
+        val retirement = CompletableFuture<CloseResult>()
+        var awaitingClose = false // UI thread only.
+        @Volatile
+        var rejectedClose: (() -> Unit)? = null
         val disconnectAction: () -> Unit = { if (current === this) disconnect() }
 
         fun hasSelectionFence(placement: LocalPlacement): Boolean = synchronized(lock) {
@@ -147,20 +186,39 @@ internal class NativeSession(
                 pendingInitial == null && pendingUpdate == null
         }
 
-        fun retire(): NativeSessionPort.Owner? {
-            val previous = synchronized(lock) {
-                val previous = ownership
-                ownership = Ownership.Retired
-                latestPlacement = null
-                pendingInitial = null
-                pendingUpdate = null
-                previous
+        fun attachAdmission(request: NativeSessionPort.Admission) {
+            val rejected = synchronized(lock) {
+                admission = request
+                admissionAttached = true
+                deliveryRejected
             }
-            val pending = admission
-            admission = null
-            val owner = (previous as? Ownership.Admitted)?.owner ?: return pending
-            pending?.cancel()
-            return owner
+            if (rejected) retire()
+        }
+
+        fun hasRejectedDelivery(): Boolean = synchronized(lock) { deliveryRejected }
+
+        fun retire(): Boolean {
+            val (owner, pending) = synchronized(lock) {
+                val previous = ownership
+                if (previous is Ownership.Retired) return previous.owner != null
+                val pending = admission
+                val owner = previous.owner ?: pending
+                ownership = Ownership.Retired(owner)
+                admission = null
+                clearRoster()
+                owner to pending
+            }
+            if (pending !== owner) pending?.cancel()
+            if (owner == null) retirement.complete(CloseResult.STOPPED)
+            else owner.close { retirement.complete(it) }
+            return owner != null
+        }
+
+        // Call with lock held.
+        private fun clearRoster() {
+            latestPlacement = null
+            pendingInitial = null
+            pendingUpdate = null
         }
 
         override fun connected(owner: NativeSessionPort.Owner, snapshot: LiveSessionState) {
@@ -171,7 +229,7 @@ internal class NativeSession(
             }
             if (previous === Ownership.Pending) {
                 enqueue(snapshot, initial = true)
-            } else if ((previous as? Ownership.Admitted)?.owner !== owner) {
+            } else if (previous.owner !== owner) {
                 owner.close {}
             }
         }
@@ -182,7 +240,7 @@ internal class NativeSession(
 
         private fun enqueue(snapshot: LiveSessionState?, initial: Boolean = false) {
             synchronized(lock) {
-                if (ended || ownership === Ownership.Retired) return
+                if (ended || ownership is Ownership.Retired) return
                 validatingRosters++
             }
             // Validate every snapshot before coalescing so a later update cannot hide a failure.
@@ -193,12 +251,10 @@ internal class NativeSession(
             }
             val schedule = synchronized(lock) {
                 validatingRosters--
-                if (ended || ownership === Ownership.Retired) return
+                if (ended || ownership is Ownership.Retired) return
                 if (next == null || ownership === Ownership.Pending) {
                     ended = true
-                    latestPlacement = null
-                    pendingInitial = null
-                    pendingUpdate = null
+                    clearRoster()
                 } else {
                     val previous = latestPlacement
                     val skippedRoster = (if (initial) pendingInitial else pendingUpdate) != null
@@ -211,12 +267,25 @@ internal class NativeSession(
                 }
                 claimDelivery()
             }
-            if (schedule) ui.execute(::deliver)
+            if (schedule) postUi(::deliver, ::rejectDelivery)
+        }
+
+        private fun rejectDelivery() {
+            val canRetire = synchronized(lock) {
+                if (ownership is Ownership.Retired) return
+                ended = true
+                deliveryRejected = true
+                deliveryScheduled = false
+                clearRoster()
+                // The port can report an event before returning the pending admission handle.
+                admissionAttached
+            }
+            if (canRetire) retire()
         }
 
         // Call with lock held. The claim covers both queued and running delivery.
         private fun claimDelivery(): Boolean {
-            if (deliveryScheduled || ownership === Ownership.Retired) return false
+            if (deliveryScheduled || deliveryRejected || ownership is Ownership.Retired) return false
             if (!ended && pendingInitial == null && pendingUpdate == null) return false
             deliveryScheduled = true
             return true
@@ -239,7 +308,7 @@ internal class NativeSession(
                 if (next == null || state.phase != expected || synchronized(lock) { ended }) {
                     fail(this)
                 } else {
-                    admission = null
+                    synchronized(lock) { admission = null }
                     publish(next.state, next.placement)
                 }
             } finally {
@@ -248,7 +317,7 @@ internal class NativeSession(
                     deliveryScheduled = false
                     claimDelivery()
                 }
-                if (schedule) ui.execute(::deliver)
+                if (schedule) postUi(::deliver, ::rejectDelivery)
             }
         }
     }

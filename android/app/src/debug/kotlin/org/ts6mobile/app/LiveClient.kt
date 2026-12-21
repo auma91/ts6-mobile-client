@@ -17,6 +17,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
 import org.ts6mobile.feature.LinkPhase
 import org.ts6mobile.feature.LiveChannelSelection
 import org.ts6mobile.feature.LiveSessionScreen
@@ -83,7 +84,9 @@ private class LiveClientSession(
     private val selectableChannel: (LiveSessionState) -> Long?,
 ) : LifecycleEventObserver {
     private val main = Handler(Looper.getMainLooper())
-    private val callbackQueue = Executor { main.post(it) }
+    private val callbackQueue = Executor {
+        if (!main.post(it)) throw RejectedExecutionException()
+    }
     private var session: NativeSession? = null
     private var disposed = false
     // Main-thread grant identity. Resolving it during rendering does not invalidate composition.
@@ -132,6 +135,7 @@ private class LiveClientSession(
 
     override fun onStateChanged(source: LifecycleOwner, event: Lifecycle.Event) {
         when (event) {
+            Lifecycle.Event.ON_RESUME -> session?.reconcileClose()
             Lifecycle.Event.ON_PAUSE -> if (state.phase == LinkPhase.Connecting) disconnect()
             Lifecycle.Event.ON_STOP -> disconnect()
             Lifecycle.Event.ON_DESTROY -> dispose()
