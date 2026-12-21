@@ -200,7 +200,6 @@ internal fun rememberInteractiveChat(
     val readSession by rememberUpdatedState(currentSession)
     val readText by rememberUpdatedState(currentText)
     val dispatchSend by rememberUpdatedState(onSend)
-    val dispatchStop by rememberUpdatedState(onStop)
     fun issuerIsCurrent() = readSession() === trustedSession
 
     val access = if (memory.stopped) null else destination?.project(scope, conversation)
@@ -213,7 +212,7 @@ internal fun rememberInteractiveChat(
                 grants.latestObserved = offered.value
             }
         }
-        if (!memory.stopped && scope != null && destination?.matches(scope) == true && issuerIsCurrent()) {
+        if (!memory.actionsBlocked && scope != null && destination?.matches(scope) == true && issuerIsCurrent()) {
             memory.drafts.recoverFailed(trustedSession, scope) { failedScope, failedRequest ->
                 recoverFailedDraft(trustedSession, failedScope, failedRequest).takeIf { issuerIsCurrent() }
             }
@@ -223,11 +222,15 @@ internal fun rememberInteractiveChat(
     val admission = rememberChatAction(memory, scope)
     val editor = rememberChatAction(admission, requestId)
 
+    // Keep the rendered owner's lookup and callback across keyboard reentrancy.
+    fun stopIsCurrent() = admission.active && !memory.stopped &&
+        currentSession() === trustedSession && issuerIsCurrent()
+
     fun sendIsCurrent(request: LiveChatRequestId): Boolean {
         val current = readText()
         return current.admittedScope == scope && current.textDestination == destination &&
             current.conversation === conversation && current.conversation?.requestId == request &&
-            issuerIsCurrent() && editor.active && !memory.stopped && grants?.canSend(request) == true
+            issuerIsCurrent() && editor.active && !memory.actionsBlocked && grants?.canSend(request) == true
     }
 
     val blockedMessage = if (!memory.stopped && destination?.actualSettledChannel != null) {
@@ -242,15 +245,22 @@ internal fun rememberInteractiveChat(
         conversation = access?.disclosed,
         requestId = requestId,
         stop = { dismissKeyboard ->
-            if (admission.active && !memory.stopped && issuerIsCurrent()) {
-                memory.stopped = true
-                memory.drafts.clear()
-                dismissKeyboard()
-                if (issuerIsCurrent()) dispatchStop(trustedSession)
+            if (!memory.stopping && stopIsCurrent()) {
+                memory.stopping = true
+                try {
+                    dismissKeyboard()
+                    if (stopIsCurrent()) {
+                        memory.stopped = true
+                        memory.drafts.clear()
+                        onStop(trustedSession)
+                    }
+                } finally {
+                    memory.stopping = false
+                }
             }
         },
         send = send@{ dismissKeyboard ->
-            if (!editor.active || memory.stopped || memory.sending) return@send
+            if (!editor.active || memory.actionsBlocked || memory.sending) return@send
             if (scope == null || requestId == null || grants == null) return@send
             // Dismissing the keyboard can reenter Send or change the owner's admission.
             memory.sending = true
@@ -269,7 +279,7 @@ internal fun rememberInteractiveChat(
         blockedMessage = blockedMessage,
         draft = if (requestId == null || scope == null) "" else memory.drafts[trustedSession, scope.channel],
         editDraft = { text ->
-            if (editor.active && !memory.stopped && scope != null && requestId != null &&
+            if (editor.active && !memory.actionsBlocked && scope != null && requestId != null &&
                 grants?.canSend(requestId) == true && issuerIsCurrent()
             ) {
                 memory.drafts[trustedSession, scope.channel] = text
@@ -281,6 +291,8 @@ internal fun rememberInteractiveChat(
 private class InteractiveChatMemory(session: LiveChatSession) {
     val drafts = InteractiveChatDrafts(session, mutableStateMapOf())
     var stopped by mutableStateOf(false)
+    var stopping = false
+    val actionsBlocked get() = stopping || stopped
     var sending = false
 }
 

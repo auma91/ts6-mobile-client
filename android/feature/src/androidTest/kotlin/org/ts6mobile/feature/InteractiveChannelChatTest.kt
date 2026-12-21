@@ -136,11 +136,49 @@ class InteractiveChannelChatTest {
         assertTrue(compose.runOnIdle { sends.isEmpty() })
     }
 
+    @Test
+    fun sameIssuerReplacementDuringKeyboardDismissalCanStillStop() {
+        val replacementScope = scope.copy(epoch = LiveChatEpoch(2))
+        val replacement = projection(at = replacementScope, grant = null).withAccess(LiveChatTextAccess.Denied)
+        val state = mutableStateOf(projection(grant = null).withAccess(LiveChatTextAccess.Denied))
+        val sends = mutableListOf<Pair<LiveChatSession, LiveChannelChatEvent.Send>>()
+        val stops = mutableListOf<Pair<LiveChatSession, LiveChatScope?>>()
+        var onHide: () -> Unit = {}
+        show(
+            state, sends,
+            currentSession = { rendered -> rendered.session.takeIf { state.value === rendered } },
+            onStop = { stops.add(it to state.value.admittedScope) },
+            keyboard = object : SoftwareKeyboardController {
+                override fun show() = Unit
+                override fun hide() = onHide()
+            },
+        )
+
+        val staleStop = stop().assertIsEnabled().clickAction()
+        compose.runOnIdle {
+            onHide = {
+                onHide = {}
+                staleStop()
+                state.value = replacement
+            }
+            staleStop()
+            assertTrue(stops.isEmpty())
+        }
+        field().assertDoesNotExist()
+        val freshStop = stop().assertIsDisplayed().assertIsEnabled().clickAction()
+        compose.runOnIdle {
+            freshStop()
+            freshStop()
+        }
+        assertEquals(listOf(session to replacementScope), compose.runOnIdle { stops.toList() })
+        assertTrue(compose.runOnIdle { sends.isEmpty() })
+    }
+
     private fun show(
         state: MutableState<Projection>,
         sends: MutableList<Pair<LiveChatSession, LiveChannelChatEvent.Send>>,
         queued: Boolean = true,
-        currentSession: () -> LiveChatSession? = { state.value.session },
+        currentSession: (Projection) -> LiveChatSession? = { state.value.session },
         onStop: (LiveChatSession) -> Unit = {},
         recoverFailedDraft: (LiveChatSession, LiveChatScope, LiveChatRequestId) -> String? = { _, _, _ -> null },
         keyboard: SoftwareKeyboardController? = null,
@@ -154,7 +192,7 @@ class InteractiveChannelChatTest {
                     conversation = projection.conversation,
                     admittedScope = projection.admittedScope,
                     session = projection.session,
-                    currentSession = currentSession,
+                    currentSession = { currentSession(projection) },
                     currentText = {
                         val current = state.value
                         LiveChatTextSnapshot(current.admittedScope, current.conversation, current.textDestination)
