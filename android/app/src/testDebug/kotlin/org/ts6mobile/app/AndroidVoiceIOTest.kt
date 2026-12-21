@@ -89,7 +89,7 @@ class AndroidVoiceIOTest {
     }
 
     @Test(timeout = 15000)
-    fun closeRequestStopsPendingReadOnControlThreadAndWorkerReleasesAfterRead() {
+    fun closeRequestInterruptsPendingReadOffControlAndWorkerReleasesAfterRead() {
         val readStarted = CountDownLatch(1)
         val stopped = CountDownLatch(1)
         val finishRead = CountDownLatch(1)
@@ -101,7 +101,7 @@ class AndroidVoiceIOTest {
                 assertTrue(finishRead.await(5, SECONDS))
             },
             duringStop = {
-                assertEquals(retiringThread, Thread.currentThread())
+                assertFalse(retiringThread === Thread.currentThread())
                 stopped.countDown()
             },
         )
@@ -122,6 +122,10 @@ class AndroidVoiceIOTest {
             f.io.requestClose()
             assertFalse(f.voice.gateOpen)
             assertFalse(f.io.press())
+            assertTrue(stopped.await(5, SECONDS))
+            val stopper = requireNotNull(f.records.single().stoppedBy)
+            stopper.join(SECONDS.toMillis(5))
+            assertFalse(stopper.isAlive)
             assertFalse(worker.isDone)
             assertEquals(1, f.records.single().stops)
             assertEquals(0, f.records.single().releases)
@@ -256,9 +260,10 @@ class AndroidVoiceIOTest {
         var reads = 0
         var stops = 0
         var releases = 0
+        var stoppedBy: Thread? = null
 
-        override fun start() {
-            starts++
+        override fun start(commitStart: () -> Boolean) {
+            if (commitStart()) starts++
         }
 
         override fun read(samples: ShortArray, offset: Int, count: Int): Int {
@@ -270,6 +275,7 @@ class AndroidVoiceIOTest {
 
         override fun stop() {
             stops++
+            stoppedBy = Thread.currentThread()
             duringStop()
         }
 
