@@ -6,7 +6,8 @@ use ts6_audio::wire::{
     IncomingPacket, LocalSlot, MappedSpeaker, PacketKind, PacketOrigin, Room, Scope,
 };
 use ts6_audio::{
-    CaptureSender, CaptureSource, PacketAdmission, PcmFrame, PlaybackCallback, PlaybackWriter,
+    CaptureCallback, CaptureRegistrations, CaptureSender, CaptureSource, PacketAdmission, PcmFrame,
+    PlaybackCallback, PlaybackWriter,
 };
 use ts6_session::{
     control::Control,
@@ -56,6 +57,19 @@ impl<T: Transport, A: AudioSource, C: Clock> Session<T, A, C> {
 }
 
 impl<T: Transport, C: Clock> Session<T, CaptureSource, C> {
+    /// Claim this session's current PTT endpoints once. Returns `None` without
+    /// consuming the handoff if the session is closed or capture is ineligible.
+    pub fn take_capture(
+        &self,
+        registrations: &mut CaptureRegistrations,
+    ) -> Option<(CaptureCallback, CaptureSender)> {
+        let state = self.lock();
+        let Owner::Open(control) = &state.owner else {
+            return None;
+        };
+        registrations.take_for(control)
+    }
+
     /// Encode and synchronously send at most one frame from the original capture
     /// registration. Use its monotonic clock and the reserved parent packet ID.
     /// Encoder and send run under the session lock and must neither block nor

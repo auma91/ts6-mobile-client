@@ -1,6 +1,6 @@
 use super::{
     AuthenticatedNotification, ChannelTextError, Error, Membership, Payloads, Peer,
-    RosterChannelNotification, Session, View,
+    RosterChannelNotification, Session, TextAccess, TextDestination, View,
 };
 use crate::roster::{EnterViewBatch, EnterViewCommand, EnterViewError, MemberId, Stamp};
 use crate::{Command, Context, Error as ControlError, ReceiptId, Room, Update};
@@ -349,6 +349,48 @@ impl<'port, 'wire> Client<'port, 'wire> {
             .unwrap()
             .outcome
     }
+}
+
+#[test]
+fn text_destination_reads_live_chat_membership_at_the_same_cursor() {
+    let wire = Wire::default();
+    let port = RefCell::new(Driver::new(&wire, FakeClock::default()));
+    let client = Client::open(&port, &wire);
+    let scope = client.view().scope;
+    let session = &client.session;
+    let before = session.snapshot();
+    let sample = |target| session.text_destination(scope, target).unwrap();
+
+    assert_eq!(sample(CHANNEL).access, TextAccess::Unknown);
+    client.authorize(1, PEER);
+    assert_eq!(
+        sample(CHANNEL),
+        TextDestination {
+            target: CHANNEL,
+            actual_channel: ROOM,
+            access: TextAccess::Allowed,
+        }
+    );
+    assert_eq!(sample(Target::Server).access, TextAccess::Denied);
+    assert_eq!(sample(Target::Peer(PEER)).access, TextAccess::Denied);
+    assert_eq!(
+        sample(Target::Channel(id(22))).access,
+        TextAccess::MembershipRequired
+    );
+    session.invalidate_chat_membership(scope, id(2)).unwrap();
+    assert_eq!(sample(CHANNEL).access, TextAccess::Unknown);
+    assert_eq!(session.snapshot(), before);
+    assert!(wire.writes.borrow().is_empty());
+
+    client.update(4, Update::Placement(id(22)));
+    assert_eq!(
+        session.text_destination(scope, CHANNEL),
+        Err(ControlError::Stale.into())
+    );
+    let scope = client.view().scope;
+    let fresh = session.text_destination(scope, CHANNEL).unwrap();
+    assert_eq!(fresh.actual_channel, id(22));
+    assert_eq!(fresh.access, TextAccess::MembershipRequired);
 }
 
 #[test]

@@ -1,6 +1,7 @@
 package org.ts6mobile.feature
 
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -53,6 +54,9 @@ import androidx.compose.ui.unit.dp
 
 internal const val LiveSearchEditorTag = "live-search-editor"
 
+/** One continuous grant to select [channel] in the current session. */
+class LiveChannelSelection(val channel: Long)
+
 /** Renders a session snapshot and forwards connection actions to the caller. */
 @Composable
 fun LiveSessionScreen(
@@ -60,6 +64,22 @@ fun LiveSessionScreen(
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
     modifier: Modifier = Modifier,
+) = LiveSessionScreen(state, onConnect, onDisconnect, modifier, selectableChannel = { null }, onChannelSelected = {})
+
+/**
+ * [selectableChannel] reads current session authority during composition and again on activation.
+ * Return null when selection is unavailable. Keep the same [LiveChannelSelection] instance while its
+ * grant remains valid, and issue a fresh instance for each replacement session, retarget, or regrant,
+ * even when the channel ID is unchanged. Use observable state to update the rendered rows.
+ */
+@Composable
+fun LiveSessionScreen(
+    state: LiveSessionState,
+    onConnect: () -> Unit,
+    onDisconnect: () -> Unit,
+    modifier: Modifier,
+    selectableChannel: () -> LiveChannelSelection?,
+    onChannelSelected: (Long) -> Unit,
 ) {
     ClientTheme(isSystemInDarkTheme()) {
         val palette = LocalPalette.current
@@ -73,7 +93,9 @@ fun LiveSessionScreen(
                     BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                         // With only the keyboard and controls visible, there is no scrollable page.
                         if (maxHeight >= 24.dp) {
-                            LiveChannelTree(state.channels, query.trim(), Modifier.fillMaxSize())
+                            LiveChannelTree(
+                                state.channels, query.trim(), Modifier.fillMaxSize(), selectableChannel, onChannelSelected,
+                            )
                         }
                     }
                 } else {
@@ -269,8 +291,15 @@ private fun LiveConnectionControls(
 }
 
 @Composable
-private fun LiveChannelTree(channels: List<LiveChannel>, term: String, modifier: Modifier) {
+private fun LiveChannelTree(
+    channels: List<LiveChannel>,
+    term: String,
+    modifier: Modifier,
+    selectableChannel: () -> LiveChannelSelection?,
+    onChannelSelected: (Long) -> Unit,
+) {
     val palette = LocalPalette.current
+    val renderedSelection = selectableChannel()
     val byId = remember(channels) { channels.associateBy(LiveChannel::id) }
     val rows = remember(channels) { channelRows(channels) }
     val matches = remember(rows, term) { if (term.isEmpty()) null else searchTree(rows, term) }
@@ -287,7 +316,8 @@ private fun LiveChannelTree(channels: List<LiveChannel>, term: String, modifier:
     LazyColumn(modifier.fillMaxWidth(), state = list, contentPadding = PaddingValues(vertical = 8.dp)) {
         if (current != null) {
             item(key = "location") {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                val locationModifier = if (renderedSelection == null) Modifier else Modifier.testTag("live-location")
+                Column(locationModifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
                     Text("Your location", color = palette.secondary, style = MaterialTheme.typography.labelLarge)
                     Text(location, style = MaterialTheme.typography.bodyLarge)
                 }
@@ -318,8 +348,17 @@ private fun LiveChannelTree(channels: List<LiveChannel>, term: String, modifier:
             val parentName = channel.parent?.let(byId::get)?.name
             val indent = minOf(depth, MaxChannelIndent) * 12
             item(key = "channel:${channel.id}", contentType = "channel") {
+                val selection = if (channel.id == renderedSelection?.channel) {
+                    Modifier.testTag("live-selectable-channel").clickable {
+                        val currentSelection = selectableChannel()
+                        if (currentSelection === renderedSelection && currentSelection.channel == channel.id) {
+                            onChannelSelected(channel.id)
+                        }
+                    }
+                } else Modifier
                 Column(
                     Modifier.fillMaxWidth()
+                        .then(selection)
                         .padding(start = (16 + indent).dp, end = 16.dp, top = 8.dp, bottom = 4.dp)
                         .semantics(mergeDescendants = true) {
                             heading()
@@ -349,7 +388,8 @@ private fun LiveChannelTree(channels: List<LiveChannel>, term: String, modifier:
                 }
             }
             items(members, key = { "member:${channel.id}:${it.id}" }, contentType = { "member" }) { member ->
-                LiveMemberRow(member, Modifier.padding(start = memberIndent, end = 16.dp, top = 4.dp, bottom = 4.dp))
+                val marker = if (renderedSelection != null && member.self) Modifier.testTag("live-self") else Modifier
+                LiveMemberRow(member, marker.padding(start = memberIndent, end = 16.dp, top = 4.dp, bottom = 4.dp))
             }
         }
     }

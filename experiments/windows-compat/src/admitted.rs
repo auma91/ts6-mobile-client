@@ -1,6 +1,7 @@
 //! Native ownership of one already-muted local SDK view.
 
 pub mod chat;
+pub mod updates;
 pub use chat::{ChatError, ChatPair};
 
 use crate::{
@@ -30,6 +31,7 @@ struct RoomNames {
 
 /// In-memory only. The cursor and identity handles never cross into the UI.
 #[cfg_attr(feature = "local-ffi", derive(uniffi::Record))]
+#[cfg_attr(feature = "retained-ffi", derive(Clone))]
 pub struct MutedSnapshot {
     pub rooms: Vec<NamedRoom>,
     pub members: Vec<VisibleMember>,
@@ -39,6 +41,7 @@ pub struct MutedSnapshot {
 }
 
 #[cfg_attr(feature = "local-ffi", derive(uniffi::Record))]
+#[cfg_attr(feature = "retained-ffi", derive(Clone))]
 pub struct NamedRoom {
     pub id: i64,
     pub parent: Option<i64>,
@@ -46,6 +49,7 @@ pub struct NamedRoom {
 }
 
 #[cfg_attr(feature = "local-ffi", derive(uniffi::Record))]
+#[cfg_attr(feature = "retained-ffi", derive(Clone))]
 pub struct VisibleMember {
     pub id: i64,
     pub channel: i64,

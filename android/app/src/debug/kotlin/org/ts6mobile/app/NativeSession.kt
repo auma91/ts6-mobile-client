@@ -2,8 +2,6 @@ package org.ts6mobile.app
 
 import java.util.Collections
 import java.util.concurrent.Executor
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 import org.ts6mobile.feature.LinkPhase
 import org.ts6mobile.feature.LiveSessionState
 
@@ -118,12 +116,22 @@ internal class NativeSession(
     }
 
     private inner class Attempt : NativeSessionPort.Events {
-        private val ownership = AtomicReference<Ownership>(Ownership.Pending)
-        private val ended = AtomicBoolean()
+        private val lock = Any()
+        private var ownership: Ownership = Ownership.Pending
+        private var ended = false
+        private var pendingInitial: LiveSessionState? = null
+        private var pendingUpdate: LiveSessionState? = null
+        private var deliveryScheduled = false
         var admission: NativeSessionPort.Admission? = null
 
         fun retire(): NativeSessionPort.Owner? {
-            val previous = ownership.getAndSet(Ownership.Retired)
+            val previous = synchronized(lock) {
+                val previous = ownership
+                ownership = Ownership.Retired
+                pendingInitial = null
+                pendingUpdate = null
+                previous
+            }
             val pending = admission
             admission = null
             val owner = (previous as? Ownership.Admitted)?.owner ?: return pending
@@ -132,38 +140,82 @@ internal class NativeSession(
         }
 
         override fun connected(owner: NativeSessionPort.Owner, snapshot: LiveSessionState) {
-            if (ownership.compareAndSet(Ownership.Pending, Ownership.Admitted(owner))) {
-                post { accept(snapshot, LinkPhase.Connecting) }
-            } else if ((ownership.get() as? Ownership.Admitted)?.owner !== owner) {
+            val previous = synchronized(lock) {
+                val previous = ownership
+                if (previous === Ownership.Pending) ownership = Ownership.Admitted(owner)
+                previous
+            }
+            if (previous === Ownership.Pending) {
+                enqueue(snapshot, initial = true)
+            } else if ((previous as? Ownership.Admitted)?.owner !== owner) {
                 owner.close {}
             }
         }
 
-        override fun snapshot(snapshot: LiveSessionState) {
-            post { accept(snapshot, LinkPhase.Connected) }
-        }
+        override fun snapshot(snapshot: LiveSessionState) = enqueue(snapshot)
 
-        override fun failed() {
-            ended.set(true)
-            post { fail(this) }
-        }
+        override fun failed() = enqueue(null)
 
-        private fun post(deliver: () -> Unit) {
-            if (ownership.get() === Ownership.Retired) return
-            ui.execute {
-                if (current === this && state.phase != LinkPhase.Disconnecting) deliver()
+        private fun enqueue(snapshot: LiveSessionState?, initial: Boolean = false) {
+            if (synchronized(lock) { ended || ownership === Ownership.Retired }) return
+            // Validate every snapshot before coalescing so a later update cannot hide a failure.
+            val next = try {
+                snapshot?.validatedCopy()
+            } catch (_: Exception) {
+                null
             }
+            val schedule = synchronized(lock) {
+                if (ended || ownership === Ownership.Retired) return
+                when {
+                    next == null || ownership === Ownership.Pending -> {
+                        ended = true
+                        pendingInitial = null
+                        pendingUpdate = null
+                    }
+                    initial -> pendingInitial = next
+                    else -> pendingUpdate = next
+                }
+                claimDelivery()
+            }
+            if (schedule) ui.execute(::deliver)
         }
 
-        private fun accept(snapshot: LiveSessionState, expected: LinkPhase) {
-            val next = if (state.phase == expected) snapshot.validatedCopy() else null
-            if (ended.get()) return
-            if (next == null) {
-                fail(this)
-                return
+        // Call with lock held. The claim covers both queued and running delivery.
+        private fun claimDelivery(): Boolean {
+            if (deliveryScheduled || ownership === Ownership.Retired) return false
+            if (!ended && pendingInitial == null && pendingUpdate == null) return false
+            deliveryScheduled = true
+            return true
+        }
+
+        private fun deliver() {
+            try {
+                if (current !== this || state.phase == LinkPhase.Disconnecting) return
+                val (next, expected) = synchronized(lock) {
+                    val initial = pendingInitial
+                    if (initial != null) {
+                        pendingInitial = null
+                        initial to LinkPhase.Connecting
+                    } else {
+                        val update = pendingUpdate
+                        pendingUpdate = null
+                        update to LinkPhase.Connected
+                    }
+                }
+                if (next == null || state.phase != expected || synchronized(lock) { ended }) {
+                    fail(this)
+                } else {
+                    admission = null
+                    publish(next)
+                }
+            } finally {
+                // Yield to other UI work after one delivery, then recheck for concurrent arrivals.
+                val schedule = synchronized(lock) {
+                    deliveryScheduled = false
+                    claimDelivery()
+                }
+                if (schedule) ui.execute(::deliver)
             }
-            admission = null
-            publish(next)
         }
     }
 }

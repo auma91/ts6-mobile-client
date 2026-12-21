@@ -5,15 +5,18 @@ use super::{
 use crate::lab_policy::{Placement, SpeechPolicy};
 use std::ptr;
 use std::time::Instant;
-use ts6_audio::{CaptureSender, CaptureSource, CaptureStats, FRAME_MS, PcmFrame};
+use ts6_audio::{CaptureSource, CaptureStats, FRAME_MS, PcmFrame, wire};
 use ts6_bindings::Session;
-use ts6_codec_probe::{LocalEncoder, MAX_BYTES};
 use ts6_session::{
     control::{Capability, Evidence, Phase},
-    ports::{Clock, Transport},
+    ports::{AudioSource, Clock, Transport},
 };
 use tsclient_rs::{ClientInfo, Codec};
 use zeroize::Zeroizing;
+
+mod capture;
+pub(super) use capture::CaptureClaim;
+pub use capture::{CaptureRevocation, GeneratedPtt};
 
 /// Terminal failure of the scoped lab send. The pair must be retired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,58 +86,69 @@ impl<'a, 'client> NativeSpeechSender<'a, 'client> {
         })
     }
 
-    /// Consume one frame from the same local Rust session used by the receiver.
-    /// The parent owns the PTT press, generated-only capture endpoint, exact
-    /// fixture frame and its timestamp on this capture clock. Keep the capture
-    /// endpoint and any revocation guard on the owner through enqueue. Use the
-    /// shared gate for external cancellation and retire capture on any error.
-    /// The parent also owns codec/platform builds, FFI and offline integration
-    /// tests. Returned bytes describe the local SDK enqueue for comparison with
-    /// SDK observations. They provide no authenticated packet provenance.
+    /// Read the opposite fixture through the receiver owned by this press.
+    pub fn try_recv_pcm(
+        &self,
+        ptt: &GeneratedPtt<'_, impl Transport, impl Clock, impl Clock>,
+        reference: &mut ts6_codec_probe::track::Receiver,
+    ) -> Result<Option<Zeroizing<PcmFrame>>, ObservationError> {
+        self.receiver
+            .try_recv_pcm(ptt, self.placement, self.consent, reference)
+    }
+
+    /// Submit one native PCM frame if it exactly matches the next staged
+    /// fixture frame. Returned bytes describe the local SDK enqueue for
+    /// comparison with SDK observations. They provide no authenticated packet
+    /// provenance.
     pub fn send_frame(
         &self,
-        session: &mut Session<impl Transport, CaptureSource, impl Clock>,
-        (sender, clock): (&mut CaptureSender, &impl Clock),
-        encoder: &mut LocalEncoder,
-        (expected, captured_ms): (&PcmFrame, u64),
+        ptt: &mut GeneratedPtt<'_, impl Transport, impl Clock, impl Clock>,
+        supplied: &PcmFrame,
     ) -> Result<Zeroizing<Vec<u8>>, SpeechSendError> {
         let client = self.receiver.0.client;
         let gate = self.consent.gate;
-        let deadline = self.consent.speaker.deadline;
+        let capture = ptt.capture.for_gate(gate)?;
+        let deadline = capture.deadline.min(self.consent.speaker.deadline);
         let result = (|| {
-            self.check(session)?;
-            let admitted_ms = clock.now_ms();
+            capture.check_current()?;
+            self.check(capture.session, ptt.project)?;
+            let captured_ms = ptt.clock.now_ms();
+            admit_scope(gate, deadline)?;
+            if capture.sender.is_closed() {
+                return Err(SpeechSendError::Capture);
+            }
+            let expected = ptt.track.next_frame().ok_or(SpeechSendError::Capture)?;
+            capture
+                .revocation
+                .capture_fixture(supplied, expected, captured_ms)?;
+            let admitted_ms = ptt.clock.now_ms();
             if !capture_is_fresh(captured_ms, admitted_ms, admitted_ms) {
                 return Err(SpeechSendError::Capture);
             }
-            let stats = sender.stats();
-            if stats != CaptureStats::default() {
+            if capture.sender.stats() != CaptureStats::default() {
                 return Err(SpeechSendError::Capture);
             }
             // Only match and copy under the Session lock. Exclusive owner
             // access keeps the local Rust session stable until SDK enqueue.
-            let pcm = session
-                .transmit_next(sender, admitted_ms, |frame, timestamp| {
-                    (timestamp == captured_ms && frame == expected).then(|| Zeroizing::new(*frame))
+            let pcm = capture
+                .session
+                .transmit_next(&mut capture.sender, admitted_ms, |frame, timestamp| {
+                    (timestamp == captured_ms && frame == supplied).then(|| Zeroizing::new(*frame))
                 })
                 .flatten()
                 .ok_or(SpeechSendError::Capture)?;
-            let started_ms = clock.now_ms();
-            if sender.is_closed() || sender.stats() != stats {
+            let started_ms = ptt.clock.now_ms();
+            if capture.sender.is_closed() || capture.sender.stats() != CaptureStats::default() {
                 return Err(SpeechSendError::Capture);
             }
             admit_frame(gate, deadline, captured_ms, admitted_ms, started_ms)?;
 
-            let mut output = Zeroizing::new([0; MAX_BYTES]);
-            let length = encoder
-                .encode(&pcm, &mut output[..])
-                .ok_or(SpeechSendError::Encode)?;
-            let bytes = Zeroizing::new(output[..length].to_vec());
+            let bytes = Zeroizing::new(ptt.track.encode(&pcm).ok_or(SpeechSendError::Encode)?);
             let packet = bytes.to_vec();
 
-            self.check(session)?;
-            let now_ms = clock.now_ms();
-            if sender.is_closed() || sender.stats() != stats {
+            self.check(capture.session, ptt.project)?;
+            let now_ms = ptt.clock.now_ms();
+            if capture.sender.is_closed() || capture.sender.stats() != CaptureStats::default() {
                 return Err(SpeechSendError::Capture);
             }
             // The private worker also drives SDK inbound updates. Do not yield
@@ -155,6 +169,7 @@ impl<'a, 'client> NativeSpeechSender<'a, 'client> {
         })();
         if result.is_err() {
             gate.revoke();
+            capture.abort();
         }
         result
     }
@@ -162,6 +177,7 @@ impl<'a, 'client> NativeSpeechSender<'a, 'client> {
     fn check(
         &self,
         session: &Session<impl Transport, CaptureSource, impl Clock>,
+        original: wire::Scope,
     ) -> Result<(), SpeechSendError> {
         let view = session.snapshot().view;
         if view.phase != Phase::Ready
@@ -172,54 +188,71 @@ impl<'a, 'client> NativeSpeechSender<'a, 'client> {
         {
             return Err(SpeechSendError::Scope);
         }
-        let bridge = &self.receiver.0;
-        let client = bridge.client;
-        bridge
-            .state
-            .poll(|active| {
-                let scope = active.scope;
-                if self.consent.gate.is_closed()
-                    || active.route != Route::Channel
-                    || !self.consent.matches(active)
-                    || !scope.is_current(client)
-                    || session_room_scope(
-                        session,
-                        active.local,
-                        scope.room,
-                        active.speaker.member,
-                        true,
-                    ) != Some(active.project)
-                {
-                    return Err(ObservationError::Invalidated);
-                }
-                let members = [
-                    (active.local.slot, active.local_uid.as_str()),
-                    (active.speaker.slot, active.speaker.uid.as_str()),
-                ];
-                let (policy, rows) = self
-                    .placement
-                    .speech_policy_view(scope.room, members, self.consent.effective_talk)
-                    .map_err(|_| ObservationError::Invalidated)?;
-                if !client.self_client().is_some_and(|row| {
-                    matches_client(&row, scope.room, active.local.slot, &active.local_uid)
-                        && speech_online(&row)
-                }) || !matches_pair(&rows, scope.room, members)
-                    || !rows.iter().all(speech_online)
-                    || policy != self.consent.agreed_policy
-                    || !scope.is_current(client)
-                {
-                    return Err(ObservationError::Invalidated);
-                }
-                if active
-                    .pending
-                    .iter()
-                    .any(|packet| !is_recent(packet.received_at))
-                {
-                    return Err(ObservationError::Dropped);
-                }
-                Ok(())
-            })
+        self.receiver
+            .check_speech_scope(session, self.placement, self.consent, original)
             .map_err(|_| SpeechSendError::Scope)
+    }
+}
+
+impl NativeVoiceBridge<'_> {
+    pub(super) fn check_speech_scope(
+        &self,
+        session: &Session<impl Transport, impl AudioSource, impl Clock>,
+        placement: &Placement<'_>,
+        consent: &PairedSpeechConsent<'_>,
+        original: wire::Scope,
+    ) -> Result<(), ObservationError> {
+        let bridge = &self.0;
+        let client = bridge.client;
+        if !ptr::eq(bridge.state.gate.as_ref(), consent.gate)
+            || !ptr::eq(client, placement.client())
+            || !placement.owns_speech_dispatch()
+        {
+            return Err(ObservationError::Invalidated);
+        }
+        bridge.state.poll(|active| {
+            let scope = active.scope;
+            if consent.gate.is_closed()
+                || active.route != Route::Channel
+                || !consent.matches(active)
+                || active.project != original
+                || !scope.is_current(client)
+                || session_room_scope(
+                    session,
+                    active.local,
+                    scope.room,
+                    active.speaker.member,
+                    true,
+                ) != Some(active.project)
+            {
+                return Err(ObservationError::Invalidated);
+            }
+            let members = [
+                (active.local.slot, active.local_uid.as_str()),
+                (active.speaker.slot, active.speaker.uid.as_str()),
+            ];
+            let (policy, rows) = placement
+                .speech_policy_view(scope.room, members, consent.effective_talk)
+                .map_err(|_| ObservationError::Invalidated)?;
+            if !client.self_client().is_some_and(|row| {
+                matches_client(&row, scope.room, active.local.slot, &active.local_uid)
+                    && speech_online(&row)
+            }) || !matches_pair(&rows, scope.room, members)
+                || !rows.iter().all(speech_online)
+                || policy != consent.agreed_policy
+                || !scope.is_current(client)
+            {
+                return Err(ObservationError::Invalidated);
+            }
+            if active
+                .pending
+                .iter()
+                .any(|packet| !is_recent(packet.received_at))
+            {
+                return Err(ObservationError::Dropped);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -247,6 +280,10 @@ fn admit_frame(
     if !capture_is_fresh(captured_ms, admitted_ms, now_ms) {
         return Err(SpeechSendError::Capture);
     }
+    admit_scope(gate, deadline)
+}
+
+fn admit_scope(gate: &PairGate, deadline: Instant) -> Result<(), SpeechSendError> {
     (Instant::now() < deadline && gate.admit())
         .then_some(())
         .ok_or(SpeechSendError::Scope)

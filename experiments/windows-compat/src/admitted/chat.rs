@@ -47,47 +47,19 @@ impl ChatPair<'_> {
             return Err(Error::Scope.into());
         }
         let client = placement.client();
-        let view = project(client, handle).map_err(|_| Error::Scope)?;
+        let (mut view, peer_handle) = project_pair(placement, handle, self.peer)?;
+        let names = std::mem::take(&mut view.names);
         let active = &view.active;
         let scope = Scope { active, placement };
-        let peer = view.uids.get(self.peer.uid).ok_or(Error::Roster)?;
-        let peer_handle = number(peer.0)?;
         let uid = Zeroizing::new(client.uid());
         let outbox = Outbox::default();
         let quit = Cell::new(false);
         let session = scope.open(&quit, Some(&outbox))?;
         let result = async {
-            install(&session, &view.rooms, view.local, &view.members)?;
-            session
-                .enable_chat(outbox.payloads())
-                .map_err(|_| Error::Scope)?;
-            let pinned = session.snapshot();
-            let snapshot = native::read(&session, pinned, view.local)?;
-            let labels = RoomNames {
-                cursor: pinned.cursor(),
-                names: view.names,
-            };
-            let mut muted = named(
-                snapshot,
-                &labels,
-                client.self_client().and_then(|me| me.input_muted),
-            )?;
-            if !approved_pair(&mut muted, peer_handle, view.incomplete_room) {
-                return Err(Error::Roster.into());
-            }
+            let (context, muted) = install_pair(&session, &outbox, &view, names, peer_handle)?;
             let plan = PairPlan {
                 side: self.side,
-                consent: RoomConsent {
-                    context: pinned.context,
-                    identities: &view.uids,
-                    sdk_session: active.scope.epoch.get(),
-                    channel: active.room,
-                    local: Member {
-                        slot: active.own,
-                        uid: &uid,
-                    },
-                    peer: self.peer,
-                },
+                consent: room_consent(&view, context, &uid, self.peer),
                 revision: active.revision,
                 first_sequence: Id::MIN,
                 request: Id::MIN,
@@ -112,6 +84,65 @@ impl ChatPair<'_> {
         .await;
         native::retire(session, || quit.get()).await?;
         result
+    }
+}
+
+fn project_pair<'a>(
+    placement: &Placement<'a>,
+    handle: Id,
+    peer: Member<'_>,
+) -> Result<(Projection<'a>, i64), Error> {
+    let view = project(placement.client(), handle).map_err(|_| Error::Scope)?;
+    let peer = view.uids.get(peer.uid).ok_or(Error::Roster)?;
+    let peer_handle = number(peer.0)?;
+    Ok((view, peer_handle))
+}
+
+fn install_pair(
+    session: &MutedSession<'_>,
+    outbox: &Outbox,
+    view: &Projection<'_>,
+    names: BTreeMap<Id, roster::DisplayName>,
+    peer_handle: i64,
+) -> Result<(Context, MutedSnapshot), Error> {
+    install(session, &view.rooms, view.local, &view.members)?;
+    session
+        .enable_chat(outbox.payloads())
+        .map_err(|_| Error::Scope)?;
+    let pinned = session.snapshot();
+    let snapshot = native::read(session, pinned, view.local)?;
+    let labels = RoomNames {
+        cursor: pinned.cursor(),
+        names,
+    };
+    let mute = view
+        .active
+        .client
+        .self_client()
+        .and_then(|me| me.input_muted);
+    let mut muted = named(snapshot, &labels, mute)?;
+    if !approved_pair(&mut muted, peer_handle, view.incomplete_room) {
+        return Err(Error::Roster);
+    }
+    Ok((pinned.context, muted))
+}
+
+fn room_consent<'a>(
+    view: &'a Projection<'_>,
+    context: Context,
+    local_uid: &'a str,
+    peer: Member<'a>,
+) -> RoomConsent<'a> {
+    RoomConsent {
+        context,
+        identities: &view.uids,
+        sdk_session: view.active.scope.epoch.get(),
+        channel: view.active.room,
+        local: Member {
+            slot: view.active.own,
+            uid: local_uid,
+        },
+        peer,
     }
 }
 

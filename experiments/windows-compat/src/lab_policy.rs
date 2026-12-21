@@ -16,6 +16,8 @@ pub struct Placement<'a> {
     server: &'a str,
     room: NonZeroU64,
     local: Option<LocalBinding>,
+    inbox: Option<std::sync::OnceLock<()>>,
+    sender: Option<std::sync::OnceLock<()>>,
     #[cfg(feature = "lab-speech")]
     speech_owner: Option<SpeechOwner>,
 }
@@ -148,6 +150,8 @@ impl<'a> Placement<'a> {
             server,
             room,
             local: None,
+            inbox: None,
+            sender: None,
             #[cfg(feature = "lab-speech")]
             speech_owner: None,
         }
@@ -173,10 +177,23 @@ impl<'a> Placement<'a> {
     ) -> Result<Self, &'static str> {
         let placement = Self::validate_local(client, server, room, route, peer).await?;
         Ok(Self {
+            inbox: Some(std::sync::OnceLock::new()),
+            sender: Some(std::sync::OnceLock::new()),
             #[cfg(feature = "lab-speech")]
             speech_owner: SpeechOwner::current(),
             ..placement
         })
+    }
+
+    // Only the private connection owner creates this placement, once per SDK client.
+    pub(crate) fn claim_inbox(&self) -> bool {
+        self.inbox.as_ref().is_some_and(|slot| slot.set(()).is_ok())
+    }
+
+    pub(crate) fn claim_sender(&self) -> bool {
+        self.sender
+            .as_ref()
+            .is_some_and(|slot| slot.set(()).is_ok())
     }
 
     #[cfg(feature = "lab-speech")]

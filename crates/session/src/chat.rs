@@ -69,6 +69,26 @@ impl fmt::Debug for Scope {
     }
 }
 
+/// Current classic text send access for the selected destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextAccess {
+    Allowed,
+    /// Classic channel text requires membership in the selected room.
+    MembershipRequired,
+    /// The current evidence denies sending or marks it unsupported.
+    Denied,
+    /// The current evidence does not establish send permission.
+    Unknown,
+}
+
+/// A point-in-time destination sample. Sending still requires admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextDestination {
+    pub target: Target,
+    pub actual_channel: ChannelId,
+    pub access: TextAccess,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Peer {
     /// Opaque reference to a stable UID in this server, as in `Target::Peer`.
@@ -88,6 +108,7 @@ pub struct Membership<'a> {
 }
 
 struct Access {
+    membership_sequence: Id,
     peers: BTreeMap<Id, Peer>,
     send_server: Capability,
     send_channel: Capability,
@@ -482,6 +503,7 @@ impl Chat {
         }
         self.local = Some(membership.local);
         self.access = Some(Access {
+            membership_sequence: sequence,
             peers,
             send_server: membership.send_server,
             send_channel: membership.send_channel,
@@ -501,6 +523,43 @@ impl Chat {
         self.advance(sequence)?;
         self.access = None;
         Ok(())
+    }
+
+    /// Sample a selection after synchronizing with Control. A pending move
+    /// leaves placement unsettled even if Control has seen a new room ID.
+    /// A local peer or a peer absent from known membership is a wrong target.
+    pub fn text_destination<T: Transport, A: AudioSource, C: Clock>(
+        &self,
+        control: &Control<T, A, C>,
+        scope: Scope,
+        target: Target,
+    ) -> Result<TextDestination, Error> {
+        if self.cursor != control.snapshot().cursor() || self.scope != scope {
+            return Err(control::Error::Stale.into());
+        }
+        let actual_channel = scope.channel.ok_or(control::Error::NotReady)?;
+        if matches!(target, Target::Peer(uid) if self.local == Some(uid)) {
+            return Err(control::Error::WrongTarget.into());
+        }
+        let access = match self.access.as_ref() {
+            _ if matches!(target, Target::Channel(room) if room != actual_channel) => {
+                TextAccess::MembershipRequired
+            }
+            None => TextAccess::Unknown,
+            Some(access) => match access.require_send(target) {
+                Ok(()) => TextAccess::Allowed,
+                Err(Error::Control(control::Error::Denied | control::Error::Unsupported)) => {
+                    TextAccess::Denied
+                }
+                Err(Error::Control(control::Error::Unverified)) => TextAccess::Unknown,
+                Err(error) => return Err(error),
+            },
+        };
+        Ok(TextDestination {
+            target,
+            actual_channel,
+            access,
+        })
     }
 
     /// Read channel send authority from the last synchronized placement and
@@ -613,11 +672,7 @@ impl Chat {
             return Err(control::Error::Busy.into());
         }
         let access = self.access.as_ref().ok_or(control::Error::Unverified)?;
-        match draft.target {
-            Target::Server => require_permission(access.send_server)?,
-            Target::Channel(_) => require_permission(access.send_channel)?,
-            Target::Peer(uid) => access.require_peer_send(uid)?,
-        }
+        access.require_send(draft.target)?;
         let command = Command {
             schema: control::SCHEMA,
             context: self.cursor.context,
@@ -831,6 +886,14 @@ impl Chat {
 }
 
 impl Access {
+    fn require_send(&self, target: Target) -> Result<(), Error> {
+        match target {
+            Target::Server => require_permission(self.send_server),
+            Target::Channel(_) => require_permission(self.send_channel),
+            Target::Peer(uid) => self.require_peer_send(uid),
+        }
+    }
+
     fn require_peer_send(&self, uid: Id) -> Result<(), Error> {
         let peer = self.peers.get(&uid).ok_or(control::Error::WrongTarget)?;
         require_permission(peer.send_private)

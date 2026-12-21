@@ -36,12 +36,19 @@ use tsclient_rs::{
 };
 use zeroize::Zeroizing;
 
+mod interactive;
 mod native_send;
 mod outbox;
 pub(crate) mod pair;
-pub use native_send::{ChannelGrantSnapshot, ChannelSender};
+mod receipt;
+mod retained;
+pub use interactive::{InteractiveChannel, InteractiveChannelPlan};
+pub use native_send::{
+    ChannelGrantSnapshot, ChannelSender, InteractiveChannelGrant, InteractiveChannelSender,
+};
 pub use outbox::Outbox;
 pub use pair::{PairError, PairPlan, PairResult, PairSide};
+pub use retained::RetainedChannelReceiver;
 
 const ROOM_CHECK_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -126,6 +133,12 @@ pub struct PermissionWatch {
     revoked: Arc<AtomicBool>,
 }
 
+impl From<AbortSignal> for PermissionWatch {
+    fn from(signal: AbortSignal) -> Self {
+        Arc::new(signal).into()
+    }
+}
+
 impl From<Arc<AbortSignal>> for PermissionWatch {
     fn from(signal: Arc<AbortSignal>) -> Self {
         Self {
@@ -136,13 +149,17 @@ impl From<Arc<AbortSignal>> for PermissionWatch {
 }
 
 impl PermissionWatch {
+    fn withdraw(&self) {
+        self.revoked.store(true, Ordering::Release);
+        self.signal.abort();
+    }
+
     fn listener(&self) -> Arc<dyn Fn(Event) + Send + Sync> {
         let signal = Arc::downgrade(&self.signal);
         let revoked = Arc::downgrade(&self.revoked);
         Arc::new(move |_| {
             if let (Some(signal), Some(revoked)) = (signal.upgrade(), revoked.upgrade()) {
-                revoked.store(true, Ordering::Release);
-                signal.abort();
+                Self { signal, revoked }.withdraw();
             }
         })
     }
