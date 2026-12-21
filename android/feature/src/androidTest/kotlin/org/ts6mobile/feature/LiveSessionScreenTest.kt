@@ -20,6 +20,7 @@ import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasParent
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
@@ -30,8 +31,10 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -188,6 +191,76 @@ class LiveSessionScreenTest {
         assertEquals(stop.getUnclippedBoundsInRoot(), stop.getBoundsInRoot())
         stop.performClick()
         assertEquals(1, compose.runOnIdle { stops })
+    }
+
+    @Test
+    fun longDuplicatePathsKeepDistinctRenderedPrefixesWhileScrolled() {
+        val common = LiveChannel(
+            1L, null, "Community operations and weekly planning for all working groups", emptyList(),
+        )
+        val east = LiveChannel(2L, common.id, "East wing", emptyList())
+        val west = LiveChannel(3L, common.id, "West wing", emptyList())
+        val listener = LiveMember(1L, "Sample listener", true)
+        val visitors = (2L..9L).map { LiveMember(it, "Sample visitor $it", false) }
+        val first = LiveChannel(4L, east.id, "Side room", listOf(listener))
+        val second = LiveChannel(5L, west.id, first.name, visitors)
+        // The full tree visits East before West even when the snapshot interleaves branches.
+        val snapshot = mutableStateOf(
+            LiveSessionState(LinkPhase.Connected, listOf(common, east, west, second, first), muted = true),
+        )
+        var stops = 0
+        compose.setContent {
+            TestViewport(320.dp, 400.dp, fontScale = 2f) {
+                LiveSessionScreen(snapshot.value, {}, { stops++ })
+            }
+        }
+
+        val search = compose.onNode(hasContentDescription("Search channels and members") and hasSetTextAction())
+        search.performTextInput("visitor")
+        search.performImeAction()
+        val list = compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex))
+        val lastVisitor = visitors.last().name
+        list.performScrollToNode(hasText(lastVisitor))
+        compose.onNodeWithText(lastVisitor).assertIsDisplayed()
+        compose.onNodeWithText(east.name).assertDoesNotExist()
+        val firstPath = "${common.name} \u203A ${east.name} \u203A ${first.name}"
+        assertRenderedPlacement(firstPath, "#1")
+
+        compose.runOnIdle {
+            snapshot.value = snapshot.value.copy(
+                channels = listOf(
+                    common, east, west, second.copy(members = visitors + listener), first.copy(members = emptyList()),
+                ),
+            )
+        }
+        compose.onNodeWithText(lastVisitor).assertIsDisplayed()
+        val secondPath = "${common.name} \u203A ${west.name} \u203A ${second.name}"
+        compose.onNodeWithContentDescription("Current channel: $firstPath").assertDoesNotExist()
+        assertRenderedPlacement(secondPath, "#2")
+
+        val stop = compose.onNodeWithText("Stop connection").assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
+        assertEquals(stop.getUnclippedBoundsInRoot(), stop.getBoundsInRoot())
+        stop.performTouchInput { click() }
+        assertEquals(1, compose.runOnIdle { stops })
+    }
+
+    private fun assertRenderedPlacement(path: String, ordinal: String) {
+        compose.onNodeWithText(path).assertIsNotDisplayed()
+        val accessiblePlacement = hasContentDescription("Current channel: $path")
+        compose.onNode(accessiblePlacement).assertIsDisplayed()
+        val textLayout = SemanticsMatcher.keyIsDefined(SemanticsActions.GetTextLayoutResult)
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNode(hasParent(accessiblePlacement) and textLayout, useUnmergedTree = true)
+            .assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { getLayout ->
+                assertTrue(getLayout(layouts))
+            }
+        val layout = layouts.single()
+        assertEquals(2, layout.lineCount)
+        assertTrue(layout.isLineEllipsized(1))
+        val visibleFirstLine = layout.layoutInput.text.text.substring(0, layout.getLineEnd(0, visibleEnd = true))
+        assertEquals("Ordinal in visible first line: $visibleFirstLine", ordinal, visibleFirstLine.substringBefore(' '))
     }
 
     @Test

@@ -114,12 +114,15 @@ private fun LiveChannelBrowser(
         channels.firstOrNull { channel -> channel.members.any(LiveMember::self) }
     }
     val byId = remember(channels) { channels.associateBy(LiveChannel::id) }
+    val rows = remember(channels) { channelRows(channels) }
     val location = remember(channels, current) {
         generateSequence(current) { channel -> channel.parent?.let(byId::get) }.take(channels.size)
             .toList().asReversed().joinToString(" › ") { it.name }
     }
-    val hasDuplicateName = remember(channels, current) {
-        current != null && channels.any { it.id != current.id && it.name == current.name }
+    val duplicateOrdinal = remember(rows, current) {
+        val sameNameRows = rows.filter { it.channel.name == current?.name }
+        val index = sameNameRows.indexOfFirst { it.channel.id == current?.id }
+        (index + 1).takeIf { index >= 0 && sameNameRows.size > 1 }
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val compact = maxHeight < 240.dp
@@ -146,11 +149,11 @@ private fun LiveChannelBrowser(
                     BoxWithConstraints(Modifier.fillMaxWidth()) {
                         if (maxHeight >= DesignTokens.spaceSection) {
                             LiveChannelTree(
-                                channels, byId, current, location, query.trim(), selectableChannel, onChannelSelected,
+                                rows, byId, current, location, query.trim(), selectableChannel, onChannelSelected,
                             )
                         }
                     }
-                    LiveMutedBar(current?.name, location.takeIf { hasDuplicateName }, onDisconnect, compact, wide)
+                    LiveMutedBar(current?.name, location, duplicateOrdinal, onDisconnect, compact, wide)
                 },
             ) { measurables, limits ->
                 val (heading, search, roster, connection) = measurables
@@ -210,7 +213,8 @@ private fun CurrentServerRail() {
 @Composable
 private fun LiveMutedBar(
     room: String?,
-    roomPath: String?,
+    location: String,
+    duplicateOrdinal: Int?,
     onDisconnect: () -> Unit,
     compact: Boolean,
     wide: Boolean,
@@ -229,14 +233,15 @@ private fun LiveMutedBar(
         if (!compact) Symbol(Glyph.MicOff, tint = palette.danger)
         Column(Modifier.weight(1f).padding(vertical = if (compact) 0.dp else DesignTokens.spaceUnit)) {
             if (!compact && room != null) {
-                val placement = roomPath ?: room
-                Text(
-                    placement,
-                    Modifier.clearAndSetSemantics { contentDescription = "Current channel: $placement" },
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = if (roomPath == null) 1 else 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                val placement = if (duplicateOrdinal == null) room else location
+                Box(Modifier.clearAndSetSemantics { contentDescription = "Current channel: $placement" }) {
+                    Text(
+                        if (duplicateOrdinal == null) placement else "#$duplicateOrdinal $placement",
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = if (duplicateOrdinal == null) 1 else 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             Text(
                 if (wide) "Mic muted" else "Muted",
@@ -371,7 +376,7 @@ private fun LiveConnectionControls(
 
 @Composable
 private fun LiveChannelTree(
-    channels: List<LiveChannel>,
+    rows: List<LiveChannelRow>,
     byId: Map<Long, LiveChannel>,
     current: LiveChannel?,
     location: String,
@@ -381,7 +386,6 @@ private fun LiveChannelTree(
 ) {
     val palette = LocalPalette.current
     val renderedSelection = selectableChannel()
-    val rows = remember(channels) { channelRows(channels) }
     val matches = remember(rows, term) { if (term.isEmpty()) null else searchTree(rows, term) }
 
     val list = remember(term) { LazyListState() }
