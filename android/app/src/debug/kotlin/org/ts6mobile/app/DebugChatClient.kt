@@ -60,6 +60,10 @@ internal fun DebugChatClient(port: NativeSessionPort) {
                 conversation = conversation,
                 admittedScope = admitted.scope,
                 session = issuer,
+                isStopOwnerCurrent = {
+                    currentEvents() === events && port.sessionForEvents(events) === issuer &&
+                        port.currentSession() === issuer && port.renderedChat() === admitted && currentEvents() === events
+                },
                 currentSession = ::currentSession,
                 currentText = { LiveChatTextSnapshot(null, null, null) },
                 textDestination = destination,
