@@ -157,7 +157,8 @@ class LiveClientTest {
                             if (source === issuer && isStopOwnerCurrent()) {
                                 disconnect()
                                 selected.value = null
-                            }
+                                true
+                            } else false
                         },
                         recoverFailedDraft = { _, _, _ -> null },
                     )
@@ -295,7 +296,12 @@ class LiveClientTest {
                         activeCall = null,
                         onSend = { _, _ -> error("Send requires chat access") },
                         isStopOwnerCurrent = ::isStopOwnerCurrent,
-                        onStop = { source -> if (source === issuer && isStopOwnerCurrent()) disconnect() },
+                        onStop = { source ->
+                            if (source === issuer && isStopOwnerCurrent()) {
+                                disconnect()
+                                true
+                            } else false
+                        },
                         recoverFailedDraft = { _, _, _ -> null },
                     )
                 },

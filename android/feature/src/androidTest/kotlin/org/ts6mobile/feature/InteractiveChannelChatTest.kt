@@ -177,7 +177,14 @@ class InteractiveChannelChatTest {
     }
 
     @Test
-    fun sameIssuerReplacementDuringKeyboardDismissalCanStillStop() {
+    fun sameIssuerReplacementDuringKeyboardDismissalCanStillStop() =
+        checkSameIssuerReplacement(replaceDuringDispatch = false)
+
+    @Test
+    fun rejectedStopAtDispatchPreservesDraftAndGrantFenceForReplacement() =
+        checkSameIssuerReplacement(replaceDuringDispatch = true)
+
+    private fun checkSameIssuerReplacement(replaceDuringDispatch: Boolean) {
         val currentScope = scope.copy(epoch = LiveChatEpoch(2))
         val initial = projection(at = currentScope)
         val replacement = initial.withAccess(LiveChatTextAccess.Denied)
@@ -186,9 +193,20 @@ class InteractiveChannelChatTest {
         val sends = mutableListOf<Pair<LiveChatSession, LiveChannelChatEvent.Send>>()
         val stops = mutableListOf<Pair<LiveChatSession, Any>>()
         var onHide: () -> Unit = {}
+        var rejectDispatch = false
+        lateinit var staleStop: () -> Boolean
         show(
             state, sends,
-            onStop = { stops.add(it to state.value.stopOwner) },
+            onStop = {
+                if (rejectDispatch) {
+                    rejectDispatch = false
+                    staleStop()
+                    state.value = replacement
+                    false
+                } else {
+                    stops.add(it to state.value.stopOwner)
+                }
+            },
             keyboard = object : SoftwareKeyboardController {
                 override fun show() = Unit
                 override fun hide() = onHide()
@@ -196,9 +214,10 @@ class InteractiveChannelChatTest {
         )
 
         field().performTextInput("Keep this draft")
-        val staleStop = stop().assertIsEnabled().clickAction()
+        staleStop = stop().assertIsEnabled().clickAction()
         compose.runOnIdle {
-            onHide = {
+            rejectDispatch = replaceDuringDispatch
+            if (!replaceDuringDispatch) onHide = {
                 onHide = { error("Reentrant or stale Stop dismissed the keyboard") }
                 staleStop()
                 state.value = replacement
@@ -233,7 +252,7 @@ class InteractiveChannelChatTest {
         state: MutableState<Projection>,
         sends: MutableList<Pair<LiveChatSession, LiveChannelChatEvent.Send>>,
         queued: Boolean = true,
-        onStop: (LiveChatSession) -> Unit = {},
+        onStop: (LiveChatSession) -> Boolean = { true },
         recoverFailedDraft: (LiveChatSession, LiveChatScope, LiveChatRequestId) -> String? = { _, _, _ -> null },
         keyboard: SoftwareKeyboardController? = null,
     ) {
