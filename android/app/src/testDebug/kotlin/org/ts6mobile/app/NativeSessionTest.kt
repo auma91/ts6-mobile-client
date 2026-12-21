@@ -62,6 +62,53 @@ class NativeSessionTest {
     }
 
     @Test
+    fun stalePendingCancelCannotCancelSamePortReconnect() {
+        session.connect()
+        val first = port.requests.single()
+        val oldCancel = checkNotNull(session.disconnectAction())
+        oldCancel()
+        assertEquals(1, first.cancels)
+        drain()
+        assertPhase(LinkPhase.Disconnected)
+
+        session.connect()
+        val second = port.requests.last()
+        oldCancel()
+        assertPhase(LinkPhase.Connecting)
+        assertEquals(0, second.cancels)
+
+        checkNotNull(session.disconnectAction()).invoke()
+        assertEquals(1, second.cancels)
+        drain()
+        assertPhase(LinkPhase.Disconnected)
+    }
+
+    @Test
+    fun staleConnectedStopCannotStopSamePortSameChannelReconnect() {
+        val first = admit()
+        val oldStop = checkNotNull(session.disconnectAction())
+        oldStop()
+        assertEquals(1, first.closes)
+        first.finishClose()
+        drain()
+        assertPhase(LinkPhase.Disconnected)
+
+        session.connect()
+        val second = TestOwner()
+        port.requests.last().events.connected(second, connected)
+        drain()
+        oldStop()
+        assertEquals(connected, session.state)
+        assertEquals(0, second.closes)
+
+        checkNotNull(session.disconnectAction()).invoke()
+        assertEquals(1, second.closes)
+        second.finishClose()
+        drain()
+        assertPhase(LinkPhase.Disconnected)
+    }
+
+    @Test
     fun pausedUiCoalescesBurstAndDeliversInitialBeforeLatest() {
         session.connect()
         val events = port.requests.single().events
