@@ -161,6 +161,8 @@ mod tests {
             ready: StdMutex::new(None),
             ready_stopped: Default::default(),
             chat: None,
+            #[cfg(feature = "lab-speech")]
+            voice: None,
             worker: StdMutex::new(None),
             retired: Arc::new(AtomicBool::new(false)),
         };

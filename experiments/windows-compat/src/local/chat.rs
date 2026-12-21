@@ -2,7 +2,7 @@
 
 #[cfg(any(windows, all(feature = "local-ffi", target_os = "android"), test))]
 use super::LocalRoute;
-use super::{Attempt, End};
+use super::{Attempt, End, hold_muted};
 use crate::{
     admitted::{
         ChatError,
@@ -12,10 +12,10 @@ use crate::{
     native,
     text::{PairError, PairSide, SendError, Stop},
 };
-use std::{num::NonZeroU64, time::Duration};
+use std::num::NonZeroU64;
 use tokio::{
     sync::oneshot,
-    time::{Instant, interval, sleep_until},
+    time::{Instant, sleep_until},
 };
 
 #[cfg(any(windows, all(feature = "local-ffi", target_os = "android"), test))]
@@ -117,7 +117,7 @@ pub(super) async fn run(
     deadline: Instant,
     owner: ChatOwner,
     side: PairSide,
-    mut stop: oneshot::Receiver<()>,
+    stop: oneshot::Receiver<()>,
     stopping: &std::sync::atomic::AtomicBool,
 ) -> End {
     // Attempt::request_stop revokes the caller signal directly. Always await
@@ -127,21 +127,7 @@ pub(super) async fn run(
     }
 
     // The caller has its verified outcome. The peer can still be receiving.
-    let mut checks = interval(Duration::from_millis(50));
-    let expires = sleep_until(deadline);
-    tokio::pin!(expires);
-    loop {
-        tokio::select! {
-            biased;
-            _ = &mut stop => return End::Stopped,
-            _ = &mut expires => return End::Stopped,
-            _ = checks.tick() => {
-                if !placement.current_muted_loopback() {
-                    return End::Failed;
-                }
-            }
-        }
-    }
+    hold_muted(placement, stop, sleep_until(deadline)).await
 }
 
 fn chat_end(error: ChatControlError, stopping: bool) -> End {
@@ -195,6 +181,8 @@ mod tests {
             ready: Mutex::new(None),
             ready_stopped: Default::default(),
             chat: Some(caller),
+            #[cfg(feature = "lab-speech")]
+            voice: None,
             worker: Mutex::new(None),
             retired: Arc::new(AtomicBool::new(false)),
         };

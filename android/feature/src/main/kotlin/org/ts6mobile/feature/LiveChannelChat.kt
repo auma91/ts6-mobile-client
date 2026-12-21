@@ -118,9 +118,9 @@ class LiveChatTextSnapshot(
  * with the current session by reference before acting. [onSend] returns true when the owner queues
  * the request. Publish an updated projection when the outcome changes. [isStopOwnerCurrent]
  * checks this render's exact Stop owner, even when a replacement shares the issuer. The screen
- * calls it before and after keyboard dismissal. [onStop] stops that owner independently of text
- * admission. [recoverFailedDraft] is nonblocking and returns the exact
- * submitted text for the current admission's last definitely failed queued request.
+ * calls it before and after keyboard dismissal. [onStop] returns true once that exact owner
+ * accepts Stop, independently of text admission. [recoverFailedDraft] is nonblocking and returns
+ * the exact submitted text for the current admission's last definitely failed queued request.
  */
 @Composable
 fun InteractiveChannelChat(
@@ -133,7 +133,7 @@ fun InteractiveChannelChat(
     activeCall: LiveChatCall?,
     onSend: (LiveChatSession, LiveChannelChatEvent.Send) -> Boolean,
     isStopOwnerCurrent: () -> Boolean,
-    onStop: (LiveChatSession) -> Unit,
+    onStop: (LiveChatSession) -> Boolean,
     recoverFailedDraft: (LiveChatSession, LiveChatScope, LiveChatRequestId) -> String?,
     modifier: Modifier = Modifier,
     dark: Boolean = isSystemInDarkTheme(),
@@ -183,7 +183,7 @@ internal fun rememberInteractiveChat(
     textDestination: LiveChatTextDestination?,
     onSend: (LiveChatSession, LiveChannelChatEvent.Send) -> Boolean,
     isStopOwnerCurrent: () -> Boolean,
-    onStop: (LiveChatSession) -> Unit,
+    onStop: (LiveChatSession) -> Boolean,
     recoverFailedDraft: (LiveChatSession, LiveChatScope, LiveChatRequestId) -> String?,
 ): InteractiveChatPresentation? {
     // Admission epochs advance within a session. Keep the newest grant fence even during gaps.
@@ -255,19 +255,19 @@ internal fun rememberInteractiveChat(
         conversation = access?.disclosed,
         requestId = requestId,
         revokedSendStatus = revokedSendStatus,
-        stop = { dismissKeyboard ->
-            if (!memory.stopping && stopIsCurrent()) {
-                memory.stopping = true
-                try {
-                    dismissKeyboard()
-                    if (stopIsCurrent()) {
-                        memory.stopped = true
-                        memory.drafts.clear()
-                        onStop(trustedSession)
-                    }
-                } finally {
-                    memory.stopping = false
+        stop = stop@{ dismissKeyboard ->
+            if (memory.stopping) return@stop
+            // Issuer and owner lookups can synchronously reenter Stop.
+            memory.stopping = true
+            try {
+                if (!stopIsCurrent()) return@stop
+                dismissKeyboard()
+                if (stopIsCurrent() && onStop(trustedSession)) {
+                    memory.stopped = true
+                    memory.drafts.clear()
                 }
+            } finally {
+                memory.stopping = false
             }
         },
         send = send@{ dismissKeyboard ->

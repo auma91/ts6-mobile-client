@@ -13,7 +13,10 @@ import org.ts6mobile.feature.LiveSessionState
 
 internal data class DebugChatCallEvidence(val issuer: LiveChatSession, val call: LiveChatCall)
 
-/** The startup owner resolves [sessionForEvents] against the exact sink passed to connectMuted. */
+/**
+ * The startup owner resolves [sessionForEvents] against the exact sink passed to connectMuted.
+ * [onStop] acknowledges acceptance by the exact rendered owner.
+ */
 internal class DebugChatPort(
     port: NativeSessionPort,
     val selectableChannel: (LiveSessionState) -> Long?,
@@ -22,7 +25,7 @@ internal class DebugChatPort(
     val conversation: () -> LiveChatConversation?,
     val currentSession: () -> LiveChatSession?,
     val textDestination: (InteractiveChannelChat) -> LiveChatTextDestination?,
-    val onStop: (LiveChatSession, InteractiveChannelChat, () -> Unit) -> Unit,
+    val onStop: (LiveChatSession, InteractiveChannelChat, () -> Unit) -> Boolean,
     val currentCall: () -> DebugChatCallEvidence? = { null },
     val sessionForEvents: (NativeSessionPort.Events) -> LiveChatSession? = { null },
 ) : NativeSessionPort by port
@@ -41,9 +44,12 @@ internal fun DebugChatClient(port: NativeSessionPort) {
         attemptContent = chat@{ disconnect, currentEvents ->
             val admitted = port.renderedChat() ?: return@chat false
             val events = currentEvents() ?: return@chat false
-            fun currentSession(): LiveChatSession? = admitted.session.takeIf {
-                currentEvents() === events && port.sessionForEvents(events) === it &&
-                    port.currentSession() === it && port.renderedChat() === admitted && currentEvents() === events
+            // Compose stores this lookup across renders, so capture the exact bridge and Events in the lambda.
+            val currentSession = {
+                admitted.session.takeIf {
+                    currentEvents() === events && port.sessionForEvents(events) === it &&
+                        port.currentSession() === it && port.renderedChat() === admitted && currentEvents() === events
+                }
             }
             val issuer = currentSession() ?: return@chat false
             val projection = port.conversation()
@@ -59,13 +65,13 @@ internal fun DebugChatClient(port: NativeSessionPort) {
                 admittedScope = admitted.scope,
                 session = issuer,
                 isStopOwnerCurrent = { currentSession() === issuer },
-                currentSession = ::currentSession,
+                currentSession = currentSession,
                 currentText = { LiveChatTextSnapshot(null, null, null) },
                 textDestination = destination,
                 activeCall = activeCall,
                 onSend = { _, _ -> false },
                 onStop = { source ->
-                    if (currentSession() === source) port.onStop(source, admitted, disconnect)
+                    currentSession() === source && port.onStop(source, admitted, disconnect)
                 },
                 recoverFailedDraft = { _, _, _ -> null },
             )

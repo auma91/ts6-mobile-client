@@ -177,7 +177,51 @@ class InteractiveChannelChatTest {
     }
 
     @Test
-    fun sameIssuerReplacementDuringKeyboardDismissalCanStillStop() {
+    fun reentrantFirstOwnerLookupCannotDispatchStopTwice() {
+        val state = mutableStateOf(projection())
+        val sends = mutableListOf<Pair<LiveChatSession, LiveChannelChatEvent.Send>>()
+        val stops = mutableListOf<LiveChatSession>()
+        var duringLookup: () -> Unit = {}
+        show(
+            state, sends,
+            onStop = { issuer ->
+                stops.add(issuer)
+                stops.size == 2
+            },
+            beforeStopOwnerLookup = { duringLookup() },
+        )
+
+        field().performTextInput("Keep this draft")
+        val firstStop = stop().assertIsEnabled().clickAction()
+        compose.runOnIdle {
+            duringLookup = {
+                duringLookup = {}
+                firstStop()
+            }
+            firstStop()
+            assertEquals(listOf(session), stops)
+        }
+        field().assertTextContains("Keep this draft")
+
+        val freshStop = stop().assertIsEnabled().clickAction()
+        compose.runOnIdle {
+            freshStop()
+            freshStop()
+            assertEquals(listOf(session, session), stops)
+            assertTrue(sends.isEmpty())
+        }
+        field().assertDoesNotExist()
+    }
+
+    @Test
+    fun sameIssuerReplacementDuringKeyboardDismissalCanStillStop() =
+        checkSameIssuerReplacement(replaceDuringDispatch = false)
+
+    @Test
+    fun rejectedStopAtDispatchPreservesDraftAndGrantFenceForReplacement() =
+        checkSameIssuerReplacement(replaceDuringDispatch = true)
+
+    private fun checkSameIssuerReplacement(replaceDuringDispatch: Boolean) {
         val currentScope = scope.copy(epoch = LiveChatEpoch(2))
         val initial = projection(at = currentScope)
         val replacement = initial.withAccess(LiveChatTextAccess.Denied)
@@ -186,9 +230,20 @@ class InteractiveChannelChatTest {
         val sends = mutableListOf<Pair<LiveChatSession, LiveChannelChatEvent.Send>>()
         val stops = mutableListOf<Pair<LiveChatSession, Any>>()
         var onHide: () -> Unit = {}
+        var rejectDispatch = false
+        lateinit var staleStop: () -> Boolean
         show(
             state, sends,
-            onStop = { stops.add(it to state.value.stopOwner) },
+            onStop = {
+                if (rejectDispatch) {
+                    rejectDispatch = false
+                    staleStop()
+                    state.value = replacement
+                    false
+                } else {
+                    stops.add(it to state.value.stopOwner)
+                }
+            },
             keyboard = object : SoftwareKeyboardController {
                 override fun show() = Unit
                 override fun hide() = onHide()
@@ -196,9 +251,10 @@ class InteractiveChannelChatTest {
         )
 
         field().performTextInput("Keep this draft")
-        val staleStop = stop().assertIsEnabled().clickAction()
+        staleStop = stop().assertIsEnabled().clickAction()
         compose.runOnIdle {
-            onHide = {
+            rejectDispatch = replaceDuringDispatch
+            if (!replaceDuringDispatch) onHide = {
                 onHide = { error("Reentrant or stale Stop dismissed the keyboard") }
                 staleStop()
                 state.value = replacement
@@ -233,9 +289,10 @@ class InteractiveChannelChatTest {
         state: MutableState<Projection>,
         sends: MutableList<Pair<LiveChatSession, LiveChannelChatEvent.Send>>,
         queued: Boolean = true,
-        onStop: (LiveChatSession) -> Unit = {},
+        onStop: (LiveChatSession) -> Boolean = { true },
         recoverFailedDraft: (LiveChatSession, LiveChatScope, LiveChatRequestId) -> String? = { _, _, _ -> null },
         keyboard: SoftwareKeyboardController? = null,
+        beforeStopOwnerLookup: () -> Unit = {},
     ) {
         compose.setContent {
             val projection = state.value
@@ -257,7 +314,10 @@ class InteractiveChannelChatTest {
                         sends.add(issuer to event)
                         queued
                     },
-                    isStopOwnerCurrent = { state.value.stopOwner === projection.stopOwner },
+                    isStopOwnerCurrent = {
+                        beforeStopOwnerLookup()
+                        state.value.stopOwner === projection.stopOwner
+                    },
                     onStop = onStop,
                     recoverFailedDraft = recoverFailedDraft,
                 )
