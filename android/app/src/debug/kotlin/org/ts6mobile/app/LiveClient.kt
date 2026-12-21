@@ -88,13 +88,41 @@ internal fun LiveClient(
         }
     }
     val authority = client.selectionAuthority()
+    var browserAction by remember(client, disconnect) { mutableStateOf(BrowserSelectionAction()) }
+    val action = browserAction
+    DisposableEffect(action) { onDispose { action.retire() } }
     LiveSessionScreen(
         state, client::connect, disconnect ?: {}, modifier,
-        selectableChannel = { client.currentSelection(authority) },
+        selectableChannel = { action.selection { client.currentSelection(authority) } },
         onChannelSelected = { channel ->
-            if (client.currentSelection(authority)?.channel == channel) dispatchSelection(channel)
+            if (action.selection { client.currentSelection(authority) }?.channel == channel) {
+                action.retire()
+                try {
+                    dispatchSelection(channel)
+                } finally {
+                    browserAction = BrowserSelectionAction()
+                }
+            }
         },
     )
+}
+
+/** A browser render can dispatch once, even if its owner leaves the browser visible. */
+private class BrowserSelectionAction {
+    private var retired = false
+    private var checking = false
+
+    fun retire() { retired = true }
+
+    fun selection(read: () -> LiveChannelSelection?): LiveChannelSelection? {
+        if (retired || checking) return null
+        checking = true
+        return try {
+            read().takeUnless { retired }
+        } finally {
+            checking = false
+        }
+    }
 }
 
 private val LiveSessionState.isConnectedMuted: Boolean
