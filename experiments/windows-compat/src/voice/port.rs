@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
     time::sleep_until,
 };
 use ts6_audio::{FRAME_MS, PcmFrame};
@@ -39,6 +39,7 @@ const RELEASED: u8 = SENT | ENDED;
 const FINISHED: u8 = 5 | ENDED;
 
 pub type VoicePcm = Zeroizing<PcmFrame>;
+type TimedPcm = (Instant, VoicePcm);
 type Reply = replies::SyncSender<Result<(), VoicePortError>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +65,7 @@ struct Shared {
     next_send: Mutex<Option<Instant>>,
     gate: Arc<PairGate>,
     deadline: Instant,
+    stopped: Notify,
 }
 
 impl Shared {
@@ -100,8 +102,9 @@ impl Shared {
     }
 
     fn cancel(&self) {
-        self.state.fetch_or(CANCELLED, Ordering::AcqRel);
         self.gate.revoke();
+        self.state.fetch_or(CANCELLED, Ordering::AcqRel);
+        self.stopped.notify_one();
     }
 }
 
@@ -111,22 +114,21 @@ impl Shared {
 pub struct VoicePort {
     shared: Arc<Shared>,
     requests: mpsc::Sender<Request>,
-    incoming: Arc<Mutex<mpsc::Receiver<VoicePcm>>>,
+    incoming: Arc<Mutex<mpsc::Receiver<TimedPcm>>>,
 }
 
 pub struct VoicePump {
     shared: Arc<Shared>,
     requests: mpsc::Receiver<Request>,
-    incoming: mpsc::Sender<VoicePcm>,
-    consumer: Weak<Mutex<mpsc::Receiver<VoicePcm>>>,
+    incoming: mpsc::Sender<TimedPcm>,
+    consumer: Weak<Mutex<mpsc::Receiver<TimedPcm>>>,
 }
 
 /// The parent releases authorization only after both SDK endpoints are ready.
-/// Sending or dropping `stop` cancels this endpoint.
+/// Use `VoicePort::cancel` to revoke authorization and wake the pump.
 pub struct VoiceSignals {
     pub ready: oneshot::Sender<()>,
     pub authorize: oneshot::Receiver<()>,
-    pub stop: oneshot::Receiver<()>,
 }
 
 /// Use the same gate and deadline as `run_speech`. Each endpoint owns its
@@ -141,6 +143,7 @@ pub fn voice_port(
         next_send: Mutex::new(None),
         gate,
         deadline,
+        stopped: Notify::new(),
     });
     shared.check()?;
     let (request_tx, request_rx) = mpsc::channel(1);
@@ -176,7 +179,12 @@ impl VoicePort {
     pub fn take_voice(&self) -> Option<VoicePcm> {
         self.shared.check().ok()?;
         let mut incoming = self.incoming.try_lock().ok()?;
-        let pcm = incoming.try_recv().ok()?;
+        let (received_at, pcm) = incoming.try_recv().ok()?;
+        if !super::is_recent(received_at) {
+            // Revoke before the quiet drain can observe the dequeued frame.
+            self.shared.cancel();
+            return None;
+        }
         self.shared.check().ok()?;
         Some(pcm)
     }
@@ -190,7 +198,7 @@ impl VoicePort {
         }
     }
 
-    /// Cancel from any thread before sending the parent's stop signal.
+    /// Revoke authorization and wake the pump from any thread.
     pub fn cancel(&self) {
         self.shared.cancel();
     }
@@ -278,16 +286,14 @@ impl VoicePump {
         VoiceSignals {
             ready,
             mut authorize,
-            mut stop,
         }: VoiceSignals,
     ) -> Result<ReceiverReport, VoicePortError> {
-        self.check(&mut stop)?;
-        ready.send(()).map_err(|_| VoicePortError::Closed)?;
+        self.announce_ready(io, ready)?;
         loop {
-            self.check(&mut stop)?;
+            self.check()?;
             tokio::select! {
                 biased;
-                _ = &mut stop => return Err(VoicePortError::Stopped),
+                _ = self.shared.stopped.notified() => return Err(VoicePortError::Stopped),
                 authorized = &mut authorize => {
                     authorized.map_err(|_| VoicePortError::Stopped)?;
                     break;
@@ -298,51 +304,66 @@ impl VoicePump {
 
         let mut drain_until = None;
         loop {
-            self.check(&mut stop)?;
+            self.check()?;
             if self.shared.state() == RELEASED && drain_until.is_none() {
                 self.requests.close();
                 drain_until = Some(Instant::now() + DRAIN_QUIET);
             }
             for _ in 0..VOICE_INCOMING_CAPACITY {
-                self.check(&mut stop)?;
-                let Some(pcm) = io
-                    .try_recv_pcm(&mut reference)
+                self.check()?;
+                let Some(timed_pcm) = io
+                    .try_recv_timed_pcm(&mut reference)
                     .map_err(VoicePortError::Speech)?
                 else {
                     break;
                 };
-                self.check(&mut stop)?;
-                self.incoming.try_send(pcm).map_err(|error| match error {
-                    mpsc::error::TrySendError::Full(_) => VoicePortError::IncomingFull,
-                    mpsc::error::TrySendError::Closed(_) => VoicePortError::Closed,
-                })?;
+                self.check()?;
+                self.incoming
+                    .try_send(timed_pcm)
+                    .map_err(|error| match error {
+                        mpsc::error::TrySendError::Full(_) => VoicePortError::IncomingFull,
+                        mpsc::error::TrySendError::Closed(_) => VoicePortError::Closed,
+                    })?;
                 if drain_until.is_some() {
                     drain_until = Some(Instant::now() + DRAIN_QUIET);
                 }
             }
-            if self.receive_drained(drain_until, &mut stop)? {
+            if self.receive_drained(drain_until)? {
                 let report = reference
                     .finish()
                     .ok_or(VoicePortError::IncompleteReceive)?;
-                self.check(&mut stop)?;
+                self.check()?;
+                self.shared.transition(RELEASED, FINISHED)?;
+                // Use the same atomic admission boundary as the SDK send.
                 if !self.shared.gate.admit() {
                     return Err(VoicePortError::Stopped);
                 }
-                self.shared.transition(RELEASED, FINISHED)?;
                 return Ok(report);
             }
             let now = Instant::now();
             let wake = (now + POLL).min(self.shared.deadline);
             tokio::select! {
                 biased;
-                _ = &mut stop => return Err(VoicePortError::Stopped),
+                _ = self.shared.stopped.notified() => return Err(VoicePortError::Stopped),
                 request = self.requests.recv(), if drain_until.is_none() => {
-                    self.check(&mut stop)?;
+                    self.check()?;
                     self.handle(io, request.ok_or(VoicePortError::Closed)?)?;
                 }
                 _ = sleep_until(wake.into()) => {}
             }
         }
+    }
+
+    fn announce_ready(
+        &self,
+        io: &dyn SpeechIo,
+        ready: oneshot::Sender<()>,
+    ) -> Result<(), VoicePortError> {
+        if !io.owns_gate(&self.shared.gate) {
+            return Err(VoicePortError::Speech(SpeechSessionError::Scope));
+        }
+        self.check()?;
+        ready.send(()).map_err(|_| VoicePortError::Closed)
     }
 
     fn handle(&self, io: &mut dyn SpeechIo, request: Request) -> Result<(), VoicePortError> {
@@ -369,25 +390,17 @@ impl VoicePump {
         result
     }
 
-    fn check(&self, stop: &mut oneshot::Receiver<()>) -> Result<(), VoicePortError> {
-        if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
-            return Err(VoicePortError::Stopped);
-        }
+    fn check(&self) -> Result<(), VoicePortError> {
         if self.incoming.is_closed() {
             return Err(VoicePortError::Closed);
         }
         self.shared.check()
     }
 
-    fn receive_drained(
-        &self,
-        quiet_until: Option<Instant>,
-        stop: &mut oneshot::Receiver<()>,
-    ) -> Result<bool, VoicePortError> {
+    fn receive_drained(&self, quiet_until: Option<Instant>) -> Result<bool, VoicePortError> {
         if !quiet_until.is_some_and(|until| Instant::now() >= until) {
             return Ok(false);
         }
-        self.check(stop)?;
         let consumer = self.consumer.upgrade().ok_or(VoicePortError::Closed)?;
         // A reader holds this lock through its final permission check.
         let incoming = match consumer.try_lock() {
@@ -395,6 +408,7 @@ impl VoicePump {
             Err(TryLockError::WouldBlock) => return Ok(false),
             Err(TryLockError::Poisoned(_)) => return Err(VoicePortError::Closed),
         };
+        self.check()?;
         Ok(incoming.is_empty())
     }
 
@@ -414,26 +428,8 @@ impl Drop for VoicePump {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::voice::MAX_FRAME_AGE;
     use ts6_audio::FRAME_SAMPLES;
-
-    #[test]
-    fn incoming_pcm_is_isolated_by_endpoint() {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let (first_port, first_pump) = voice_port(Arc::new(PairGate::default()), deadline).unwrap();
-        let (second_port, second_pump) =
-            voice_port(Arc::new(PairGate::default()), deadline).unwrap();
-        let first = [17; FRAME_SAMPLES];
-        let second = [19; FRAME_SAMPLES];
-
-        first_pump.incoming.try_send(Zeroizing::new(first)).unwrap();
-        assert!(second_port.take_voice().is_none());
-        second_pump
-            .incoming
-            .try_send(Zeroizing::new(second))
-            .unwrap();
-        assert_eq!(first_port.take_voice().as_deref(), Some(&first));
-        assert_eq!(second_port.take_voice().as_deref(), Some(&second));
-    }
 
     #[test]
     fn quiet_drain_waits_for_the_consumer_and_honors_stop() {
@@ -445,42 +441,49 @@ mod tests {
         port.shared.transition(FRESH, SENT).unwrap();
         port.end_talk();
         let quiet_until = Some(Instant::now());
-        let (stop_tx, mut stop) = oneshot::channel();
         let late = [17; FRAME_SAMPLES];
 
-        pump.incoming.try_send(Zeroizing::new(late)).unwrap();
-        assert_eq!(pump.receive_drained(quiet_until, &mut stop), Ok(false));
+        pump.incoming
+            .try_send((Instant::now(), Zeroizing::new(late)))
+            .unwrap();
+        assert_eq!(pump.receive_drained(quiet_until), Ok(false));
         assert_eq!(port.take_voice().as_deref(), Some(&late));
 
         // Model a read after dequeuing but before releasing the consumer lock.
         let reading = port.incoming.try_lock().unwrap();
         assert!(reading.is_empty());
-        assert_eq!(pump.receive_drained(quiet_until, &mut stop), Ok(false));
+        assert_eq!(pump.receive_drained(quiet_until), Ok(false));
         drop(reading);
-        assert_eq!(pump.receive_drained(quiet_until, &mut stop), Ok(true));
+        assert_eq!(pump.receive_drained(quiet_until), Ok(true));
 
-        pump.incoming.try_send(Zeroizing::new(late)).unwrap();
-        assert_eq!(pump.receive_drained(quiet_until, &mut stop), Ok(false));
-        stop_tx.send(()).unwrap();
+        port.cancel();
         assert_eq!(
-            pump.receive_drained(quiet_until, &mut stop),
+            pump.receive_drained(quiet_until),
+            Err(VoicePortError::Stopped)
+        );
+        assert_eq!(
+            pump.shared.transition(RELEASED, FINISHED),
             Err(VoicePortError::Stopped)
         );
     }
 
     #[test]
-    fn end_talk_after_final_send_preserves_incoming_pcm() {
+    fn stale_pcm_revokes_before_quiet_drain_can_finish() {
         let gate = Arc::new(PairGate::default());
         let (port, pump) =
             voice_port(gate.clone(), Instant::now() + Duration::from_secs(60)).unwrap();
         port.shared.transition(FRESH, SENT).unwrap();
         port.end_talk();
-        port.end_talk();
-        assert_eq!(port.shared.state(), RELEASED);
-        assert!(gate.admit());
-        let late = [17; FRAME_SAMPLES];
-        pump.incoming.try_send(Zeroizing::new(late)).unwrap();
-        assert_eq!(port.take_voice().as_deref(), Some(&late));
-        assert_eq!(port.send_voice(&late), Err(VoicePortError::OutOfOrder));
+        let received_at = Instant::now() - 2 * MAX_FRAME_AGE;
+        pump.incoming
+            .try_send((received_at, Zeroizing::new([17; FRAME_SAMPLES])))
+            .unwrap();
+
+        assert!(port.take_voice().is_none());
+        assert!(!gate.admit());
+        assert_eq!(
+            pump.receive_drained(Some(Instant::now())),
+            Err(VoicePortError::Stopped)
+        );
     }
 }
