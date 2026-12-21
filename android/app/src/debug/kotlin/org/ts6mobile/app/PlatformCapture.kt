@@ -3,7 +3,7 @@ package org.ts6mobile.app
 internal interface PlatformCaptureRecord {
     fun start()
     fun read(samples: ShortArray, offset: Int, count: Int): Int
-    // Control events may stop the recorder while the worker is in read.
+    // Control events may stop the recorder during read, or release it if stop fails.
     fun stop()
     fun release()
 }
@@ -21,21 +21,17 @@ internal class PlatformCapture(
 ) {
     private class Press(var armed: Boolean = false)
 
+    private enum class Phase { OPEN, STARTING, START_FINISHED, STOPPING, STOP_FINISHED, RELEASE_CLAIMED }
+
+    // Lifecycle claims are guarded by gate. Platform calls run after leaving it.
     private class Recording(val press: Press, val resource: PlatformCaptureRecord) {
-        private var needsStop = false
+        var phase = Phase.OPEN
+        var reading = false
 
-        @Synchronized
-        fun start() {
-            // Start can fail after the resource has started recording.
-            needsStop = true
-            resource.start()
-        }
-
-        @Synchronized
-        fun stop() {
-            if (!needsStop) return
-            needsStop = false
-            resource.stop()
+        fun claimStop(): Boolean {
+            if (phase != Phase.START_FINISHED) return false
+            phase = Phase.STOPPING
+            return true
         }
     }
 
@@ -125,21 +121,18 @@ internal class PlatformCapture(
 
     private fun readFrame(press: Press): ShortArray? {
         try {
-            val resource = recording?.resource ?: run {
-                if (!canCapture(press)) return null
-                val opened = Recording(press, openRecord())
-                synchronized(gate) { recording = opened }
-                if (!canCapture(press)) return null
-                synchronized(gate) {
-                    // Start and press retirement share this handoff. Read runs outside it.
-                    if (currentPress !== press) return null
-                    opened.start()
-                }
-                opened.resource
-            }
+            val active = recording ?: openAndStart(press) ?: return null
             if (!canCapture(press)) return null
             val remaining = partial.size - filled
-            val count = resource.read(partial, filled, remaining)
+            synchronized(gate) {
+                if (currentPress !== press) return null
+                active.reading = true
+            }
+            val count = try {
+                active.resource.read(partial, filled, remaining)
+            } finally {
+                synchronized(gate) { active.reading = false }
+            }
             if (!canCapture(press)) return null
             when {
                 count !in 0..remaining -> stop(press) { playback.release() }
@@ -158,6 +151,24 @@ internal class PlatformCapture(
             stop(press) { playback.release() }
         }
         return null
+    }
+
+    private fun openAndStart(press: Press): Recording? {
+        if (!canCapture(press)) return null
+        val opened = Recording(press, openRecord())
+        synchronized(gate) { recording = opened }
+        if (!canCapture(press)) return null
+        synchronized(gate) {
+            if (currentPress !== press) return null
+            opened.phase = Phase.STARTING
+        }
+        try {
+            opened.resource.start()
+        } finally {
+            // A failed start can also leave a recorder that needs stopping.
+            synchronized(gate) { opened.phase = Phase.START_FINISHED }
+        }
+        return opened
     }
 
     private fun permissionGranted(): Boolean = try {
@@ -187,16 +198,14 @@ internal class PlatformCapture(
             currentPress = null
             if (closing) closeRequested = true
             stopsInProgress++
-            recording
+            recording?.takeIf { it.claimStop() }
         }
         return try {
             action()
         } finally {
             try {
                 // The playback gate is retired now, even if the voice worker is still reading.
-                retired?.stop()
-            } catch (_: RuntimeException) {
-                requestClose()
+                if (retired != null) stopRecording(retired)
             } finally {
                 synchronized(gate) { stopsInProgress-- }
             }
@@ -214,17 +223,44 @@ internal class PlatformCapture(
     }
 
     private fun disposeRecording() {
-        val retired = synchronized(gate) {
-            recording.also { recording = null }
-        } ?: return
+        val retired = recording ?: return
         clearPartial()
-        try {
-            try {
-                // A control stop may still be in progress. Release stays on this worker.
-                retired.stop()
-            } finally {
-                retired.resource.release()
+        val stopHere = synchronized(gate) {
+            recording = null
+            when (retired.phase) {
+                Phase.START_FINISHED -> retired.claimStop()
+                Phase.OPEN, Phase.STOP_FINISHED -> {
+                    retired.phase = Phase.RELEASE_CLAIMED
+                    false
+                }
+                else -> return // An in-flight stop owns release, or already claimed it.
             }
+        }
+        if (stopHere) stopRecording(retired) else releaseRecording(retired)
+    }
+
+    private fun stopRecording(retired: Recording) {
+        var failed = false
+        try {
+            retired.resource.stop()
+        } catch (_: RuntimeException) {
+            failed = true
+            requestClose()
+        } finally {
+            val releaseHere = synchronized(gate) {
+                // A failed stop may leave read waiting for release. If the worker has
+                // already detached, the stop owner also owns release.
+                val release = recording !== retired || (failed && retired.reading)
+                retired.phase = if (release) Phase.RELEASE_CLAIMED else Phase.STOP_FINISHED
+                release
+            }
+            if (releaseHere) releaseRecording(retired)
+        }
+    }
+
+    private fun releaseRecording(retired: Recording) {
+        try {
+            retired.resource.release()
         } catch (_: RuntimeException) {
             // A failed teardown leaves capture closed for this attempt.
             requestClose()
