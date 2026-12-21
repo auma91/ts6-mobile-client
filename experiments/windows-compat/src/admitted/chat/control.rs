@@ -330,7 +330,8 @@ pub(crate) async fn bind_pair(
     }
     publish_proof(cancel, deadline, identity, || local.member().proof())?;
 
-    let proof = before_binding(cancel, deadline, peer)
+    // Check Stop and expiry before classifying a closed proof channel.
+    let proof = before_binding(cancel, deadline, async { Ok(peer.await) })
         .await?
         .map_err(|_| ChatControlError::Closed)?;
     if proof == local.member().proof() {
@@ -363,7 +364,7 @@ pub(crate) async fn bind_pair(
             sleep(VIEW_CHECK).await;
         }
     })
-    .await??;
+    .await?;
     running(cancel, deadline)?;
     Ok(BoundPair {
         local,
@@ -468,7 +469,7 @@ fn running(cancel: &AbortSignal, deadline: Instant) -> Result<(), ChatControlErr
 async fn before_binding<T>(
     cancel: &AbortSignal,
     deadline: Instant,
-    future: impl Future<Output = T>,
+    future: impl Future<Output = Result<T, ChatControlError>>,
 ) -> Result<T, ChatControlError> {
     running(cancel, deadline)?;
     tokio::select! {
@@ -479,8 +480,10 @@ async fn before_binding<T>(
         }
         _ = cancel.wait_for_abort() => Err(ChatControlError::Stopped),
         result = future => {
+            // Keep a validation failure completed during this poll.
+            let value = result?;
             running(cancel, deadline)?;
-            Ok(result)
+            Ok(value)
         }
     }
 }
@@ -609,13 +612,35 @@ mod tests {
         let (caller, owner) = chat_control();
         drop(caller);
         let deadline = Instant::now() + Duration::from_secs(1);
-        let work = poll_fn(|_| -> Poll<()> { panic!("polled after caller dropped") });
+        let work = poll_fn(|_| -> Poll<Result<(), ChatControlError>> {
+            panic!("polled after caller dropped")
+        });
         let mut wait = pin!(before_binding(&owner.cancel, deadline, work));
         let mut cx = Context::from_waker(Waker::noop());
         assert_eq!(
             wait.as_mut().poll(&mut cx),
             Poll::Ready(Err(ChatControlError::Stopped))
         );
+    }
+
+    #[tokio::test]
+    async fn stop_in_validation_poll_preserves_failure_and_rejects_success() {
+        use ChatControlError::{InvalidPeer, Scope, Stopped};
+
+        for (validation, expected) in [
+            (Err(InvalidPeer), Err(InvalidPeer)),
+            (Err(Scope), Err(Scope)),
+            (Ok(()), Err(Stopped)),
+        ] {
+            let (caller, owner) = chat_control();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let result = before_binding(&owner.cancel, deadline, async {
+                caller.request_stop();
+                validation
+            })
+            .await;
+            assert_eq!(result, expected);
+        }
     }
 
     #[test]
