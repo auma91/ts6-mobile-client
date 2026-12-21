@@ -465,6 +465,9 @@ mod tests {
 }
 
 #[cfg(test)]
+pub(crate) use caller_tests::test_voice_caller;
+
+#[cfg(test)]
 mod caller_tests {
     use super::*;
     use std::{fmt::Debug, sync::mpsc as thread_channel, thread};
@@ -482,6 +485,10 @@ mod caller_tests {
 
     fn pair() -> (VoiceCaller, Peer) {
         pair_with_deadline(Instant::now() + Duration::from_secs(90))
+    }
+
+    pub(crate) fn test_voice_caller() -> VoiceCaller {
+        pair().0
     }
 
     fn pair_with_deadline(deadline: Instant) -> (VoiceCaller, Peer) {

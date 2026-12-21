@@ -244,10 +244,28 @@ impl Attempt {
     /// Call once on the consumer thread, including after a failed admission.
     /// Never permit another attempt on an unverified release.
     pub fn await_end(&self) -> End {
-        let worker = self.worker.lock().ok().and_then(|mut value| value.take());
-        worker
-            .and_then(|job| job.join().ok())
-            .unwrap_or(End::UnverifiedRelease)
+        let Some(worker) = self.worker.lock().ok().and_then(|mut value| value.take()) else {
+            return End::UnverifiedRelease;
+        };
+        let end = worker.join().unwrap_or(End::UnverifiedRelease);
+        #[cfg(all(
+            feature = "lab-speech",
+            any(
+                test,
+                all(
+                    feature = "paired-ffi",
+                    target_os = "android",
+                    target_arch = "x86_64",
+                    debug_assertions
+                )
+            )
+        ))]
+        if matches!(end, End::Failed | End::UnverifiedRelease)
+            && let Some(caller) = &self.voice
+        {
+            caller.record_join_failure();
+        }
+        end
     }
 }
 

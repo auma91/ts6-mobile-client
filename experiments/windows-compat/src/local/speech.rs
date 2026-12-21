@@ -17,6 +17,7 @@ pub(super) struct SpeechCaller {
     voice: VoiceCaller,
     #[cfg(any(
         windows,
+        test,
         all(
             feature = "paired-ffi",
             target_os = "android",
@@ -25,6 +26,16 @@ pub(super) struct SpeechCaller {
         )
     ))]
     admission: super::AdmissionStage,
+    #[cfg(any(
+        test,
+        all(
+            feature = "paired-ffi",
+            target_os = "android",
+            target_arch = "x86_64",
+            debug_assertions
+        )
+    ))]
+    admission_failure: std::sync::OnceLock<&'static str>,
 }
 
 #[cfg(any(
@@ -60,6 +71,8 @@ impl Attempt {
         attempt.voice = Some(Box::new(SpeechCaller {
             voice: caller,
             admission,
+            #[cfg(test)]
+            admission_failure: Default::default(),
         }));
         Some(attempt)
     }
@@ -119,6 +132,7 @@ impl LocalInput {
         attempt.voice = Some(Box::new(SpeechCaller {
             voice: caller,
             admission,
+            admission_failure: Default::default(),
         }));
         Some(std::sync::Arc::new(attempt))
     }
@@ -220,12 +234,30 @@ impl Attempt {
     /// Call only after `await_end` returns, before disposing of the attempt.
     /// Reports the recorded pump failure and PCM cancellation code, when present.
     pub fn voice_failure_code(&self) -> Option<String> {
-        let caller = self.voice.as_ref()?;
-        Some(format_voice_failure(
-            caller.voice.pump_failure(),
-            caller.voice.port().first_pcm_cancel_code(),
-            &caller.admission,
-        ))
+        self.voice.as_ref()?.failure_code()
+    }
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "paired-ffi",
+        target_os = "android",
+        target_arch = "x86_64",
+        debug_assertions
+    )
+))]
+impl SpeechCaller {
+    pub(super) fn record_join_failure(&self) {
+        let _ = self.admission_failure.set(self.admission.code());
+    }
+
+    fn failure_code(&self) -> Option<String> {
+        format_voice_failure(
+            self.voice.pump_failure(),
+            self.voice.port().first_pcm_cancel_code(),
+            self.admission_failure.get().copied(),
+        )
     }
 }
 
@@ -241,15 +273,15 @@ impl Attempt {
 fn format_voice_failure(
     pump: Option<crate::voice::VoicePortError>,
     pcm: Option<u8>,
-    admission: &super::AdmissionStage,
-) -> String {
+    admission: Option<&str>,
+) -> Option<String> {
     use crate::voice::duplex::pump_code;
 
     match (pump.map(pump_code), pcm) {
-        (Some(pump), Some(pcm)) => format!("pump={pump} pcm={pcm}"),
-        (Some(pump), None) => format!("pump={pump}"),
-        (None, Some(pcm)) => format!("pcm={pcm}"),
-        (None, None) => format!("admission={}", admission.code()),
+        (Some(pump), Some(pcm)) => Some(format!("pump={pump} pcm={pcm}")),
+        (Some(pump), None) => Some(format!("pump={pump}")),
+        (None, Some(pcm)) => Some(format!("pcm={pcm}")),
+        (None, None) => admission.map(|code| format!("admission={code}")),
     }
 }
 
@@ -289,23 +321,24 @@ async fn await_owner(
 mod tests {
     use super::*;
     use crate::{
+        connection::Milestone,
         local::{AdmissionStage, LocalProfile, LocalRoute, verify_shutdown},
         native,
+        voice::duplex::test_voice_caller,
     };
-    use std::task::{Context, Poll, Waker};
+    use std::{
+        sync::{Arc, Mutex},
+        task::{Context, Poll, Waker},
+        thread,
+    };
+    use tokio::sync::Notify;
     use tsclient_rs::ClientStatus;
 
     #[test]
     fn voice_failure_uses_admission_only_without_pump_or_pcm_evidence() {
         use crate::voice::VoicePortError;
 
-        let admission = AdmissionStage::default();
-        assert_eq!(
-            format_voice_failure(None, None, &admission),
-            "admission=pre_worker"
-        );
-
-        admission.placement_verified();
+        assert_eq!(format_voice_failure(None, None, None), None);
         for (pump, pcm, expected) in [
             (None, None, "admission=placement"),
             (None, Some(0), "pcm=0"),
@@ -316,7 +349,65 @@ mod tests {
                 "pump=deadline pcm=255",
             ),
         ] {
-            assert_eq!(format_voice_failure(pump, pcm, &admission), expected);
+            assert_eq!(
+                format_voice_failure(pump, pcm, Some("placement")).as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    fn speech_attempt(worker: impl FnOnce() -> End + Send + 'static) -> Attempt {
+        let admission = AdmissionStage::default();
+        admission.record(Milestone::MuteSeen { update_event: true });
+        Attempt {
+            stop: Mutex::new(None),
+            ready: Mutex::new(None),
+            ready_stopped: Notify::new(),
+            chat: None,
+            voice: Some(Box::new(SpeechCaller {
+                voice: test_voice_caller(),
+                admission,
+                admission_failure: Default::default(),
+            })),
+            worker: Mutex::new(Some(thread::spawn(worker))),
+            retired: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn clean_speech_join_and_duplicate_waits_leave_admission_fallback_empty() {
+        let attempt = speech_attempt(|| End::Stopped);
+        let caller = attempt.voice.as_deref().unwrap();
+        assert_eq!(caller.failure_code(), None);
+
+        let ends = thread::scope(|scope| {
+            let waiter = scope.spawn(|| attempt.await_end());
+            (attempt.await_end(), waiter.join().unwrap())
+        });
+        assert!(matches!(
+            ends,
+            (End::Stopped, End::UnverifiedRelease) | (End::UnverifiedRelease, End::Stopped)
+        ));
+        assert_eq!(caller.failure_code(), None);
+        assert_eq!(attempt.await_end(), End::UnverifiedRelease);
+        assert_eq!(caller.failure_code(), None);
+    }
+
+    #[test]
+    fn speech_admission_fallback_requires_an_actual_failed_join() {
+        for (outcome, expected) in [
+            (Some(End::Failed), End::Failed),
+            (Some(End::UnverifiedRelease), End::UnverifiedRelease),
+            (None, End::UnverifiedRelease),
+        ] {
+            let attempt = speech_attempt(move || outcome.expect("synthetic worker panic"));
+            let caller = attempt.voice.as_deref().unwrap();
+            assert_eq!(caller.failure_code(), None);
+            assert_eq!(attempt.await_end(), expected);
+            assert_eq!(
+                caller.failure_code().as_deref(),
+                Some("admission=mute_seen")
+            );
         }
     }
 
