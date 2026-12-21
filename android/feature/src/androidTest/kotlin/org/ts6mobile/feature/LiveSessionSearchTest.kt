@@ -152,6 +152,37 @@ class LiveSessionSearchTest {
     }
 
     @Test
+    fun clearKeepsBrowseAnchorVisibleWhenItsLabelShrinks() {
+        val longName = (1..10).joinToString("\n") { "Planning review $it" }
+        val anchor = LiveChannel(10L, null, longName, emptyList())
+        val followingRooms = (11L..20L).map { LiveChannel(it, null, "Browse room $it", emptyList()) }
+        val snapshot = mutableStateOf(connected.copy(channels = connected.channels + anchor + followingRooms))
+        compose.setContent {
+            TestViewport(320.dp, 400.dp, fontScale = 1f) { LiveSessionScreen(snapshot.value, {}, {}) }
+        }
+
+        showResult("channel:${anchor.id}", anchor.name)
+        val longRow = compose.onNodeWithText(anchor.name)
+        val alignedTop = longRow.getUnclippedBoundsInRoot().top
+        results().performSemanticsAction(SemanticsActions.ScrollBy) { scrollBy ->
+            assertTrue(scrollBy(0f, 96f))
+        }
+        val savedOffset = alignedTop - longRow.assertIsDisplayed().getUnclippedBoundsInRoot().top
+
+        typeQuery("Robin")
+        compose.onNodeWithText("Your location").assertIsDisplayed()
+        val shortened = anchor.copy(name = "Planning")
+        compose.runOnIdle {
+            snapshot.value = snapshot.value.copy(channels = connected.channels + shortened + followingRooms)
+        }
+        clearSearch().performClick()
+
+        val restored = compose.onNodeWithText(shortened.name).assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue(savedOffset > restored.height + DesignTokens.spaceCompact)
+        assertTrue(restored.top == alignedTop)
+    }
+
+    @Test
     fun stoppingAndLosingMuteDiscardSearchBeforeShowingAFreshRoster() {
         val snapshot = mutableStateOf(connected)
         var stops = 0

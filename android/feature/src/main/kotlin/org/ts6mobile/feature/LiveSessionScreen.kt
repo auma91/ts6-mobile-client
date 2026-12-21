@@ -30,10 +30,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -57,6 +59,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.flow.first
 
 internal const val LiveSearchEditorTag = "live-search-editor"
 
@@ -120,13 +123,22 @@ private fun LiveChannelBrowser(
     val matches = remember(rows, term) { if (term.isEmpty()) null else searchTree(rows, term) }
     val hasCurrent = current != null
     val roster = remember(rows, hasCurrent, matches) { rosterItems(rows, hasCurrent, matches) }
+    val anchor = if (term.isEmpty()) browseAnchor else null
     val listState = remember(term) {
-        val anchor = browseAnchor
-        if (term.isNotEmpty() || anchor == null) return@remember LazyListState()
+        if (anchor == null) return@remember LazyListState()
         // Resolve the key across the current roster before showing the browse list again.
         val index = roster.indexOfFirst { it.key == anchor.key }
-        if (index >= 0) LazyListState(index, anchor.offset)
-        else LazyListState(anchor.index.coerceIn(0, roster.lastIndex))
+        LazyListState(if (index >= 0) index else anchor.index.coerceIn(0, roster.lastIndex))
+    }
+    if (anchor?.key != null && anchor.offset > 0) {
+        LaunchedEffect(listState) {
+            // The saved offset may extend past the end of the row at its new height.
+            val layout = snapshotFlow { listState.layoutInfo }.first { it.visibleItemsInfo.isNotEmpty() }
+            val item = layout.visibleItemsInfo.firstOrNull { it.key == anchor.key }
+            if (item != null && anchor.offset < item.size && !listState.isScrollInProgress) {
+                listState.scrollToItem(item.index, anchor.offset)
+            }
+        }
     }
     val location = remember(channels, current) {
         generateSequence(current) { channel -> channel.parent?.let(byId::get) }.take(channels.size)
