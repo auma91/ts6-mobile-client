@@ -167,7 +167,14 @@ class RetainedChatOwnerTest {
     }
 
     @Test
-    fun nativeRevisionLostBeforeUncertainLeavesOnlyTheScopedStatus() {
+    fun nativeRevisionLostBeforeUncertainLeavesOnlyTheScopedStatus() =
+        assertOnlyRevokedUncertainNotice()
+
+    @Test
+    fun evidenceLookupThrowsAfterUncertainLeavesOnlyTheScopedStatus() =
+        assertOnlyRevokedUncertainNotice(IllegalStateException("Evidence lookup failed"))
+
+    private fun assertOnlyRevokedUncertainNotice(evidenceFailure: Exception? = null) {
         val f = Fixture()
         assertTrue(f.setup())
         val chat = requireNotNull(f.admit())
@@ -177,6 +184,7 @@ class RetainedChatOwnerTest {
         val event = send(chat)
         f.native.send = {
             f.native.revision = null
+            f.evidenceFailure = evidenceFailure
             SendResult.Uncertain
         }
         assertTrue(chat.onEvent(event))
@@ -191,6 +199,7 @@ class RetainedChatOwnerTest {
         chat.updateScope(chat.scope, rosterChanged = true)
         f.ui.runNext()
         assertEquals(notice, chat.conversation)
+        f.evidenceFailure = null
         f.native.revision = allowed.revision
         assertNull(f.owner.textDestination(scope, room))
         assertNull(f.admit())
@@ -244,10 +253,14 @@ class RetainedChatOwnerTest {
 
     private inner class Fixture {
         var evidence: Evidence? = allowed
+        var evidenceFailure: Exception? = null
         var peerProof = ByteArray(32) { 2 }
         val native = FakeCalls()
         val session = allowed.session
-        val owner = RetainedChatOwner(session, scope, native) { evidence }
+        val owner = RetainedChatOwner(session, scope, native) {
+            evidenceFailure?.let { throw it }
+            evidence
+        }
         val worker = Queue()
         val ui = Queue()
 

@@ -149,7 +149,16 @@ internal class RetainedChatOwner(
             SendResult.Accepted -> true
             SendResult.Denied -> false
             SendResult.Uncertain -> {
-                if (textDestination(scope, target) == null) throw InteractiveChannelChat.RevokedSendUncertain()
+                val destination = try {
+                    textDestination(scope, target)
+                } catch (failure: Exception) {
+                    if (failure is InterruptedException) Thread.currentThread().interrupt()
+                    null
+                }
+                if (destination == null) {
+                    revokeChat()
+                    throw InteractiveChannelChat.RevokedSendUncertain()
+                }
                 error("Retained chat send outcome uncertain")
             }
             SendResult.Unavailable -> unavailable()
