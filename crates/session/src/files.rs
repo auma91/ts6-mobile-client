@@ -2,7 +2,7 @@
 //! Drive control events and deadlines through `Files` while it owns the session.
 //! Classic sockets additionally require the one-use [egress] handoff after
 //! acknowledgement. Publication completes the transfer.
-//! On a control revision change or resync, read `Files::terminal_results` at the
+//! On a control revision change or resync, read `Files::transfer_rows` at the
 //! current cursor. Acknowledge negotiation receipts and file results separately.
 
 use crate::control::{
@@ -225,6 +225,59 @@ pub struct Progress {
     pub status: Status,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferRow {
+    pub direction: Direction,
+    pub channel: ChannelId,
+    pub progress: Progress,
+}
+
+/// A point-in-time view with at most [control::RECEIPT_CAPACITY] total rows.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TransferRows {
+    /// Current transfers in admission order, including pending negotiations.
+    pub active: Vec<TransferRow>,
+    /// Unacknowledged outcomes in completion order. Rows retain their original
+    /// channel and session context, including after reconnect.
+    pub terminal: Vec<TransferRow>,
+}
+
+struct TerminalResults {
+    // Keep progress contiguous for the borrowed terminal_results API. Scope
+    // fields share the same index and lifetime as their progress entry.
+    progress: Vec<Progress>,
+    scopes: Vec<(Direction, ChannelId)>,
+}
+
+impl TerminalResults {
+    fn new() -> Self {
+        Self {
+            progress: Vec::with_capacity(control::RECEIPT_CAPACITY),
+            scopes: Vec::with_capacity(control::RECEIPT_CAPACITY),
+        }
+    }
+
+    fn last(&self) -> Option<&Progress> {
+        self.progress.last()
+    }
+
+    fn push(&mut self, row: TransferRow) {
+        self.progress.push(row.progress);
+        self.scopes.push((row.direction, row.channel));
+    }
+
+    fn acknowledge(&mut self, id: ReceiptId) -> Result<(), control::Error> {
+        let index = self
+            .progress
+            .iter()
+            .position(|p| p.id == id)
+            .ok_or(control::Error::WrongTarget)?;
+        self.progress.remove(index);
+        self.scopes.remove(index);
+        Ok(())
+    }
+}
+
 struct Active {
     progress: Progress,
     offer: Offer,
@@ -234,6 +287,14 @@ struct Active {
 }
 
 impl Active {
+    fn row(&self) -> TransferRow {
+        TransferRow {
+            direction: self.offer.target.selection.direction,
+            channel: self.offer.target.channel,
+            progress: self.progress,
+        }
+    }
+
     fn start_data(&mut self, now: u64, idle_ms: Id) {
         self.progress.status = Status::Transferring;
         self.idle_deadline = Some(now.saturating_add(idle_ms.get()));
@@ -264,7 +325,7 @@ pub struct Files<T: Transport, A: AudioSource, C: Clock, I: FileIo> {
     idle_ms: Id,
     port: Option<Box<dyn egress::Port>>,
     active: Vec<Active>,
-    terminal: Vec<Progress>,
+    terminal: TerminalResults,
 }
 
 impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
@@ -278,7 +339,7 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
             idle_ms,
             port: None,
             active: Vec::new(),
-            terminal: Vec::with_capacity(control::RECEIPT_CAPACITY),
+            terminal: TerminalResults::new(),
         }
     }
 
@@ -299,21 +360,37 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
         self.active.iter().map(|a| a.progress)
     }
 
+    /// Sample the transfer manager at the current control cursor. Active progress
+    /// can advance between reads at the same cursor. Terminal rows are retained
+    /// outcomes and can be acknowledged by their original scoped receipt.
+    pub fn transfer_rows(&self, cursor: Cursor) -> Result<TransferRows, control::Error> {
+        let terminal = self
+            .terminal_results(cursor)?
+            .iter()
+            .copied()
+            .zip(self.terminal.scopes.iter().copied())
+            .map(|(progress, (direction, channel))| TransferRow {
+                direction,
+                channel,
+                progress,
+            })
+            .collect();
+        Ok(TransferRows {
+            active: self.active.iter().map(Active::row).collect(),
+            terminal,
+        })
+    }
+
     /// Terminal file outcomes in completion order, including earlier epochs.
     pub fn terminal_results(&self, cursor: Cursor) -> Result<&[Progress], control::Error> {
         if cursor != self.control.snapshot().cursor() {
             return Err(control::Error::Stale);
         }
-        Ok(&self.terminal)
+        Ok(&self.terminal.progress)
     }
 
     pub fn acknowledge_result(&mut self, id: ReceiptId) -> Result<(), control::Error> {
-        let index = self
-            .terminal
-            .iter()
-            .position(|p| p.id == id)
-            .ok_or(control::Error::WrongTarget)?;
-        self.terminal.remove(index);
+        self.terminal.acknowledge(id)?;
         self.control.publish_file_results();
         Ok(())
     }
@@ -369,7 +446,7 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
             channel,
             selection,
         } = offer.target;
-        if self.active.len() + self.terminal.len() >= control::RECEIPT_CAPACITY
+        if self.active.len() + self.terminal.progress.len() >= control::RECEIPT_CAPACITY
             || self.active.iter().any(|active| {
                 let other = active.offer.target.selection;
                 other.file == selection.file || other.local == selection.local
@@ -549,6 +626,8 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
         }
     }
 
+    /// Pass the displayed row's original [Progress::id], including its session
+    /// context. Never reconstruct a receipt from the current session.
     /// Before acknowledgement, use a fresh Control command ID to abort negotiation.
     /// After acknowledgement, cancel staging locally.
     pub fn cancel(&mut self, id: ReceiptId, abort_request: RequestId) -> Result<(), Error> {
@@ -761,8 +840,9 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
 
     fn finish(&mut self, index: usize, status: Status) {
         let active = self.active.remove(index);
-        let id = active.progress.id;
-        if active.progress.status == Status::AwaitingAck {
+        let mut row = active.row();
+        let id = row.progress.id;
+        if row.progress.status == Status::AwaitingAck {
             self.control.invalidate_transfer(id);
         }
         if let (Some(gate), Some(port)) = (active.gate, self.port.as_deref_mut()) {
@@ -771,10 +851,8 @@ impl<T: Transport, A: AudioSource, C: Clock, I: FileIo> Files<T, A, C, I> {
         if active.opened {
             self.io.cleanup(id);
         }
-        self.terminal.push(Progress {
-            status,
-            ..active.progress
-        });
+        row.progress.status = status;
+        self.terminal.push(row);
         self.control.publish_file_results();
     }
 }

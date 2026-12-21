@@ -583,8 +583,45 @@ fn interleaved_data_survives_reverse_acks_and_sibling_cancellation() {
             .collect::<Vec<_>>(),
         [(first, 2), (second, 2)]
     );
+    let cursor = client.control().snapshot().cursor();
+    let upload = TransferRow {
+        direction: Direction::Upload,
+        channel: id(30),
+        progress: Progress {
+            id: first,
+            bytes: 2,
+            total: 2,
+            status: Status::Transferring,
+        },
+    };
+    let download = TransferRow {
+        direction: Direction::Download,
+        progress: Progress {
+            id: second,
+            ..upload.progress
+        },
+        ..upload
+    };
+    let rows = client.transfer_rows(cursor).unwrap();
+    assert_eq!(rows.active, [upload, download]);
+    assert!(rows.terminal.is_empty());
+
     client.cancel(first, id(3)).unwrap();
     assert_eq!(client.pump(first, 2), Err(STALE));
+    assert_eq!(client.transfer_rows(cursor), Err(control::Error::Stale));
+    let rows = client
+        .transfer_rows(client.control().snapshot().cursor())
+        .unwrap();
+    assert_eq!(rows.active, [download]);
+    let canceled = TransferRow {
+        progress: Progress {
+            status: Status::Canceled,
+            ..upload.progress
+        },
+        ..upload
+    };
+    assert_eq!(rows.terminal, [canceled]);
+
     client.pump(second, 2).unwrap();
     assert_eq!(io.0.borrow().published, Some((offer.target(), vec![1, 2])));
     assert_eq!(io.0.borrow().cleanups, [first, second]);
@@ -594,6 +631,23 @@ fn interleaved_data_survives_reverse_acks_and_sibling_cancellation() {
             .map(|p| (p.id, p.status))
             .collect::<Vec<_>>(),
         [(first, Status::Canceled), (second, Status::Complete)]
+    );
+    let rows = client
+        .transfer_rows(client.control().snapshot().cursor())
+        .unwrap();
+    assert!(rows.active.is_empty());
+    assert_eq!(
+        rows.terminal,
+        [
+            canceled,
+            TransferRow {
+                progress: Progress {
+                    status: Status::Complete,
+                    ..download.progress
+                },
+                ..download
+            },
+        ]
     );
 }
 
@@ -637,10 +691,51 @@ fn disconnect_retires_all_pending_and_results_survive_request_reuse() {
     assert_eq!(io.0.borrow().transport.cancellations, 2);
     assert_eq!(control_outcome(&client, first), Outcome::Aborted);
     assert_eq!(control_outcome(&client, second), Outcome::Aborted);
-    client.reconnect(candidate(2), id(30), &keys()).unwrap();
+    let old_cursor = client.control().snapshot().cursor();
+    client.reconnect(candidate(2), id(31), &keys()).unwrap();
+    assert_eq!(client.transfer_rows(old_cursor), Err(control::Error::Stale));
     let (_, next) = approve(&mut client, Direction::Download, 1);
-    ack(&mut client, next, 1, false);
+    assert_eq!(next.request, first.request);
+    assert_ne!(next.context, first.context);
+    assert_eq!(client.cancel(first, id(2)), Err(STALE));
+    let cursor = client.control().snapshot().cursor();
+    let rows = client.transfer_rows(cursor).unwrap();
+    assert_eq!(
+        rows.active,
+        [TransferRow {
+            direction: Direction::Download,
+            channel: id(31),
+            progress: Progress {
+                id: next,
+                bytes: 0,
+                total: 1,
+                status: Status::AwaitingAck,
+            },
+        }]
+    );
+    assert_eq!(
+        rows.terminal
+            .iter()
+            .map(|r| (r.progress.id, r.direction, r.channel, r.progress.status))
+            .collect::<Vec<_>>(),
+        [
+            (first, Direction::Upload, id(30), Status::Canceled),
+            (second, Direction::Download, id(30), Status::Canceled),
+        ]
+    );
+    assert_eq!(
+        client.acknowledge_result(next),
+        Err(control::Error::WrongTarget)
+    );
     client.acknowledge_result(first).unwrap();
+    assert_eq!(client.transfer_rows(cursor), Err(control::Error::Stale));
+    let refreshed = client
+        .transfer_rows(client.control().snapshot().cursor())
+        .unwrap();
+    assert_eq!(refreshed.active, rows.active);
+    assert_eq!(refreshed.terminal.as_slice(), &rows.terminal[1..]);
+
+    ack(&mut client, next, 1, false);
     client.close();
     assert_eq!(
         results(&client)
@@ -670,6 +765,14 @@ fn full_result_journal_reserves_pending_slots_and_recovers_after_resync() {
     assert_eq!(
         client.approve(extra, id(capacity + 1)),
         Err(control::Error::Busy.into())
+    );
+    let rows = client
+        .transfer_rows(client.control().snapshot().cursor())
+        .unwrap();
+    assert_eq!(rows.active.len(), 1);
+    assert_eq!(
+        rows.active.len() + rows.terminal.len(),
+        control::RECEIPT_CAPACITY
     );
     client.cancel(last, id(capacity + 1)).unwrap();
     assert_eq!(
@@ -702,6 +805,52 @@ fn cancel_one_negotiation_while_another_is_pending() {
     ack(&mut client, second, 2, true);
     assert_eq!(control_outcome(&client, first), Outcome::Aborted);
     assert_eq!(control_outcome(&client, second), Outcome::Accepted);
+}
+
+#[test]
+fn displayed_transfer_receipt_stays_bound_across_owner_rebuilds() {
+    let (mut original, _, _) = client(vec![1]);
+    let (_, original_id) = approve(&mut original, Direction::Upload, 1);
+    let cursor = original.control().snapshot().cursor();
+    let old_row = original.transfer_rows(cursor).unwrap().active.remove(0);
+    original.cancel(original_id, id(2)).unwrap();
+    let cursor = original.control().snapshot().cursor();
+    let terminal_row = original.transfer_rows(cursor).unwrap().terminal.remove(0);
+    drop(original);
+
+    let (mut replacement, io, _) = client(vec![1]);
+    let (_, current_id) = approve(&mut replacement, Direction::Upload, 1);
+    let cursor = replacement.control().snapshot().cursor();
+    let current_row = replacement.transfer_rows(cursor).unwrap().active.remove(0);
+    assert_eq!(original_id.request, current_id.request);
+    assert_eq!(old_row.direction, current_row.direction);
+    assert_eq!(old_row.channel, current_row.channel);
+    assert_eq!(original_id.context.epoch, current_id.context.epoch);
+    assert_ne!(original_id.context, current_id.context);
+    assert_eq!(terminal_row.progress.id, original_id);
+    assert_eq!(replacement.cancel(old_row.progress.id, id(2)), Err(STALE));
+    assert_eq!(
+        replacement.cancel(terminal_row.progress.id, id(2)),
+        Err(STALE)
+    );
+    assert_eq!(io.0.borrow().transport.cancellations, 0);
+    assert_eq!(
+        replacement.transfer_rows(cursor).unwrap().active,
+        [current_row]
+    );
+
+    ack(&mut replacement, current_id, 1, true);
+    let cursor = replacement.control().snapshot().cursor();
+    let displayed = replacement.transfer_rows(cursor).unwrap().active.remove(0);
+    replacement.pump(current_id, 0).unwrap();
+    let rows = replacement.transfer_rows(cursor).unwrap();
+    assert!(rows.active[0].progress.bytes > displayed.progress.bytes);
+
+    replacement.cancel(displayed.progress.id, id(2)).unwrap();
+    assert_eq!(replacement.active_progress().count(), 0);
+    assert_eq!(results(&replacement)[0].status, Status::Canceled);
+    assert_eq!(io.0.borrow().cleanups, [current_id]);
+    assert_eq!(replacement.cancel(displayed.progress.id, id(3)), Err(STALE));
 }
 
 #[test]
