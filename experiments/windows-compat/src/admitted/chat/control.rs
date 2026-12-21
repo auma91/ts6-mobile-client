@@ -156,7 +156,21 @@ impl ChatCaller {
 
     pub fn await_ready(&self) -> Result<ChatReady, ChatControlError> {
         let (ready, request) = self.wait_for_notice(&self.ready)?;
-        *self.request.lock().map_err(|_| ChatControlError::Closed)? = Some(request);
+        let mut pending = self.request.lock().map_err(|_| ChatControlError::Closed)?;
+        if self.stop_requested.load(Ordering::Acquire) {
+            return Err(ChatControlError::Stopped);
+        }
+        if Instant::now() >= request.deadline {
+            // A woken task may check the grant synchronously.
+            drop(pending);
+            self.cancel.abort();
+            return Err(ChatControlError::Deadline);
+        }
+        self.check_running()?;
+        if request.grant.is_closed() {
+            return Err(ChatControlError::Closed);
+        }
+        *pending = Some(request);
         Ok(ready)
     }
 
@@ -520,6 +534,41 @@ mod tests {
         sync::{Arc, mpsc},
         task::{Context, Poll, Wake, Waker},
     };
+
+    #[test]
+    fn await_ready_rejects_an_expired_buffered_notice() {
+        let (caller, owner) = chat_control();
+        let (grant, mut approved) = oneshot::channel();
+        let ready = ChatReady {
+            snapshot: MutedSnapshot {
+                rooms: vec![],
+                members: vec![],
+                local: 1,
+                channel: 1,
+                muted: true,
+            },
+            peer: 2,
+        };
+        // Buffer the notice and leave the worker timer unpolled.
+        let request = SendRequest {
+            expected: CHALLENGE,
+            grant,
+            deadline: Instant::now(),
+        };
+        assert!(owner.handshake.ready.send((ready, request)).is_ok());
+        assert!(!owner.cancel.is_aborted());
+
+        assert!(matches!(
+            caller.await_ready(),
+            Err(ChatControlError::Deadline)
+        ));
+        assert!(owner.cancel.is_aborted());
+        assert!(caller.request.lock().unwrap().is_none());
+        assert!(matches!(
+            approved.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+    }
 
     #[test]
     fn peer_barrier_cannot_revive_a_retired_request() {
