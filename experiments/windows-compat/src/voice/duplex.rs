@@ -421,30 +421,29 @@ mod tests {
             }
         }
 
-        let (caller, peer) = pair();
-        let caller = Arc::new(caller);
-        let Ends { send, mut receive } = peer.start;
-        send.send(()).unwrap();
-        assert!(caller.ready());
-
-        let waker = Waker::from(Arc::new(StopOnWake(caller.clone())));
-        let mut cx = Context::from_waker(&waker);
-        assert!(Pin::new(&mut receive).poll(&mut cx).is_pending());
-
-        // Only join after the acknowledgement returns, so a regression in the
-        // synchronous wake fails the test instead of hanging the test runner.
+        // Keep all port owners on the worker. Even dropping the pump can
+        // acquire the publication lock if Stop deadlocks during a wake.
         let (finished, outcome) = thread_channel::channel();
-        let worker_caller = caller.clone();
         let worker = thread::spawn(move || {
-            let _ = finished.send(worker_caller.authorize());
+            let (caller, peer) = pair();
+            let caller = Arc::new(caller);
+            let Ends { send, mut receive } = peer.start;
+            send.send(()).unwrap();
+            assert!(caller.ready());
+
+            let waker = Waker::from(Arc::new(StopOnWake(caller.clone())));
+            let mut cx = Context::from_waker(&waker);
+            assert!(Pin::new(&mut receive).poll(&mut cx).is_pending());
+
+            assert!(!caller.authorize());
+            assert!(caller.port().handoff().abort_signal().is_aborted());
+            drop((receive, waker, caller, peer._pump));
+            let _ = finished.send(());
         });
-        assert!(
-            !outcome
-                .recv_timeout(Duration::from_secs(5))
-                .expect("reentrant Stop blocked the reply sender")
-        );
+        outcome
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reentrant Stop or its cleanup blocked");
         worker.join().unwrap();
-        assert!(caller.port().handoff().abort_signal().is_aborted());
     }
 
     #[test]
