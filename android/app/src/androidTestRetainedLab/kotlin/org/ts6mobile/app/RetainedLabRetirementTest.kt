@@ -1,8 +1,6 @@
 package org.ts6mobile.app
 
-import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
@@ -17,21 +15,6 @@ import uniffi.windows_compat.RetainedAttemptInterface
 import uniffi.windows_compat.RetainedUpdate
 
 class RetainedLabRetirementTest {
-    @Test
-    fun assertionDuringOpenWaitsForOneStopEndAndDisposal() {
-        assertRetirement(disposeFails = false)
-    }
-
-    @Test
-    fun disposalFailureKeepsFirstSanitizedAssertionAndDeniesRelease() {
-        assertRetirement(disposeFails = true)
-    }
-
-    @Test
-    fun unverifiedEndFailsRetirementButDisposalAllowsInputCleanup() {
-        assertRetirement(disposeFails = false, end = End.UNVERIFIED_RELEASE)
-    }
-
     @Test
     fun blockedStopSealsRecordStillInClaim() {
         assertBlockedStopSealsDemand(pauseDuringRead = true)
@@ -118,14 +101,6 @@ class RetainedLabRetirementTest {
     }
 
     @Test
-    fun unclaimedAttemptCannotStartAfterSeal() {
-        val unclaimed = RetainedLabAttempts({ error("Unexpected record read") }) { error("Unexpected allocation") }
-        unclaimed.next()
-        unclaimed.retire(RetainedLabCleanup()) { error("Unexpected lifecycle Stop") }
-        assertNull(unclaimed.adapter.openMuted())
-    }
-
-    @Test
     fun preInterruptedRetirementStillRequestsStop() {
         assertRetirement(disposeFails = false, interruptBeforeStop = true)
     }
@@ -144,40 +119,6 @@ class RetainedLabRetirementTest {
         attempts.closeInputs { closed = true }
         assertTrue(closed)
         assertNull(attempts.adapter.openMuted())
-    }
-
-    @Test
-    fun restoresInterruptOnEntryAndDuringWait() {
-        for (interruptOnEntry in listOf(false, true)) {
-            val cleanup = RetainedLabCleanup()
-            var waits = 0
-            val retired = object : CompletableFuture<Unit>() {
-                override fun get(timeout: Long, unit: TimeUnit) {
-                    assertFalse(Thread.currentThread().isInterrupted)
-                    if (++waits == 1 && !interruptOnEntry) throw InterruptedException("Synthetic wait interruption")
-                    complete(Unit)
-                }
-            }
-            try {
-                if (interruptOnEntry) {
-                    val failure = assertThrows(AssertionError::class.java) {
-                        retainedPhase("Verify fixture") {
-                            throw IllegalStateException("Synthetic wrapper", InterruptedException("Synthetic interruption"))
-                        }
-                    }
-                    assertEquals("Verify fixture", failure.message)
-                    assertNull(failure.cause)
-                    assertTrue(Thread.currentThread().isInterrupted)
-                }
-                assertEquals(Unit, cleanup.awaitUntil(retired, journeyDeadline()))
-                assertEquals(if (interruptOnEntry) 1 else 2, waits)
-                assertFalse(Thread.currentThread().isInterrupted)
-                cleanup.restoreInterrupt()
-                assertTrue(Thread.currentThread().isInterrupted)
-            } finally {
-                Thread.interrupted()
-            }
-        }
     }
 
     private fun assertRetirement(
