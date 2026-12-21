@@ -18,8 +18,8 @@ internal data class DebugChatCallEvidence(val issuer: LiveChatSession, val call:
 
 /**
  * The startup owner resolves [sessionForEvents] against the exact sink passed to connectMuted.
- * [currentText] is the final authority read before Send. It must report the current attempt and
- * bridge's text authority at return, or an empty snapshot if the read lost that owner.
+ * [currentText] is the final authority read for display and dispatch. It must report the current
+ * attempt and bridge's text authority at return, or an empty snapshot if the read lost that owner.
  * [onSend] checks the issuer, scope, request and live text authority when accepting the send.
  * [onStop] acknowledges acceptance by the exact rendered owner.
  */
@@ -55,14 +55,18 @@ internal fun DebugChatClient(port: NativeSessionPort) {
             val events = currentEvents() ?: return@chat false
             val dispatch = DebugChatDispatch(port, admitted, events, currentEvents)
             val issuer = dispatch.currentSession() ?: return@chat false
-            val projection = port.conversation()
-            val destination = port.textDestination(admitted)?.takeIf {
-                it.session === issuer && it.authorizedScope == admitted.scope && it.selectedChannel == admitted.scope.channel
-            }
+            val projection = dispatch.currentConversation(issuer, port.conversation())
             val activeCall = port.currentCall()?.takeIf { it.issuer === issuer }?.call
             if (dispatch.currentSession() !== issuer) return@chat false
+            val text = port.currentText().takeIf { it.admittedScope == admitted.scope }
+            val destination = text?.textDestination?.takeIf {
+                it.session === issuer && it.authorizedScope == admitted.scope && it.selectedChannel == admitted.scope.channel
+            }
+            val conversation = projection?.takeIf {
+                it === text?.conversation && (it.revokedSendUncertain || destination?.readAccess == LiveChatTextAccess.Allowed)
+            }
             InteractiveChannelChatScreen(
-                conversation = dispatch.currentConversation(issuer, projection),
+                conversation = conversation,
                 admittedScope = admitted.scope,
                 session = issuer,
                 isStopOwnerCurrent = { dispatch.currentSession() === issuer },

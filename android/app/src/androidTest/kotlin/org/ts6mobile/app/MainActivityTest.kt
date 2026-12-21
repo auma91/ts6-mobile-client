@@ -155,6 +155,9 @@ class MainActivityTest {
         val currentIssuer = AtomicReference<LiveChatSession?>()
         val chat = mutableStateOf<InteractiveChannelChat?>(null)
         val published = mutableStateOf<LiveChatConversation?>(null)
+        val call = mutableStateOf<DebugChatCallEvidence?>(null)
+        var readAccess = LiveChatTextAccess.Allowed
+        var revokeOnOwnerLookup = false
         lateinit var workerTask: Runnable
         val worker = Executor { workerTask = it }
         val ui = Executor {
@@ -174,7 +177,7 @@ class MainActivityTest {
             return admitted.conversation
         }
         fun destination(admitted: InteractiveChannelChat) =
-            admitted.readOnlyDestination().copy(sendAccess = LiveChatTextAccess.Allowed)
+            admitted.readOnlyDestination().copy(readAccess = readAccess, sendAccess = LiveChatTextAccess.Allowed)
         val editor = compose.onNodeWithContentDescription("Channel message")
         val send = compose.onNodeWithText("Send")
         fun assertFailedChat(text: String = failedDraft) {
@@ -195,6 +198,10 @@ class MainActivityTest {
                 if (published.value == null) published.value = offeredText(admitted)
             },
             renderedChat = {
+                if (revokeOnOwnerLookup) {
+                    revokeOnOwnerLookup = false
+                    readAccess = LiveChatTextAccess.Denied
+                }
                 if (readsUntilSwap > 0 && --readsUntilSwap == 0) swapRender()
                 chat.value
             },
@@ -230,6 +237,9 @@ class MainActivityTest {
                 assertSame(owner.session, issuer)
                 chat.value?.recoverFailedDraft(scope, request)
             },
+            currentCall = {
+                call.value.also { revokeOnOwnerLookup = it != null && readAccess == LiveChatTextAccess.Allowed }
+            },
             sessionForEvents = { events -> currentIssuer.get().takeIf { port.requests.singleOrNull() === events } },
         )
         withRegisteredActivity(chatPort) {
@@ -251,6 +261,31 @@ class MainActivityTest {
             editor.assertTextContains(nextDraft)
             val admitted = checkNotNull(chat.value)
             val cached = checkNotNull(published.value)
+            val stop = compose.onNodeWithContentDescription("Stop connection")
+            val mutedCall = compose.onNode(hasText("Mic muted") or hasContentDescription("Mic muted"))
+            // Rebuilding the call display lets the final owner lookup revoke Read without invalidating Compose again.
+            compose.runOnIdle { call.value = DebugChatCallEvidence(owner.session, LiveChatCall(LiveChatChannel(2), true)) }
+            mutedCall.assertIsDisplayed()
+            compose.runOnIdle {
+                assertEquals(LiveChatTextAccess.Denied, readAccess)
+                assertSame(admitted, chat.value)
+                assertSame(cached, published.value)
+                assertSame(cached, admitted.conversation)
+            }
+            compose.onNodeWithText(owner.channelName).assertDoesNotExist()
+            compose.onNodeWithText(failedDraft).assertDoesNotExist()
+            compose.onNodeWithText(nextDraft).assertDoesNotExist()
+            compose.onNodeWithText("Send failed").assertDoesNotExist()
+            editor.assertDoesNotExist()
+            send.assertDoesNotExist()
+            stop.assertIsEnabled()
+            compose.runOnIdle {
+                readAccess = LiveChatTextAccess.Allowed
+                call.value = null
+            }
+            assertFailedChat(nextDraft)
+            editor.assertTextContains(nextDraft)
+
             compose.runOnIdle { check(admitted.poll(admitted.scope)) }
             workerTask.run()
             assertNull(admitted.conversation)
@@ -259,7 +294,6 @@ class MainActivityTest {
             compose.onNodeWithText(nextDraft).assertDoesNotExist()
             send.assertDoesNotExist()
             editor.assertDoesNotExist()
-            val stop = compose.onNodeWithContentDescription("Stop connection")
             val staleStop = checkNotNull(stop.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
             compose.runOnIdle {
                 val rendered = checkNotNull(chat.value)
