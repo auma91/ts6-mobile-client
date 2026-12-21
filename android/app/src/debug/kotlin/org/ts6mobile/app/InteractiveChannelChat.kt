@@ -82,6 +82,9 @@ internal class InteractiveChannelChat private constructor(
         fun sendChannel(scope: LiveChatScope, target: LiveChatChannel, text: String): Boolean
     }
 
+    /** A submitted send became uncertain and its owner lost the chat route. */
+    internal class RevokedSendUncertain : IllegalStateException("Chat send outcome uncertain")
+
     private sealed class Work {
         var claimed = false
 
@@ -108,12 +111,20 @@ internal class InteractiveChannelChat private constructor(
     )
     private var pendingRead: Work.Read? = null
     private var pendingSend: Work.Send? = null
+    // Keep only the request identity if text is revoked before the native result returns.
+    private var dispatchedRequest: LiveChatRequestId? = null
+    private var revokedSendNotice: LiveChatConversation? = null
     private var failedDraft: LiveChannelChatEvent.Send? = null
     private var clearPending = false
     private var retired = false
 
     val conversation: LiveChatConversation?
-        get() = synchronized(lock) { projection }
+        get() {
+            val (current, notice) = synchronized(lock) { projection to revokedSendNotice }
+            return current ?: notice?.takeIf {
+                issuerIsCurrent() && synchronized(lock) { revokedSendNotice === it }
+            }
+        }
 
     /**
      * A true Stop acknowledges this scope once. The session owner must target [session]
@@ -264,7 +275,10 @@ internal class InteractiveChannelChat private constructor(
 
     private fun retireLocked(): Boolean {
         retired = true
-        return revokeLocked()
+        dispatchedRequest = null
+        val hadNotice = revokedSendNotice != null
+        revokedSendNotice = null
+        return revokeLocked() || hadNotice
     }
 
     private fun sessionLookup(): (() -> LiveChatSession?)? =
@@ -335,8 +349,14 @@ internal class InteractiveChannelChat private constructor(
             return
         }
         val allowed = destination.sendAccess == TextAccess.Allowed
+        val requestId = work.event.requestId
         val current = synchronized(lock) {
-            isCurrentLocked(work).also { if (it) work.dispatched = allowed }
+            isCurrentLocked(work).also {
+                if (it && allowed) {
+                    work.dispatched = true
+                    dispatchedRequest = requestId
+                }
+            }
         }
         if (!current) {
             post(work) { false }
@@ -349,6 +369,9 @@ internal class InteractiveChannelChat private constructor(
                 } else {
                     LiveChatSendStatus.Failed
                 }
+            } catch (_: RevokedSendUncertain) {
+                postRevokedSendUncertain(requestId, owner.session === session && owner.scope == ownerScope)
+                return
             } catch (failure: Exception) {
                 if (failure is InterruptedException) Thread.currentThread().interrupt()
                 LiveChatSendStatus.Uncertain
@@ -356,9 +379,41 @@ internal class InteractiveChannelChat private constructor(
         } else {
             LiveChatSendStatus.Failed
         }
+        synchronized(lock) {
+            if (dispatchedRequest == requestId) dispatchedRequest = null
+        }
         post(work) {
             finishSendLocked(work, status)
             true
+        }
+    }
+
+    private fun postRevokedSendUncertain(requestId: LiveChatRequestId, ownerMatches: Boolean) {
+        val current = ownerMatches && issuerIsCurrent()
+        synchronized(lock) {
+            if (dispatchedRequest != requestId) return
+            clearPending = revokeLocked() || current
+            if (current) {
+                revokedSendNotice = LiveChatConversation(
+                    scope, "", "", "",
+                    messages = listOf(Outgoing("", LiveChatSendStatus.Uncertain)),
+                    session = session,
+                )
+            }
+        }
+        try {
+            ui.execute {
+                val changed = synchronized(lock) {
+                    if (dispatchedRequest != requestId) return@execute
+                    dispatchedRequest = null
+                    clearPending.also { clearPending = false }
+                }
+                if (changed) publish()
+            }
+        } catch (_: RejectedExecutionException) {
+            synchronized(lock) {
+                if (dispatchedRequest == requestId) dispatchedRequest = null
+            }
         }
     }
 
@@ -445,13 +500,12 @@ internal class InteractiveChannelChat private constructor(
     }
 
     private fun publish(changed: Boolean = true) {
-        val current = synchronized(lock) {
+        synchronized(lock) {
             if (!changed && !sendAccessChanged) return
             sendAccessChanged = false
-            projection
         }
         try {
-            onConversationChanged(current)
+            onConversationChanged(conversation)
         } catch (failure: Exception) {
             // Observer failures cannot interrupt dispatch or the owner's Stop acknowledgement.
             if (failure is InterruptedException) Thread.currentThread().interrupt()
