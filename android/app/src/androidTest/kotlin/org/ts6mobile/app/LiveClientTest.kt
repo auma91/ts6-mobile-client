@@ -27,6 +27,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.assertEquals
@@ -70,12 +71,12 @@ class LiveClientTest {
     }
 
     @Test
-    fun optInSelectionStopsTheRetainedOwnerWithoutChatAccess() {
+    fun queuedMoveFencesSelectionAndMountedStopFencesRetainedReconnect() {
         val opens = AtomicInteger()
         val stops = AtomicInteger()
         val ends = AtomicInteger()
         val currentSession = AtomicReference<LiveChatSession?>()
-        val rosterUpdates = LinkedBlockingQueue<() -> MutedRoster?>()
+        val firstUpdates = LinkedBlockingQueue<() -> MutedRoster?>()
         val movePublished = CountDownLatch(1)
         val returnPublished = CountDownLatch(1)
         val roster = MutedRoster(
@@ -86,35 +87,44 @@ class LiveClientTest {
         val port = SerializedAdmission.retained(openMuted = {
             val issuer = LiveChatSession()
             check(currentSession.compareAndSet(null, issuer))
-            opens.incrementAndGet()
+            val first = opens.incrementAndGet() == 1
+            val updates = if (first) firstUpdates else LinkedBlockingQueue<() -> MutedRoster?>()
+            val initial = if (first) roster else roster.copy(
+                members = listOf(roster.members.single().copy(name = "Replacement listener")),
+            )
+            val stopped = AtomicBoolean()
             object : SerializedAdmission.RetainedAttempt {
                 private var revision = 0uL
 
                 override fun nextRoster(): SerializedAdmission.RosterUpdate? {
-                    when (revision) {
-                        0uL -> return SerializedAdmission.RosterUpdate(++revision, roster)
-                        2uL -> movePublished.countDown()
-                        3uL -> returnPublished.countDown()
+                    if (revision == 0uL) return SerializedAdmission.RosterUpdate(++revision, initial)
+                    if (first) {
+                        when (revision) {
+                            2uL -> movePublished.countDown()
+                            3uL -> returnPublished.countDown()
+                        }
                     }
-                    val next = checkNotNull(rosterUpdates.poll(10, TimeUnit.SECONDS))() ?: return null
+                    val next = checkNotNull(updates.poll(10, TimeUnit.SECONDS))() ?: return null
                     return SerializedAdmission.RosterUpdate(++revision, next)
                 }
 
                 override fun requestStop() {
+                    stopped.set(true)
                     currentSession.compareAndSet(issuer, null)
                     stops.incrementAndGet()
-                    rosterUpdates.add { null }
+                    updates.add { null }
                 }
 
                 override fun awaitEnd(): CloseResult {
                     currentSession.compareAndSet(issuer, null)
                     ends.incrementAndGet()
-                    return if (stops.get() > 0) CloseResult.STOPPED else CloseResult.FAILED
+                    return if (stopped.get()) CloseResult.STOPPED else CloseResult.FAILED
                 }
             }
         })
         val selected = mutableStateOf<Long?>(null)
         val checkedChannels = mutableListOf<Long?>()
+        lateinit var mountedStop: () -> Unit
         compose.setContent {
             LiveClient(
                 port = port,
@@ -126,6 +136,7 @@ class LiveClientTest {
                 },
                 onChannelSelected = { selected.value = it },
                 connectedContent = if (selected.value == roster.channel) { disconnect ->
+                    SideEffect { mountedStop = disconnect }
                     InteractiveChannelChatScreen(
                         conversation = null,
                         admittedScope = null,
@@ -138,6 +149,7 @@ class LiveClientTest {
                         onStop = { issuer ->
                             assertSame(currentSession.get(), issuer)
                             disconnect()
+                            selected.value = null
                         },
                         recoverFailedDraft = { _, _, _ -> null },
                     )
@@ -158,33 +170,54 @@ class LiveClientTest {
         compose.onNode(liveRosterList).performScrollToNode(hasTestTag("live-selectable-channel"))
         val selectableRow = compose.onNodeWithTag("live-selectable-channel")
         val staleClick = checkNotNull(selectableRow.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
-        compose.mainClock.autoAdvance = false
-        try {
-            val movedRoster = roster.copy(channel = 2, members = listOf(roster.members.single().copy(channel = 2)))
-            rosterUpdates.add { movedRoster }
-            // The next read starts after the roster delivery has been queued on the main thread.
+        val movedRoster = roster.copy(channel = 2, members = listOf(roster.members.single().copy(channel = 2)))
+        compose.runOnUiThread {
+            firstUpdates.add { movedRoster }
+            // The worker reaches its next read after posting the move. This block still owns the main thread.
             check(movePublished.await(5, TimeUnit.SECONDS))
-            compose.runOnUiThread {
-                checkedChannels.clear()
-                staleClick()
-                assertEquals(listOf(2L), checkedChannels)
-                assertEquals(null, selected.value)
-            }
-            rosterUpdates.add { roster }
-            check(returnPublished.await(5, TimeUnit.SECONDS))
-        } finally {
-            compose.mainClock.autoAdvance = true
+            checkedChannels.clear()
+            staleClick()
+            assertEquals(listOf(roster.channel), checkedChannels)
+            assertEquals(null, selected.value)
         }
+        compose.assertRosterRowsDisplayed("Decoy room", "Initial listener")
+        firstUpdates.add { roster }
+        check(returnPublished.await(5, TimeUnit.SECONDS))
+        compose.onNode(liveRosterList).performScrollToNode(hasTestTag("live-selectable-channel"))
         selectableRow.performClick()
         compose.assertRosterHidden()
         compose.onNodeWithContentDescription("Channel message").assertDoesNotExist()
         compose.onNodeWithText("Send").assertDoesNotExist()
-        compose.onNodeWithContentDescription("Stop connection").assertIsDisplayed().performClick()
+        val stop = compose.onNodeWithContentDescription("Stop connection").assertIsDisplayed()
+        val staleStop = compose.runOnIdle { mountedStop }
+        stop.performClick()
 
         compose.waitUntil(timeoutMillis = 5_000) { compose.onNodeWithText("Disconnected").isDisplayed() }
         assertEquals(1, opens.get())
         assertEquals(1, stops.get())
         assertEquals(1, ends.get())
+
+        compose.onNodeWithText("Connect muted").performClick()
+        compose.waitUntil(timeoutMillis = 5_000) { compose.onNodeWithTag("live-location").isDisplayed() }
+        compose.assertRosterRowsDisplayed("Sample room", "Replacement listener", "Initial listener")
+        compose.onNode(liveRosterList).performScrollToNode(hasTestTag("live-selectable-channel"))
+        selectableRow.performClick()
+        stop.assertIsDisplayed()
+        val replacement = checkNotNull(currentSession.get())
+        compose.runOnIdle {
+            // Replay the mounted client's callback past the chat screen's issuer check.
+            staleStop()
+            assertSame(replacement, currentSession.get())
+        }
+        assertEquals(2, opens.get())
+        assertEquals(1, stops.get())
+        assertEquals(1, ends.get())
+
+        stop.assertIsDisplayed().performClick()
+        compose.waitUntil(timeoutMillis = 5_000) { compose.onNodeWithText("Disconnected").isDisplayed() }
+        assertEquals(2, opens.get())
+        assertEquals(2, stops.get())
+        assertEquals(2, ends.get())
     }
 
     @Test
