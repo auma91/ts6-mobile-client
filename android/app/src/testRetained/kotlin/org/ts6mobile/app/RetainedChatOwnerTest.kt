@@ -174,7 +174,17 @@ class RetainedChatOwnerTest {
     fun evidenceLookupThrowsAfterUncertainLeavesOnlyTheScopedStatus() =
         assertOnlyRevokedUncertainNotice(IllegalStateException("Evidence lookup failed"))
 
-    private fun assertOnlyRevokedUncertainNotice(evidenceFailure: Exception? = null) {
+    @Test
+    fun evidenceLookupAndNativeCleanupThrowAfterUncertainLeavesOnlyTheScopedStatus() =
+        assertOnlyRevokedUncertainNotice(
+            evidenceFailure = IllegalStateException("Evidence lookup failed"),
+            revokeFailure = IllegalStateException("Native revocation failed"),
+        )
+
+    private fun assertOnlyRevokedUncertainNotice(
+        evidenceFailure: Exception? = null,
+        revokeFailure: Exception? = null,
+    ) {
         val f = Fixture()
         assertTrue(f.setup())
         val chat = requireNotNull(f.admit())
@@ -185,6 +195,7 @@ class RetainedChatOwnerTest {
         f.native.send = {
             f.native.revision = null
             f.evidenceFailure = evidenceFailure
+            f.native.revokeFailure = revokeFailure
             SendResult.Uncertain
         }
         assertTrue(chat.onEvent(event))
@@ -210,6 +221,8 @@ class RetainedChatOwnerTest {
         assertTrue(chat.onEvent(Stop(chat.scope)))
         assertFalse(chat.onEvent(Stop(chat.scope)))
         assertNull(chat.conversation)
+        f.owner.revokeChat()
+        assertEquals(1, f.native.revokes.get())
     }
 
     @Test
@@ -296,6 +309,7 @@ class RetainedChatOwnerTest {
         var ready: () -> Boolean = { true }
         var send: () -> SendResult = { SendResult.Accepted }
         var take: () -> TakeResult = { TakeResult.Empty }
+        var revokeFailure: Exception? = null
         var binds = 0
         var sends = 0
         var takes = 0
@@ -319,6 +333,7 @@ class RetainedChatOwnerTest {
         }
         override fun revokeChat() {
             revokes.incrementAndGet()
+            revokeFailure?.let { throw it }
         }
     }
 }

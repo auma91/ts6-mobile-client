@@ -156,7 +156,12 @@ internal class RetainedChatOwner(
                     null
                 }
                 if (destination == null) {
-                    revokeChat()
+                    try {
+                        revokeChat()
+                    } catch (failure: Exception) {
+                        // Revocation closes the local gate before native cleanup.
+                        if (failure is InterruptedException) Thread.currentThread().interrupt()
+                    }
                     throw InteractiveChannelChat.RevokedSendUncertain()
                 }
                 error("Retained chat send outcome uncertain")
