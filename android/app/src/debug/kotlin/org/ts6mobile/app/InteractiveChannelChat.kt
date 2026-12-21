@@ -88,6 +88,7 @@ internal class InteractiveChannelChat private constructor(
 
         class Send(val event: LiveChannelChatEvent.Send) : Work() {
             val message = Outgoing(event.text, LiveChatSendStatus.Pending)
+            var dispatched = false
         }
     }
 
@@ -216,10 +217,19 @@ internal class InteractiveChannelChat private constructor(
             close()
             return
         }
-        val owner = synchronized(lock) { activeOwner }
-        val revoke = rosterChanged || (owner != null && readableDestination(owner) == null)
+        val (owner, send) = synchronized(lock) { activeOwner to pendingSend }
+        val destination = if (rosterChanged) null else owner?.let(::readableDestination)
+        val revoke = rosterChanged || (owner != null && destination == null)
         val changed = synchronized(lock) {
-            (revoke || clearPending) && revokeLocked()
+            when {
+                revoke || clearPending -> revokeLocked()
+                destination != null && destination.sendAccess != TextAccess.Allowed &&
+                    send != null && pendingSend === send && !send.dispatched -> {
+                    finishSendLocked(send, LiveChatSendStatus.Failed)
+                    true
+                }
+                else -> false
+            }
         }
         if (changed) publish()
     }
@@ -285,8 +295,12 @@ internal class InteractiveChannelChat private constructor(
             post(work) { false }
             return
         }
-        if (!synchronized(lock) { isCurrentLocked(work) }) return
-        val status = if (destination.sendAccess == TextAccess.Allowed) {
+        val allowed = destination.sendAccess == TextAccess.Allowed
+        synchronized(lock) {
+            if (!isCurrentLocked(work)) return
+            work.dispatched = allowed
+        }
+        val status = if (allowed) {
             try {
                 if (owner.sendChannel(ownerScope, scope.channel, work.message.text)) {
                     LiveChatSendStatus.AcceptedLocally

@@ -639,6 +639,35 @@ class InteractiveChannelChatTest {
         assertTrue(ui.isEmpty())
     }
 
+    @Test
+    fun observedSendDenialFencesQueuedSendAfterRegrant() {
+        val active = enableSending()
+        val old = grant(active, "old draft")
+        val allowed = requireNotNull(port.destination)
+        assertTrue(active.onEvent(old))
+        port.destination = allowed.copy(sendAccess = TextAccess.Denied)
+        active.updateScope(active.scope, rosterChanged = false)
+        assertEquals(listOf(Outgoing(old.text, Failed)), active.conversation?.messages)
+        assertEquals(old.text, active.recoverFailedDraft(old.scope, old.requestId))
+        port.incoming.addLast("read while denied")
+        assertTrue(active.poll(active.scope))
+
+        port.destination = allowed
+        active.updateScope(active.scope, rosterChanged = false)
+        worker.runNext()
+        assertTrue(port.sendAttempts.isEmpty())
+        assertTrue(ui.isEmpty())
+        drain()
+        assertEquals(VerifiedRemote("read while denied"), active.conversation?.messages?.last())
+        assertFalse(active.onEvent(old))
+        val fresh = grant(active, "fresh draft")
+        assertTrue(active.onEvent(fresh))
+        drain()
+        assertEquals(listOf(fresh.text), port.sent)
+        assertEquals(Outgoing(fresh.text, AcceptedLocally), active.conversation?.messages?.last())
+        assertTrue(active.onEvent(Stop(active.scope)))
+    }
+
     private enum class SendCheck { BeforeDispatch, Queued, OwnerSubmission }
     private enum class ReadStage { Queued, Claimed, Posted }
     private fun assertInvalidation(canStop: Boolean, invalidate: (InteractiveChannelChat, TestPort) -> Unit) {
