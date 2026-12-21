@@ -81,12 +81,11 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> RetainedChannelReceiver<'a, T, 
         &self,
         client: &tsclient_rs::Client,
         session: &Session<T, A, C>,
-    ) -> Result<PermissionWatch, Stop> {
+    ) -> Result<(PermissionWatch, InboxWatch), Stop> {
         if !std::ptr::eq(client, self.active.client) || !std::ptr::eq(session, self.session) {
             return Err(Stop::Projection);
         }
-        self.inbox.as_ref().map_err(|stop| *stop)?.ingress.check()?;
-        Ok(self.cancel.clone())
+        self.inbox.as_ref().map_err(|stop| *stop)?.sender_watch()
     }
 
     /// Deliver at most one message at the owner's next Chat feed position.
@@ -318,6 +317,15 @@ impl EventMiddleware for Hook {
     }
 }
 
+/// Bind sends to the installed ingress without keeping a retired inbox alive.
+pub(super) struct InboxWatch(Weak<Ingress>);
+
+impl InboxWatch {
+    pub(super) fn check(&self) -> Result<(), Stop> {
+        self.0.upgrade().ok_or(Stop::ReceiveClosed)?.check()
+    }
+}
+
 struct Inbox {
     ingress: Arc<Ingress>,
     receiver: mpsc::Receiver<Notice>,
@@ -347,6 +355,14 @@ impl Inbox {
             receiver,
             roster_sequence,
         }
+    }
+
+    fn sender_watch(&self) -> Result<(PermissionWatch, InboxWatch), Stop> {
+        self.ingress.check()?;
+        Ok((
+            self.ingress.cancel.clone(),
+            InboxWatch(Arc::downgrade(&self.ingress)),
+        ))
     }
 
     fn receive(
@@ -431,9 +447,14 @@ impl Inbox {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{native_send::checked_inbox_send, publish_channel_membership};
     use super::*;
+    use std::cell::Cell;
+    use std::future::{Future, poll_fn};
+    use std::pin::pin;
+    use std::task::{Context as TaskContext, Poll, Waker};
     use ts6_session::chat::{Membership, Payloads, Peer};
-    use ts6_session::control::{Capability, Context, Control, Room};
+    use ts6_session::control::{Capability, Context, Control, Evidence, Room};
     use ts6_session::ports::mock::{FakeClock, MockAudio, MockKey, MockTransport};
     use tsclient_rs::TextMessageTarget;
 
@@ -578,6 +599,63 @@ mod tests {
             assert_eq!(sender.check(), Err(Stop::Permission));
         }));
         dispatch(Event::OwnPermissionsChanged);
+    }
+
+    #[test]
+    fn inbox_stop_blocks_sdk_poll_without_a_read_or_roster_change() {
+        for stop in [Stop::RoomChanged, Stop::ReceiveClosed] {
+            for polls_before_stop in [0, 1] {
+                let (session, inbox) = fixture();
+                let route = inbox.ingress.route;
+                publish_channel_membership(
+                    &session,
+                    route,
+                    SECOND,
+                    LOCAL,
+                    PEER,
+                    Capability::Available(Evidence::ServerPermissions),
+                )
+                .unwrap();
+                let (cancel, watch) = inbox.sender_watch().unwrap();
+                let hook = Hook::new(&inbox.ingress).wrap(Arc::new(drop));
+                let check = || {
+                    cancel.check()?;
+                    matching_roster(&session, route, FIRST)?;
+                    let current = session.channel_text_route().ok_or(Stop::Projection)?;
+                    assert!(current.can_send());
+                    assert_eq!(current.membership_sequence(), Some(SECOND));
+                    Ok(())
+                };
+                let polls = Cell::new(0);
+                let sdk = poll_fn(|_| {
+                    let prior = polls.get();
+                    polls.set(prior + 1);
+                    if prior == 0 {
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                });
+                let mut send = pin!(checked_inbox_send(&watch, check, sdk));
+                let mut cx = TaskContext::from_waker(Waker::noop());
+                if polls_before_stop == 1 {
+                    assert_eq!(send.as_mut().poll(&mut cx), Poll::Pending);
+                }
+
+                if stop == Stop::RoomChanged {
+                    hook(text(2, "wrong-uid", "wrong sender"));
+                } else {
+                    for _ in 0..=CAPACITY {
+                        hook(text(2, "peer", "queued"));
+                    }
+                }
+
+                assert_eq!(send.as_mut().poll(&mut cx), Poll::Ready(Err(stop)));
+                assert_eq!(polls.get(), polls_before_stop);
+                drop(inbox);
+                assert_eq!(watch.check(), Err(Stop::ReceiveClosed));
+            }
+        }
     }
 
     #[test]

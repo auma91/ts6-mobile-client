@@ -1,8 +1,13 @@
 //! Opt-in channel exchange on the admitted, capture-closed local session.
 
 mod control;
+mod interactive;
 pub use control::{
     ChatCaller, ChatControlError, ChatOwner, ChatReady, ChatReception, chat_control,
+};
+pub use interactive::{
+    InteractiveChatCaller, InteractiveChatError, InteractiveChatPlan, InteractiveSendOutcome,
+    run_interactive_chat,
 };
 
 use super::*;
