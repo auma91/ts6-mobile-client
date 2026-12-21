@@ -9,6 +9,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.ts6mobile.feature.LinkPhase
 import org.ts6mobile.feature.LiveSessionState
 import uniffi.windows_compat.End
 import uniffi.windows_compat.RetainedAttemptInterface
@@ -18,39 +19,37 @@ class RetainedLabRetirementTest {
     private fun journeyDeadline() = System.nanoTime() + MILLISECONDS.toNanos(JourneyTimeoutMillis)
 
     @Test
-    fun failedActivityStopCancelsAttachedReadAndKeepsUnverifiedEnd() {
-        val fixture = RetirementHandle(End.UNVERIFIED_RELEASE)
+    fun failedActivityStopInvalidatesRosterQueuedInNativeSession() {
+        val fixture = RetirementHandle(End.STOPPED)
         val attempts = RetainedLabAttempts({ byteArrayOf(7) }) { fixture.input() }
         val phase = attempts.next()
-        val events = RetirementEvents()
-        val admission = attempts.adapter.port.connectMuted(events)
+        val ui = java.util.concurrent.LinkedBlockingQueue<Runnable>()
+        val delivered = mutableListOf<LiveSessionState>()
         val cleanup = RetainedLabCleanup()
-        assertTrue(fixture.reading.await(JourneyTimeoutMillis, MILLISECONDS))
-        assertEquals(1, events.connections.get())
 
-        val failure = assertThrows(AssertionError::class.java) {
-            attempts.retire(cleanup, timeoutMillis = JourneyTimeoutMillis) { error("Synthetic dispatch detail") }
+        NativeSession(attempts.adapter.port, { ui.add(it) }) { delivered.add(it) }.use { session ->
+            session.connect()
+            val deliverRoster = checkNotNull(ui.poll(JourneyTimeoutMillis, MILLISECONDS))
+            assertTrue(fixture.reading.await(JourneyTimeoutMillis, MILLISECONDS))
+            assertEquals(LinkPhase.Connecting, session.state.phase)
+
+            val failure = assertThrows(AssertionError::class.java) {
+                attempts.retire(cleanup, timeoutMillis = JourneyTimeoutMillis) { error("Synthetic dispatch detail") }
+            }
+            assertEquals("Stop retained Activity", failure.message)
+            assertEquals(LabRetirement.VERIFIED, phase.retired.getNow(null))
+
+            deliverRoster.run()
+            assertEquals(LinkPhase.Disconnecting, session.state.phase)
+            checkNotNull(ui.poll(JourneyTimeoutMillis, MILLISECONDS)).run()
+            assertEquals(listOf(LinkPhase.Connecting, LinkPhase.Disconnecting, LinkPhase.Failed), delivered.map { it.phase })
+            assertTrue(delivered.all { it.channels.isEmpty() })
+            fixture.assertRetiredOnce()
+
+            var inputsClosed = 0
+            attempts.closeInputs { inputsClosed++ }
+            assertEquals(1, inputsClosed)
         }
-        assertEquals("Stop retained Activity", failure.message)
-        assertNull(failure.cause)
-        assertEquals(listOf("Verify retained End and disposal"), failure.suppressed.map { it.message })
-        assertEquals(LabRetirement.DISPOSED, phase.retired.getNow(null))
-        assertFalse(phase.stopped)
-        assertCloseResult(NativeSessionPort.CloseResult.UNVERIFIED_RELEASE, admission, cleanup)
-        assertEquals(2, fixture.reads.get())
-        assertEquals(1, events.connections.get())
-        assertEquals(0, events.lateCallbacks.get())
-        fixture.assertRetiredOnce()
-    }
-
-    private fun assertCloseResult(
-        expected: NativeSessionPort.CloseResult,
-        admission: NativeSessionPort.Admission,
-        cleanup: RetainedLabCleanup,
-    ) {
-        val closed = java.util.concurrent.CompletableFuture<NativeSessionPort.CloseResult>()
-        admission.close { closed.complete(it) }
-        assertEquals(expected, cleanup.awaitUntil(closed, journeyDeadline()))
     }
 
     private class RetirementHandle(private val end: End) : RetainedAttemptInterface {
@@ -103,23 +102,6 @@ class RetainedLabRetirementTest {
             assertEquals(1, stops.get())
             assertEquals(1, ends.get())
             assertEquals(1, disposals.get())
-        }
-    }
-
-    private class RetirementEvents : NativeSessionPort.Events {
-        val connections = AtomicInteger()
-        val lateCallbacks = AtomicInteger()
-
-        override fun connected(owner: NativeSessionPort.Owner, snapshot: LiveSessionState) {
-            connections.incrementAndGet()
-        }
-
-        override fun snapshot(snapshot: LiveSessionState) {
-            lateCallbacks.incrementAndGet()
-        }
-
-        override fun failed() {
-            lateCallbacks.incrementAndGet()
         }
     }
 

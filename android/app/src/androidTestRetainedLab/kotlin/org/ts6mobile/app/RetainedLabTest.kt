@@ -59,18 +59,25 @@ internal class RetainedLabAttempts(
         LabAttemptPhases().also { current = it }
     }
 
-    private fun seal(): Pair<LabAttemptPhases?, NativeSessionPort.Admission?> = synchronized(lock) {
+    private fun seal() = synchronized(lock) {
         val admission = if (sealed) null else current?.admission
         sealed = true
-        current?.seal()
-        current.takeIf { demanded } to admission
+        Triple(current.takeIf { demanded }, admission, current?.seal())
+    }
+
+    private fun invalidate(consumer: NativeSessionPort.Events?) {
+        // NativeSession clears pending rosters before posting any follow-up UI work.
+        if (consumer != null && runCatching(consumer::failed).isFailure) {
+            Log.e("RetainedLabTest", "Retained event invalidation failed")
+        }
     }
 
     fun retire(cleanup: RetainedLabCleanup, timeoutMillis: Long = LabAttemptTimeoutMillis, stopActivity: () -> Unit) {
         check(Looper.myLooper() !== Looper.getMainLooper())
         val deadline = System.nanoTime() + MILLISECONDS.toNanos(timeoutMillis)
-        val (attempt, admission) = seal()
+        val (attempt, admission, consumer) = seal()
         val stopNeeded = attempt != null && !attempt.retired.isDone
+        cleanup.step { invalidate(consumer) }
         AutoCloseable {
             if (attempt == null) return@AutoCloseable
             var timedOut = false
@@ -112,7 +119,8 @@ internal class RetainedLabAttempts(
     }
 
     fun closeInputs(close: () -> Unit) {
-        val (attempt, admission) = seal()
+        val (attempt, admission, consumer) = seal()
+        invalidate(consumer)
         AutoCloseable { removeInputs(attempt?.retired, close) }.use { cancelAdmission(admission) }
     }
 
@@ -197,6 +205,7 @@ internal class LabAttemptPhases {
     private val end = LabPhase("Verify retained End and disposal")
     // Set under the adapter lock before the worker can claim a record.
     var admission: NativeSessionPort.Admission? = null
+    private var consumer: NativeSessionPort.Events? = null
     val retired = CompletableFuture<LabRetirement>()
     val stopped: Boolean get() = retired.isDone && end.complete
 
@@ -214,8 +223,9 @@ internal class LabAttemptPhases {
 
     fun retirementFailure(): String = if (opening.complete) end.failure() else opening.failure()
 
-    fun seal() {
+    fun seal(): NativeSessionPort.Events? {
         openState.set(OpenState.SEALED)
+        return consumer.also { consumer = null }
     }
 
     private fun cancelIfSealed(): Boolean {
@@ -224,17 +234,20 @@ internal class LabAttemptPhases {
         return true
     }
 
-    fun guard(events: NativeSessionPort.Events): NativeSessionPort.Events = object : NativeSessionPort.Events {
-        override fun connected(owner: NativeSessionPort.Owner, snapshot: org.ts6mobile.feature.LiveSessionState) {
-            if (!sealed) events.connected(owner, snapshot)
-        }
+    fun guard(events: NativeSessionPort.Events): NativeSessionPort.Events {
+        consumer = events
+        return object : NativeSessionPort.Events {
+            override fun connected(owner: NativeSessionPort.Owner, snapshot: org.ts6mobile.feature.LiveSessionState) {
+                if (!sealed) events.connected(owner, snapshot)
+            }
 
-        override fun snapshot(snapshot: org.ts6mobile.feature.LiveSessionState) {
-            if (!sealed) events.snapshot(snapshot)
-        }
+            override fun snapshot(snapshot: org.ts6mobile.feature.LiveSessionState) {
+                if (!sealed) events.snapshot(snapshot)
+            }
 
-        override fun failed() {
-            if (!sealed) events.failed()
+            override fun failed() {
+                if (!sealed) events.failed()
+            }
         }
     }
 
