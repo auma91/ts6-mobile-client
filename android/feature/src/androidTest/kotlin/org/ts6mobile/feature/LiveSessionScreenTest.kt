@@ -160,7 +160,7 @@ class LiveSessionScreenTest {
         }
 
         val path = "Courtyard \u203A Side room"
-        val placement = compose.onNodeWithContentDescription("Current channel: $path")
+        val placement = compose.onNodeWithContentDescription("Current channel: #2 $path")
         val breadcrumb = compose.onNodeWithText(path)
         placement.assertIsDisplayed()
         breadcrumb.assertIsDisplayed()
@@ -191,6 +191,36 @@ class LiveSessionScreenTest {
         assertEquals(stop.getUnclippedBoundsInRoot(), stop.getBoundsInRoot())
         stop.performClick()
         assertEquals(1, compose.runOnIdle { stops })
+    }
+
+    @Test
+    fun siblingRoomsWithIdenticalPathsHaveDistinctCurrentChannelLabels() {
+        val parent = tree.first()
+        val listener = LiveMember(1L, "Sample listener", true)
+        val first = LiveChannel(3L, parent.id, "Side room", listOf(listener))
+        val second = first.copy(id = 4L, members = emptyList())
+        val snapshot = mutableStateOf(
+            LiveSessionState(LinkPhase.Connected, listOf(parent, first, second), muted = true),
+        )
+        compose.setContent {
+            TestViewport(320.dp, 400.dp, fontScale = 2f) {
+                LiveSessionScreen(snapshot.value, {}, {})
+            }
+        }
+
+        val path = "Atrium \u203A Side room"
+        val firstPlacement = compose.onNodeWithContentDescription("Current channel: #1 $path")
+        val secondPlacement = compose.onNodeWithContentDescription("Current channel: #2 $path")
+        firstPlacement.assertIsDisplayed()
+        secondPlacement.assertDoesNotExist()
+
+        compose.runOnIdle {
+            snapshot.value = snapshot.value.copy(
+                channels = listOf(parent, first.copy(members = emptyList()), second.copy(members = listOf(listener))),
+            )
+        }
+        firstPlacement.assertDoesNotExist()
+        secondPlacement.assertIsDisplayed()
     }
 
     @Test
@@ -235,7 +265,7 @@ class LiveSessionScreenTest {
         }
         compose.onNodeWithText(lastVisitor).assertIsDisplayed()
         val secondPath = "${common.name} \u203A ${west.name} \u203A ${second.name}"
-        compose.onNodeWithContentDescription("Current channel: $firstPath").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Current channel: #1 $firstPath").assertDoesNotExist()
         assertRenderedPlacement(secondPath, "#2")
 
         val stop = compose.onNodeWithText("Stop connection").assertIsDisplayed()
@@ -247,7 +277,7 @@ class LiveSessionScreenTest {
 
     private fun assertRenderedPlacement(path: String, ordinal: String) {
         compose.onNodeWithText(path).assertIsNotDisplayed()
-        val accessiblePlacement = hasContentDescription("Current channel: $path")
+        val accessiblePlacement = hasContentDescription("Current channel: $ordinal $path")
         compose.onNode(accessiblePlacement).assertIsDisplayed()
         val textLayout = SemanticsMatcher.keyIsDefined(SemanticsActions.GetTextLayoutResult)
         val layouts = mutableListOf<TextLayoutResult>()

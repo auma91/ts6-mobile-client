@@ -233,10 +233,10 @@ private fun LiveMutedBar(
         if (!compact) Symbol(Glyph.MicOff, tint = palette.danger)
         Column(Modifier.weight(1f).padding(vertical = if (compact) 0.dp else DesignTokens.spaceUnit)) {
             if (!compact && room != null) {
-                val placement = if (duplicateOrdinal == null) room else location
+                val placement = if (duplicateOrdinal == null) room else "#$duplicateOrdinal $location"
                 Box(Modifier.clearAndSetSemantics { contentDescription = "Current channel: $placement" }) {
                     Text(
-                        if (duplicateOrdinal == null) placement else "#$duplicateOrdinal $placement",
+                        placement,
                         style = MaterialTheme.typography.titleMedium,
                         maxLines = if (duplicateOrdinal == null) 1 else 2,
                         overflow = TextOverflow.Ellipsis,
