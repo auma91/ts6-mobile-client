@@ -32,3 +32,6 @@ ts6-audio = { path = "../../crates/audio" }
 
 [dev-dependencies]
 ts6-session = { path = "../../crates/session", features = ["fixtures"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+winapi-util = "=0.1.11"
