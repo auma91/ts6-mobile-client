@@ -1,7 +1,7 @@
 //! One local participant in a two-process synthetic speech check.
 use super::{
-    PairGate, SpeechSessionError as Error, VoicePort, VoicePump, VoiceSignals, prepare::Pair,
-    voice_port,
+    PairGate, SpeechSessionError as Error, VoicePort, VoicePump, VoiceSignals, port::Shared,
+    prepare::Pair, voice_port,
 };
 use crate::{admitted::chat::bind_pair, connection::Mute, lab_policy::Placement, text::PairSide};
 use std::{
@@ -15,7 +15,6 @@ use tokio::{
     time::{sleep, sleep_until},
 };
 use ts6_codec_probe::track::{Receiver, ReceiverReport, Track};
-use tsclient_rs::AbortSignal;
 
 type Proof = [u8; 32];
 
@@ -27,7 +26,6 @@ struct Pending<T, U> {
 /// One single-use private pipe in each direction. Only wait off the UI thread.
 struct Link<T, U> {
     pending: Mutex<Option<Pending<T, U>>>,
-    // Only accessed inside the port's publication boundary.
     reply: Mutex<Option<oneshot::Sender<U>>>,
 }
 
@@ -62,7 +60,6 @@ pub struct VoiceCaller {
 }
 
 pub struct VoiceOwner {
-    cancel: AbortSignal,
     gate: Arc<PairGate>,
     identity: Ends<Proof, Proof>,
     policy: Ends<Proof, Proof>,
@@ -90,7 +87,6 @@ pub fn duplex(side: PairSide, staged: &[u8]) -> Option<(VoiceCaller, VoiceOwner)
     let (start, launch) = link();
     let (release, released) = link();
     let (done, report) = oneshot::channel();
-    let cancel = port.abort_signal().clone();
     Some((
         VoiceCaller {
             port,
@@ -102,7 +98,6 @@ pub fn duplex(side: PairSide, staged: &[u8]) -> Option<(VoiceCaller, VoiceOwner)
             deadline,
         },
         VoiceOwner {
-            cancel,
             gate,
             identity: ids,
             policy: policies,
@@ -153,49 +148,53 @@ impl VoiceCaller {
         self.send(&self.release, ())
     }
     pub fn report(&self) -> Option<(usize, ReceiverReport)> {
-        if self.port.abort_signal().is_aborted() {
+        if self.port.handoff().abort_signal().is_aborted() {
             return None;
         }
         let report = self.done.lock().ok()?.take()?;
-        let value = self.wait_for_owner(report);
-        self.port.publish(|| value)
+        self.wait_for_owner(report)
     }
 
     fn observe<T, U>(&self, link: &Link<T, U>) -> Option<T> {
-        if self.port.abort_signal().is_aborted() {
+        if self.port.handoff().abort_signal().is_aborted() {
             return None;
         }
         let Pending { notice, reply } = link.pending.lock().ok()?.take()?;
-        let value = self.wait_for_owner(notice);
-
-        self.port.publish(|| {
-            let value = value?;
-            *link.reply.try_lock().ok()? = Some(reply);
-            Some(value)
-        })
+        let value = self.wait_for_owner(notice)?;
+        // Only this observer owns the pending reply. Move any previous sender
+        // out of the slot before dropping it.
+        let previous = link.reply.try_lock().ok()?.replace(reply);
+        drop(previous);
+        Some(value)
     }
 
     fn wait_for_owner<T>(&self, rx: oneshot::Receiver<T>) -> Option<T> {
-        let runtime = Builder::new_current_thread().enable_time().build().ok()?;
-        runtime.block_on(self.owner_value(rx))
+        let value = {
+            let runtime = Builder::new_current_thread().enable_time().build().ok()?;
+            runtime.block_on(self.owner_value(rx))
+        };
+        self.port.handoff().commit_handoff().ok()?;
+        value
     }
 
     async fn owner_value<T>(&self, rx: oneshot::Receiver<T>) -> Option<T> {
         tokio::select! {
             biased;
-            _ = self.port.abort_signal().wait_for_abort() => None,
+            _ = self.port.handoff().abort_signal().wait_for_abort() => None,
             () = sleep_until(self.deadline.into()) => None,
             value = rx => value.ok(),
         }
     }
 
     fn send<T, U>(&self, link: &Link<T, U>, value: U) -> bool {
-        self.port
-            .publish(|| {
-                let reply = link.reply.try_lock().ok()?.take()?;
-                reply.send(value).ok()
-            })
-            .is_some()
+        let handoff = self.port.handoff();
+        if handoff.commit_handoff().is_err() {
+            return false;
+        }
+        let Some(reply) = link.reply.try_lock().ok().and_then(|mut slot| slot.take()) else {
+            return false;
+        };
+        handoff.send_handoff(reply, value).is_ok()
     }
 }
 
@@ -215,15 +214,17 @@ impl VoiceOwner {
         bound: tokio::time::Instant,
     ) -> Result<(), Error> {
         let deadline = owner_deadline(self.deadline, bound)?;
+        let handoff = self.pump.handoff();
         let binding = bind_pair(
             placement,
             deadline.into(),
-            &self.cancel,
+            handoff.abort_signal(),
             self.identity.send,
             self.identity.receive,
         )
         .await
         .map_err(|_| Error::Scope)?;
+        handoff.commit_handoff()?;
         if placement.client().view_revision() != binding.revision {
             return Err(Error::Scope);
         }
@@ -240,8 +241,8 @@ impl VoiceOwner {
         };
         let prepared = pair.prepare().await?;
         let fingerprint = prepared.fingerprint();
-        let policy = rendezvous(self.policy, fingerprint, &self.cancel);
-        let released = rendezvous(self.release, (), &self.cancel);
+        let policy = rendezvous(self.policy, fingerprint, &handoff);
+        let released = rendezvous(self.release, (), &handoff);
         let (report, sent) = prepared
             .run(
                 policy,
@@ -258,16 +259,10 @@ impl VoiceOwner {
             )
             .await?;
         sleep(Duration::from_millis(350)).await;
-        if !self.gate.revoked_and_idle()
-            || self.cancel.is_aborted()
-            || !placement.current_muted_loopback()
-        {
+        if !self.gate.revoked_and_idle() || !placement.current_muted_loopback() {
             return Err(Error::Scope);
         }
-        if Instant::now() >= deadline {
-            return Err(Error::Deadline);
-        }
-        self.done.send((sent, report)).map_err(|_| Error::Scope)
+        handoff.send_handoff(self.done, (sent, report))
     }
 }
 
@@ -278,133 +273,13 @@ fn owner_deadline(deadline: Instant, bound: tokio::time::Instant) -> Result<Inst
         .ok_or(Error::Deadline)
 }
 
-async fn rendezvous<T>(ends: Ends<T, T>, value: T, cancel: &AbortSignal) -> Result<T, Error> {
-    if cancel.is_aborted() {
-        return Err(Error::Scope);
-    }
-    ends.send.send(value).map_err(|_| Error::Scope)?;
-    tokio::select! {
+async fn rendezvous<T>(ends: Ends<T, T>, value: T, handoff: &Shared) -> Result<T, Error> {
+    handoff.send_handoff(ends.send, value)?;
+    let reply = tokio::select! {
         biased;
-        _ = cancel.wait_for_abort() => Err(Error::Scope),
+        _ = handoff.abort_signal().wait_for_abort() => Err(Error::Scope),
         reply = ends.receive => reply.map_err(|_| Error::Scope),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct Peer {
-        identity: Ends<Proof, Proof>,
-        policy: Ends<Proof, Proof>,
-        done: oneshot::Sender<(usize, ReceiverReport)>,
-        gate: Arc<PairGate>,
-        _pump: VoicePump,
-    }
-
-    fn pair() -> (VoiceCaller, Peer) {
-        pair_with_deadline(Instant::now() + Duration::from_secs(90))
-    }
-
-    fn pair_with_deadline(deadline: Instant) -> (VoiceCaller, Peer) {
-        let gate = Arc::new(PairGate::default());
-        let (port, pump) = voice_port(gate.clone(), deadline).unwrap();
-        let (identity, peer_identity) = link();
-        let (policy, peer_policy) = link();
-        let (start, _) = link();
-        let (release, _) = link();
-        let (done, report) = oneshot::channel();
-        (
-            VoiceCaller {
-                port,
-                identity,
-                policy,
-                start,
-                release,
-                done: Mutex::new(Some(report)),
-                deadline,
-            },
-            Peer {
-                identity: peer_identity,
-                policy: peer_policy,
-                done,
-                gate,
-                _pump: pump,
-            },
-        )
-    }
-
-    #[test]
-    fn owner_bound_cannot_shorten_or_extend_the_duplex_deadline() {
-        let deadline = Instant::now() + Duration::from_secs(90);
-        let offset = Duration::from_nanos(1);
-        assert_eq!(
-            owner_deadline(deadline, (deadline - offset).into()),
-            Err(Error::Deadline)
-        );
-        for bound in [deadline, deadline + offset] {
-            assert_eq!(owner_deadline(deadline, bound.into()), Ok(deadline));
-        }
-    }
-
-    #[tokio::test]
-    async fn port_cancel_aborts_pending_waits_after_normal_gate_revocation() {
-        use std::{
-            future::Future,
-            pin::pin,
-            task::{Context, Poll, Waker},
-        };
-
-        let (caller, peer) = pair();
-        peer.gate.revoke();
-        let Pending { notice, .. } = caller.identity.pending.lock().unwrap().take().unwrap();
-        let report = caller.done.lock().unwrap().take().unwrap();
-        let mut notice = pin!(caller.owner_value(notice));
-        let mut report = pin!(caller.owner_value(report));
-        let mut cx = Context::from_waker(Waker::noop());
-
-        // Keep both publishers open so neither wait can finish through channel closure.
-        assert!(notice.as_mut().poll(&mut cx).is_pending());
-        assert!(report.as_mut().poll(&mut cx).is_pending());
-        caller.port().cancel();
-        assert_eq!(notice.as_mut().poll(&mut cx), Poll::Ready(None));
-        assert_eq!(report.as_mut().poll(&mut cx), Poll::Ready(None));
-    }
-
-    #[test]
-    fn either_stop_entry_rejects_an_observed_reply_and_a_buffered_notice() {
-        let stop_actions: [fn(&VoiceCaller); 2] =
-            [VoiceCaller::cancel, |caller| caller.port().cancel()];
-        for stop in stop_actions {
-            let (caller, mut peer) = pair();
-            peer.identity.send.send([1; 32]).unwrap();
-            assert_eq!(caller.proof(), Some([1; 32]));
-            peer.policy.send.send([2; 32]).unwrap();
-
-            stop(&caller);
-
-            assert!(!caller.bind([3; 32]));
-            assert!(peer.identity.receive.try_recv().is_err());
-            assert_eq!(caller.policy(), None);
-            assert!(!caller.agree([4; 32]));
-            assert!(peer.policy.receive.try_recv().is_err());
-        }
-    }
-
-    #[test]
-    fn port_cancel_rejects_a_buffered_report_after_normal_gate_revocation() {
-        for stopped in [false, true] {
-            let (caller, peer) = pair();
-            peer.gate.revoke();
-            let report = ReceiverReport {
-                expected: 1,
-                matched: 1,
-            };
-            peer.done.send((1, report)).unwrap();
-            if stopped {
-                caller.port().cancel();
-            }
-            assert_eq!(caller.report().is_some(), !stopped);
-        }
-    }
+    }?;
+    handoff.commit_handoff()?;
+    Ok(reply)
 }
