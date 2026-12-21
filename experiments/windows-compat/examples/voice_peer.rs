@@ -6,7 +6,7 @@ mod lab {
         fmt,
         io::{self, Read, Write},
     };
-    use ts6_codec_probe::generated::parse_sources;
+    use ts6_codec_probe::{generated::parse_sources, track::has_paired_reference_codec};
     use windows_compat::{
         local::{Attempt, End},
         text::PairSide,
@@ -51,6 +51,10 @@ mod lab {
             }
             Ok(())
         }
+    }
+
+    fn check_codec(matches_reference: bool) -> Result<(), PeerError> {
+        matches_reference.then_some(()).ok_or("codec_flavor".into())
     }
 
     fn check_completion(
@@ -181,6 +185,7 @@ mod lab {
         }
         let mut staged = Zeroizing::new(vec![0; count]);
         io::stdin().read_exact(&mut staged).map_err(|_| "speech")?;
+        check_codec(has_paired_reference_codec())?;
         let owner = Attempt::open_speech(&input, side, &staged).ok_or("open")?;
         drop(input);
         let result = owner
@@ -192,6 +197,16 @@ mod lab {
         let admission = owner.speech_admission_code().unwrap_or(PRE_WORKER);
         check_completion(result, end, admission)?;
         reply(b"X").map_err(|code| PeerError::at(code, admission))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn codec_flavor_failure_is_static_and_pre_worker() {
+        assert!(check_codec(true).is_ok());
+        assert_eq!(
+            check_codec(false).unwrap_err().to_string(),
+            "voice_peer code=codec_flavor admission=pre_worker"
+        );
     }
 
     #[cfg(test)]
