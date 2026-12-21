@@ -31,6 +31,14 @@ use zeroize::Zeroizing;
 
 mod chat;
 mod interactive;
+#[cfg(all(
+    feature = "interactive-ffi",
+    any(
+        all(target_os = "android", target_arch = "x86_64", debug_assertions),
+        all(windows, test)
+    )
+))]
+mod interactive_ffi;
 mod retained;
 pub use interactive::RetainedChat;
 pub use retained::RetainedAttempt;
