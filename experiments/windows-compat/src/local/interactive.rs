@@ -5,7 +5,7 @@ use crate::{
     admitted::{
         chat::{
             ChatControlError, ChatReady, InteractiveChatCaller, InteractiveChatError,
-            InteractiveChatPlan, bind_pair, cancel_on_drop, run_interactive_chat,
+            InteractiveChatPlan, bind_pair, cancel_on_drop, run_interactive_chat_with_setup,
         },
         updates,
     },
@@ -26,6 +26,8 @@ type Ready = (ChatReady, InteractiveChatCaller);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(super) enum SetupEnd {
+    // Close the diagnostic without publishing a setup exit code.
+    Finished = 0,
     RosterScope = 1,
     RosterRetired = 2,
     WorkerBindFailed = 3,
@@ -264,7 +266,7 @@ impl Setup {
         if !exact || placement.client().view_revision() != revision {
             return Ok(());
         }
-        let run = run_interactive_chat(
+        let run = run_interactive_chat_with_setup(
             placement,
             handle,
             InteractiveChatPlan {
@@ -275,6 +277,7 @@ impl Setup {
             },
             Arc::clone(&cancel),
             ready,
+            || record_setup_end(retirement, SetupEnd::Finished),
         );
         tokio::pin!(run);
         tokio::select! {
@@ -298,16 +301,18 @@ async fn drive_both(
         biased;
         async {
             let result = roster.await;
-            let end = muted_end(result);
-            let reason = match result {
-                Err(native::Error::Scope | native::Error::Tree | native::Error::Roster) => {
-                    SetupEnd::RosterScope
-                }
-                _ => SetupEnd::RosterRetired,
-            };
-            record_setup_end(retirement, reason);
+            // Record a roster exit only while it can still cancel setup.
+            if !cancel.is_aborted() {
+                let reason = match result {
+                    Err(native::Error::Scope | native::Error::Tree | native::Error::Roster) => {
+                        SetupEnd::RosterScope
+                    }
+                    _ => SetupEnd::RosterRetired,
+                };
+                record_setup_end(retirement, reason);
+            }
             cancel.abort();
-            end
+            muted_end(result)
         },
         async {
             let result = chat.await;
@@ -356,6 +361,43 @@ mod tests {
         assert_eq!(retirement.get(), Some(&SetupEnd::RosterScope));
         release.send(()).unwrap();
         assert_eq!(run.await, End::UnverifiedRelease);
+    }
+
+    #[tokio::test]
+    async fn late_roster_end_preserves_the_setup_diagnostic() {
+        for finished in [false, true] {
+            let cancel = AbortSignal::new();
+            let retirement = OnceLock::new();
+            let (stop, stopped) = oneshot::channel();
+            let roster = async {
+                stopped.await.unwrap();
+                Err(native::Error::Scope)
+            };
+            let chat = async {
+                if finished {
+                    record_setup_end(Some(&retirement), SetupEnd::Finished);
+                }
+                cancel.wait_for_abort().await;
+                Ok(())
+            };
+            let mut run = pin!(drive_both(roster, chat, &cancel, Some(&retirement)));
+            tokio::select! {
+                biased;
+                _ = &mut run => panic!("finished before roster retirement"),
+                () = ready(()) => {}
+            }
+            if !finished {
+                // Cancel before the roster ends, while the chat future is pending.
+                cancel.abort();
+            }
+            stop.send(()).unwrap();
+            assert_eq!(run.await, End::Failed);
+            assert!(cancel.is_aborted());
+            assert_eq!(
+                retirement.get().copied(),
+                finished.then_some(SetupEnd::Finished),
+            );
+        }
     }
 
     #[tokio::test]
