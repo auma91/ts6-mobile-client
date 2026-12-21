@@ -43,7 +43,7 @@ internal class RetainedLabAttempts(
 
     private fun seal(): LabAttemptPhases? = synchronized(lock) {
         sealed = true
-        current.takeIf { demanded }
+        current?.takeIf { demanded }?.also { it.seal() }
     }
 
     fun retire(cleanup: RetainedLabCleanup, timeoutMillis: Long = LabAttemptTimeoutMillis, stopActivity: () -> Unit) {
@@ -142,6 +142,7 @@ internal class RetainedLabCleanup {
 }
 
 internal class LabAttemptPhases {
+    private val mayOpen = java.util.concurrent.atomic.AtomicBoolean(true)
     private val opening = LabPhase("Open retained attempt")
     private val firstUpdate = LabPhase("Receive first retained update")
     private val stop = LabPhase("Request retained Stop")
@@ -163,8 +164,19 @@ internal class LabAttemptPhases {
 
     fun retirementFailure(): String = if (opening.complete) end.failure() else opening.failure()
 
+    fun seal() {
+        mayOpen.set(false)
+    }
+
     fun takeRecord(read: () -> ByteArray?): ByteArray? = try {
-        opening.call(read).also { if (it == null) retired.complete(LabRetirement.VERIFIED) }
+        val record = if (mayOpen.get()) opening.call(read) else null
+        if (record == null || !mayOpen.get()) {
+            record?.fill(0)
+            retired.complete(LabRetirement.VERIFIED)
+            null
+        } else {
+            record
+        }
     } catch (failure: Throwable) {
         retired.complete(LabRetirement.VERIFIED)
         throw failure
@@ -172,7 +184,7 @@ internal class LabAttemptPhases {
 
     fun newInput(allocate: () -> RetainedAdmission.Input?): RetainedAdmission.Input? {
         val input = try {
-            opening.call(allocate)
+            if (mayOpen.get()) opening.call(allocate) else null
         } catch (failure: Throwable) {
             // Allocation happens before any native open can acquire an owner.
             retired.complete(LabRetirement.VERIFIED)
@@ -187,11 +199,16 @@ internal class LabAttemptPhases {
             private var uncertainOpen = false
             private var inputDisposed = false
 
-            override fun appendByte(index: Int, value: Byte) = opening.call { input.appendByte(index, value) }
+            override fun appendByte(index: Int, value: Byte) = mayOpen.get() &&
+                opening.call { input.appendByte(index, value) }
 
             override fun openRetained(): RetainedAdmission.Handle? {
-                uncertainOpen = true
-                val handle = opening.call(input::openRetained)
+                val handle = opening.call {
+                    // Claim the open before entering the binding without holding a lock across it.
+                    if (!mayOpen.compareAndSet(true, false)) return@call null
+                    uncertainOpen = true
+                    input.openRetained()
+                }
                 if (handle == null) {
                     uncertainOpen = false
                     return null

@@ -4,6 +4,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeUnit.MILLISECONDS
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -32,23 +33,57 @@ class RetainedLabRetirementTest {
     }
 
     @Test
-    fun blockedStopTimesOutAndSealsInFlightDemand() {
-        val reading = CountDownLatch(1)
-        val finishRead = CountDownLatch(1)
+    fun blockedStopSealsRecordStillInClaim() {
+        assertBlockedStopSealsDemand(pauseDuringRead = true)
+    }
+
+    @Test
+    fun blockedStopSealsRecordAlreadyTransferredToInput() {
+        assertBlockedStopSealsDemand(pauseDuringRead = false)
+    }
+
+    private fun assertBlockedStopSealsDemand(pauseDuringRead: Boolean) {
+        val record = byteArrayOf(7)
+        val demands = AtomicInteger()
+        val claiming = CountDownLatch(1)
+        val finishClaim = CountDownLatch(1)
+        val allocated = CountDownLatch(1)
+        val nativeOpen = CountDownLatch(1)
+        val disposed = CountDownLatch(1)
         val stopping = CountDownLatch(1)
         val finishStop = CountDownLatch(1)
         val stopped = CountDownLatch(1)
         val inputsClosed = CountDownLatch(1)
+        fun pauseClaim() {
+            claiming.countDown()
+            check(finishClaim.await(JourneyTimeoutMillis, MILLISECONDS))
+        }
         val attempts = RetainedLabAttempts({
-            reading.countDown()
-            check(finishRead.await(JourneyTimeoutMillis, MILLISECONDS))
-            null
-        }) { error("Unexpected input allocation") }
+            demands.incrementAndGet()
+            if (pauseDuringRead) pauseClaim()
+            record
+        }) {
+            allocated.countDown()
+            object : RetainedAdmission.Input {
+                override fun appendByte(index: Int, value: Byte): Boolean {
+                    check(index == 0 && value == 7.toByte())
+                    pauseClaim()
+                    return true
+                }
+
+                override fun openRetained(): RetainedAdmission.Handle? {
+                    nativeOpen.countDown()
+                    return null
+                }
+
+                override fun destroy() = disposed.countDown()
+            }
+        }
         val phase = attempts.next()
         val admission = attempts.adapter.port.connectMuted(IgnoreEvents)
         val cleanup = RetainedLabCleanup()
         try {
-            assertTrue(reading.await(JourneyTimeoutMillis, MILLISECONDS))
+            assertTrue(claiming.await(JourneyTimeoutMillis, MILLISECONDS))
             assertThrows(IllegalStateException::class.java) { attempts.next() }
             val timeout = assertThrows(AssertionError::class.java) {
                 attempts.retire(cleanup, timeoutMillis = 0) {
@@ -65,17 +100,28 @@ class RetainedLabRetirementTest {
             assertNull(attempts.adapter.openMuted())
             attempts.closeInputs(inputsClosed::countDown)
             assertEquals(1L, inputsClosed.count)
+
+            finishClaim.countDown()
+            assertEquals(LabRetirement.VERIFIED, cleanup.awaitUntil(phase.retired, journeyDeadline()))
+            assertTrue(inputsClosed.await(JourneyTimeoutMillis, MILLISECONDS))
+            assertEquals(0, record.single().toInt())
+            assertEquals(pauseDuringRead, allocated.count > 0L)
+            assertEquals(pauseDuringRead, disposed.count > 0L)
+            assertEquals(1L, nativeOpen.count)
+            assertNull(attempts.adapter.openMuted())
+            assertEquals(1, demands.get())
         } finally {
+            finishClaim.countDown()
             finishStop.countDown()
-            finishRead.countDown()
         }
         assertTrue(stopped.await(JourneyTimeoutMillis, MILLISECONDS))
-        assertEquals(LabRetirement.VERIFIED, cleanup.awaitUntil(phase.retired, journeyDeadline()))
-        assertTrue(inputsClosed.await(JourneyTimeoutMillis, MILLISECONDS))
+    }
 
+    @Test
+    fun unclaimedAttemptCannotStartAfterSeal() {
         val unclaimed = RetainedLabAttempts({ error("Unexpected record read") }) { error("Unexpected allocation") }
         unclaimed.next()
-        unclaimed.retire(cleanup) { error("Unexpected lifecycle Stop") }
+        unclaimed.retire(RetainedLabCleanup()) { error("Unexpected lifecycle Stop") }
         assertNull(unclaimed.adapter.openMuted())
     }
 
