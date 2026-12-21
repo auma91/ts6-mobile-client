@@ -42,6 +42,7 @@ internal class InteractiveChannelChat private constructor(
     currentSession: () -> LiveChatSession?,
     private val ownerScope: LiveChatScope,
     sendEnabled: Boolean,
+    initialSendAccess: TextAccess,
     private val serialWorker: Executor,
     private val ui: Executor,
     private val onConversationChanged: (LiveChatConversation?) -> Unit,
@@ -96,13 +97,13 @@ internal class InteractiveChannelChat private constructor(
     private var activeOwner: VerifiedInteractiveOwner? = owner
     private var currentSessionLookup: (() -> LiveChatSession?)? = currentSession
     private var nextRequestId = if (sendEnabled) LiveChatRequestId(1) else null
-    private var sendDenied = false
+    private var sendDenied = initialSendAccess != TextAccess.Allowed
     private var sendAccessRevision = 0L
     // Apply worker observations immediately and publish them on the UI thread.
     private var sendAccessChanged = false
     private var projection: LiveChatConversation? = LiveChatConversation(
         scope, owner.channelName, owner.localName, owner.remoteName,
-        requestId = nextRequestId,
+        requestId = nextRequestId.takeUnless { sendDenied },
         session = session,
     )
     private var pendingRead: Work.Read? = null
@@ -495,10 +496,11 @@ internal class InteractiveChannelChat private constructor(
             if (ownerScope.channel != selectedChannel || !currentSession.matchesSession(session)) return null
             val destination = owner.readableDestination(ownerScope, session) ?: return null
             if (!currentSession.matchesSession(session)) return null
-            val canSend = sendEnabled && owner is VerifiedInteractiveSender && destination.sendAccess == TextAccess.Allowed
+            val sendCapable = sendEnabled && owner is VerifiedInteractiveSender
             val scope = LiveChatScope(LiveChatEpoch(epochs.updateAndGet { Math.addExact(it, 1L) }), selectedChannel)
             return InteractiveChannelChat(
-                scope, session, owner, currentSession, ownerScope, canSend, serialWorker, ui, onConversationChanged,
+                scope, session, owner, currentSession, ownerScope, sendCapable, destination.sendAccess,
+                serialWorker, ui, onConversationChanged,
             )
         }
     }

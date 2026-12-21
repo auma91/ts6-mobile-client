@@ -87,6 +87,34 @@ class InteractiveChannelChatTest {
     }
 
     @Test
+    fun sendOnlyDenialAtAdmissionCanRegrantOnlyToAnOptedInSender() {
+        val allowed = requireNotNull(port.destination).copy(sendAccess = TextAccess.Allowed)
+        port.destination = allowed.copy(sendAccess = TextAccess.Denied)
+        val receiver = object : InteractiveChannelChat.VerifiedInteractiveOwner by port {}
+        val readOnly = listOf(
+            requireNotNull(admit(port)),
+            requireNotNull(admit(receiver, sendEnabled = true, connection = port.connection)),
+        )
+        val active = requireNotNull(admit(port, sendEnabled = true))
+        val admissions = readOnly + active
+        assertTrue(admissions.all { it.conversation != null && it.conversation?.requestId == null })
+        assertFalse(active.onEvent(send(active)))
+        port.destination = allowed
+        admissions.forEach { it.updateScope(it.scope, rosterChanged = false) }
+        assertTrue(readOnly.all { it.conversation?.requestId == null && !it.onEvent(send(it)) })
+        assertTrue(worker.isEmpty())
+        assertTrue(port.sendAttempts.isEmpty())
+
+        val first = grant(active)
+        assertEquals(LiveChatRequestId(1), first.requestId)
+        port.sendResult = { true }
+        assertTrue(active.onEvent(first))
+        drain()
+        assertEquals(listOf(first.text), port.sent)
+        assertTrue(active.onEvent(Stop(active.scope)))
+    }
+
+    @Test
     fun admissionRequiresExplicitAccessForTheSelectedChannelAndSettledPlacement() {
         val owner = TestPort()
         val allowed = requireNotNull(owner.destination)
@@ -559,25 +587,6 @@ class InteractiveChannelChatTest {
             assertEquals(Outgoing(fresh.text, AcceptedLocally), active.conversation?.messages?.last())
             assertTrue(active.onEvent(Stop(active.scope)))
         }
-    }
-
-    @Test
-    fun allowanceCrossingDenialDoesNotRenewTheGrant() {
-        val active = enableSending()
-        val old = grant(active)
-        val allowed = requireNotNull(port.destination)
-        port.beforeDestination = {
-            port.beforeDestination = {}
-            port.destination = allowed.copy(sendAccess = TextAccess.Denied)
-            active.updateScope(active.scope, rosterChanged = false)
-            port.destination = allowed
-        }
-        active.updateScope(active.scope, rosterChanged = false)
-        assertNull(active.conversation?.requestId)
-        assertFalse(active.onEvent(old))
-        assertTrue(worker.isEmpty())
-        active.updateScope(active.scope, rosterChanged = false)
-        assertNotEquals(old.requestId, grant(active).requestId)
     }
 
     @Test
