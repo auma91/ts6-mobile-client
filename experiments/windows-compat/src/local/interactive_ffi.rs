@@ -1,0 +1,476 @@
+//! Private Android binding for the retained interactive lab owner.
+
+#[cfg(target_os = "android")]
+use super::RetainedAttempt;
+use super::{LocalInput, LocalProfile, LocalRoute, RetainedChat};
+use crate::{
+    admitted::chat::{InteractiveChatCaller, InteractiveChatError, InteractiveSendOutcome},
+    text::SendError,
+};
+use std::{
+    mem,
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
+};
+use tokio::runtime::{Builder, Handle, Runtime};
+use tsclient_rs::AbortSignal;
+use zeroize::Zeroizing;
+
+const FRAME: &str = "retained-native-chat-v1\n";
+
+impl LocalInput {
+    fn consume_interactive_profile(&self) -> Option<LocalProfile> {
+        let input = self.bytes.lock().ok()?.take()?;
+        if input.len() != self.length {
+            return None;
+        }
+        LocalProfile::parse_framed(LocalRoute::FFI, FRAME, &input)
+    }
+}
+
+#[cfg(target_os = "android")]
+#[uniffi::export]
+impl LocalInput {
+    /// Consumes the private record even on rejection.
+    pub fn open_retained_interactive(&self) -> Option<Arc<RetainedInteractiveAttempt>> {
+        let profile = self.consume_interactive_profile()?;
+        let (retained, chat) = RetainedAttempt::open_interactive_on(LocalRoute::FFI, profile)?;
+        Some(Arc::new(RetainedInteractiveAttempt {
+            retained: Arc::new(retained),
+            chat: ChatCalls::new(chat),
+        }))
+    }
+}
+
+/// Only Empty permits another poll. Unavailable must retire this chat.
+#[cfg_attr(target_os = "android", derive(uniffi::Enum))]
+#[derive(PartialEq, Eq)]
+pub enum ChannelReadOutcome {
+    Message { text: String },
+    Empty,
+    Unavailable,
+}
+
+#[cfg_attr(target_os = "android", derive(uniffi::Enum))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelSendOutcome {
+    /// Correlated server acceptance.
+    Accepted,
+    /// Correlated server refusal.
+    Denied,
+    /// Dispatch may have occurred. Retire the caller.
+    Uncertain,
+    /// The call ended before SDK dispatch.
+    Unavailable,
+}
+
+#[cfg(target_os = "android")]
+#[derive(uniffi::Object)]
+pub struct RetainedInteractiveAttempt {
+    retained: Arc<RetainedAttempt>,
+    chat: ChatCalls,
+}
+
+#[cfg(target_os = "android")]
+#[uniffi::export]
+impl RetainedInteractiveAttempt {
+    pub fn retained_attempt(&self) -> Arc<RetainedAttempt> {
+        Arc::clone(&self.retained)
+    }
+
+    /// Blocking foreign worker only. Relay the proof through the private parent.
+    pub fn await_pair_proof(&self) -> Option<Vec<u8>> {
+        self.chat.await_pair_proof()
+    }
+
+    pub fn bind_pair_proof(&self, proof: Vec<u8>) -> bool {
+        self.chat.bind_pair_proof(proof)
+    }
+
+    /// Blocking foreign worker only. Read display data through the retained roster.
+    pub fn await_chat_ready(&self) -> bool {
+        self.chat.await_chat_ready()
+    }
+
+    /// Display only for this attempt and matching retained roster revision.
+    pub fn current_chat_revision(&self) -> Option<u64> {
+        self.chat.current_chat_revision()
+    }
+
+    /// Submit once on a foreign worker. Await the correlated server outcome.
+    pub fn send_channel(&self, text: String) -> ChannelSendOutcome {
+        self.chat.send_channel(text)
+    }
+
+    /// Poll once on a foreign worker for one verified peer message.
+    pub fn take_channel(&self) -> ChannelReadOutcome {
+        self.chat.take_channel()
+    }
+
+    pub fn revoke_chat(&self) {
+        self.chat.revoke_chat();
+    }
+}
+
+enum SetupStage {
+    ReadProof,
+    BindPeer,
+    WaitReady,
+}
+
+enum State {
+    Setup(RetainedChat, SetupStage),
+    Live(InteractiveChatCaller),
+    Closed,
+}
+
+struct ChatCalls {
+    state: Mutex<State>,
+    admission: OnceLock<(u64, tokio::time::Instant)>,
+    cancel: Arc<AbortSignal>,
+    #[cfg(test)]
+    proof_waiting: Option<std::sync::mpsc::SyncSender<()>>,
+}
+
+impl ChatCalls {
+    fn new(chat: RetainedChat) -> Self {
+        Self {
+            admission: OnceLock::new(),
+            cancel: chat.stop_signal(),
+            state: Mutex::new(State::Setup(chat, SetupStage::ReadProof)),
+            #[cfg(test)]
+            proof_waiting: None,
+        }
+    }
+
+    fn active_state(&self) -> Option<MutexGuard<'_, State>> {
+        // Only chat operations take this lock. Stop and revoke use the shared
+        // signal directly, and overlapping chat calls never wait for the lock.
+        let state = self.state.try_lock().ok()?;
+        (!self.cancel.is_aborted()).then_some(state)
+    }
+
+    fn await_pair_proof(&self) -> Option<Vec<u8>> {
+        let runtime = caller_runtime()?;
+        let mut state = self.active_state()?;
+        let State::Setup(chat, stage @ SetupStage::ReadProof) = &mut *state else {
+            return None;
+        };
+        let proof = chat.await_pair_proof();
+        #[cfg(test)]
+        let proof = async {
+            tokio::pin!(proof);
+            if let Some(waiting) = &self.proof_waiting {
+                tokio::select! {
+                    biased;
+                    result = &mut proof => return result,
+                    () = std::future::ready(()) => waiting.try_send(()).unwrap(),
+                }
+            }
+            proof.await
+        };
+        let proof = runtime.block_on(proof);
+        match proof {
+            Ok(proof) if !self.cancel.is_aborted() => {
+                *stage = SetupStage::BindPeer;
+                Some(proof.to_vec())
+            }
+            _ => {
+                *state = State::Closed;
+                None
+            }
+        }
+    }
+
+    fn bind_pair_proof(&self, proof: Vec<u8>) -> bool {
+        let proof = Zeroizing::new(proof);
+        let Ok(digest) = proof.as_slice().try_into() else {
+            self.revoke_chat();
+            return false;
+        };
+        let Some(mut state) = self.active_state() else {
+            return false;
+        };
+        let State::Setup(chat, stage @ SetupStage::BindPeer) = &mut *state else {
+            return false;
+        };
+        if chat.supply_peer(digest).is_err() || self.cancel.is_aborted() {
+            *state = State::Closed;
+            return false;
+        }
+        *stage = SetupStage::WaitReady;
+        true
+    }
+
+    fn await_chat_ready(&self) -> bool {
+        let Some(runtime) = caller_runtime() else {
+            return false;
+        };
+        let Some(mut state) = self.active_state() else {
+            return false;
+        };
+        if !matches!(*state, State::Setup(_, SetupStage::WaitReady)) {
+            return false;
+        }
+        let State::Setup(chat, _) = mem::replace(&mut *state, State::Closed) else {
+            unreachable!("checked setup stage");
+        };
+        match runtime.block_on(chat.await_ready()) {
+            Ok(caller) if !self.cancel.is_aborted() => {
+                if self.admission.set(caller.admission()).is_err() {
+                    return false;
+                }
+                *state = State::Live(caller);
+                self.current_chat_revision().is_some()
+            }
+            _ => false,
+        }
+    }
+
+    fn current_chat_revision(&self) -> Option<u64> {
+        let &(revision, deadline) = self.admission.get()?;
+        (tokio::time::Instant::now() < deadline && !self.cancel.is_aborted()).then_some(revision)
+    }
+
+    fn send_channel(&self, text: String) -> ChannelSendOutcome {
+        let text = Zeroizing::new(text);
+        let Some(runtime) = caller_runtime() else {
+            return ChannelSendOutcome::Unavailable;
+        };
+        let Some(mut state) = self.active_state() else {
+            return ChannelSendOutcome::Unavailable;
+        };
+        let State::Live(caller) = &mut *state else {
+            return ChannelSendOutcome::Unavailable;
+        };
+        let result = runtime.block_on(caller.send(text.as_str()));
+        let active = !self.cancel.is_aborted();
+        let outcome = send_outcome(result, active);
+        if !active || outcome == ChannelSendOutcome::Uncertain {
+            self.cancel.abort();
+            *state = State::Closed;
+        }
+        outcome
+    }
+
+    fn take_channel(&self) -> ChannelReadOutcome {
+        let Some(runtime) = caller_runtime() else {
+            return ChannelReadOutcome::Unavailable;
+        };
+        let Some(mut state) = self.active_state() else {
+            return ChannelReadOutcome::Unavailable;
+        };
+        let State::Live(caller) = &mut *state else {
+            return ChannelReadOutcome::Unavailable;
+        };
+        let result = runtime.block_on(caller.take());
+        let outcome = read_outcome(result, !self.cancel.is_aborted());
+        if outcome == ChannelReadOutcome::Unavailable {
+            self.cancel.abort();
+            *state = State::Closed;
+        }
+        outcome
+    }
+
+    fn revoke_chat(&self) {
+        self.cancel.abort();
+        if let Ok(mut state) = self.state.try_lock() {
+            *state = State::Closed;
+        }
+    }
+}
+
+impl Drop for ChatCalls {
+    fn drop(&mut self) {
+        self.cancel.abort();
+    }
+}
+
+fn caller_runtime() -> Option<Runtime> {
+    if Handle::try_current().is_ok() {
+        return None;
+    }
+    // Poll the Rust caller on this foreign thread. The SDK runs on its owner.
+    Builder::new_current_thread().build().ok()
+}
+
+fn read_outcome(
+    result: Result<Option<Zeroizing<String>>, InteractiveChatError>,
+    active: bool,
+) -> ChannelReadOutcome {
+    match result {
+        Ok(Some(mut text)) if active => ChannelReadOutcome::Message {
+            text: mem::take(&mut *text),
+        },
+        Ok(None) if active => ChannelReadOutcome::Empty,
+        _ => ChannelReadOutcome::Unavailable,
+    }
+}
+
+fn send_outcome(
+    result: Result<InteractiveSendOutcome, InteractiveChatError>,
+    active: bool,
+) -> ChannelSendOutcome {
+    match result {
+        Ok(InteractiveSendOutcome::Accepted) if active => ChannelSendOutcome::Accepted,
+        Ok(InteractiveSendOutcome::Denied) if active => ChannelSendOutcome::Denied,
+        Err(
+            InteractiveChatError::Send(
+                SendError::InvalidPayload | SendError::SendUsed | SendError::Stopped(_),
+            )
+            | InteractiveChatError::Busy,
+        ) => ChannelSendOutcome::Unavailable,
+        _ => ChannelSendOutcome::Uncertain,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        admitted::updates,
+        local::{interactive, new_local_input},
+    };
+    use std::{sync::mpsc, thread, time::Duration};
+
+    fn record(route: LocalRoute, frame: &str) -> Arc<LocalInput> {
+        let bytes = format!("{}{frame}synthetic\n1\n9987\nfixture", route.header());
+        let input = new_local_input(bytes.len() as i32).unwrap();
+        for (index, byte) in bytes.bytes().enumerate() {
+            assert!(input.append_byte(index as i32, byte as i8));
+        }
+        input
+    }
+
+    #[test]
+    fn only_the_interactive_frame_is_accepted_and_all_inputs_are_consumed_once() {
+        let input = record(LocalRoute::FFI, FRAME);
+        let profile = input.consume_interactive_profile().unwrap();
+        assert_eq!(profile.room.get(), 1);
+        assert_eq!(profile.port.get(), 9987);
+        assert!(input.consume_interactive_profile().is_none());
+
+        for frame in ["muted-native-owner-v1\n", "paired-native-chat-v1\n"] {
+            let input = record(LocalRoute::FFI, frame);
+            assert!(input.consume_interactive_profile().is_none());
+            assert!(input.consume_profile().is_none());
+        }
+        let route = if LocalRoute::FFI == LocalRoute::Loopback {
+            LocalRoute::EmulatorHost
+        } else {
+            LocalRoute::Loopback
+        };
+        let input = record(route, FRAME);
+        assert!(input.consume_interactive_profile().is_none());
+        assert!(input.bytes.lock().unwrap().is_none());
+
+        let partial = new_local_input(2).unwrap();
+        assert!(partial.append_byte(0, b'l' as i8));
+        assert!(partial.consume_interactive_profile().is_none());
+        assert!(!partial.append_byte(1, b'o' as i8));
+    }
+
+    #[test]
+    fn rejects_out_of_order_calls_and_revokes_on_malformed_proof() {
+        let (reader, roster) = updates::channel();
+        let (chat, _owner) = interactive::channel(roster, reader.stop_handle());
+        let calls = ChatCalls::new(chat);
+        assert!(!calls.await_chat_ready());
+        assert!(!calls.bind_pair_proof(vec![1; 32]));
+        assert_eq!(
+            calls.send_channel("synthetic".into()),
+            ChannelSendOutcome::Unavailable
+        );
+        assert!(calls.take_channel() == ChannelReadOutcome::Unavailable);
+        assert!(!calls.cancel.is_aborted());
+        assert!(!calls.bind_pair_proof(vec![1]));
+        assert!(calls.cancel.is_aborted());
+        assert!(calls.await_pair_proof().is_none());
+    }
+
+    #[test]
+    fn display_revision_retires_even_while_a_call_holds_the_worker_lock() {
+        for expired in [false, true] {
+            let (reader, roster) = updates::channel();
+            let (chat, _owner) = interactive::channel(roster, reader.stop_handle());
+            let calls = ChatCalls::new(chat);
+            assert_eq!(calls.current_chat_revision(), None);
+            let deadline = tokio::time::Instant::now()
+                + if expired {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(30)
+                };
+            calls.admission.set((17, deadline)).unwrap();
+            let _blocked = calls.state.lock().unwrap();
+            assert_eq!(calls.current_chat_revision(), (!expired).then_some(17));
+            calls.revoke_chat();
+            assert_eq!(calls.current_chat_revision(), None);
+        }
+    }
+
+    #[test]
+    fn revoke_wakes_a_proof_wait_without_taking_its_lock() {
+        let (reader, roster) = updates::channel();
+        let (chat, _owner) = interactive::channel(roster, reader.stop_handle());
+        // Observing the lock with try_lock can itself reject a nonblocking call.
+        let (started, waiting) = mpsc::sync_channel(1);
+        let mut calls = ChatCalls::new(chat);
+        calls.proof_waiting = Some(started);
+        let calls = Arc::new(calls);
+        let (send, result) = mpsc::channel();
+        let waiter = thread::spawn({
+            let calls = Arc::clone(&calls);
+            move || send.send(calls.await_pair_proof()).unwrap()
+        });
+
+        let limit = Duration::from_secs(2);
+        waiting
+            .recv_timeout(limit)
+            .expect("proof wait did not start");
+        calls.revoke_chat();
+        assert!(result.recv_timeout(limit).unwrap().is_none());
+        waiter.join().unwrap();
+        assert!(matches!(*calls.state.lock().unwrap(), State::Closed));
+    }
+
+    #[test]
+    fn an_empty_inbox_is_distinct_from_lost_read_authority() {
+        use ChannelReadOutcome::{Empty, Message, Unavailable};
+        let received = || Ok(Some(Zeroizing::new(String::from("synthetic"))));
+        assert!(
+            read_outcome(received(), true)
+                == Message {
+                    text: "synthetic".into()
+                }
+        );
+        assert!(read_outcome(Ok(None), true) == Empty);
+        assert!(read_outcome(Ok(None), false) == Unavailable);
+        assert!(read_outcome(received(), false) == Unavailable);
+        assert!(read_outcome(Err(InteractiveChatError::Closed), true) == Unavailable);
+    }
+
+    #[test]
+    fn uncertain_or_stale_outcomes_do_not_become_denials() {
+        for (receipt, outcome) in [
+            (
+                InteractiveSendOutcome::Accepted,
+                ChannelSendOutcome::Accepted,
+            ),
+            (InteractiveSendOutcome::Denied, ChannelSendOutcome::Denied),
+            (
+                InteractiveSendOutcome::Uncertain,
+                ChannelSendOutcome::Uncertain,
+            ),
+        ] {
+            assert_eq!(send_outcome(Ok(receipt), true), outcome);
+            assert_eq!(
+                send_outcome(Ok(receipt), false),
+                ChannelSendOutcome::Uncertain
+            );
+        }
+        assert_eq!(
+            send_outcome(Err(InteractiveChatError::Closed), false),
+            ChannelSendOutcome::Uncertain
+        );
+    }
+}

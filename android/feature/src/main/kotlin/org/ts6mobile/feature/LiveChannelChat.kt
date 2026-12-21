@@ -31,10 +31,14 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,8 +87,12 @@ fun LiveChannelChat(
                     conversation = admitted.conversation,
                     confirmedMuted = state.confirmedMuted,
                     requestId = requestId,
-                    stop = { onEvent(LiveChannelChatEvent.Stop(scope)) },
-                    send = { text ->
+                    stop = { dismissKeyboard ->
+                        dismissKeyboard()
+                        onEvent(LiveChannelChatEvent.Stop(scope))
+                    },
+                    send = { text, dismissKeyboard ->
+                        dismissKeyboard()
                         if (requestId != null && admitted.availableRequestId(submittedEpoch) == requestId) {
                             submittedEpoch = scope.epoch
                             onEvent(LiveChannelChatEvent.Send(scope, requestId, text))
@@ -96,13 +104,219 @@ fun LiveChannelChat(
     }
 }
 
+class LiveChatTextSnapshot(
+    val admittedScope: LiveChatScope?,
+    val conversation: LiveChatConversation?,
+    val textDestination: LiveChatTextDestination?,
+)
+
+/**
+ * Shows the owner's interactive projection. Pass null for [session] on disconnect and use a
+ * fresh identity on reconnect. [currentSession] reads the owner directly, including between
+ * compositions. [currentText] reads the owner's latest text snapshot the same way, using the
+ * exact conversation instance from the owner. Each consumer must compare the supplied issuer
+ * with the current session by reference before acting. [onSend] returns true when the owner queues
+ * the request. Publish an updated projection when the outcome changes. [onStop] stops the connection
+ * independently of text admission. [recoverFailedDraft] is nonblocking and returns the exact
+ * submitted text for the current admission's last definitely failed queued request.
+ */
+@Composable
+fun InteractiveChannelChat(
+    conversation: LiveChatConversation?,
+    admittedScope: LiveChatScope?,
+    session: LiveChatSession?,
+    currentSession: () -> LiveChatSession?,
+    currentText: () -> LiveChatTextSnapshot,
+    textDestination: LiveChatTextDestination?,
+    activeCall: LiveChatCall?,
+    onSend: (LiveChatSession, LiveChannelChatEvent.Send) -> Boolean,
+    onStop: (LiveChatSession) -> Unit,
+    recoverFailedDraft: (LiveChatSession, LiveChatScope, LiveChatRequestId) -> String?,
+    modifier: Modifier = Modifier,
+    dark: Boolean = isSystemInDarkTheme(),
+) {
+    val chat = rememberInteractiveChat(
+        conversation, admittedScope, session, currentSession, currentText, textDestination, onSend, onStop, recoverFailedDraft,
+    ) ?: return
+    ClientTheme(dark) {
+        Surface(modifier, color = LocalPalette.current.canvas, contentColor = LocalPalette.current.ink) {
+            key(session, chat.scope) {
+                ChannelChatLayout(
+                    conversation = chat.conversation,
+                    confirmedMuted = activeCall?.confirmedMuted == true,
+                    requestId = chat.requestId,
+                    stop = chat.stop,
+                    send = { _, dismissKeyboard -> chat.send(dismissKeyboard) },
+                    blockedMessage = chat.blockedMessage,
+                    draft = chat.draft,
+                    editDraft = chat.editDraft,
+                )
+            }
+        }
+    }
+}
+
+internal class InteractiveChatPresentation(
+    val scope: LiveChatScope?,
+    val conversation: LiveChatConversation?,
+    val requestId: LiveChatRequestId?,
+    val stop: ((dismissKeyboard: () -> Unit) -> Unit)?,
+    val send: (dismissKeyboard: () -> Unit) -> Unit,
+    val blockedMessage: String?,
+    val draft: String,
+    val editDraft: (String) -> Unit,
+)
+
+@Composable
+internal fun rememberInteractiveChat(
+    conversation: LiveChatConversation?,
+    admittedScope: LiveChatScope?,
+    session: LiveChatSession?,
+    currentSession: () -> LiveChatSession?,
+    currentText: () -> LiveChatTextSnapshot,
+    textDestination: LiveChatTextDestination?,
+    onSend: (LiveChatSession, LiveChannelChatEvent.Send) -> Boolean,
+    onStop: (LiveChatSession) -> Unit,
+    recoverFailedDraft: (LiveChatSession, LiveChatScope, LiveChatRequestId) -> String?,
+): InteractiveChatPresentation? {
+    // Admission epochs advance within a session. Keep the newest grant fence even during gaps.
+    var latest by remember { mutableStateOf<InteractiveChatGrants?>(null) }
+    val trustedSession = session ?: return null
+    val memory = remember(trustedSession) { InteractiveChatMemory(trustedSession) }
+    DisposableEffect(memory) {
+        onDispose { memory.drafts.clear() }
+    }
+    val previous = latest?.takeIf { it.session === trustedSession }
+    val scope = admittedScope?.takeIf {
+        previous == null || it == previous.scope || it.epoch.value > previous.scope.epoch.value
+    }
+    val grants = if (scope != null) {
+        remember(trustedSession, scope) {
+            previous?.takeIf { it.scope == scope } ?: InteractiveChatGrants(trustedSession, scope)
+        }
+    } else null
+
+    val destination = textDestination?.takeIf { it.session === trustedSession && scope == admittedScope }
+    val readSession by rememberUpdatedState(currentSession)
+    val readText by rememberUpdatedState(currentText)
+    val dispatchSend by rememberUpdatedState(onSend)
+    val dispatchStop by rememberUpdatedState(onStop)
+    fun issuerIsCurrent() = readSession() === trustedSession
+
+    val access = if (memory.stopped) null else destination?.project(scope, conversation)
+    val requestId = access?.sendGrant?.takeIf { grants?.canSend(it) == true }
+    SideEffect {
+        if (grants != null) {
+            latest = grants
+            val offered = access?.offeredRequest
+            if (offered != null && offered.value > grants.latestObserved) {
+                grants.latestObserved = offered.value
+            }
+        }
+        if (!memory.stopped && scope != null && destination?.matches(scope) == true && issuerIsCurrent()) {
+            memory.drafts.recoverFailed(trustedSession, scope) { failedScope, failedRequest ->
+                recoverFailedDraft(trustedSession, failedScope, failedRequest).takeIf { issuerIsCurrent() }
+            }
+        }
+    }
+
+    val admission = rememberChatAction(memory, scope)
+    val editor = rememberChatAction(admission, requestId)
+
+    fun sendIsCurrent(request: LiveChatRequestId): Boolean {
+        val current = readText()
+        return current.admittedScope == scope && current.textDestination == destination &&
+            current.conversation === conversation && current.conversation?.requestId == request &&
+            issuerIsCurrent() && editor.active && !memory.stopped && grants?.canSend(request) == true
+    }
+
+    val blockedMessage = if (!memory.stopped && destination?.actualSettledChannel != null) {
+        when (destination.sendAccess) {
+            LiveChatTextAccess.MembershipRequired -> "To send here, you need to choose to switch to this room on the server."
+            LiveChatTextAccess.Denied -> "You don't have permission to send messages to this channel."
+            else -> null
+        }
+    } else null
+    return InteractiveChatPresentation(
+        scope = scope,
+        conversation = access?.disclosed,
+        requestId = requestId,
+        stop = { dismissKeyboard ->
+            if (admission.active && !memory.stopped && issuerIsCurrent()) {
+                memory.stopped = true
+                memory.drafts.clear()
+                dismissKeyboard()
+                if (issuerIsCurrent()) dispatchStop(trustedSession)
+            }
+        },
+        send = send@{ dismissKeyboard ->
+            if (!editor.active || memory.stopped || memory.sending) return@send
+            if (scope == null || requestId == null || grants == null) return@send
+            // Dismissing the keyboard can reenter Send or change the owner's admission.
+            memory.sending = true
+            try {
+                if (!sendIsCurrent(requestId)) return@send
+                memory.drafts.submit(trustedSession, scope, requestId) { text ->
+                    dismissKeyboard()
+                    if (!sendIsCurrent(requestId)) return@submit false
+                    grants.lastSubmitted = requestId.value
+                    dispatchSend(trustedSession, LiveChannelChatEvent.Send(scope, requestId, text))
+                }
+            } finally {
+                memory.sending = false
+            }
+        },
+        blockedMessage = blockedMessage,
+        draft = if (requestId == null || scope == null) "" else memory.drafts[trustedSession, scope.channel],
+        editDraft = { text ->
+            if (editor.active && !memory.stopped && scope != null && requestId != null &&
+                grants?.canSend(requestId) == true && issuerIsCurrent()
+            ) {
+                memory.drafts[trustedSession, scope.channel] = text
+            }
+        },
+    )
+}
+
+private class InteractiveChatMemory(session: LiveChatSession) {
+    val drafts = InteractiveChatDrafts(session, mutableStateMapOf())
+    var stopped by mutableStateOf(false)
+    var sending = false
+}
+
+private class InteractiveChatGrants(val session: LiveChatSession, val scope: LiveChatScope) {
+    var latestObserved by mutableLongStateOf(0L)
+    var lastSubmitted by mutableLongStateOf(0L)
+
+    fun canSend(requestId: LiveChatRequestId): Boolean =
+        requestId.value >= latestObserved && requestId.value > lastSubmitted
+}
+
+private class ChatAction {
+    var active = false
+}
+
+// A retained callback expires with its control, even if the same unconsumed grant returns later.
+@Composable
+private fun rememberChatAction(vararg keys: Any?): ChatAction {
+    val action = remember(*keys) { ChatAction() }
+    DisposableEffect(action) {
+        action.active = true
+        onDispose { action.active = false }
+    }
+    return action
+}
+
 @Composable
 private fun ChannelChatLayout(
     conversation: LiveChatConversation?,
     confirmedMuted: Boolean,
     requestId: LiveChatRequestId?,
-    stop: () -> Unit,
-    send: (String) -> Unit,
+    stop: ((dismissKeyboard: () -> Unit) -> Unit)?,
+    send: (text: String, dismissKeyboard: () -> Unit) -> Unit,
+    blockedMessage: String? = null,
+    draft: String? = null,
+    editDraft: ((String) -> Unit)? = null,
 ) {
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
@@ -141,29 +355,33 @@ private fun ChannelChatLayout(
                             }
                         }
                     }
-                    TextButton(
-                        onClick = {
-                            dismissKeyboard()
-                            stop()
-                        },
-                        modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp),
-                        shape = corners,
-                    ) {
-                        Text(
-                            "Stop",
-                            Modifier.clearAndSetSemantics { contentDescription = "Stop connection" },
-                            color = p.danger,
-                        )
+                    if (stop != null) {
+                        TextButton(
+                            onClick = { stop(dismissKeyboard) },
+                            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp),
+                            shape = corners,
+                        ) {
+                            Text(
+                                "Stop",
+                                Modifier.clearAndSetSemantics { contentDescription = "Stop connection" },
+                                color = p.danger,
+                            )
+                        }
                     }
                 }
-                if (conversation == null) Spacer(Modifier) else ChatTranscript(conversation, compact)
+                when {
+                    conversation != null -> ChatTranscript(conversation, compact, blockedMessage)
+                    blockedMessage != null -> Box(Modifier.padding(horizontal = 4.dp, vertical = 8.dp)) {
+                        ChatAccessStatus(blockedMessage)
+                    }
+                    else -> Spacer(Modifier)
+                }
                 Box(if (composerPlaced) Modifier else Modifier.clearAndSetSemantics {}) {
                     if (requestId != null) {
                         key(requestId) {
-                            ChatComposer(composerPlaced, dismissKeyboard) { text ->
-                                dismissKeyboard()
-                                send(text)
+                            ChatComposer(composerPlaced, dismissKeyboard, draft, editDraft) { text ->
+                                send(text, dismissKeyboard)
                             }
                         }
                     }
@@ -206,13 +424,24 @@ private fun ChatTitle(channelName: String, maxLines: Int = 1) {
 }
 
 @Composable
-private fun ChatTranscript(conversation: LiveChatConversation, compact: Boolean) {
+private fun ChatAccessStatus(message: String) {
+    Text(
+        message,
+        Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        color = LocalPalette.current.secondary,
+        style = MaterialTheme.typography.bodyMedium,
+    )
+}
+
+@Composable
+private fun ChatTranscript(conversation: LiveChatConversation, compact: Boolean, blockedMessage: String?) {
     val p = LocalPalette.current
     LazyColumn(
         contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (compact) item { ChatTitle(conversation.channelName, maxLines = Int.MAX_VALUE) }
+        if (blockedMessage != null) item { ChatAccessStatus(blockedMessage) }
         item {
             Column {
                 Text("Channel members", style = MaterialTheme.typography.labelLarge, color = p.secondary)
@@ -245,10 +474,17 @@ private fun ChatTranscript(conversation: LiveChatConversation, compact: Boolean)
 }
 
 @Composable
-private fun ChatComposer(placed: Boolean, dismissKeyboard: () -> Unit, send: (String) -> Unit) {
+private fun ChatComposer(
+    placed: Boolean,
+    dismissKeyboard: () -> Unit,
+    draft: String?,
+    editDraft: ((String) -> Unit)?,
+    send: (String) -> Unit,
+) {
     val p = LocalPalette.current
     val keyboard = LocalSoftwareKeyboardController.current
-    var draft by remember { mutableStateOf("") }
+    var localDraft by remember { mutableStateOf("") }
+    val text = draft ?: localDraft
     var editing by remember { mutableStateOf(false) }
     LaunchedEffect(placed) {
         if (!placed && editing) dismissKeyboard()
@@ -262,8 +498,12 @@ private fun ChatComposer(placed: Boolean, dismissKeyboard: () -> Unit, send: (St
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         BasicTextField(
-            value = draft,
-            onValueChange = { if (placed) draft = it },
+            value = text,
+            onValueChange = {
+                if (placed) {
+                    if (editDraft == null) localDraft = it else editDraft(it)
+                }
+            },
             readOnly = !placed,
             // The width contributes to the row's intrinsic minimum. Weight fills the measured space.
             modifier = Modifier.weight(1f).width(48.dp)
@@ -287,7 +527,7 @@ private fun ChatComposer(placed: Boolean, dismissKeyboard: () -> Unit, send: (St
                         .defaultMinSize(minHeight = 48.dp).padding(horizontal = 10.dp, vertical = 4.dp),
                     contentAlignment = Alignment.CenterStart,
                 ) {
-                    if (draft.isEmpty()) {
+                    if (text.isEmpty()) {
                         Text("Message", Modifier.clearAndSetSemantics {}, color = p.secondary,
                             style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
@@ -296,8 +536,11 @@ private fun ChatComposer(placed: Boolean, dismissKeyboard: () -> Unit, send: (St
             },
         )
         Button(
-            onClick = { if (placed && draft.isNotBlank()) send(draft) },
-            enabled = placed && draft.isNotBlank(),
+            onClick = {
+                val currentText = draft ?: localDraft
+                if (placed && currentText.isNotBlank()) send(currentText)
+            },
+            enabled = placed && text.isNotBlank(),
             modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
             shape = corners,
