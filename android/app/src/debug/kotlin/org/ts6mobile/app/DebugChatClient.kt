@@ -44,41 +44,75 @@ internal fun DebugChatClient(port: NativeSessionPort) {
         return
     }
 
-    val rendered = port.renderedChat()
-    var staleRender by remember(port, rendered) { mutableStateOf(false) }
-    val admitted = rendered?.takeIf { !staleRender && it.session === port.currentSession() }
-    LiveClient(
+    var attempt by remember(port) { mutableStateOf<DebugChatAttempt?>(null) }
+    LiveClientWithAttempt(
         port = port,
         selectableChannel = port.selectableChannel,
         onChannelSelected = port.onChannelSelected,
-        connectedContent = if (admitted == null) null else chat@{ disconnect ->
-            // LiveClient can recompose on reconnect before the startup owner's render changes.
-            if (port.currentSession() !== admitted.session || port.renderedChat() !== admitted) {
-                SideEffect { staleRender = true }
-                return@chat
+        onAttemptStarted = { disconnect ->
+            val previous = attempt
+            val issuerAtStart = port.currentSession() ?: port.renderedChat()?.session
+            attempt = DebugChatAttempt(disconnect, issuerAtStart, previous?.issuer ?: previous?.retiredIssuer)
+        },
+        connectedContent = chat@{ disconnect, isCurrent ->
+            val binding = attempt?.takeIf { it.disconnect === disconnect } ?: return@chat false
+            val rendered = port.renderedChat()
+            val issuer = port.currentSession()?.takeIf(binding::accepts) ?: return@chat false
+            SideEffect {
+                if (isCurrent() && port.currentSession() === issuer) binding.issuer = issuer
             }
-            val conversation = port.conversation()
-            val activeCall = port.currentCall()?.takeIf {
-                it.issuer === admitted.session && it.issuer === port.currentSession()
-            }?.call
+            val admitted = rendered?.takeIf { it.session === issuer } ?: return@chat false
+            val dispatch = DebugChatDispatch(port, admitted, isCurrent)
+            val conversation = port.conversation()?.takeIf { it.session === issuer && it.scope == admitted.scope }
+            val destination = port.textDestination(admitted)?.takeIf {
+                it.session === issuer && it.authorizedScope == admitted.scope && it.selectedChannel == admitted.scope.channel
+            }
+            val activeCall = port.currentCall()?.takeIf { it.issuer === issuer }?.call
+            if (dispatch.currentSession() == null) return@chat false
             InteractiveChannelChatScreen(
                 conversation = conversation,
-                admittedScope = conversation?.scope,
-                session = admitted.session,
-                currentSession = port.currentSession,
+                admittedScope = admitted.scope,
+                session = issuer,
+                currentSession = dispatch::currentSession,
                 currentText = port.currentText,
-                textDestination = port.textDestination(admitted),
+                textDestination = destination,
                 activeCall = activeCall,
-                onSend = port.onSend,
-                onStop = { issuer ->
-                    if (issuer === admitted.session && port.currentSession() === issuer &&
-                        port.renderedChat() === admitted
-                    ) {
-                        port.onStop(issuer, admitted, disconnect)
-                    }
+                onSend = dispatch::send,
+                onStop = { source ->
+                    if (dispatch.currentSession() === source) port.onStop(source, admitted, disconnect)
                 },
-                recoverFailedDraft = port.recoverFailedDraft,
+                recoverFailedDraft = dispatch::recoverFailedDraft,
             )
+            true
         },
     )
+}
+
+private class DebugChatAttempt(
+    val disconnect: () -> Unit,
+    private val issuerAtStart: LiveChatSession?,
+    val retiredIssuer: LiveChatSession?,
+) {
+    var issuer: LiveChatSession? = null
+
+    fun accepts(candidate: LiveChatSession): Boolean =
+        candidate !== issuerAtStart && candidate !== retiredIssuer && (issuer == null || candidate === issuer)
+}
+
+internal class DebugChatDispatch(
+    private val port: DebugChatPort,
+    private val admitted: InteractiveChannelChat,
+    private val isCurrentAttempt: () -> Boolean,
+) {
+    fun currentSession(): LiveChatSession? = admitted.session.takeIf {
+        isCurrentAttempt() && port.currentSession() === it && port.renderedChat() === admitted
+    }
+
+    fun send(issuer: LiveChatSession, event: LiveChannelChatEvent.Send): Boolean =
+        event.scope == admitted.scope && currentSession() === issuer && port.onSend(issuer, event)
+
+    fun recoverFailedDraft(issuer: LiveChatSession, scope: LiveChatScope, request: LiveChatRequestId): String? {
+        if (scope != admitted.scope || currentSession() !== issuer) return null
+        return port.recoverFailedDraft(issuer, scope, request).takeIf { currentSession() === issuer }
+    }
 }

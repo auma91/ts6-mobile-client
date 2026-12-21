@@ -18,17 +18,22 @@ import androidx.test.core.app.ApplicationProvider
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.ts6mobile.app.NativeSessionPort.CloseResult
 import org.ts6mobile.feature.LinkPhase
 import org.ts6mobile.feature.LiveChannel
+import org.ts6mobile.feature.LiveChannelChatEvent
 import org.ts6mobile.feature.LiveChatCall
 import org.ts6mobile.feature.LiveChatChannel
 import org.ts6mobile.feature.LiveChatConversation
 import org.ts6mobile.feature.LiveChatEpoch
 import org.ts6mobile.feature.LiveChatMessage
+import org.ts6mobile.feature.LiveChatRequestId
 import org.ts6mobile.feature.LiveChatScope
 import org.ts6mobile.feature.LiveChatSession
 import org.ts6mobile.feature.LiveChatTextAccess
@@ -108,27 +113,24 @@ class MainActivityTest {
         val channel = LiveChatChannel(1)
         val currentIssuer = AtomicReference<LiveChatSession?>()
         val chat = mutableStateOf<InteractiveChannelChat?>(null)
+        val published = mutableStateOf(LiveChatTextSnapshot(null, null, null))
         var stops = 0
         val owner = TestChatOwner("Verified sample room") { stops++ }
-        fun destination(rendered: InteractiveChannelChat) = rendered.readOnlyDestination()
-            .takeIf { chat.value === rendered && currentIssuer.get() === rendered.session }
 
         val chatPort = DebugChatPort(
             port = port,
             selectableChannel = { state -> state.channels.singleOrNull { it.members.any(LiveMember::self) }?.id },
             onChannelSelected = { selected ->
                 assertEquals(channel.value, selected)
-                chat.value = owner.admit(currentIssuer::get)
+                val admitted = owner.admit(currentIssuer::get)
+                chat.value = admitted
+                if (published.value.conversation == null) published.value = admitted.readOnlySnapshot()
             },
             renderedChat = { chat.value },
-            conversation = { chat.value?.conversation },
+            conversation = { published.value.conversation },
             currentSession = currentIssuer::get,
-            currentText = {
-                val rendered = chat.value
-                val conversation = rendered?.conversation
-                LiveChatTextSnapshot(conversation?.scope, conversation, rendered?.let(::destination))
-            },
-            textDestination = ::destination,
+            currentText = { published.value },
+            textDestination = { published.value.textDestination },
             onSend = { _, _ -> error("Unexpected send") },
             onStop = { issuer, rendered, disconnect ->
                 assertSame(owner.session, issuer)
@@ -165,6 +167,9 @@ class MainActivityTest {
                 }
 
                 compose.onNodeWithTag("live-selectable-channel").performClick()
+                compose.onNodeWithText(owner.channelName).assertDoesNotExist()
+                stop.assertIsEnabled()
+                compose.runOnIdle { published.value = checkNotNull(chat.value).readOnlySnapshot() }
                 compose.onNodeWithText(owner.channelName).assertIsDisplayed()
                 stop.performClick()
                 compose.onNodeWithText("Disconnected").assertIsDisplayed()
@@ -182,8 +187,8 @@ class MainActivityTest {
         val stopped = mutableListOf<LiveChatSession>()
         val first = TestChatOwner("First verified room") { stopped += it }
         val second = TestChatOwner("Second verified room") { stopped += it }
-        val currentOwner = AtomicReference(first)
-        val currentSession = { currentOwner.get().session }
+        val currentOwner = AtomicReference<TestChatOwner?>()
+        val currentSession = { currentOwner.get()?.session }
         val rendered = mutableStateOf<InteractiveChannelChat?>(null)
         val conversation = mutableStateOf<LiveChatConversation?>(null)
         val call = LiveChatCall(LiveChatChannel(2), confirmedMuted = true)
@@ -193,7 +198,7 @@ class MainActivityTest {
             port = port,
             selectableChannel = { state -> state.channels.singleOrNull { it.members.any(LiveMember::self) }?.id },
             onChannelSelected = { selected ->
-                val owner = currentOwner.get()
+                val owner = checkNotNull(currentOwner.get())
                 assertEquals(owner.scope.channel.value, selected)
                 rendered.value?.close()
                 val chat = owner.admit(currentSession)
@@ -229,7 +234,9 @@ class MainActivityTest {
                 val mutedCall = compose.onNode(hasText("Mic muted") or hasContentDescription("Mic muted"))
                 val stop = compose.onNodeWithContentDescription("Stop connection")
                 val row = compose.onNodeWithTag("live-selectable-channel")
-                connect(port, 1).connected(first, snapshot("First room", "First listener"))
+                val initial = connect(port, 1)
+                currentOwner.set(first)
+                initial.connected(first, snapshot("First room", "First listener"))
                 row.performClick()
                 compose.onNodeWithText(priorMessage).assertIsDisplayed()
                 mutedCall.assertIsDisplayed()
@@ -237,12 +244,12 @@ class MainActivityTest {
                 compose.onNodeWithText("Disconnected").assertIsDisplayed()
 
                 val reconnect = connect(port, 2)
-                // Leave the old render and call evidence published as the issuer changes.
-                currentOwner.set(second)
+                // The replacement connects while the port still exposes the old issuer and chat.
                 reconnect.connected(second, snapshot("Second room", "Second listener"))
                 assertRosterDisplayed("Second room", "Second listener", first.channelName, priorMessage)
                 compose.onNodeWithText("Stop connection").assertIsEnabled()
 
+                currentOwner.set(second)
                 row.performClick()
                 compose.onNodeWithText(second.channelName).assertIsDisplayed()
                 compose.onNodeWithText(priorMessage).assertDoesNotExist()
@@ -256,6 +263,55 @@ class MainActivityTest {
         } finally {
             compose.runOnUiThread { registration.close() }
         }
+    }
+
+    @Test
+    fun staleAttemptAndSameIssuerBridgeRejectSendAndDraftRecoveryOffline() {
+        val owner = TestChatOwner("Sample room") {}
+        val first = owner.admit { owner.session }
+        val replacement = owner.admit { owner.session }
+        var rendered = first
+        var currentAttempt = true
+        var sends = 0
+        var recoveries = 0
+        val port = DebugChatPort(
+            port = TestPort(),
+            selectableChannel = { null },
+            onChannelSelected = {},
+            renderedChat = { rendered },
+            conversation = { first.conversation },
+            currentSession = { owner.session },
+            currentText = { first.readOnlySnapshot() },
+            textDestination = { first.readOnlyDestination() },
+            onSend = { _, _ ->
+                sends++
+                true
+            },
+            onStop = { _, _, _ -> error("Unexpected stop") },
+            recoverFailedDraft = { _, _, _ ->
+                recoveries++
+                "sample draft"
+            },
+        )
+        val original = DebugChatDispatch(port, first) { currentAttempt }
+        val request = LiveChatRequestId(1)
+        val event = LiveChannelChatEvent.Send(first.scope, request, "sample draft")
+        assertTrue(original.send(owner.session, event))
+        assertEquals(event.text, original.recoverFailedDraft(owner.session, first.scope, request))
+
+        currentAttempt = false
+        assertFalse(original.send(owner.session, event))
+        assertNull(original.recoverFailedDraft(owner.session, first.scope, request))
+
+        currentAttempt = true
+        rendered = replacement
+        assertFalse(original.send(owner.session, event))
+        assertNull(original.recoverFailedDraft(owner.session, first.scope, request))
+        val next = DebugChatDispatch(port, replacement) { true }
+        assertFalse(next.send(owner.session, event))
+        assertNull(next.recoverFailedDraft(owner.session, first.scope, request))
+        assertEquals(1, sends)
+        assertEquals(1, recoveries)
     }
 
     private fun connect(port: TestPort, requestCount: Int): NativeSessionPort.Events {
@@ -288,6 +344,9 @@ class MainActivityTest {
         sendAccess = LiveChatTextAccess.Denied,
         authorizedScope = scope,
     )
+
+    private fun InteractiveChannelChat.readOnlySnapshot() =
+        LiveChatTextSnapshot(scope, conversation, readOnlyDestination())
 
     private class TestChatOwner(
         override val channelName: String,

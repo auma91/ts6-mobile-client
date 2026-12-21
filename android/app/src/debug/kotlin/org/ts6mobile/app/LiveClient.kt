@@ -39,11 +39,13 @@ internal fun LiveClient(
     connectedContent: (@Composable (disconnect: () -> Unit) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
-    val callbackQueue = remember {
-        val main = Handler(Looper.getMainLooper())
-        Executor { if (!main.post(it)) throw RejectedExecutionException() }
-    }
-    LiveClient(port, selectableChannel, onChannelSelected, connectedContent, callbackQueue, modifier)
+    LiveClient(port, selectableChannel, onChannelSelected, connectedContent, rememberLiveClientCallbackQueue(), modifier)
+}
+
+@Composable
+private fun rememberLiveClientCallbackQueue(): Executor = remember {
+    val main = Handler(Looper.getMainLooper())
+    Executor { if (!main.post(it)) throw RejectedExecutionException() }
 }
 
 @Composable
@@ -56,11 +58,33 @@ internal fun LiveClient(
     callbackQueue: Executor,
     modifier: Modifier = Modifier,
 ) {
+    LiveClientWithAttempt(
+        port, selectableChannel, onChannelSelected, callbackQueue, modifier,
+        connectedContent = if (connectedContent == null) null else { disconnect, _ ->
+            connectedContent(disconnect)
+            true
+        },
+    )
+}
+
+/** Return false from connected content to render this attempt's muted browser. */
+@Composable
+@NonSkippableComposable
+internal fun LiveClientWithAttempt(
+    port: NativeSessionPort,
+    selectableChannel: (LiveSessionState) -> Long?,
+    onChannelSelected: (Long) -> Unit,
+    callbackQueue: Executor = rememberLiveClientCallbackQueue(),
+    modifier: Modifier = Modifier,
+    onAttemptStarted: (() -> Unit) -> Unit = {},
+    connectedContent: (@Composable (disconnect: () -> Unit, isCurrent: () -> Boolean) -> Boolean)?,
+) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val selectChannel by rememberUpdatedState(selectableChannel)
     val dispatchSelection by rememberUpdatedState(onChannelSelected)
+    val attemptStarted by rememberUpdatedState(onAttemptStarted)
     val client = remember(lifecycle, PortIdentity(port), callbackQueue) {
-        LiveClientSession(port, lifecycle, callbackQueue) { state -> selectChannel(state) }
+        LiveClientSession(port, lifecycle, callbackQueue, { attemptStarted(it) }) { state -> selectChannel(state) }
     }
 
     DisposableEffect(client) {
@@ -73,9 +97,9 @@ internal fun LiveClient(
 
     val state = client.state
     val disconnect = client.disconnectAction()
-    if (state.isConnectedMuted && connectedContent != null && disconnect != null) {
-        connectedContent(disconnect)
-    } else {
+    val showingConnectedContent = state.isConnectedMuted && disconnect != null &&
+        connectedContent?.invoke(disconnect) { client.disconnectAction() === disconnect } == true
+    if (!showingConnectedContent) {
         LiveSessionScreen(
             state, client::connect, disconnect ?: {}, modifier,
             selectableChannel = client::currentSelection,
@@ -99,6 +123,7 @@ private class LiveClientSession(
     private val port: NativeSessionPort,
     private val lifecycle: Lifecycle,
     private val callbackQueue: Executor,
+    private val onAttemptStarted: (() -> Unit) -> Unit,
     private val selectableChannel: (LiveSessionState) -> Long?,
 ) : LifecycleEventObserver {
     private var session: NativeSession? = null
@@ -126,6 +151,7 @@ private class LiveClientSession(
         if (!disposed && snapshot.isConnectedMuted) selectableChannel(snapshot) else null
 
     private fun publish(snapshot: LiveSessionState) {
+        if (snapshot.phase == LinkPhase.Connecting) disconnectAction()?.let(onAttemptStarted)
         val fence = session?.deliveredSelectionFence()
         val current = selection
         if (fence !== publishedFence || (current != null && eligibleChannel(snapshot) != current.channel)) {
