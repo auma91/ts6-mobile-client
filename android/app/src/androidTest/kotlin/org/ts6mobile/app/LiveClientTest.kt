@@ -2,14 +2,18 @@ package org.ts6mobile.app
 
 import android.os.Looper
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteractionsProvider
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
@@ -23,8 +27,11 @@ import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.ts6mobile.app.NativeSessionPort.CloseResult
+import org.ts6mobile.feature.InteractiveChannelChat as InteractiveChannelChatScreen
 import org.ts6mobile.feature.LinkPhase
 import org.ts6mobile.feature.LiveChannel
+import org.ts6mobile.feature.LiveChatSession
+import org.ts6mobile.feature.LiveChatTextSnapshot
 import org.ts6mobile.feature.LiveMember
 import org.ts6mobile.feature.LiveSessionState
 
@@ -53,6 +60,238 @@ class LiveClientTest {
         compose.onNodeWithText("Stop connection").performClick()
         compose.onNodeWithText("Disconnected").assertIsDisplayed()
         assertEquals(1, owner.closes.get())
+    }
+
+    @Test
+    fun stopRejectsStaleClickAndSameChannelReconnectAcceptsFreshClick() {
+        val port = TestPort()
+        val selections = mutableListOf<Long>()
+        compose.setContent {
+            LiveClient(
+                port = port,
+                selectableChannel = { state -> state.channels.singleOrNull()?.id },
+                onChannelSelected = { selections.add(it) },
+                connectedContent = null,
+            )
+        }
+        val first = connect(port)
+        val firstOwner = TestOwner()
+        first.events.connected(firstOwner, snapshot("Initial listener"))
+        val selectable = hasTestTag("live-selectable-channel")
+        compose.onNode(liveRosterList).performScrollToNode(selectable)
+        val row = compose.onNode(selectable)
+        val staleClick = checkNotNull(row.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+        val stop = compose.onNodeWithText("Stop connection")
+        val stopClick = checkNotNull(stop.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+        compose.runOnIdle {
+            stopClick()
+            // Replay the old action while its row is still attached.
+            staleClick()
+            assertEquals(emptyList<Long>(), selections)
+        }
+        compose.onNodeWithText("Disconnected").assertIsDisplayed()
+        assertEquals(1, firstOwner.closes.get())
+
+        val second = connect(port)
+        val secondOwner = TestOwner()
+        second.events.connected(secondOwner, snapshot("Replacement listener"))
+        compose.onNode(liveRosterList).performScrollToNode(selectable)
+        compose.onNode(selectable).performClick()
+        assertEquals(listOf(1L), compose.runOnIdle { selections.toList() })
+        compose.onNodeWithText("Stop connection").performClick()
+        compose.onNodeWithText("Disconnected").assertIsDisplayed()
+        assertEquals(1, secondOwner.closes.get())
+    }
+
+    @Test
+    fun staleChatStopCannotDisconnectSamePortSameChannelReconnect() {
+        val port = TestPort()
+        val chatSession = mutableStateOf(LiveChatSession())
+        lateinit var renderedStop: () -> Unit
+        compose.setContent {
+            LiveClient(
+                port = port,
+                selectableChannel = { null },
+                onChannelSelected = {},
+                connectedContent = { disconnect ->
+                    SideEffect { renderedStop = disconnect }
+                    InteractiveChannelChatScreen(
+                        conversation = null,
+                        admittedScope = null,
+                        session = chatSession.value,
+                        currentSession = { chatSession.value },
+                        currentText = { LiveChatTextSnapshot(null, null, null) },
+                        textDestination = null,
+                        activeCall = null,
+                        onSend = { _, _ -> error("Send requires chat access") },
+                        onStop = { disconnect() },
+                        recoverFailedDraft = { _, _, _ -> null },
+                    )
+                },
+            )
+        }
+
+        val roster = snapshot("Sample listener")
+        val firstOwner = TestOwner()
+        connect(port).events.connected(firstOwner, roster)
+        val stop = compose.onNodeWithContentDescription("Stop connection")
+        stop.assertIsDisplayed()
+        val staleStop = compose.runOnIdle { renderedStop }
+        stop.performClick()
+        compose.onNodeWithText("Disconnected").assertIsDisplayed()
+        assertEquals(1, firstOwner.closes.get())
+
+        val second = connect(port)
+        val secondOwner = TestOwner()
+        compose.runOnIdle {
+            staleStop()
+            assertEquals(0, second.cancels)
+            chatSession.value = LiveChatSession()
+        }
+        second.events.connected(secondOwner, roster)
+        stop.assertIsDisplayed()
+        // Replay the callback supplied to the old chat, past the chat screen's issuer check.
+        compose.runOnIdle { staleStop() }
+        assertEquals(0, secondOwner.closes.get())
+        stop.assertIsDisplayed().performClick()
+        compose.onNodeWithText("Disconnected").assertIsDisplayed()
+        assertEquals(1, secondOwner.closes.get())
+    }
+
+    @Test
+    fun cachedSelectionSurvivesUnchangedPlacementButRejectsQueuedMoveAwayAndBack() {
+        val port = TestPort()
+        val selections = mutableListOf<Long>()
+        compose.setContent {
+            LiveClient(
+                port = port,
+                selectableChannel = { state ->
+                    state.channels.singleOrNull { it.id == 1L && it.members.any(LiveMember::self) }?.id
+                },
+                onChannelSelected = { selections.add(it) },
+                connectedContent = null,
+            )
+        }
+        val request = connect(port)
+        val initial = snapshot("Initial listener")
+        val decoy = LiveChannel(2, null, "Decoy room", emptyList())
+        val roster = initial.copy(channels = initial.channels + decoy)
+        request.events.connected(TestOwner(), roster)
+        val selectable = hasTestTag("live-selectable-channel")
+        compose.onNode(liveRosterList).performScrollToNode(selectable)
+        val row = compose.onNode(selectable)
+        val cachedClick = checkNotNull(row.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+        val room = initial.channels.single()
+        val renamed = room.members.single().copy(name = "Renamed listener")
+        val unchangedPlacement = roster.copy(channels = listOf(room.copy(members = listOf(renamed)), decoy))
+        val moved = roster.copy(
+            channels = listOf(room.copy(members = emptyList()), decoy.copy(members = listOf(renamed))),
+        )
+
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.runOnIdle {
+                request.events.snapshot(unchangedPlacement)
+                cachedClick()
+                assertEquals(emptyList<Long>(), selections)
+            }
+            // The posted delivery runs before this action, with recomposition still paused.
+            compose.runOnUiThread {
+                cachedClick()
+                assertEquals(listOf(1L), selections)
+                selections.clear()
+            }
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+        compose.assertRosterRowsDisplayed("Sample room", "Renamed listener")
+        compose.onNode(liveRosterList).performScrollToNode(selectable)
+        val beforeMove = checkNotNull(row.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+        compose.runOnIdle {
+            // Both callbacks queue while the main thread is still inside this block.
+            request.events.snapshot(moved)
+            request.events.snapshot(unchangedPlacement)
+            beforeMove()
+            assertEquals(emptyList<Long>(), selections)
+        }
+        row.performClick()
+        assertEquals(listOf(1L), compose.runOnIdle { selections.toList() })
+    }
+
+    @Test
+    fun cachedPeerDependentSelectionRejectsSingleAndCoalescedDepartures() {
+        val port = TestPort()
+        val selections = mutableListOf<Long>()
+        var evaluatedRoster: LiveSessionState? = null
+        val peer = LiveMember(2, "Sample peer", self = false)
+        val peerAbsent = snapshot("Sample listener")
+        val room = peerAbsent.channels.single()
+        val peerPresent = peerAbsent.copy(channels = listOf(room.copy(members = room.members + peer)))
+        compose.setContent {
+            LiveClient(
+                port = port,
+                selectableChannel = { state ->
+                    assertEquals(Looper.getMainLooper(), Looper.myLooper())
+                    evaluatedRoster = state
+                    state.channels.singleOrNull { channel -> channel.members.any { it.id == peer.id } }?.id
+                },
+                onChannelSelected = { selections.add(it) },
+                connectedContent = null,
+            )
+        }
+
+        val request = connect(port)
+        request.events.connected(TestOwner(), peerPresent)
+        val selectable = hasTestTag("live-selectable-channel")
+        compose.onNode(liveRosterList).performScrollToNode(selectable)
+        val row = compose.onNode(selectable)
+        val cachedClick = checkNotNull(row.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+
+        // Let each posted roster delivery run while the original clickable stays attached.
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.runOnUiThread {
+                request.events.snapshot(peerAbsent)
+                cachedClick()
+                assertEquals(peerPresent, evaluatedRoster)
+                assertEquals(emptyList<Long>(), selections)
+            }
+            compose.runOnUiThread {
+                cachedClick()
+                assertEquals(peerAbsent, evaluatedRoster)
+                assertEquals(emptyList<Long>(), selections)
+                request.events.snapshot(peerPresent)
+            }
+            compose.runOnUiThread {
+                cachedClick()
+                assertEquals(peerPresent, evaluatedRoster)
+                assertEquals(emptyList<Long>(), selections)
+            }
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+        compose.onNode(liveRosterList).performScrollToNode(selectable)
+        row.performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(room.id), selections)
+            selections.clear()
+        }
+
+        val regrantedClick = checkNotNull(row.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+        compose.runOnIdle {
+            request.events.snapshot(peerAbsent)
+            request.events.snapshot(peerPresent)
+            regrantedClick()
+            assertEquals(emptyList<Long>(), selections)
+        }
+
+        row.performClick()
+        assertEquals(listOf(room.id), compose.runOnIdle { selections.toList() })
+
+        request.events.snapshot(peerAbsent)
+        compose.assertRosterRowsDisplayed("Sample room", "Sample listener", "Sample peer")
+        compose.onNode(liveRosterList).performScrollToNode(hasText(room.name) and hasText("Current channel"))
+        row.assertDoesNotExist()
     }
 
     @Test
