@@ -25,6 +25,8 @@ use tsclient_rs::{
 use zeroize::Zeroizing;
 
 #[cfg(feature = "lab-speech")]
+pub mod duplex;
+#[cfg(feature = "lab-speech")]
 mod port;
 #[cfg(feature = "lab-speech")]
 pub mod prepare;
