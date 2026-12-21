@@ -43,10 +43,12 @@ internal class RetainedChatOwner(
     }
 
     /**
-     * One stable retained snapshot. The peer handle must identify the verified proof counterpart.
+     * One stable retained snapshot from its issuing connection. The peer handle must identify the
+     * verified proof counterpart.
      * Send access must describe the effective permission for this scope's channel.
      */
     data class Evidence(
+        val session: LiveChatSession,
         val scope: LiveChatScope,
         val revision: ULong,
         val roster: MutedRoster,
@@ -146,7 +148,10 @@ internal class RetainedChatOwner(
         val accepted = when (calls.sendChannel(text)) {
             SendResult.Accepted -> true
             SendResult.Denied -> false
-            SendResult.Uncertain -> error("Retained chat send outcome uncertain")
+            SendResult.Uncertain -> {
+                if (textDestination(scope, target) == null) throw InteractiveChannelChat.RevokedSendUncertain()
+                error("Retained chat send outcome uncertain")
+            }
             SendResult.Unavailable -> unavailable()
         }
         checkNotNull(textDestination(scope, target))
@@ -162,7 +167,7 @@ internal class RetainedChatOwner(
         val roster = evidence.roster
         val channel = scope.channel.value
         val peerId = evidence.verifiedPeerId ?: return null
-        if (evidence.scope != scope || evidence.actualSettledChannel != scope.channel ||
+        if (evidence.session !== session || evidence.scope != scope || evidence.actualSettledChannel != scope.channel ||
             roster.channel != channel || roster.local <= 0 || peerId <= 0 || peerId == roster.local
         ) return null
 

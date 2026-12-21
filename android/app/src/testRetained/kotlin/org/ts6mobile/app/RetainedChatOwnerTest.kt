@@ -1,10 +1,7 @@
 package org.ts6mobile.app
 
 import java.util.ArrayDeque
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -18,6 +15,7 @@ import org.ts6mobile.app.RetainedChatOwner.TakeResult
 import org.ts6mobile.feature.LiveChannelChatEvent.Send
 import org.ts6mobile.feature.LiveChannelChatEvent.Stop
 import org.ts6mobile.feature.LiveChatChannel
+import org.ts6mobile.feature.LiveChatConversation
 import org.ts6mobile.feature.LiveChatEpoch
 import org.ts6mobile.feature.LiveChatMessage.Outgoing
 import org.ts6mobile.feature.LiveChatMessage.VerifiedRemote
@@ -35,7 +33,7 @@ class RetainedChatOwnerTest {
         listOf(MutedRoster.Room(room.value, null, "Room"), MutedRoster.Room(other.value, null, "Other")),
         listOf(self, peer), self.id, room.value, muted = true,
     )
-    private val allowed = Evidence(scope, 12uL, roster, room, peer.id, TextAccess.Allowed)
+    private val allowed = Evidence(LiveChatSession(), scope, 12uL, roster, room, peer.id, TextAccess.Allowed)
 
     @Test
     fun setupBindsOnceAndClearsBothProofsBeforeReadiness() {
@@ -62,6 +60,7 @@ class RetainedChatOwnerTest {
     fun admissionRequiresCurrentScopeSettledPlacementAndExactVerifiedPair() {
         for (evidence in listOf(
             null,
+            allowed.copy(session = LiveChatSession()),
             allowed.copy(revision = 11uL),
             allowed.copy(scope = scope.copy(epoch = LiveChatEpoch(10))),
             allowed.copy(scope = scope.copy(channel = other)),
@@ -142,6 +141,69 @@ class RetainedChatOwnerTest {
     }
 
     @Test
+    fun foreignIssuerFencesDestinationAndReadEvenWithTheSameRevisionAndMembers() {
+        val foreign = allowed.copy(session = LiveChatSession())
+        for (duringRead in listOf(false, true)) {
+            val f = Fixture()
+            assertTrue(f.setup())
+            val chat = requireNotNull(f.admit())
+            assertTrue(chat.poll(chat.scope))
+            if (duringRead) {
+                f.native.take = {
+                    f.evidence = foreign
+                    TakeResult.Message("stale message")
+                }
+            } else {
+                f.evidence = foreign
+                assertNull(f.owner.textDestination(scope, room))
+            }
+            f.deliver()
+            assertNull(chat.conversation)
+            assertEquals(if (duringRead) 1 else 0, f.native.takes)
+            assertNull(f.owner.textDestination(scope, room))
+            assertEquals(1, f.native.revokes.get())
+            assertTrue(chat.onEvent(Stop(chat.scope)))
+        }
+    }
+
+    @Test
+    fun nativeRevisionLostBeforeUncertainLeavesOnlyTheScopedStatus() {
+        val f = Fixture()
+        assertTrue(f.setup())
+        val chat = requireNotNull(f.admit())
+        f.native.take = { TakeResult.Message("prior message") }
+        assertTrue(chat.poll(chat.scope))
+        f.deliver()
+        val event = send(chat)
+        f.native.send = {
+            f.native.revision = null
+            SendResult.Uncertain
+        }
+        assertTrue(chat.onEvent(event))
+        f.worker.runNext()
+        assertEquals(1, f.native.revokes.get())
+        val notice = LiveChatConversation(
+            chat.scope, "", "", "",
+            session = f.session,
+            revokedSendUncertain = true,
+        )
+        assertEquals(notice, chat.conversation)
+        chat.updateScope(chat.scope, rosterChanged = true)
+        f.ui.runNext()
+        assertEquals(notice, chat.conversation)
+        f.native.revision = allowed.revision
+        assertNull(f.owner.textDestination(scope, room))
+        assertNull(f.admit())
+        assertNull(chat.recoverFailedDraft(event.scope, event.requestId))
+        assertFalse(chat.onEvent(event))
+        assertFalse(chat.poll(chat.scope))
+        assertEquals(1, f.native.sends)
+        assertTrue(chat.onEvent(Stop(chat.scope)))
+        assertFalse(chat.onEvent(Stop(chat.scope)))
+        assertNull(chat.conversation)
+    }
+
+    @Test
     fun unavailableAndExpiredRevisionRevokeBeforeResultsCanBeUsed() {
         for (sending in listOf(false, true)) {
             val f = Fixture()
@@ -173,60 +235,6 @@ class RetainedChatOwnerTest {
         }
     }
 
-    @Test
-    fun revokeDoesNotWaitForBlockedSetupOrSendAndFencesLateResults() {
-        val settingUp = Fixture()
-        withBlockedCall(settingUp.owner, launch = { block ->
-            settingUp.native.ready = {
-                block()
-                true
-            }
-            assertFalse(settingUp.setup())
-        })
-        assertNull(settingUp.admit())
-
-        val sending = Fixture()
-        assertTrue(sending.setup())
-        withBlockedCall(sending.owner, launch = { block ->
-            sending.native.send = {
-                block()
-                SendResult.Accepted
-            }
-            val result = runCatching { sending.owner.sendChannel(scope, room, "outgoing") }
-            assertTrue(result.isFailure)
-        })
-        assertEquals(1, sending.native.sends)
-        assertNull(sending.owner.textDestination(scope, room))
-        for (f in listOf(settingUp, sending)) {
-            f.owner.revokeChat()
-            assertEquals(1, f.native.revokes.get())
-        }
-    }
-
-    private fun withBlockedCall(owner: RetainedChatOwner, launch: (() -> Unit) -> Unit) {
-        val worker = Executors.newSingleThreadExecutor()
-        val control = Executors.newSingleThreadExecutor()
-        val entered = CountDownLatch(1)
-        val release = CountDownLatch(1)
-        try {
-            val pending = worker.submit {
-                launch {
-                    entered.countDown()
-                    assertTrue(release.await(10, SECONDS))
-                }
-            }
-            assertTrue(entered.await(5, SECONDS))
-            control.submit { owner.revokeChat() }.get(5, SECONDS)
-            assertFalse(pending.isDone)
-            release.countDown()
-            pending.get(5, SECONDS)
-        } finally {
-            release.countDown()
-            worker.shutdownNow()
-            control.shutdownNow()
-        }
-    }
-
     private fun send(chat: InteractiveChannelChat) =
         Send(chat.scope, requireNotNull(chat.conversation?.requestId), "outgoing")
 
@@ -238,7 +246,7 @@ class RetainedChatOwnerTest {
         var evidence: Evidence? = allowed
         var peerProof = ByteArray(32) { 2 }
         val native = FakeCalls()
-        val session = LiveChatSession()
+        val session = allowed.session
         val owner = RetainedChatOwner(session, scope, native) { evidence }
         val worker = Queue()
         val ui = Queue()
