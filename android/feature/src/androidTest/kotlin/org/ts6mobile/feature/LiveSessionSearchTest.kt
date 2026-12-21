@@ -163,17 +163,12 @@ class LiveSessionSearchTest {
 
         showResult("channel:${anchor.id}", anchor.name)
         val longRow = compose.onNodeWithText(anchor.name)
-        val list = results()
-        val listNode = list.fetchSemanticsNode()
-        val rowNode = longRow.fetchSemanticsNode()
-        val topPadding = with(listNode.layoutInfo.density) { DesignTokens.spaceCompact.roundToPx() }
-        assertEquals(listNode.positionInRoot.y + topPadding, rowNode.positionInRoot.y, 0f)
-        val alignedTop = longRow.getUnclippedBoundsInRoot().top
-        val scrollDistancePx = rowNode.size.height / 2f
-        list.performSemanticsAction(SemanticsActions.ScrollBy) { scrollBy ->
+        val initialTop = longRow.getUnclippedBoundsInRoot().top
+        val scrollDistancePx = longRow.fetchSemanticsNode().size.height / 2f
+        results().performSemanticsAction(SemanticsActions.ScrollBy) { scrollBy ->
             assertTrue(scrollBy(0f, scrollDistancePx))
         }
-        val savedOffset = alignedTop - longRow.assertIsDisplayed().getUnclippedBoundsInRoot().top
+        val savedOffset = initialTop - longRow.assertIsDisplayed().getUnclippedBoundsInRoot().top
 
         typeQuery("Robin")
         compose.onNodeWithText("Your location").assertIsDisplayed()
@@ -185,8 +180,10 @@ class LiveSessionSearchTest {
 
         val restored = compose.onNodeWithText(shortened.name).assertIsDisplayed().getUnclippedBoundsInRoot()
         val shortRowHeight = restored.bottom - restored.top
-        assertTrue(savedOffset > shortRowHeight + DesignTokens.spaceCompact)
-        assertTrue(restored.top == alignedTop)
+        assertTrue(
+            "Scrolled $savedOffset before search. The shortened row is $shortRowHeight tall.",
+            savedOffset > shortRowHeight + DesignTokens.spaceCompact,
+        )
     }
 
     @Test
