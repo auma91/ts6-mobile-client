@@ -110,14 +110,24 @@ private fun LiveChannelBrowser(
     onChannelSelected: (Long) -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
+    var browseAnchor by remember { mutableStateOf<BrowseAnchor?>(null) }
     val term = query.trim()
-    val browseListState = remember { LazyListState() }
-    val listState = if (term.isEmpty()) browseListState else remember(term) { LazyListState() }
     val current = remember(channels) {
         channels.firstOrNull { channel -> channel.members.any(LiveMember::self) }
     }
     val byId = remember(channels) { channels.associateBy(LiveChannel::id) }
     val rows = remember(channels) { channelRows(channels) }
+    val matches = remember(rows, term) { if (term.isEmpty()) null else searchTree(rows, term) }
+    val hasCurrent = current != null
+    val roster = remember(rows, hasCurrent, matches) { rosterItems(rows, hasCurrent, matches) }
+    val listState = remember(term) {
+        val anchor = browseAnchor
+        if (term.isNotEmpty() || anchor == null) return@remember LazyListState()
+        // Resolve the key across the current roster before showing the browse list again.
+        val index = roster.indexOfFirst { it.key == anchor.key }
+        if (index >= 0) LazyListState(index, anchor.offset)
+        else LazyListState(anchor.index.coerceIn(0, roster.lastIndex))
+    }
     val location = remember(channels, current) {
         generateSequence(current) { channel -> channel.parent?.let(byId::get) }.take(channels.size)
             .toList().asReversed().joinToString(" › ") { it.name }
@@ -151,11 +161,18 @@ private fun LiveChannelBrowser(
                             )
                         }
                     }
-                    LiveChannelSearch(query, { query = it }, beside)
+                    LiveChannelSearch(query, { next ->
+                        if (term.isEmpty() && next.isNotBlank()) {
+                            val index = listState.firstVisibleItemIndex
+                            val key = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }?.key
+                            browseAnchor = BrowseAnchor(key, index, listState.firstVisibleItemScrollOffset)
+                        }
+                        query = next
+                    }, beside)
                     BoxWithConstraints(Modifier.fillMaxWidth()) {
                         if (maxHeight >= DesignTokens.spaceSection) {
                             LiveChannelTree(
-                                rows, byId, current, location, term, listState, selectableChannel, onChannelSelected,
+                                roster, byId, current, location, listState, selectableChannel, onChannelSelected,
                             )
                         }
                     }
@@ -382,104 +399,99 @@ private fun LiveConnectionControls(
 
 @Composable
 private fun LiveChannelTree(
-    rows: List<LiveChannelRow>,
+    roster: List<LiveRosterItem>,
     byId: Map<Long, LiveChannel>,
     current: LiveChannel?,
     location: String,
-    term: String,
     listState: LazyListState,
     selectableChannel: () -> LiveChannelSelection?,
     onChannelSelected: (Long) -> Unit,
 ) {
     val palette = LocalPalette.current
     val renderedSelection = selectableChannel()
-    val matches = remember(rows, term) { if (term.isEmpty()) null else searchTree(rows, term) }
 
     LazyColumn(
         Modifier.fillMaxSize(),
         state = listState,
         contentPadding = PaddingValues(horizontal = DesignTokens.spaceRelated, vertical = DesignTokens.spaceCompact),
     ) {
-        if (current != null) {
-            item(key = "location") {
-                val locationModifier = if (renderedSelection == null) Modifier else Modifier.testTag("live-location")
-                Column(locationModifier.fillMaxWidth().padding(DesignTokens.spaceCompact)) {
-                    SectionLabel("Your location")
-                    Text(location, style = MaterialTheme.typography.bodyMedium)
+        items(roster, key = LiveRosterItem::key, contentType = LiveRosterItem::contentType) { item ->
+            when (item) {
+                LiveRosterItem.Location -> {
+                    val locationModifier = if (renderedSelection == null) Modifier else Modifier.testTag("live-location")
+                    Column(locationModifier.fillMaxWidth().padding(DesignTokens.spaceCompact)) {
+                        SectionLabel("Your location")
+                        Text(location, style = MaterialTheme.typography.bodyMedium)
+                    }
                 }
-            }
-        }
-        item(key = "channels") {
-            SectionLabel(
-                "Channels",
-                Modifier.padding(DesignTokens.spaceCompact).semantics { heading() },
-            )
-        }
-        if (matches?.isEmpty() == true) {
-            item(key = "no-matches") {
-                SectionLabel(
+                LiveRosterItem.Channels -> SectionLabel(
+                    "Channels",
+                    Modifier.padding(DesignTokens.spaceCompact).semantics { heading() },
+                )
+                LiveRosterItem.NoMatches -> SectionLabel(
                     "No matching channels or members",
                     Modifier.padding(DesignTokens.spaceCompact)
                         .semantics { liveRegion = LiveRegionMode.Polite },
                 )
-            }
-        } else if (rows.isEmpty()) {
-            item { SectionLabel("No channels available", Modifier.padding(DesignTokens.spaceCompact)) }
-        }
-        for (row in rows) {
-            val channel = row.channel
-            val members = if (matches == null) channel.members else matches[channel.id] ?: continue
-            val depth = row.depth
-            val parentName = channel.parent?.let(byId::get)?.name
-            val indent = DesignTokens.spaceRelated * minOf(depth, MaxChannelIndent)
-            val here = channel.id == current?.id
-            item(key = "channel:${channel.id}", contentType = "channel") {
-                val selection = if (channel.id == renderedSelection?.channel) {
-                    Modifier.testTag("live-selectable-channel")
-                        .clickable(role = Role.Button, onClickLabel = "Open channel chat") {
-                            val currentSelection = selectableChannel()
-                            if (currentSelection === renderedSelection && currentSelection.channel == channel.id) {
-                                onChannelSelected(channel.id)
+                LiveRosterItem.NoChannels -> SectionLabel(
+                    "No channels available",
+                    Modifier.padding(DesignTokens.spaceCompact),
+                )
+                is LiveRosterItem.Channel -> {
+                    val channel = item.row.channel
+                    val depth = item.row.depth
+                    val parentName = channel.parent?.let(byId::get)?.name
+                    val indent = channelIndent(depth)
+                    val here = channel.id == current?.id
+                    val selection = if (channel.id == renderedSelection?.channel) {
+                        Modifier.testTag("live-selectable-channel")
+                            .clickable(role = Role.Button, onClickLabel = "Open channel chat") {
+                                val currentSelection = selectableChannel()
+                                if (currentSelection === renderedSelection && currentSelection.channel == channel.id) {
+                                    onChannelSelected(channel.id)
+                                }
                             }
-                        }
-                } else Modifier
-                val highlight = if (here) Modifier.background(palette.live.copy(alpha = 0.12f)) else Modifier
-                Row(
-                    Modifier.fillMaxWidth()
-                        .padding(start = indent)
-                        .clip(corners)
-                        .then(highlight)
-                        .then(selection)
-                        .defaultMinSize(minHeight = DesignTokens.sizeRoomRow)
-                        .padding(DesignTokens.spaceCompact)
-                        .semantics(mergeDescendants = true) {
-                            heading()
-                            if (parentName != null && depth <= MaxChannelIndent) {
-                                stateDescription = "Inside $parentName"
+                    } else Modifier
+                    val highlight = if (here) Modifier.background(palette.live.copy(alpha = 0.12f)) else Modifier
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .padding(start = indent)
+                            .clip(corners)
+                            .then(highlight)
+                            .then(selection)
+                            .defaultMinSize(minHeight = DesignTokens.sizeRoomRow)
+                            .padding(DesignTokens.spaceCompact)
+                            .semantics(mergeDescendants = true) {
+                                heading()
+                                if (parentName != null && depth <= MaxChannelIndent) {
+                                    stateDescription = "Inside $parentName"
+                                }
+                            },
+                        horizontalArrangement = Arrangement.spacedBy(DesignTokens.spaceRelated),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Symbol(Glyph.Headphones, tint = if (here) palette.live else palette.secondary)
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                channel.name,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = if (here) palette.live else palette.ink,
+                            )
+                            if (here) {
+                                Text("Current channel", color = palette.live, style = MaterialTheme.typography.labelMedium)
                             }
-                        },
-                    horizontalArrangement = Arrangement.spacedBy(DesignTokens.spaceRelated),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Symbol(Glyph.Headphones, tint = if (here) palette.live else palette.secondary)
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            channel.name,
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = if (here) palette.live else palette.ink,
-                        )
-                        if (here) {
-                            Text("Current channel", color = palette.live, style = MaterialTheme.typography.labelMedium)
-                        }
-                        if (depth > MaxChannelIndent && parentName != null) {
-                            Text("Inside $parentName", color = palette.secondary, style = MaterialTheme.typography.bodyMedium)
+                            if (depth > MaxChannelIndent && parentName != null) {
+                                Text(
+                                    "Inside $parentName",
+                                    color = palette.secondary,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                            }
                         }
                     }
                 }
-            }
-            val memberIndent = DesignTokens.spaceSection + indent
-            if (matches == null && members.isEmpty()) {
-                item(key = "empty:${channel.id}", contentType = "empty") {
+                is LiveRosterItem.Empty -> {
+                    val memberIndent = DesignTokens.spaceSection + channelIndent(item.row.depth)
                     Text(
                         "No visible members",
                         modifier = Modifier.padding(
@@ -489,10 +501,12 @@ private fun LiveChannelTree(
                         style = MaterialTheme.typography.bodyMedium,
                     )
                 }
-            }
-            items(members, key = { "member:${channel.id}:${it.id}" }, contentType = { "member" }) { member ->
-                val marker = if (renderedSelection != null && member.self) Modifier.testTag("live-self") else Modifier
-                LiveMemberRow(member, marker.padding(start = memberIndent, end = DesignTokens.spaceCompact))
+                is LiveRosterItem.Member -> {
+                    val memberIndent = DesignTokens.spaceSection + channelIndent(item.row.depth)
+                    val member = item.member
+                    val marker = if (renderedSelection != null && member.self) Modifier.testTag("live-self") else Modifier
+                    LiveMemberRow(member, marker.padding(start = memberIndent, end = DesignTokens.spaceCompact))
+                }
             }
         }
     }
@@ -522,7 +536,39 @@ private fun LiveMemberRow(member: LiveMember, modifier: Modifier) {
 
 private const val MaxChannelIndent = 3
 
+private fun channelIndent(depth: Int) = DesignTokens.spaceRelated * minOf(depth, MaxChannelIndent)
+
+private class BrowseAnchor(val key: Any?, val index: Int, val offset: Int)
+
 private class LiveChannelRow(val channel: LiveChannel, val depth: Int)
+
+private sealed class LiveRosterItem(val key: String, val contentType: String? = null) {
+    data object Location : LiveRosterItem("location")
+    data object Channels : LiveRosterItem("channels")
+    data object NoMatches : LiveRosterItem("no-matches")
+    data object NoChannels : LiveRosterItem("no-channels")
+    class Channel(val row: LiveChannelRow) : LiveRosterItem("channel:${row.channel.id}", "channel")
+    class Empty(val row: LiveChannelRow) : LiveRosterItem("empty:${row.channel.id}", "empty")
+    class Member(val row: LiveChannelRow, val member: LiveMember) :
+        LiveRosterItem("member:${row.channel.id}:${member.id}", "member")
+}
+
+private fun rosterItems(
+    rows: List<LiveChannelRow>,
+    hasCurrent: Boolean,
+    matches: Map<Long, List<LiveMember>>?,
+): List<LiveRosterItem> = buildList {
+    if (hasCurrent) add(LiveRosterItem.Location)
+    add(LiveRosterItem.Channels)
+    if (matches?.isEmpty() == true) add(LiveRosterItem.NoMatches)
+    else if (rows.isEmpty()) add(LiveRosterItem.NoChannels)
+    for (row in rows) {
+        val members = if (matches == null) row.channel.members else matches[row.channel.id] ?: continue
+        add(LiveRosterItem.Channel(row))
+        if (matches == null && members.isEmpty()) add(LiveRosterItem.Empty(row))
+        for (member in members) add(LiveRosterItem.Member(row, member))
+    }
+}
 
 private fun channelRows(channels: List<LiveChannel>): List<LiveChannelRow> = buildList {
     val childrenByParent = channels.groupBy(LiveChannel::parent)

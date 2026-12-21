@@ -27,6 +27,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
@@ -86,7 +87,7 @@ class LiveSessionSearchTest {
     }
 
     @Test
-    fun clearRestoresVisibleBrowseRowAndReconnectStartsAtTop() {
+    fun clearRestoresDistantBrowseAnchorAndReconnectStartsAtTop() {
         val rooms = (10L..39L).map { LiveChannel(it, null, "Browse room $it", emptyList()) }
         val browseRoom = rooms[12]
         val searchRoom = rooms[20]
@@ -100,7 +101,13 @@ class LiveSessionSearchTest {
         }
 
         showResult("channel:${browseRoom.id}", browseRoom.name)
-        val browseTop = compose.onNodeWithText(browseRoom.name).getUnclippedBoundsInRoot().top
+        val browseRow = compose.onNodeWithText(browseRoom.name)
+        val alignedTop = browseRow.getUnclippedBoundsInRoot().top
+        results().performSemanticsAction(SemanticsActions.ScrollBy) { scrollBy ->
+            assertTrue(scrollBy(0f, 12f))
+        }
+        val browseTop = browseRow.assertIsDisplayed().getUnclippedBoundsInRoot().top
+        assertTrue(browseTop < alignedTop)
         compose.onNodeWithText("Your location").assertIsNotDisplayed()
 
         typeQuery("Browse")
@@ -112,7 +119,7 @@ class LiveSessionSearchTest {
         compose.onNodeWithText(rooms.first().name).assertIsDisplayed()
 
         val renamed = browseRoom.copy(name = "Renamed room")
-        val added = LiveChannel(40L, null, "New arrival", emptyList())
+        val added = (100L..399L).map { LiveChannel(it, null, "New arrival $it", emptyList()) }
         compose.runOnIdle {
             snapshot.value = snapshot.value.copy(
                 channels = connected.channels + added + rooms.map { if (it.id == renamed.id) renamed else it },
@@ -124,6 +131,15 @@ class LiveSessionSearchTest {
         compose.onNodeWithText("Your location").assertIsNotDisplayed()
 
         typeQuery("Browse")
+        compose.runOnIdle {
+            snapshot.value = snapshot.value.copy(channels = connected.channels + rooms.filter { it.id != renamed.id })
+        }
+        clearSearch().performClick()
+        restored.assertDoesNotExist()
+        val lastRoom = compose.onNodeWithText(rooms.last().name).assertIsDisplayed()
+        compose.onNodeWithText("Your location").assertIsNotDisplayed()
+
+        typeQuery("Browse")
         compose.onNodeWithText("Stop connection").assertIsDisplayed().performClick()
         assertRosterHidden()
         compose.runOnIdle { snapshot.value = snapshot.value.copy(phase = LinkPhase.Disconnected) }
@@ -132,7 +148,7 @@ class LiveSessionSearchTest {
         clearSearch().assertDoesNotExist()
         compose.onNodeWithText("Your location").assertIsDisplayed()
         compose.onNodeWithText("Harbor").assertIsDisplayed()
-        restored.assertIsNotDisplayed()
+        lastRoom.assertIsNotDisplayed()
     }
 
     @Test
