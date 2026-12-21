@@ -5,7 +5,7 @@ use crate::{
     admitted::{
         chat::{
             ChatControlError, ChatReady, InteractiveChatCaller, InteractiveChatError,
-            InteractiveChatPlan, bind_pair, run_interactive_chat,
+            InteractiveChatPlan, bind_pair, cancel_on_drop, run_interactive_chat,
         },
         updates,
     },
@@ -40,7 +40,7 @@ pub struct RetainedChat {
 impl RetainedChat {
     pub async fn await_pair_proof(&mut self) -> Result<Proof, ChatControlError> {
         let identity = self.identity.take();
-        let proof = self.receive(identity).await?;
+        let proof = cancel_on_drop(&self.cancel, self.receive(identity)).await?;
         self.proof_stage = ProofStage::AwaitingPeer;
         Ok(proof)
     }
@@ -339,15 +339,17 @@ mod tests {
             let (mut chat, owner) = channel(roster, reader.stop_handle());
             let cancel = chat.stop_signal();
             if abandon_read {
-                let mut proof = pin!(chat.await_pair_proof());
-                assert!(proof.as_mut().poll(&mut cx).is_pending());
-            } else {
-                owner.chat.identity.send([1; 32]).unwrap();
-                assert_eq!(chat.await_pair_proof().await, Ok([1; 32]));
+                {
+                    let mut proof = pin!(chat.await_pair_proof());
+                    assert!(proof.as_mut().poll(&mut cx).is_pending());
+                    owner.chat.identity.send([1; 32]).unwrap();
+                }
+                assert!(cancel.is_aborted());
+                assert!(pin!(reader.next()).as_mut().poll(&mut cx).is_pending());
+                continue;
             }
-            if abandon_read {
-                assert_eq!(chat.supply_peer([2; 32]), Err(ChatControlError::OutOfOrder));
-            }
+            owner.chat.identity.send([1; 32]).unwrap();
+            assert_eq!(chat.await_pair_proof().await, Ok([1; 32]));
 
             let mut wait = pin!(chat.await_ready());
             assert!(matches!(

@@ -6,6 +6,7 @@ pub(crate) use control::bind_pair;
 pub use control::{
     ChatCaller, ChatControlError, ChatOwner, ChatReady, ChatReception, chat_control,
 };
+pub(crate) use interactive::cancel_on_drop;
 pub use interactive::{
     InteractiveChatCaller, InteractiveChatError, InteractiveChatPlan, InteractiveSendOutcome,
     run_interactive_chat,
