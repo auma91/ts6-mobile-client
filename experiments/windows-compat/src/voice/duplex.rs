@@ -3,7 +3,12 @@ use super::{
     PairGate, SpeechSessionError as Error, VoicePort, VoicePump, VoiceSignals, port::Shared,
     prepare::Pair, voice_port,
 };
-use crate::{admitted::chat::bind_pair, connection::Mute, lab_policy::Placement, text::PairSide};
+use crate::{
+    admitted::chat::{ChatControlError, bind_pair},
+    connection::Mute,
+    lab_policy::Placement,
+    text::PairSide,
+};
 use std::{
     num::{NonZeroU16, NonZeroU64},
     sync::{Arc, Mutex},
@@ -70,6 +75,39 @@ pub struct VoiceOwner {
     reference: Receiver,
     done: oneshot::Sender<(usize, ReceiverReport)>,
     deadline: Instant,
+}
+
+#[derive(Debug)]
+pub(crate) enum VoiceOwnerError {
+    Binding(ChatControlError),
+    Speech(Error),
+}
+
+impl From<Error> for VoiceOwnerError {
+    fn from(error: Error) -> Self {
+        Self::Speech(error)
+    }
+}
+
+pub(crate) struct VoiceHold {
+    deadline: Instant,
+    handoff: Arc<Shared>,
+}
+
+impl VoiceHold {
+    pub(crate) async fn wait(self) {
+        self.wait_until(sleep_until).await;
+    }
+
+    async fn wait_until<F: Future<Output = ()>>(
+        self,
+        timer: impl FnOnce(tokio::time::Instant) -> F,
+    ) {
+        tokio::select! {
+            _ = self.handoff.abort_signal().wait_for_abort() => {},
+            () = timer(self.deadline.into()) => {},
+        }
+    }
 }
 
 pub fn duplex(side: PairSide, staged: &[u8]) -> Option<(VoiceCaller, VoiceOwner)> {
@@ -213,6 +251,20 @@ impl VoiceOwner {
         mute: &Mute,
         bound: tokio::time::Instant,
     ) -> Result<(), Error> {
+        match self.run_for_hold(placement, handle, mute, bound).await {
+            Ok(_) => Ok(()),
+            Err(VoiceOwnerError::Binding(_)) => Err(Error::Scope),
+            Err(VoiceOwnerError::Speech(error)) => Err(error),
+        }
+    }
+
+    pub(crate) async fn run_for_hold(
+        self,
+        placement: &Placement<'_>,
+        handle: NonZeroU64,
+        mute: &Mute,
+        bound: tokio::time::Instant,
+    ) -> Result<VoiceHold, VoiceOwnerError> {
         let deadline = owner_deadline(self.deadline, bound)?;
         let handoff = self.pump.handoff();
         let binding = bind_pair(
@@ -223,10 +275,10 @@ impl VoiceOwner {
             self.identity.receive,
         )
         .await
-        .map_err(|_| Error::Scope)?;
+        .map_err(VoiceOwnerError::Binding)?;
         handoff.commit_handoff()?;
         if placement.client().view_revision() != binding.revision {
-            return Err(Error::Scope);
+            return Err(Error::Scope.into());
         }
         let peer = binding.peer();
         let slot = u16::try_from(peer.slot)
@@ -260,9 +312,10 @@ impl VoiceOwner {
             .await?;
         sleep(Duration::from_millis(350)).await;
         if !self.gate.revoked_and_idle() || !placement.current_muted_loopback() {
-            return Err(Error::Scope);
+            return Err(Error::Scope.into());
         }
-        handoff.send_handoff(self.done, (sent, report))
+        handoff.send_handoff(self.done, (sent, report))?;
+        Ok(VoiceHold { deadline, handoff })
     }
 }
 
@@ -282,4 +335,63 @@ async fn rendezvous<T>(ends: Ends<T, T>, value: T, handoff: &Shared) -> Result<T
     }?;
     handoff.commit_handoff()?;
     Ok(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        cell::Cell,
+        future::poll_fn,
+        task::{Context, Poll, Waker},
+    };
+
+    #[tokio::test]
+    async fn muted_hold_expires_at_the_duplex_deadline_after_clean_retirement() {
+        let gate = Arc::new(PairGate::default());
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let worker_bound = deadline + Duration::from_secs(20);
+        let (_port, pump) = voice_port(gate.clone(), deadline).unwrap();
+        let hold = VoiceHold {
+            deadline: owner_deadline(deadline, worker_bound.into()).unwrap(),
+            handoff: pump.handoff(),
+        };
+        gate.revoke();
+        assert!(gate.revoked_and_idle());
+
+        let boundary = tokio::time::Instant::from_std(deadline);
+        let now = Cell::new(boundary - Duration::from_nanos(1));
+        let mut wait = std::pin::pin!(hold.wait_until(|expiry| {
+            assert_eq!(expiry, boundary);
+            let now = &now;
+            poll_fn(move |_| {
+                if now.get() >= expiry {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+        }));
+        let cx = &mut Context::from_waker(Waker::noop());
+        assert_eq!(wait.as_mut().poll(cx), Poll::Pending);
+        now.set(boundary);
+        assert_eq!(wait.as_mut().poll(cx), Poll::Ready(()));
+    }
+
+    #[tokio::test]
+    async fn direct_voice_cancellation_ends_the_muted_hold() {
+        let gate = Arc::new(PairGate::default());
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let (port, pump) = voice_port(gate.clone(), deadline).unwrap();
+        let hold = VoiceHold {
+            deadline,
+            handoff: pump.handoff(),
+        };
+        gate.revoke();
+        let mut wait = std::pin::pin!(hold.wait());
+        let cx = &mut Context::from_waker(Waker::noop());
+        assert_eq!(wait.as_mut().poll(cx), Poll::Pending);
+        port.cancel();
+        assert_eq!(wait.as_mut().poll(cx), Poll::Ready(()));
+    }
 }

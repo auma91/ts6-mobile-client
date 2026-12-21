@@ -428,16 +428,7 @@ async fn run(
                 }
                 #[cfg(feature = "lab-speech")]
                 Owner::Speech(owner) => {
-                    speech::run(
-                        &placement,
-                        handle,
-                        &mute,
-                        deadline,
-                        *owner,
-                        stop,
-                        &retirement.0,
-                    )
-                    .await
+                    speech::run(&placement, handle, &mute, deadline, *owner, stop).await
                 }
             }
         }

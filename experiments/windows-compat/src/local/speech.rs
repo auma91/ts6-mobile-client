@@ -2,17 +2,15 @@
 
 use super::{Attempt, End, hold_muted};
 use crate::{
+    admitted::chat::ChatControlError,
     connection::Mute,
     lab_policy::Placement,
     voice::{
         SpeechSessionError,
-        duplex::{VoiceCaller, VoiceOwner},
+        duplex::{VoiceCaller, VoiceHold, VoiceOwner, VoiceOwnerError},
     },
 };
-use std::{
-    num::NonZeroU64,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::num::NonZeroU64;
 use tokio::{sync::oneshot, time::Instant};
 
 #[cfg(any(
@@ -186,26 +184,100 @@ pub(super) async fn run(
     placement: &Placement<'_>,
     handle: NonZeroU64,
     mute: &Mute,
-    deadline: Instant,
+    worker_bound: Instant,
     owner: VoiceOwner,
     stop: oneshot::Receiver<()>,
-    stopping: &AtomicBool,
 ) -> End {
-    // The stop path cancels the caller's gate. Keep polling the owner through
-    // native retirement and mute restoration before releasing the SDK client.
-    match owner.run(placement, handle, mute, deadline).await {
-        Ok(()) => hold_muted(placement, stop, tokio::time::sleep_until(deadline)).await,
-        Err(SpeechSessionError::Retire(_)) => End::UnverifiedRelease,
-        Err(SpeechSessionError::Deadline) => End::Stopped,
-        Err(_) if stopping.load(Ordering::Acquire) => End::Stopped,
+    await_owner(
+        owner.run_for_hold(placement, handle, mute, worker_bound),
+        async |hold| hold_muted(placement, stop, hold.wait()).await,
+    )
+    .await
+}
+
+async fn await_owner(
+    owner: impl Future<Output = Result<VoiceHold, VoiceOwnerError>>,
+    hold_muted: impl AsyncFnOnce(VoiceHold) -> End,
+) -> End {
+    // Stop revokes the voice gate. Await the owner's result through native
+    // retirement and mute restoration so Stop cannot overwrite a failure.
+    match owner.await {
+        Ok(hold) => hold_muted(hold).await,
+        Err(VoiceOwnerError::Speech(SpeechSessionError::Retire(_))) => End::UnverifiedRelease,
+        Err(
+            VoiceOwnerError::Binding(ChatControlError::Stopped | ChatControlError::Deadline)
+            | VoiceOwnerError::Speech(SpeechSessionError::Deadline),
+        ) => End::Stopped,
         Err(_) => End::Failed,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::FRAME;
-    use crate::local::{LocalProfile, LocalRoute};
+    use super::*;
+    use crate::{
+        local::{LocalProfile, LocalRoute, verify_shutdown},
+        native,
+    };
+    use std::task::{Context, Poll, Waker};
+    use tsclient_rs::ClientStatus;
+
+    #[tokio::test]
+    async fn late_stop_waits_for_the_owner_and_preserves_its_failure() {
+        for (error, expected) in [
+            (
+                VoiceOwnerError::Binding(ChatControlError::Scope),
+                End::Failed,
+            ),
+            (SpeechSessionError::Scope.into(), End::Failed),
+            (SpeechSessionError::Pump.into(), End::Failed),
+            (
+                SpeechSessionError::Retire(native::Error::Teardown).into(),
+                End::UnverifiedRelease,
+            ),
+        ] {
+            let (stop, stopped) = oneshot::channel();
+            let (restored, restoration) = oneshot::channel();
+            let owner = async {
+                let result = Err(error);
+                restoration.await.unwrap();
+                result
+            };
+            let mut end = std::pin::pin!(await_owner(owner, async |_| {
+                stopped.await.unwrap();
+                End::Stopped
+            }));
+            let cx = &mut Context::from_waker(Waker::noop());
+            assert_eq!(end.as_mut().poll(cx), Poll::Pending);
+            stop.send(()).unwrap();
+            assert_eq!(end.as_mut().poll(cx), Poll::Pending);
+            restored.send(()).unwrap();
+            assert_eq!(end.as_mut().poll(cx), Poll::Ready(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_cancellation_and_deadline_require_verified_disconnect() {
+        for error in [
+            VoiceOwnerError::Binding(ChatControlError::Stopped),
+            VoiceOwnerError::Binding(ChatControlError::Deadline),
+            SpeechSessionError::Deadline.into(),
+        ] {
+            let end = await_owner(async { Err(error) }, async |_| {
+                panic!("an interrupted owner cannot enter the verified hold")
+            })
+            .await;
+            assert_eq!(end, End::Stopped);
+            assert_eq!(
+                verify_shutdown(end, async { Ok(()) }, || ClientStatus::Disconnected).await,
+                End::Stopped,
+            );
+            assert_eq!(
+                verify_shutdown(end, async { Ok(()) }, || ClientStatus::Connected).await,
+                End::UnverifiedRelease,
+            );
+        }
+    }
 
     #[test]
     fn speech_frame_requires_its_mode_and_route() {
