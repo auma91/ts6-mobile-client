@@ -48,6 +48,34 @@ From `android/`, substitute the generated directory name and the two correspondi
     :app:assembleDebug
 ```
 
+## Interactive chat binding for the x86_64 emulator (issues #12 and #15)
+
+Run `python -IB bindings/android/generate_lab.py --interactive-chat` from the repository root.
+Keep the printed native SHA-256 and the name of the new directory under `.audit/`.
+The generator writes the library beside the Kotlin file. Inside that directory,
+create `x86_64/` and move `libwindows_compat.so` into it. Add the same pinned JNA
+5.17.0 AAR as `jna.aar`. Leave exactly these three files in the directory.
+
+- `windows_compat.kt`
+- `jna.aar`
+- `x86_64/libwindows_compat.so`
+
+From `android/`, substitute the generated directory name and native hash together.
+Omit the retained binding and lab flags. This debug build stages the binding
+without enabling a network manifest or starting a session.
+
+Set `ANDROID_HOME` to the absolute SDK path containing Windows NDK
+`30.0.16248370`. Interactive staging uses that NDK's `llvm-readelf.exe` to
+check that each external function in the pinned staged Kotlin has a defined,
+visible dynamic function export in the staged x86_64 library.
+
+```powershell
+.\gradlew.bat --offline --dependency-verification strict `
+    '-PinteractiveBinding=interactive-chat-binding-<unique>' `
+    '-PinteractiveX86_64Sha256=<x86_64 SHA-256>' `
+    :app:testDebugUnitTest :app:assembleDebug
+```
+
 ## Tool and dependency boundaries
 
 - [Gradle 9.9.4 checksums](https://gradle.org/release-checksums/) cover the wrapper JAR (`621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8`) and the binary distribution pinned in the wrapper properties. Generated wrapper files are Gradle build tooling under Apache-2.0.

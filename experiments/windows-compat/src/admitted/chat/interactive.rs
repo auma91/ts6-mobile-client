@@ -170,6 +170,17 @@ pub async fn run_interactive_chat(
     cancel: Arc<AbortSignal>,
     ready: oneshot::Sender<(ChatReady, InteractiveChatCaller)>,
 ) -> Result<(), InteractiveChatError> {
+    run_interactive_chat_with_setup(placement, handle, plan, cancel, ready, || {}).await
+}
+
+pub(crate) async fn run_interactive_chat_with_setup(
+    placement: &Placement<'_>,
+    handle: Id,
+    plan: InteractiveChatPlan<'_>,
+    cancel: Arc<AbortSignal>,
+    ready: oneshot::Sender<(ChatReady, InteractiveChatCaller)>,
+    finish_setup: impl FnOnce(),
+) -> Result<(), InteractiveChatError> {
     running(&cancel, plan.deadline)?;
     if ready.is_closed() {
         return Err(InteractiveChatError::Closed);
@@ -191,6 +202,7 @@ pub async fn run_interactive_chat(
     let outbox = Outbox::default();
     let quit = Cell::new(false);
     let session = scope.open(&quit, Some(&outbox))?;
+    let mut finish_setup = Some(finish_setup);
     let result = async {
         let (context, snapshot) = install_pair(&session, &outbox, &view, names, peer)?;
         let mut channel = InteractiveChannel::open(
@@ -218,9 +230,16 @@ pub async fn run_interactive_chat(
         ready
             .send((ChatReady { snapshot, peer }, caller))
             .map_err(|_| InteractiveChatError::Closed)?;
+        if let Some(finish_setup) = finish_setup.take() {
+            finish_setup();
+        }
         drive(&session, &mut channel, pending, &cancel, plan.deadline).await
     }
     .await;
+    // A setup error can precede an asynchronous session retirement.
+    if let Some(finish_setup) = finish_setup {
+        finish_setup();
+    }
     native::retire(session, || quit.get()).await?;
     result
 }

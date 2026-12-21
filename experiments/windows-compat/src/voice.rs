@@ -25,6 +25,8 @@ use tsclient_rs::{
 use zeroize::Zeroizing;
 
 #[cfg(feature = "lab-speech")]
+pub mod duplex;
+#[cfg(feature = "lab-speech")]
 mod port;
 #[cfg(feature = "lab-speech")]
 pub mod prepare;
@@ -542,16 +544,22 @@ impl PairGate {
     /// A successful comparison orders this handoff before later callbacks.
     /// The SDK cannot recall a frame once admitted.
     pub fn admit(&self) -> bool {
+        self.admission_failure().is_none()
+    }
+
+    fn admission_failure(&self) -> Option<usize> {
         self.0
             .compare_exchange(0, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+            .err()
     }
 
     // A poll or callback already holds a reservation. Check only sticky flags.
     fn is_closed(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-            & (Self::REVOKED | Self::WITHDRAWN | Self::REPLAY | Self::REENTERED)
-            != 0
+        Self::snapshot_is_closed(self.0.load(Ordering::Acquire))
+    }
+
+    fn snapshot_is_closed(state: usize) -> bool {
+        state & (Self::REVOKED | Self::WITHDRAWN | Self::REPLAY | Self::REENTERED) != 0
     }
 
     fn record(&self, observe: impl FnOnce() -> bool) {

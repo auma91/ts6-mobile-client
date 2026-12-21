@@ -4,7 +4,7 @@ use super::{PairGate, SpeechIo, SpeechSessionError};
 use std::{
     sync::{
         Arc, Mutex, TryLockError, Weak,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc as replies,
     },
     time::{Duration, Instant},
@@ -15,6 +15,7 @@ use tokio::{
 };
 use ts6_audio::{FRAME_MS, PcmFrame};
 use ts6_codec_probe::track::{Receiver, ReceiverReport};
+use tsclient_rs::AbortSignal;
 use zeroize::Zeroizing;
 
 pub const VOICE_INCOMING_CAPACITY: usize = 32;
@@ -55,20 +56,85 @@ pub enum VoicePortError {
     Speech(SpeechSessionError),
 }
 
+#[repr(u8)]
+enum PcmCancelStage {
+    BeforeDequeue = 0x10,
+    BeforeCompute = 0x20,
+    AfterCompute = 0x30,
+}
+
+#[repr(u8)]
+enum PcmCancelCause {
+    GateClosed = 1,
+    PendingReservation = 2,
+    StaleTiming = 3,
+    Deadline = 4,
+}
+
+impl PairGate {
+    fn pcm_admission_failure(&self) -> Option<PcmCancelCause> {
+        let state = self.admission_failure()?;
+        Some(if Self::snapshot_is_closed(state) {
+            PcmCancelCause::GateClosed
+        } else {
+            PcmCancelCause::PendingReservation
+        })
+    }
+}
+
 struct Request {
     pcm: Option<VoicePcm>,
     reply: Reply,
 }
 
-struct Shared {
+pub(super) struct Shared {
     state: AtomicU8,
     next_send: Mutex<Option<Instant>>,
+    receive_busy: AtomicBool,
     gate: Arc<PairGate>,
     deadline: Instant,
+    publication: Mutex<()>,
+    abort_signal: AbortSignal,
     stopped: Notify,
 }
 
+// The local owner and consumer can both defer without waiting. SDK callbacks
+// still reserve PairGate independently.
+struct ReceiveTurn<'a> {
+    shared: &'a Shared,
+}
+
+impl Drop for ReceiveTurn<'_> {
+    fn drop(&mut self) {
+        // A panic must fence quiet completion before another turn can start.
+        if std::thread::panicking() {
+            self.shared.gate.revoke();
+        }
+        self.shared.receive_busy.store(false, Ordering::Release);
+    }
+}
+
 impl Shared {
+    fn new(gate: Arc<PairGate>, deadline: Instant) -> Self {
+        Self {
+            state: AtomicU8::new(FRESH),
+            next_send: Mutex::new(None),
+            receive_busy: AtomicBool::new(false),
+            gate,
+            deadline,
+            publication: Mutex::new(()),
+            abort_signal: AbortSignal::new(),
+            stopped: Notify::new(),
+        }
+    }
+
+    fn try_receive_turn(&self) -> Option<ReceiveTurn<'_>> {
+        self.receive_busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        Some(ReceiveTurn { shared: self })
+    }
+
     fn state(&self) -> u8 {
         self.state.load(Ordering::Acquire)
     }
@@ -102,9 +168,52 @@ impl Shared {
     }
 
     fn cancel(&self) {
-        self.gate.revoke();
-        self.state.fetch_or(CANCELLED, Ordering::AcqRel);
+        {
+            let _publication = self
+                .publication
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.gate.revoke();
+            self.state.fetch_or(CANCELLED, Ordering::AcqRel);
+        }
+        // Waking waiters can reenter the port.
+        self.abort_signal.abort();
         self.stopped.notify_one();
+    }
+
+    pub(super) fn abort_signal(&self) -> &AbortSignal {
+        &self.abort_signal
+    }
+
+    /// Order a duplex handoff against Stop and the absolute deadline. Normal
+    /// gate retirement still permits the release acknowledgement and report.
+    pub(super) fn commit_handoff(&self) -> Result<(), SpeechSessionError> {
+        {
+            let _publication = self
+                .publication
+                .lock()
+                .map_err(|_| SpeechSessionError::Scope)?;
+            if self.state() & CANCELLED != 0 || self.abort_signal.is_aborted() {
+                return Err(SpeechSessionError::Scope);
+            }
+            if Instant::now() < self.deadline {
+                return Ok(());
+            }
+        }
+        self.cancel();
+        Err(SpeechSessionError::Deadline)
+    }
+
+    pub(super) fn send_handoff<T>(
+        &self,
+        sender: oneshot::Sender<T>,
+        value: T,
+    ) -> Result<(), SpeechSessionError> {
+        self.commit_handoff()?;
+        // A synchronous wake (or a dropped value) can reenter Stop. Receivers
+        // commit independently because the transport can still deliver late.
+        sender.send(value).map_err(|_| SpeechSessionError::Scope)?;
+        self.commit_handoff()
     }
 }
 
@@ -115,6 +224,7 @@ pub struct VoicePort {
     shared: Arc<Shared>,
     requests: mpsc::Sender<Request>,
     incoming: Arc<Mutex<mpsc::Receiver<TimedPcm>>>,
+    first_pcm_cancel_code: AtomicU8,
 }
 
 pub struct VoicePump {
@@ -138,13 +248,7 @@ pub fn voice_port(
     gate: Arc<PairGate>,
     deadline: Instant,
 ) -> Result<(VoicePort, VoicePump), VoicePortError> {
-    let shared = Arc::new(Shared {
-        state: AtomicU8::new(FRESH),
-        next_send: Mutex::new(None),
-        gate,
-        deadline,
-        stopped: Notify::new(),
-    });
+    let shared = Arc::new(Shared::new(gate, deadline));
     shared.check()?;
     let (request_tx, request_rx) = mpsc::channel(1);
     let (incoming_tx, incoming_rx) = mpsc::channel(VOICE_INCOMING_CAPACITY);
@@ -155,6 +259,7 @@ pub fn voice_port(
             shared: shared.clone(),
             requests: request_tx,
             incoming,
+            first_pcm_cancel_code: AtomicU8::new(0),
         },
         VoicePump {
             shared,
@@ -176,31 +281,68 @@ impl VoicePort {
         self.request(TALKING, SENDING, Some(Zeroizing::new(*pcm)))
     }
 
-    /// Process one borrowed frame under the endpoint's consumer lock.
+    /// Process one borrowed frame when the endpoint's receive turn is free.
     /// Keep `consume` immediate and bounded. Publish effects only from an
     /// accepted result, and use a zeroizing result for derived private data.
     pub fn consume_voice<T>(&self, consume: impl FnOnce(&PcmFrame) -> T) -> Option<T> {
         self.shared.check().ok()?;
+        let _turn = self.shared.try_receive_turn()?;
         let mut incoming = self.incoming.try_lock().ok()?;
+        if incoming.is_empty() {
+            return None;
+        }
+        if let Some(cause) = self.shared.gate.pcm_admission_failure() {
+            drop(incoming);
+            self.cancel_pcm(PcmCancelStage::BeforeDequeue, cause);
+            return None;
+        }
         let (received_at, pcm) = incoming.try_recv().ok()?;
-        self.check_pcm(received_at)?;
+        drop(incoming);
+
+        self.check_pcm(received_at, PcmCancelStage::BeforeCompute)?;
         let result = consume(&pcm);
-        self.check_pcm(received_at)?;
+        // A failed observation revokes the gate before releasing its reservation.
+        // A successful one can finish before this admission.
+        self.check_pcm(received_at, PcmCancelStage::AfterCompute)?;
         Some(result)
     }
 
-    fn check_pcm(&self, received_at: Instant) -> Option<()> {
+    fn check_pcm(&self, received_at: Instant, stage: PcmCancelStage) -> Option<()> {
         let permission = self.shared.check();
-        // A pending observer can block admission before publishing a loss.
-        if !super::is_recent(received_at)
-            || permission == Err(VoicePortError::Deadline)
-            || !self.shared.gate.admit()
-        {
+        let cause = if !super::is_recent(received_at) {
+            Some(PcmCancelCause::StaleTiming)
+        } else if permission == Err(VoicePortError::Deadline) {
+            Some(PcmCancelCause::Deadline)
+        } else {
+            // A pending observer can block admission before publishing a loss.
+            self.shared.gate.pcm_admission_failure()
+        };
+        if let Some(cause) = cause {
             // Revoke while the consumer still excludes quiet completion.
-            self.shared.cancel();
+            self.cancel_pcm(stage, cause);
             return None;
         }
         permission.ok()
+    }
+
+    fn cancel_pcm(&self, stage: PcmCancelStage, cause: PcmCancelCause) {
+        let code = stage as u8 | cause as u8;
+        let _ = self.first_pcm_cancel_code.compare_exchange(
+            0,
+            code,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        self.shared.cancel();
+    }
+
+    /// The first cancellation recorded by the local PCM consumer.
+    /// The high nibble is 1 before dequeue, 2 before computation, or 3 after
+    /// computation. The low nibble is 1 for a closed gate, 2 for a pending
+    /// reservation on an open gate, 3 for stale timing, or 4 for the deadline.
+    pub fn first_pcm_cancel_code(&self) -> Option<u8> {
+        let code = self.first_pcm_cancel_code.load(Ordering::Relaxed);
+        (code != 0).then_some(code)
     }
 
     /// Seal outgoing admission immediately. After the last acknowledged frame
@@ -212,9 +354,13 @@ impl VoicePort {
         }
     }
 
-    /// Revoke authorization and wake the pump from any thread.
+    /// Revoke authorization and wake the pump and duplex waiters from any thread.
     pub fn cancel(&self) {
         self.shared.cancel();
+    }
+
+    pub(super) fn handoff(&self) -> &Shared {
+        &self.shared
     }
 
     fn request(
@@ -278,6 +424,10 @@ impl Drop for VoicePort {
 }
 
 impl VoicePump {
+    pub(super) fn handoff(&self) -> Arc<Shared> {
+        self.shared.clone()
+    }
+
     /// Borrow the admitted speech endpoint through the receive drain. Leave
     /// the shared gate open on success so the Session owner can prove release.
     pub async fn run(
@@ -310,6 +460,7 @@ impl VoicePump {
                 _ = self.shared.stopped.notified() => return Err(VoicePortError::Stopped),
                 authorized = &mut authorize => {
                     authorized.map_err(|_| VoicePortError::Stopped)?;
+                    self.check()?;
                     break;
                 }
                 _ = self.tick() => {}
@@ -360,7 +511,13 @@ impl VoicePump {
             let active = reference
                 .as_mut()
                 .ok_or(VoicePortError::IncompleteReceive)?;
-            let Some(timed_pcm) = receive(active).map_err(VoicePortError::Speech)? else {
+            let received = {
+                let Some(_turn) = self.shared.try_receive_turn() else {
+                    return Ok(None);
+                };
+                receive(active).map_err(VoicePortError::Speech)?
+            };
+            let Some(timed_pcm) = received else {
                 break;
             };
             self.check()?;
@@ -435,7 +592,10 @@ impl VoicePump {
 
     fn receive_drained(&self) -> Result<bool, VoicePortError> {
         let consumer = self.consumer.upgrade().ok_or(VoicePortError::Closed)?;
-        // A consumer holds this lock through processing and the final checks.
+        // Queue emptiness counts only after any consumer's final checks.
+        let Some(_turn) = self.shared.try_receive_turn() else {
+            return Ok(false);
+        };
         let incoming = match consumer.try_lock() {
             Ok(incoming) => incoming,
             Err(TryLockError::WouldBlock) => return Ok(false),
@@ -767,6 +927,14 @@ mod tests {
         assert!(port.consume_voice(|_| ()).is_none());
         assert!(!gate.admit());
         assert_eq!(pump.receive_drained(), Err(VoicePortError::Stopped));
+        assert_eq!(port.first_pcm_cancel_code(), Some(0x23));
+
+        port.cancel();
+        assert_eq!(
+            port.check_pcm(Instant::now(), PcmCancelStage::AfterCompute),
+            None
+        );
+        assert_eq!(port.first_pcm_cancel_code(), Some(0x23));
     }
 
     #[test]
@@ -793,6 +961,20 @@ mod tests {
         assert_eq!(result, None);
         assert!(!gate.admit());
         assert_eq!(pump.receive_drained(), Err(VoicePortError::Stopped));
+        assert_eq!(port.first_pcm_cancel_code(), Some(0x33));
+    }
+
+    #[test]
+    fn pcm_check_records_deadline_for_recent_pcm() {
+        let (mut port, _pump) =
+            voice_port(Arc::default(), Instant::now() + Duration::from_secs(60)).unwrap();
+        let now = Instant::now();
+        // Expire the check deterministically after a successful construction.
+        port.shared = Arc::new(Shared::new(Arc::default(), now));
+
+        assert_eq!(port.check_pcm(now, PcmCancelStage::AfterCompute), None);
+        assert_eq!(port.first_pcm_cancel_code(), Some(0x34));
+        assert!(port.handoff().abort_signal().is_aborted());
     }
 
     #[test]
@@ -813,6 +995,119 @@ mod tests {
 
         assert!(entered);
         assert_eq!(result, None);
+        assert_eq!(port.first_pcm_cancel_code(), Some(0x31));
+    }
+
+    #[test]
+    fn owner_receive_reservation_defers_consumer_without_losing_queued_pcm() {
+        let gate = Arc::new(PairGate::default());
+        let observation = crate::voice::Observation::new((), gate.clone());
+        let (port, mut pump) =
+            voice_port(gate.clone(), Instant::now() + Duration::from_secs(60)).unwrap();
+        let queued = [17; FRAME_SAMPLES];
+        pump.incoming
+            .try_send((Instant::now(), Zeroizing::new(queued)))
+            .unwrap();
+
+        assert_eq!(
+            pump.poll_receive(
+                &mut None,
+                &mut Some(()),
+                |_| {
+                    observation
+                        .poll(|_| {
+                            assert!(!gate.admit());
+                            assert_eq!(
+                                port.consume_voice::<()>(|_| panic!("consumer entered")),
+                                None
+                            );
+                            Ok(None)
+                        })
+                        .map_err(SpeechSessionError::Receive)
+                },
+                Some,
+                Instant::now,
+            ),
+            Ok(None)
+        );
+        assert!(gate.admit(), "the owner's receive poll revoked the gate");
+        assert_eq!(port.consume_voice(|pcm| pcm == &queued), Some(true));
+        assert_eq!(port.first_pcm_cancel_code(), None);
+    }
+
+    #[test]
+    fn consumer_defers_owner_receive_at_quiet_completion() {
+        let now = Instant::now();
+        let gate = Arc::new(PairGate::default());
+        let (port, mut pump) = voice_port(gate.clone(), now + Duration::from_secs(60)).unwrap();
+        port.shared.transition(FRESH, SENT).unwrap();
+        port.end_talk();
+        pump.incoming
+            .try_send((now, Zeroizing::new([17; FRAME_SAMPLES])))
+            .unwrap();
+        let mut drain_until = Some(now);
+        let mut reference = Some(());
+
+        assert_eq!(
+            port.consume_voice(|pcm| {
+                assert_eq!(
+                    pump.poll_receive(
+                        &mut drain_until,
+                        &mut reference,
+                        |_| panic!("owner receive entered"),
+                        Some,
+                        || now,
+                    ),
+                    Ok(None)
+                );
+                pcm[0]
+            }),
+            Some(17)
+        );
+        assert_eq!(port.shared.state(), RELEASED);
+        assert_eq!(reference, Some(()));
+        assert_eq!(
+            pump.poll_receive(
+                &mut drain_until,
+                &mut reference,
+                |_| {
+                    gate.record(|| {
+                        assert!(!gate.admit());
+                        true
+                    });
+                    Ok(None)
+                },
+                Some,
+                || now,
+            ),
+            Ok(Some(()))
+        );
+        assert_eq!(port.shared.state(), FINISHED);
+        assert!(gate.admit());
+        assert_eq!(port.first_pcm_cancel_code(), None);
+        gate.revoke();
+        assert_eq!(port.consume_voice(|_| ()), None);
+        assert_eq!(port.first_pcm_cancel_code(), None);
+    }
+
+    #[test]
+    fn consumer_panic_fences_quiet_completion() {
+        let gate = Arc::new(PairGate::default());
+        let (port, pump) =
+            voice_port(gate.clone(), Instant::now() + Duration::from_secs(60)).unwrap();
+        port.shared.transition(FRESH, SENT).unwrap();
+        port.end_talk();
+        pump.incoming
+            .try_send((Instant::now(), Zeroizing::new([17; FRAME_SAMPLES])))
+            .unwrap();
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            port.consume_voice::<()>(|_| panic!("consumer failed"))
+        }));
+
+        assert!(result.is_err());
+        assert!(gate.revoked_and_idle());
+        assert_eq!(pump.receive_drained(), Err(VoicePortError::Stopped));
     }
 
     #[test]
@@ -833,8 +1128,91 @@ mod tests {
             true
         });
 
+        assert_eq!(port.incoming.lock().unwrap().len(), 1);
         assert!(gate.revoked_and_idle());
         assert_eq!(pump.receive_drained(), Err(VoicePortError::Stopped));
+        assert_eq!(port.first_pcm_cancel_code(), Some(0x12));
+    }
+
+    #[test]
+    fn pending_gate_observer_rejects_pcm_at_pre_computation_check() {
+        let gate = Arc::new(PairGate::default());
+        let (port, _pump) =
+            voice_port(gate.clone(), Instant::now() + Duration::from_secs(60)).unwrap();
+
+        gate.record(|| {
+            assert_eq!(
+                port.check_pcm(Instant::now(), PcmCancelStage::BeforeCompute),
+                None
+            );
+            assert_eq!(port.first_pcm_cancel_code(), Some(0x22));
+            true
+        });
+        assert!(gate.revoked_and_idle());
+    }
+
+    #[test]
+    fn pending_gate_observer_does_not_cancel_an_empty_queue() {
+        let gate = Arc::new(PairGate::default());
+        let (port, _pump) =
+            voice_port(gate.clone(), Instant::now() + Duration::from_secs(60)).unwrap();
+
+        gate.record(|| {
+            assert!(!gate.admit());
+            assert_eq!(
+                port.consume_voice::<()>(|_| panic!("consumer entered")),
+                None
+            );
+            true
+        });
+
+        assert!(gate.admit());
+        assert!(!port.handoff().abort_signal().is_aborted());
+        assert_eq!(port.first_pcm_cancel_code(), None);
+    }
+
+    #[test]
+    fn completed_observation_during_consumption_preserves_only_valid_pcm() {
+        use crate::voice::{Observation, ObservationError};
+
+        for (lost, expected) in [(false, Some(17)), (true, None)] {
+            let gate = Arc::new(PairGate::default());
+            let observation = Observation::new((), gate.clone());
+            let (port, pump) =
+                voice_port(gate.clone(), Instant::now() + Duration::from_secs(60)).unwrap();
+            pump.incoming
+                .try_send((Instant::now(), Zeroizing::new([17; FRAME_SAMPLES])))
+                .unwrap();
+
+            let result = port.consume_voice(|pcm| {
+                assert!(port.incoming.try_lock().is_ok());
+                let observed = std::thread::scope(|scope| {
+                    let observer = scope.spawn(|| {
+                        observation.poll(|_| {
+                            assert!(!gate.admit());
+                            if lost {
+                                // A callback misses the observer lock held by this poll.
+                                assert!(observation.try_observe().is_none());
+                            }
+                            Ok(())
+                        })
+                    });
+                    observer.join().unwrap()
+                });
+                let expected_observation = if lost {
+                    Err(ObservationError::Dropped)
+                } else {
+                    Ok(())
+                };
+                assert_eq!(observed, expected_observation);
+                assert_eq!(gate.is_closed(), lost);
+                pcm[0]
+            });
+
+            assert_eq!(result, expected);
+            assert_eq!(gate.admit(), !lost);
+            assert_eq!(port.handoff().abort_signal().is_aborted(), lost);
+        }
     }
 
     #[test]
@@ -878,10 +1256,107 @@ mod tests {
         assert_eq!(result, None);
         assert!(gate.revoked_and_idle());
         assert_eq!(pump.receive_drained(), Err(VoicePortError::Stopped));
+        assert_eq!(port.first_pcm_cancel_code(), Some(0x32));
         assert_eq!(
             pump.shared.transition(RELEASED, FINISHED),
             Err(VoicePortError::Stopped)
         );
+    }
+
+    #[test]
+    fn stop_and_reply_share_the_final_publication_boundary() {
+        let gate = Arc::new(PairGate::default());
+        let (port, _pump) = voice_port(gate, Instant::now() + Duration::from_secs(60)).unwrap();
+        let (reply, mut receive) = oneshot::channel();
+        assert_eq!(port.handoff().send_handoff(reply, ()), Ok(()));
+        assert_eq!(receive.try_recv().ok(), Some(()));
+
+        let (reply, mut receive) = oneshot::channel();
+        let (prepared, ready) = replies::sync_channel(0);
+        let (resume, stopped) = replies::sync_channel(0);
+
+        std::thread::scope(|scope| {
+            let port = &port;
+            let publisher = scope.spawn(move || {
+                // Force Stop between the worker's early check and final commit.
+                assert!(!port.handoff().abort_signal().is_aborted());
+                prepared.send(()).unwrap();
+                stopped.recv().unwrap();
+                port.handoff().send_handoff(reply, ())
+            });
+
+            ready.recv().unwrap();
+            port.cancel();
+            resume.send(()).unwrap();
+            assert_eq!(publisher.join().unwrap(), Err(SpeechSessionError::Scope));
+        });
+
+        assert!(matches!(
+            receive.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+    }
+
+    #[test]
+    fn stop_during_report_wake_rejects_owner_completion() {
+        use std::{
+            future::Future,
+            pin::Pin,
+            task::{Context, Wake, Waker},
+        };
+
+        struct StopOnWake(Arc<VoicePort>);
+
+        impl Wake for StopOnWake {
+            fn wake(self: Arc<Self>) {
+                // Fail instead of blocking if the sender ever wakes under this lock.
+                assert!(self.0.shared.publication.try_lock().is_ok());
+                self.0.cancel();
+            }
+        }
+
+        let gate = Arc::new(PairGate::default());
+        let (port, pump) =
+            voice_port(gate.clone(), Instant::now() + Duration::from_secs(60)).unwrap();
+        gate.revoke();
+        let port = Arc::new(port);
+        let (done, mut report) = oneshot::channel();
+        let waker = Waker::from(Arc::new(StopOnWake(port.clone())));
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut report).poll(&mut cx).is_pending());
+
+        let result = ReceiverReport {
+            expected: 1,
+            matched: 1,
+        };
+        assert_eq!(
+            pump.handoff().send_handoff(done, (1, result)),
+            Err(SpeechSessionError::Scope)
+        );
+        assert!(port.handoff().abort_signal().is_aborted());
+        assert!(report.try_recv().is_ok());
+    }
+
+    #[test]
+    fn expired_owner_handoff_closes_the_report_channel_without_sending() {
+        let gate = Arc::new(PairGate::default());
+        gate.revoke();
+        let handoff = Shared::new(gate, Instant::now());
+        let (done, mut report) = oneshot::channel();
+        let result = ReceiverReport {
+            expected: 1,
+            matched: 1,
+        };
+
+        assert_eq!(
+            handoff.send_handoff(done, (1, result)),
+            Err(SpeechSessionError::Deadline)
+        );
+        assert!(handoff.abort_signal().is_aborted());
+        assert!(matches!(
+            report.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
     }
 
     #[tokio::test]

@@ -20,6 +20,7 @@ import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
 import org.ts6mobile.feature.LinkPhase
 import org.ts6mobile.feature.LiveChannelSelection
+import org.ts6mobile.feature.LiveChatSession
 import org.ts6mobile.feature.LiveSessionScreen
 import org.ts6mobile.feature.LiveSessionState
 
@@ -38,12 +39,14 @@ internal fun LiveClient(
     onChannelSelected: (Long) -> Unit,
     connectedContent: (@Composable (disconnect: () -> Unit) -> Unit)?,
     modifier: Modifier = Modifier,
+    selectionIssuer: ((NativeSessionPort.Events) -> LiveChatSession?)? = null,
+    attemptContent: (@Composable (disconnect: () -> Unit, currentEvents: () -> NativeSessionPort.Events?) -> Boolean)? = null,
 ) {
     val callbackQueue = remember {
         val main = Handler(Looper.getMainLooper())
         Executor { if (!main.post(it)) throw RejectedExecutionException() }
     }
-    LiveClient(port, selectableChannel, onChannelSelected, connectedContent, callbackQueue, modifier)
+    LiveClient(port, selectableChannel, onChannelSelected, connectedContent, callbackQueue, modifier, selectionIssuer, attemptContent)
 }
 
 @Composable
@@ -55,12 +58,16 @@ internal fun LiveClient(
     connectedContent: (@Composable (disconnect: () -> Unit) -> Unit)?,
     callbackQueue: Executor,
     modifier: Modifier = Modifier,
+    selectionIssuer: ((NativeSessionPort.Events) -> LiveChatSession?)? = null,
+    attemptContent: (@Composable (disconnect: () -> Unit, currentEvents: () -> NativeSessionPort.Events?) -> Boolean)? = null,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val selectChannel by rememberUpdatedState(selectableChannel)
     val dispatchSelection by rememberUpdatedState(onChannelSelected)
-    val client = remember(lifecycle, PortIdentity(port), callbackQueue) {
-        LiveClientSession(port, lifecycle, callbackQueue) { state -> selectChannel(state) }
+    val resolveIssuer by rememberUpdatedState(selectionIssuer)
+    val client = remember(lifecycle, PortIdentity(port), callbackQueue, selectionIssuer != null) {
+        val authorize = if (selectionIssuer == null) null else { events: NativeSessionPort.Events -> resolveIssuer?.invoke(events) }
+        LiveClientSession(port, lifecycle, callbackQueue, authorize) { state -> selectChannel(state) }
     }
 
     DisposableEffect(client) {
@@ -73,16 +80,48 @@ internal fun LiveClient(
 
     val state = client.state
     val disconnect = client.disconnectAction()
-    if (state.isConnectedMuted && connectedContent != null && disconnect != null) {
-        connectedContent(disconnect)
-    } else {
-        LiveSessionScreen(
-            state, client::connect, disconnect ?: {}, modifier,
-            selectableChannel = client::currentSelection,
-            onChannelSelected = { channel ->
-                if (client.currentSelection()?.channel == channel) dispatchSelection(channel)
-            },
-        )
+    if (state.isConnectedMuted && disconnect != null) {
+        if (attemptContent?.invoke(disconnect) { client.connectedEvents(disconnect) } == true) return
+        if (connectedContent != null) {
+            connectedContent(disconnect)
+            return
+        }
+    }
+    val authority = client.selectionAuthority()
+    var browserAction by remember(client, disconnect) { mutableStateOf(BrowserSelectionAction()) }
+    val action = browserAction
+    DisposableEffect(action) { onDispose { action.retire() } }
+    LiveSessionScreen(
+        state, client::connect, disconnect ?: {}, modifier,
+        selectableChannel = { action.selection { client.currentSelection(authority) } },
+        onChannelSelected = { channel ->
+            if (action.selection { client.currentSelection(authority) }?.channel == channel) {
+                action.retire()
+                try {
+                    dispatchSelection(channel)
+                } finally {
+                    browserAction = BrowserSelectionAction()
+                }
+            }
+        },
+    )
+}
+
+/** A browser render can dispatch once, even if its owner leaves the browser visible. */
+private class BrowserSelectionAction {
+    private var retired = false
+    private var checking = false
+
+    fun retire() { retired = true }
+
+    fun selection(read: () -> LiveChannelSelection?): LiveChannelSelection? {
+        if (retired || checking) return null
+        checking = true
+        return try {
+            read().takeUnless { retired }
+        } finally {
+            checking = false
+        }
     }
 }
 
@@ -99,41 +138,64 @@ private class LiveClientSession(
     private val port: NativeSessionPort,
     private val lifecycle: Lifecycle,
     private val callbackQueue: Executor,
+    private val selectionIssuer: ((NativeSessionPort.Events) -> LiveChatSession?)?,
     private val selectableChannel: (LiveSessionState) -> Long?,
 ) : LifecycleEventObserver {
     private var session: NativeSession? = null
     private var disposed = false
     // Main-thread grant identity. Resolving it during rendering does not invalidate composition.
-    private var selection: LiveChannelSelection? = null
-    private var publishedFence by mutableStateOf<Any?>(null)
-
-    // Each delivery can restore selection even when its roster equals the previous one.
-    var state by mutableStateOf(LiveSessionState(LinkPhase.Disconnected), referentialEqualityPolicy())
-        private set
+    private var selection: Pair<LiveChannelSelection, SelectionAuthority?>? = null
+    private class Publication(val state: LiveSessionState, val fence: Any? = null)
+    private var publication by mutableStateOf(Publication(LiveSessionState(LinkPhase.Disconnected)), referentialEqualityPolicy())
+    val state: LiveSessionState get() = publication.state
 
     fun disconnectAction(): (() -> Unit)? = session?.disconnectAction()
 
-    fun currentSelection(): LiveChannelSelection? {
-        val channel = eligibleChannel(state)
-        val fence = publishedFence
-        if (fence == null || session?.selectionFence() !== fence) return null
-        val current = selection
-        if (current?.channel == channel) return current
-        return channel?.let(::LiveChannelSelection).also { selection = it }
+    fun connectedEvents(disconnect: () -> Unit): NativeSessionPort.Events? = session?.connectedEvents(disconnect)
+
+    data class SelectionAuthority(val events: NativeSessionPort.Events, val issuer: LiveChatSession)
+
+    fun selectionAuthority(expectedEvents: NativeSessionPort.Events? = null): SelectionAuthority? {
+        val resolve = selectionIssuer ?: return null
+        val disconnect = disconnectAction() ?: return null
+        val events = connectedEvents(disconnect) ?: return null
+        if (expectedEvents != null && events !== expectedEvents) return null
+        val issuer = resolve(events) ?: return null
+        return SelectionAuthority(events, issuer).takeIf { connectedEvents(disconnect) === events }
     }
 
-    private fun eligibleChannel(snapshot: LiveSessionState): Long? =
-        if (!disposed && snapshot.isConnectedMuted) selectableChannel(snapshot) else null
+    fun currentSelection(authority: SelectionAuthority?): LiveChannelSelection? {
+        val before = publication.fence
+        if (selectionIssuer != null && (before == null || session?.selectionFence() !== before)) return null
+        val channel = eligibleChannel(state, authority)
+        val fence = publication.fence
+        if (fence == null || session?.selectionFence() !== fence || (selectionIssuer != null && fence !== before)) return null
+        val current = selection
+        if (current != null && current.first.channel == channel && current.second == authority) return current.first
+        return channel?.let(::LiveChannelSelection).also { selection = it?.let { it to authority } }
+    }
+
+    private fun selectionAllowed(authority: SelectionAuthority?): Boolean {
+        if (selectionIssuer == null) return true
+        return authority != null && selectionAuthority(authority.events)?.issuer === authority.issuer &&
+            lifecycle.currentState == Lifecycle.State.RESUMED
+    }
+
+    private fun eligibleChannel(snapshot: LiveSessionState, authority: SelectionAuthority?): Long? {
+        if (disposed || !snapshot.isConnectedMuted || !selectionAllowed(authority)) return null
+        return selectableChannel(snapshot)?.takeIf { selectionAllowed(authority) }
+    }
 
     private fun publish(snapshot: LiveSessionState) {
-        val fence = session?.deliveredSelectionFence()
+        val active = session ?: return
+        val previous = publication
+        val fence = active.deliveredSelectionFence()
         val current = selection
-        if (fence !== publishedFence || (current != null && eligibleChannel(snapshot) != current.channel)) {
-            selection = null
-        }
-        // A coalesced return to an identical roster can still require a new rendered selection.
-        publishedFence = fence
-        state = snapshot
+        val clearSelection = fence !== previous.fence || (current != null && eligibleChannel(snapshot, current.second) != current.first.channel)
+        // Eligibility can synchronously publish a disconnect.
+        if (disposed || session !== active || active.state !== snapshot || publication !== previous) return
+        if (clearSelection) selection = null
+        publication = Publication(snapshot, fence)
     }
 
     fun connect() {
@@ -160,10 +222,9 @@ private class LiveClientSession(
     fun dispose() {
         disposed = true
         selection = null
-        publishedFence = null
         val active = session ?: return
         session = null
         active.close()
-        state = active.state
+        publication = Publication(active.state)
     }
 }

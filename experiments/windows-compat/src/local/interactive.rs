@@ -5,19 +5,43 @@ use crate::{
     admitted::{
         chat::{
             ChatControlError, ChatReady, InteractiveChatCaller, InteractiveChatError,
-            InteractiveChatPlan, bind_pair, cancel_on_drop, run_interactive_chat,
+            InteractiveChatPlan, bind_pair, cancel_on_drop, run_interactive_chat_with_setup,
         },
         updates,
     },
     lab_policy::Placement,
     native,
 };
-use std::{future::Future, num::NonZeroU64 as Id, sync::Arc};
+use std::{
+    future::Future,
+    num::NonZeroU64 as Id,
+    sync::{Arc, OnceLock},
+};
 use tokio::{sync::oneshot, time::Instant};
 use tsclient_rs::AbortSignal;
 
 type Proof = [u8; 32];
 type Ready = (ChatReady, InteractiveChatCaller);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum SetupEnd {
+    // Close the diagnostic without publishing a setup exit code.
+    Finished = 0,
+    RosterScope = 1,
+    RosterRetired = 2,
+    WorkerBindFailed = 3,
+    InvalidPeer = 4,
+    RosterRevisionUnavailable = 5,
+}
+
+pub(super) type SetupRetirement = Arc<OnceLock<SetupEnd>>;
+
+fn record_setup_end(retirement: Option<&OnceLock<SetupEnd>>, end: SetupEnd) {
+    if let Some(retirement) = retirement {
+        let _ = retirement.set(end);
+    }
+}
 
 #[derive(PartialEq, Eq)]
 enum ProofStage {
@@ -118,6 +142,7 @@ pub(super) struct Owner {
     roster: updates::Owner,
     feed_stop: updates::Stop,
     chat: Setup,
+    pub(super) setup_retirement: Option<SetupRetirement>,
 }
 
 struct Setup {
@@ -143,6 +168,7 @@ pub(super) fn channel(roster: updates::Owner, feed_stop: updates::Stop) -> (Reta
     let owner = Owner {
         roster,
         feed_stop,
+        setup_retirement: None,
         chat: Setup {
             cancel,
             identity,
@@ -154,6 +180,12 @@ pub(super) fn channel(roster: updates::Owner, feed_stop: updates::Stop) -> (Reta
 }
 
 impl Owner {
+    #[cfg(all(windows, feature = "interactive-ffi", test))]
+    pub(super) fn publish_test_proof(self) -> oneshot::Receiver<Proof> {
+        self.chat.identity.send([1; 32]).unwrap();
+        self.chat.peer
+    }
+
     pub(super) async fn run(
         self,
         placement: &Placement<'_>,
@@ -166,26 +198,28 @@ impl Owner {
             roster,
             feed_stop,
             chat,
+            setup_retirement,
         } = self;
         let cancel = Arc::clone(&chat.cancel);
         let verified = roster.observe();
+        let retirement = setup_retirement.as_deref();
         let roster = async move {
             let feed = roster.run(placement, handle, admission_revision, deadline);
             tokio::pin!(feed);
-            let result = tokio::select! {
+            tokio::select! {
                 biased;
                 _ = &mut stop => {
                     feed_stop.request();
                     feed.await
                 }
                 result = &mut feed => result,
-            };
-            muted_end(result)
+            }
         };
         drive_both(
             roster,
-            chat.run(placement, handle, deadline, verified),
+            chat.run(placement, handle, deadline, verified, retirement),
             &cancel,
+            retirement,
         )
         .await
     }
@@ -198,6 +232,7 @@ impl Setup {
         handle: Id,
         deadline: Instant,
         mut verified: updates::Observer,
+        retirement: Option<&OnceLock<SetupEnd>>,
     ) -> Result<(), InteractiveChatError> {
         let Self {
             cancel,
@@ -205,8 +240,18 @@ impl Setup {
             peer,
             ready,
         } = self;
-        let Ok(pair) = bind_pair(placement, deadline, &cancel, identity, peer).await else {
-            return Ok(());
+        let pair = match bind_pair(placement, deadline, &cancel, identity, peer).await {
+            Ok(pair) => pair,
+            Err(error) => {
+                match error {
+                    ChatControlError::Stopped => {}
+                    ChatControlError::InvalidPeer => {
+                        record_setup_end(retirement, SetupEnd::InvalidPeer);
+                    }
+                    _ => record_setup_end(retirement, SetupEnd::WorkerBindFailed),
+                }
+                return Ok(());
+            }
         };
         let revision = pair.revision;
         // The handshake may see the peer before the feed projects that SDK
@@ -214,12 +259,14 @@ impl Setup {
         let exact = tokio::select! {
             biased;
             _ = cancel.wait_for_abort() => false,
-            result = verified.wait_for_revision(revision, deadline) => result.is_ok(),
+            result = verified.wait_for_revision(revision, deadline) => result
+                .inspect_err(|_| record_setup_end(retirement, SetupEnd::RosterRevisionUnavailable))
+                .is_ok(),
         };
         if !exact || placement.client().view_revision() != revision {
             return Ok(());
         }
-        let run = run_interactive_chat(
+        let run = run_interactive_chat_with_setup(
             placement,
             handle,
             InteractiveChatPlan {
@@ -230,6 +277,7 @@ impl Setup {
             },
             Arc::clone(&cancel),
             ready,
+            || record_setup_end(retirement, SetupEnd::Finished),
         );
         tokio::pin!(run);
         tokio::select! {
@@ -244,16 +292,27 @@ impl Setup {
 }
 
 async fn drive_both(
-    roster: impl Future<Output = End>,
+    roster: impl Future<Output = Result<(), native::Error>>,
     chat: impl Future<Output = Result<(), InteractiveChatError>>,
     cancel: &AbortSignal,
+    retirement: Option<&OnceLock<SetupEnd>>,
 ) -> End {
     let (end, result) = tokio::join!(
         biased;
         async {
-            let end = roster.await;
+            let result = roster.await;
+            // Record a roster exit only while it can still cancel setup.
+            if !cancel.is_aborted() {
+                let reason = match result {
+                    Err(native::Error::Scope | native::Error::Tree | native::Error::Roster) => {
+                        SetupEnd::RosterScope
+                    }
+                    _ => SetupEnd::RosterRetired,
+                };
+                record_setup_end(retirement, reason);
+            }
             cancel.abort();
-            end
+            muted_end(result)
         },
         async {
             let result = chat.await;
@@ -280,21 +339,65 @@ mod tests {
     #[tokio::test]
     async fn roster_end_cancels_chat_and_waits_for_its_retirement() {
         let cancel = AbortSignal::new();
+        let retirement = OnceLock::new();
         let (release, retired) = oneshot::channel();
         let chat = async {
             cancel.wait_for_abort().await;
             retired.await.unwrap();
             Err(InteractiveChatError::Admission(native::Error::Teardown))
         };
-        let mut run = pin!(drive_both(ready(End::Stopped), chat, &cancel));
+        let mut run = pin!(drive_both(
+            ready(Err(native::Error::Scope)),
+            chat,
+            &cancel,
+            Some(&retirement),
+        ));
         tokio::select! {
             biased;
             _ = &mut run => panic!("finished before chat retirement"),
             () = ready(()) => {}
         }
         assert!(cancel.is_aborted());
+        assert_eq!(retirement.get(), Some(&SetupEnd::RosterScope));
         release.send(()).unwrap();
         assert_eq!(run.await, End::UnverifiedRelease);
+    }
+
+    #[tokio::test]
+    async fn late_roster_end_preserves_the_setup_diagnostic() {
+        for finished in [false, true] {
+            let cancel = AbortSignal::new();
+            let retirement = OnceLock::new();
+            let (stop, stopped) = oneshot::channel();
+            let roster = async {
+                stopped.await.unwrap();
+                Err(native::Error::Scope)
+            };
+            let chat = async {
+                if finished {
+                    record_setup_end(Some(&retirement), SetupEnd::Finished);
+                }
+                cancel.wait_for_abort().await;
+                Ok(())
+            };
+            let mut run = pin!(drive_both(roster, chat, &cancel, Some(&retirement)));
+            tokio::select! {
+                biased;
+                _ = &mut run => panic!("finished before roster retirement"),
+                () = ready(()) => {}
+            }
+            if !finished {
+                // Cancel before the roster ends, while the chat future is pending.
+                cancel.abort();
+            }
+            stop.send(()).unwrap();
+            assert_eq!(run.await, End::Failed);
+            assert!(cancel.is_aborted());
+            assert_eq!(
+                retirement.get().copied(),
+                finished.then_some(SetupEnd::Finished),
+            );
+        }
     }
 
     #[tokio::test]
@@ -303,10 +406,10 @@ mod tests {
         let (stop, stopped) = oneshot::channel();
         let roster = async {
             stopped.await.unwrap();
-            End::Stopped
+            Ok(())
         };
         let chat = ready(Err(InteractiveChatError::Stopped(Stop::RoomChanged)));
-        let mut run = pin!(drive_both(roster, chat, &cancel));
+        let mut run = pin!(drive_both(roster, chat, &cancel, None));
         tokio::select! {
             biased;
             _ = &mut run => panic!("chat retired the roster"),

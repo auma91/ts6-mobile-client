@@ -17,7 +17,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         val port = nativeSessionPort
         setContent {
-            if (port == null) ClientApp() else LiveClient(port)
+            if (port == null) ClientApp() else DebugChatClient(port)
         }
     }
 

@@ -15,6 +15,16 @@ const MAX_DELAY: Duration = Duration::from_millis(250);
 const MAX_PENDING: usize = 16;
 const MAX_OBSERVATION_AGE: Duration = Duration::from_millis(250);
 const MAX_ARRIVAL_GAP: Duration = Duration::from_millis(250);
+const PAIRED_REFERENCE_VERSION: &str = "libopus 1.6.1";
+
+/// Whether the linked codec matches the reference required for paired speech.
+pub fn has_paired_reference_codec() -> bool {
+    is_paired_reference_version(audiopus::version())
+}
+
+fn is_paired_reference_version(version: &str) -> bool {
+    version == PAIRED_REFERENCE_VERSION
+}
 
 struct Sent {
     index: usize,
@@ -71,7 +81,7 @@ impl Track {
     }
 
     fn verified_pair(load: impl FnOnce() -> Option<[Vec<PcmFrame>; 2]>) -> Option<[Self; 2]> {
-        if audiopus::version() != "libopus 1.6.1" {
+        if !has_paired_reference_codec() {
             return None;
         }
         let [a, b] = load()?;
@@ -312,8 +322,15 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_reference_rejects_the_fixed_point_flavor() {
+        assert!(is_paired_reference_version(PAIRED_REFERENCE_VERSION));
+        assert!(!is_paired_reference_version("libopus 1.6.1-fixed"));
+    }
+
     fn fixture() -> Track {
-        assert_eq!(audiopus::version(), "libopus 1.6.1");
+        assert!(has_paired_reference_codec());
         Track::new(
             vec![[1000; FRAME_SAMPLES]; 2],
             vec![1000.0; 2],

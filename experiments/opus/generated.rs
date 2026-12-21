@@ -60,7 +60,7 @@ pub fn sources() -> Option<[Vec<PcmFrame>; 2]> {
     parse_sources(&output)
 }
 
-pub(super) fn parse_sources(mut bytes: &[u8]) -> Option<[Vec<PcmFrame>; 2]> {
+pub fn parse_sources(mut bytes: &[u8]) -> Option<[Vec<PcmFrame>; 2]> {
     if bytes.len() > MAX_SOURCE_BYTES {
         return None;
     }

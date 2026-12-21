@@ -16,8 +16,33 @@ ROOT = HERE.parents[1]
 CRATE = ROOT / "experiments/windows-compat"
 KOTLIN = "ca9a75353f8b175d297d1bb5c3a376443728be8abac0f1cc464b28b2a51e0aae"
 CHAT_KOTLIN = "19bd7d18004f88ab963f26c9b6b9aef629021c18f52814a25d42dba7ed684272"
-INTERACTIVE_KOTLIN = "eccdf5ec68d4de5f4f81d6001bdffe6f05e0d4792ad42ba1ca1ee48a768f6472"
+INTERACTIVE_KOTLIN = "f130159d85dadada8ba4705de5a2b1d140c71cea83135f752966b256dc2f191e"
 RETAINED_KOTLIN = "b9b850ae73c967ae9d4268129e9d9d88e018ffd795fd4e6e8a3b163750860011"
+SPEECH_KOTLIN = "cb7d517b13d7caaf4ae8dc6184cbe8c1e4ed3b132ade2b92cbe2b17963e9d4bc"
+
+
+def speech_codec(archive, stage, ndk, run):
+    """Rebuild the emulator's mono speech reference from the pinned archive."""
+    codec = runpy.run_path(str(ROOT / "experiments/opus/verify.py"))
+    codec["extract"](archive, stage)
+    tools = ndk.parents[1] / "cmake/3.31.6/bin"
+    cmake = tools / "cmake.exe"
+    build = stage / "build"
+    prefix = stage / "install"
+    run(cmake, "-S", stage / "opus-1.6.1", "-B", build, "-G", "Ninja",
+        f"-DCMAKE_MAKE_PROGRAM={tools / 'ninja.exe'}",
+        f"-DCMAKE_TOOLCHAIN_FILE={ndk / 'build/cmake/android.toolchain.cmake'}",
+        "-DANDROID_ABI=x86_64", "-DANDROID_PLATFORM=android-26",
+        # Keep the random extraction directory out of codec paths and diagnostics.
+        f'-DCMAKE_C_FLAGS=-ffile-prefix-map="{stage.as_posix()}=."',
+        "-DCMAKE_POSITION_INDEPENDENT_CODE=ON", "-DCMAKE_BUILD_TYPE=Release",
+        f"-DCMAKE_INSTALL_PREFIX={prefix}", "-DOPUS_BUILD_SHARED_LIBRARY=OFF",
+        "-DOPUS_BUILD_PROGRAMS=OFF", "-DOPUS_BUILD_TESTING=OFF",
+        "-DOPUS_HARDENING=ON", "-DOPUS_DISABLE_INTRINSICS=ON", "-DOPUS_FIXED_POINT=OFF")
+    run(cmake, "--build", build, "--parallel", "2", "--target", "install")
+    library = prefix / "lib/libopus.a"
+    print("x86_64 reference SHA-256", hashlib.sha256(library.read_bytes()).hexdigest())
+    return prefix
 
 
 def main():
@@ -29,10 +54,14 @@ def main():
                       help="Stage the isolated x86_64 retained chat debug binding")
     mode.add_argument("--retained", action="store_true",
                       help="Stage the retained muted debug binding for both Android ABIs")
+    mode.add_argument("--paired-speech", type=Path, metavar="OPUS_ARCHIVE",
+                      help="Check the isolated x86_64 speech binding using cached Opus 1.6.1")
     args = parser.parse_args()
     name, feature, expected = "lab", "local-ffi", KOTLIN
     if args.paired_chat:
         name, feature, expected = "paired-chat", "paired-ffi", CHAT_KOTLIN
+    elif args.paired_speech is not None:
+        name, feature, expected = "paired-speech", "paired-ffi,lab-speech", SPEECH_KOTLIN
     elif args.interactive_chat:
         name, feature, expected = "interactive-chat", "interactive-ffi", INTERACTIVE_KOTLIN
     elif args.retained:
@@ -40,8 +69,8 @@ def main():
     if sys.platform != "win32":
         raise SystemExit("Use the Windows Android build host")
     verify = runpy.run_path(str(HERE / "verify.py"))
-    bin_dir = (Path(os.environ["ANDROID_HOME"]) / "ndk/30.0.16248370"
-               / "toolchains/llvm/prebuilt/windows-x86_64/bin")
+    ndk = Path(os.environ["ANDROID_HOME"]) / "ndk/30.0.16248370"
+    bin_dir = ndk / "toolchains/llvm/prebuilt/windows-x86_64/bin"
     if not (bin_dir / "llvm-ar.exe").is_file():
         raise SystemExit("Missing pinned Android NDK")
 
@@ -59,7 +88,13 @@ def main():
         HERE.parent / "probe/Cargo.toml", "--bin", "generate", "--features", "generator")
     with tempfile.TemporaryDirectory(dir=audit) as temporary:
         stage = Path(temporary)
-        paired = args.paired_chat or args.interactive_chat
+        if args.paired_speech is not None:
+            prefix = speech_codec(args.paired_speech, stage, ndk, run)
+            # audiopus_sys does not track changes to LIBOPUS_LIB_DIR. Never
+            # reuse a link to a previous invocation's temporary archive.
+            env["CARGO_TARGET_DIR"] = str(stage / "rust")
+            env.update(LIBOPUS_LIB_DIR=str(prefix), LIBOPUS_STATIC="1", LIBOPUS_NO_PKG="1")
+        paired = args.paired_chat or args.interactive_chat or args.paired_speech is not None
         abis = ("x86_64",) if paired else verify["ABIS"]
         bundle = stage / "binding"
         bundle.mkdir()
@@ -72,7 +107,7 @@ def main():
             env[f"CARGO_TARGET_{key.upper()}_LINKER"] = str(clang)
             run("cargo", "rustc", "--locked", "--offline", "--lib", "--features",
                 feature, "--crate-type", "cdylib", "--target", triple)
-            library = target / triple / "debug/libwindows_compat.so"
+            library = Path(env["CARGO_TARGET_DIR"]) / triple / "debug/libwindows_compat.so"
             if paired or args.retained:
                 # Verify and generate against the same private staged library.
                 directory = bundle / abi if args.retained else bundle
