@@ -13,6 +13,7 @@ use super::*;
 struct Wire {
     peer: PeerFingerprint,
     authentications: Cell<usize>,
+    quits: Cell<usize>,
     contender: Option<RefCell<CheckpointOwner<MemoryPort>>>,
 }
 
@@ -112,6 +113,7 @@ impl Backend for &Wire {
     }
 
     fn quit(&mut self, _: &mut Connection, _: u64) -> Result<(), Failure> {
+        self.quits.set(self.quits.get() + 1);
         Ok(())
     }
 
@@ -132,6 +134,7 @@ fn wire(peer: PeerFingerprint) -> Wire {
     Wire {
         peer,
         authentications: Cell::new(0),
+        quits: Cell::new(0),
         contender: None,
     }
 }
@@ -210,6 +213,73 @@ fn admit(
     login
         .ready(driver, MockAudio::default(), FakeClock::default())
         .map(|control| control.snapshot().view)
+}
+
+#[test]
+fn login_stop_cancels_only_its_verified_driver() {
+    let (mut owner, port) = pinned_owner();
+    let wire = wire(pin());
+    let candidate = Context::new(scope().server, scope().identity, id(1));
+    let (mut driver, peer) = verified(&wire, candidate);
+    let (mut foreign, _) = verified(&wire, candidate);
+    let login = owner.connection_login(peer);
+    // Holding native state exclusively makes any checkpoint access fail the test.
+    let _native_state = port.0.borrow_mut();
+
+    assert_eq!(login.cancel_setup(&mut foreign), Err(Failure::Stale));
+    assert_eq!(foreign.phase(), DriverPhase::Verified);
+    assert_eq!(login.cancel_setup(&mut driver), Ok(DriverPhase::Closed));
+    assert!(driver.poll().is_none());
+    assert_eq!(wire.authentications.get(), 0);
+    assert_eq!(wire.quits.get(), 0);
+}
+
+#[test]
+fn login_stop_after_authentication_leaves_quit_to_the_driver_owner() {
+    let (mut owner, port) = pinned_owner();
+    owner.unlock_profile(scope(), pin()).unwrap();
+    let wire = wire(pin());
+    let candidate = Context::new(scope().server, scope().identity, id(1));
+    let (mut driver, peer) = verified(&wire, candidate);
+    let mut login = owner.connection_login(peer);
+    login.authenticate(&mut driver).unwrap();
+    assert_eq!(driver.phase(), DriverPhase::Authenticating);
+    let _native_state = port.0.borrow_mut();
+
+    // The admission frame is already queued when Stop begins teardown.
+    assert_eq!(login.cancel_setup(&mut driver), Ok(DriverPhase::Closing));
+    assert_eq!(login.cancel_setup(&mut driver), Ok(DriverPhase::Closing));
+    assert_eq!(wire.quits.get(), 1);
+    assert!(driver.poll().is_none());
+    assert_eq!(driver.phase(), DriverPhase::Closed);
+    assert_eq!(wire.authentications.get(), 1);
+}
+
+#[test]
+fn late_login_stop_leaves_the_published_session_ready_and_muted() {
+    let (mut owner, port) = pinned_owner();
+    owner.unlock_profile(scope(), pin()).unwrap();
+    let wire = wire(pin());
+    let candidate = Context::new(scope().server, scope().identity, id(1));
+    let (mut driver, peer) = verified(&wire, candidate);
+    let mut login = owner.connection_login(peer);
+    login.authenticate(&mut driver).unwrap();
+    let driver = synchronized(driver);
+    let control = login
+        .ready(&driver, MockAudio::default(), FakeClock::default())
+        .unwrap();
+    let published = control.snapshot();
+    let _native_state = port.0.borrow_mut();
+
+    assert_eq!(
+        login.cancel_setup(&mut driver.borrow_mut()),
+        Err(Failure::Stale)
+    );
+    assert_eq!(driver.borrow().phase(), DriverPhase::Ready);
+    assert_eq!(control.snapshot(), published);
+    assert_eq!(published.view.phase, Phase::Ready);
+    assert!(!published.view.microphone_open);
+    assert_eq!(wire.quits.get(), 0);
 }
 
 #[test]

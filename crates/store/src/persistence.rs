@@ -8,7 +8,7 @@ use std::num::NonZeroU64;
 use ts6_session::control::{Context, Control, Error as KeyError};
 use ts6_session::ports::{AudioSource, Clock};
 use ts6_session::transport::{
-    Backend, Driver, Failure, KeyRequest, KeyUse, SetupToken, VerifiedPeer,
+    Backend, Driver, Failure, KeyRequest, KeyUse, Phase as DriverPhase, SetupToken, VerifiedPeer,
 };
 
 use crate::{
@@ -477,7 +477,7 @@ impl<P: CheckpointUnlockPort> CheckpointOwner<P> {
     }
 }
 
-/// Checkpoint authorization for one verified connection. Each stage compares
+/// Checkpoint authorization for one verified connection. Each key use compares
 /// a fresh checkpoint and holds the native boundary through synchronous use.
 /// Driver callbacks on this path must use the handle synchronously and avoid
 /// reentering the checkpoint port for this store.
@@ -492,6 +492,20 @@ pub struct CheckpointLogin<'a, P> {
 type DriverTransport<'a, B, C> = &'a RefCell<Driver<B, C>>;
 
 impl<P: CheckpointUnlockPort> CheckpointLogin<'_, P> {
+    /// Cancel this login's exact unbound setup without accessing the checkpoint.
+    /// A foreign driver or a published connection returns `Failure::Stale`.
+    /// The driver owner must poll through `Closing` and poll after cancellation
+    /// to collect any retained denial.
+    pub fn cancel_setup<B: Backend, C: Clock>(
+        &self,
+        driver: &mut Driver<B, C>,
+    ) -> Result<DriverPhase, Failure> {
+        if !driver.matches_verified_peer(&self.peer) {
+            return Err(Failure::Stale);
+        }
+        driver.cancel_setup(self.peer.context())
+    }
+
     /// Verify trust and authenticate on the exact connection that issued the peer.
     pub fn authenticate<B: Backend, C: Clock>(
         &mut self,
