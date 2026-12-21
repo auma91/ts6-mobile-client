@@ -49,18 +49,31 @@ internal class RetainedLabAttempts(
     fun retire(cleanup: RetainedLabCleanup, timeoutMillis: Long = LabAttemptTimeoutMillis, stopActivity: () -> Unit) {
         check(Looper.myLooper() !== Looper.getMainLooper())
         val attempt = seal() ?: return
+        val deadline = System.nanoTime() + MILLISECONDS.toNanos(timeoutMillis)
         AutoCloseable {
             var timedOut = false
             retainedPhase({
                 val phase = attempt.retirementFailure()
                 if (timedOut) "$phase (retirement timed out)" else phase
             }) {
-                val outcome = cleanup.await(attempt.retired, timeoutMillis)
+                val outcome = cleanup.awaitUntil(attempt.retired, deadline)
                 timedOut = outcome == null
                 check(outcome == LabRetirement.VERIFIED)
             }
         }.use {
-            if (!attempt.retired.isDone) cleanup.step(stopActivity)
+            if (attempt.retired.isDone) return@use
+            val stopped = CompletableFuture<Pair<Result<Unit>, Boolean>>()
+            retainedPhase("Stop retained Activity") {
+                // Do not cancel a late Stop. The sealed adapter cannot admit another attempt.
+                Thread({
+                    val result = runCatching<Unit> { if (!attempt.retired.isDone) stopActivity() }
+                    stopped.complete(result to Thread.currentThread().isInterrupted)
+                }, "retained-lab-stop").apply { isDaemon = true }.start()
+            }
+            val (result, interrupted) = cleanup.awaitUntil(stopped, deadline)
+                ?: throw AssertionError("Stop retained Activity (retirement timed out)")
+            if (interrupted) Thread.currentThread().interrupt()
+            retainedPhase("Stop retained Activity") { result.getOrThrow() }
         }
     }
 
@@ -99,16 +112,15 @@ internal class RetainedLabCleanup {
         }
     }
 
-    fun <T> await(retired: CompletableFuture<T>, timeoutMillis: Long): T? {
+    fun <T> awaitUntil(completion: CompletableFuture<T>, deadline: Long): T? {
         check(Looper.myLooper() !== Looper.getMainLooper())
-        val deadline = System.nanoTime() + MILLISECONDS.toNanos(timeoutMillis)
         captureInterrupt()
         try {
             while (true) {
                 val remaining = deadline - System.nanoTime()
-                if (remaining <= 0L) return retired.getNow(null)
+                if (remaining <= 0L) return completion.getNow(null)
                 try {
-                    return retired.get(remaining, NANOSECONDS)
+                    return completion.get(remaining, NANOSECONDS)
                 } catch (_: TimeoutException) {
                     return null
                 } catch (_: InterruptedException) {
@@ -162,7 +174,8 @@ internal class LabAttemptPhases {
         val input = try {
             opening.call(allocate)
         } catch (failure: Throwable) {
-            retired.complete(LabRetirement.UNVERIFIED)
+            // Allocation happens before any native open can acquire an owner.
+            retired.complete(LabRetirement.VERIFIED)
             throw failure
         }
         if (input == null) {
