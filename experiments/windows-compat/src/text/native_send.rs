@@ -1,4 +1,5 @@
 use super::receipt::{Receipt, ReceiptTransport};
+use super::retained::InboxWatch;
 use super::{
     Mode, Outbox, PermissionWatch, RoomConsent, Scope, SendError, Stop, check_room_roster,
     matches_room, pending_message, text_command,
@@ -262,6 +263,7 @@ pub struct InteractiveChannelGrant {
 pub struct InteractiveChannelSender<'a, T: Transport, A: AudioSource, C: Clock> {
     receipts: ReceiptTransport<'a>,
     channel: ChannelHandoff<'a, T, A, C>,
+    inbox: InboxWatch,
     placement: &'a Placement<'a>,
     outbox: &'a Outbox,
     last_request: Option<NonZeroU64>,
@@ -281,7 +283,7 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> InteractiveChannelSender<'a, T,
         deadline: Instant,
         inbox: &super::RetainedChannelReceiver<'a, T, A, C>,
     ) -> Result<Self, Stop> {
-        let cancel = inbox.sender_watch(placement.client(), session)?;
+        let (cancel, inbox) = inbox.sender_watch(placement.client(), session)?;
         if !placement.current_muted_loopback() || !placement.claim_sender() {
             return Err(Stop::RoomChanged);
         }
@@ -296,15 +298,23 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> InteractiveChannelSender<'a, T,
                 deadline,
                 cancel,
             )?,
+            inbox,
             placement,
             outbox,
             last_request: None,
         };
         sender
             .channel
-            .verify_permission(|| check_muted_channel(&sender.channel, placement, false))
+            .verify_permission(|| {
+                check_muted_channel(&sender.channel, placement, false)?;
+                sender.check_inbox()
+            })
             .await?;
         Ok(sender)
+    }
+
+    pub(super) fn check_inbox(&self) -> Result<(), Stop> {
+        self.inbox.check()
     }
 
     /// Submit one fresh, increasing request ID. `active_grant` reads the
@@ -340,6 +350,7 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> InteractiveChannelSender<'a, T,
         };
         check_muted_channel(channel, self.placement, true).map_err(SendError::Stopped)?;
         current_grant().map_err(SendError::Stopped)?;
+        self.check_inbox().map_err(SendError::Stopped)?;
         let (line, grant) = enqueue_interactive(
             self.outbox,
             channel.session,
@@ -358,7 +369,10 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> InteractiveChannelSender<'a, T,
             polled.set(true);
             self.receipts.send(line).await
         };
-        match scope.within(checked_send(check, send)).await {
+        match scope
+            .within(checked_inbox_send(&self.inbox, check, send))
+            .await
+        {
             Ok(Ok(result)) => settle(channel.session, grant.command, update_sequence, result),
             Ok(Err(stop)) | Err(stop) if !polled.get() => Err(SendError::Stopped(stop)),
             _ => Err(SendError::Unconfirmed),
@@ -471,6 +485,21 @@ fn check_grant(
     (active == Some(expected))
         .then_some(())
         .ok_or(Stop::Projection)
+}
+
+pub(super) async fn checked_inbox_send<T>(
+    inbox: &InboxWatch,
+    check: impl Fn() -> Result<(), Stop>,
+    send: impl Future<Output = T>,
+) -> Result<T, Stop> {
+    checked_send(
+        || {
+            check()?;
+            inbox.check()
+        },
+        send,
+    )
+    .await
 }
 
 async fn checked_send<T>(
