@@ -405,6 +405,25 @@ pub struct SpeechPolicy {
 }
 
 impl SpeechPolicy {
+    /// Compare the independently observed policies without exporting slots
+    /// or permission values to the private test harness.
+    #[cfg(feature = "lab-speech")]
+    pub fn fingerprint(self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"paired-speech-policy-v1\0");
+        hash.update([
+            self.server_forced_off as u8,
+            self.channel_plaintext.map_or(2, u8::from),
+        ]);
+        hash.update(self.needed.to_be_bytes());
+        for (slot, power) in self.grants {
+            hash.update(slot.to_be_bytes());
+            hash.update(power.to_be_bytes());
+        }
+        hash.finalize().into()
+    }
+
     #[cfg(feature = "lab-speech")]
     fn matches_effective_talk(&self, slot: i32, (name, power): (&str, i32)) -> bool {
         name == "i_client_talk_power"
@@ -648,6 +667,12 @@ mod tests {
         #[cfg(feature = "lab-speech")]
         {
             let local_slot = PAIR[0].0;
+            let mut changed = original;
+            changed.needed += 1;
+            assert_ne!(changed.fingerprint(), original.fingerprint());
+            let mut changed = original;
+            changed.grants[1].1 += 1;
+            assert_ne!(changed.fingerprint(), original.fingerprint());
             assert!(original.matches_effective_talk(local_slot, ("i_client_talk_power", 7)));
             assert!(!original.matches_effective_talk(local_slot, ("i_client_talk_power", 9)));
             assert!(!original.matches_effective_talk(local_slot, ("", 7)));
