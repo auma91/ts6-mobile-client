@@ -17,6 +17,8 @@ import org.junit.runner.RunWith
 import org.ts6mobile.app.RetainedLabFiles.InputOperation
 import org.ts6mobile.app.RetainedLabFiles.LinkCountCheck
 
+private const val FixtureFrame = "emulator-host-only-v1\nmuted-native-owner-v1\n"
+
 @RunWith(AndroidJUnit4::class)
 class RetainedLabFilesTest {
     @Test
@@ -289,7 +291,7 @@ class RetainedLabFilesTest {
         val first = root.resolve("retained-first.bin")
         val rejoin = root.resolve("retained-rejoin.bin")
         val initial = record("first")
-        val next = record("rejoin").copyOf(1280)
+        val next = record("first", password = "rejoin").copyOf(1280)
         Files.write(first, initial)
         Files.write(rejoin, next)
         RetainedLabFiles.forSyntheticFixture(root).use { files ->
@@ -303,6 +305,37 @@ class RetainedLabFilesTest {
             assertNull(files.takeRecord())
         }
         assertGone(first, rejoin)
+    }
+
+    @Test
+    fun acceptsSameDestinationWithDifferentPasswordSuffixes() = fixture { root ->
+        val initial = record("synthetic", password = "")
+        val next = record("synthetic", password = "changed\nfixture")
+        val first = Files.write(root.resolve("retained-first.bin"), initial)
+        val rejoin = Files.write(root.resolve("retained-rejoin.bin"), next)
+
+        RetainedLabFiles.forSyntheticFixture(root).use { files ->
+            assertRecord(initial, files.takeRecord())
+            assertRecord(next, files.takeRecord())
+            assertGone(first, rejoin)
+            assertNull(files.takeRecord())
+        }
+    }
+
+    @Test
+    fun rejectsEachDestinationMismatchBeforeConsumingRejoin() {
+        assertRejectedRejoin("server UID", record("other"))
+        assertRejectedRejoin("room", record("synthetic", room = 2))
+        assertRejectedRejoin("port", record("synthetic", port = 9988))
+    }
+
+    @Test
+    fun rejectsMalformedOrTruncatedRejoinFraming() {
+        val wrongFrame = record("synthetic").also { it[0] = 'X'.code.toByte() }
+        assertRejectedRejoin("wrong frame", wrongFrame)
+        assertRejectedRejoin("missing room", "${FixtureFrame}synthetic\n".encodeToByteArray())
+        assertRejectedRejoin("missing port", "${FixtureFrame}synthetic\n1\n".encodeToByteArray())
+        assertRejectedRejoin("missing port LF", "${FixtureFrame}synthetic\n1\n9987".encodeToByteArray())
     }
 
     @Test
@@ -407,7 +440,8 @@ class RetainedLabFilesTest {
         val invalid = listOf(
             ByteArray(0),
             valid.copyOf(1),
-            "emulator-host-only-v1\nmuted-native-owner-v1\n".encodeToByteArray(),
+            FixtureFrame.encodeToByteArray(),
+            "${FixtureFrame}sample\n1\n9987".encodeToByteArray(),
             valid.copyOf(1281),
             valid.copyOf().also { it[0] = 'X'.code.toByte() },
             valid.copyOf().also { it["emulator-host-only-v1\n".length] = 'X'.code.toByte() },
@@ -656,8 +690,32 @@ class RetainedLabFilesTest {
         if (nonce != null) putString("ts6RetainedRun", nonce)
     }
 
-    private fun record(label: String) = "emulator-host-only-v1\nmuted-native-owner-v1\n$label\n1\n9987\nfixture"
-        .encodeToByteArray()
+    private fun record(serverUid: String, room: Int = 1, port: Int = 9987, password: String = "fixture") =
+        "$FixtureFrame$serverUid\n$room\n$port\n$password".encodeToByteArray()
+
+    private fun assertRejectedRejoin(reason: String, invalid: ByteArray) = fixture { root ->
+        val nonce = "a".repeat(32)
+        val run = Files.createDirectory(root.resolve("retained-$nonce"))
+        val valid = record("synthetic")
+        val first = Files.write(run.resolve("retained-first.bin"), valid)
+        val rejoin = Files.write(run.resolve("retained-rejoin.bin"), invalid)
+        var consumed = 0
+        checkNotNull(RetainedLabFiles.claim(root, nonce, beforeOperation = {
+            if (it == InputOperation.CONSUME) consumed++
+        })).use { owner ->
+            assertRecord(valid, owner.takeRecord())
+            Files.write(first, valid)
+            assertNull(reason, owner.takeRecord())
+            assertEquals(reason, 1, consumed)
+            assertGone(first, rejoin)
+
+            Files.write(first, valid)
+            Files.write(rejoin, valid)
+            assertNull(owner.takeRecord())
+            assertNull(RetainedLabFiles.claim(root, nonce))
+            assertTrue(Files.exists(first) && Files.exists(rejoin))
+        }
+    }
 
     private fun assertRecord(expected: ByteArray, actual: ByteArray?) {
         val bytes = checkNotNull(actual)

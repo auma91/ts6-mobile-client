@@ -13,6 +13,7 @@ import android.system.StructStat
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.nio.file.Path
+import java.security.MessageDigest
 
 private const val MaxRecord = 1280
 private val RequiredFrame = "emulator-host-only-v1\nmuted-native-owner-v1\n".encodeToByteArray()
@@ -34,6 +35,7 @@ internal class RetainedLabFiles private constructor(
     private val inputs = listOf("retained-first.bin", "retained-rejoin.bin")
     private var next = 0
     private var closed = false
+    private var firstDestinationDigest: ByteArray? = null
 
     companion object {
         fun forSyntheticFixture(
@@ -103,8 +105,10 @@ internal class RetainedLabFiles private constructor(
     @Synchronized
     fun takeRecord(): ByteArray? {
         if (next == inputs.size) return null
+        val rejoining = next != 0
         val name = inputs[next++]
         var record: ByteArray? = null
+        var destinationDigest: ByteArray? = null
         var transferred = false
         var demandFailure: Throwable? = null
         try {
@@ -130,8 +134,11 @@ internal class RetainedLabFiles private constructor(
                     if (count <= 0) return null
                     offset += count
                 }
-                if (bytes.size <= RequiredFrame.size || !RequiredFrame.indices.all { bytes[it] == RequiredFrame[it] }) {
-                    return null
+                val digest = bytes.framedDestinationDigest() ?: return null
+                destinationDigest = digest
+                if (rejoining) {
+                    val expected = firstDestinationDigest ?: return null
+                    if (!MessageDigest.isEqual(expected, digest)) return null
                 }
                 if (!hasDirectory()) return null
                 val current = directory.entry(name) ?: return null
@@ -156,7 +163,13 @@ internal class RetainedLabFiles private constructor(
                 if (primary == null) Os.close(fd)
                 else captureCleanupFailure(primary) { Os.close(fd) }
             }
-            if (isCancelled()) return null
+            if (isCancelled() || closed) return null
+            if (rejoining) {
+                clearFirstDestinationDigest()
+            } else {
+                firstDestinationDigest = destinationDigest
+                destinationDigest = null
+            }
             transferred = true
             return record
         } catch (_: InterruptedIOException) {
@@ -170,6 +183,7 @@ internal class RetainedLabFiles private constructor(
             demandFailure = failure
             throw failure
         } finally {
+            destinationDigest?.fill(0)
             if (!transferred) {
                 record?.fill(0)
                 val cleanupFailure = closeKeepingFailure(demandFailure)
@@ -187,6 +201,7 @@ internal class RetainedLabFiles private constructor(
         if (closed) return primary
         closed = true
         next = inputs.size
+        clearFirstDestinationDigest()
         val interrupted = Thread.interrupted()
         var firstFailure = primary
 
@@ -215,6 +230,11 @@ internal class RetainedLabFiles private constructor(
         return firstFailure
     }
 
+    private fun clearFirstDestinationDigest() {
+        firstDestinationDigest?.fill(0)
+        firstDestinationDigest = null
+    }
+
     private fun isCancelled(): Boolean = cancelled() || Thread.currentThread().isInterrupted
 
     private fun hasDirectory(): Boolean = root?.isStillNamed() != false && directory?.isStillNamed() == true
@@ -225,6 +245,20 @@ internal class RetainedLabFiles private constructor(
     // The fixture can model an extra link only after the real count matches.
     private fun StructStat.hasLinkCount(expected: Long, check: LinkCountCheck): Boolean =
         st_nlink == expected && syntheticExtraLinkAt?.invoke(check) != true
+}
+
+private fun ByteArray.framedDestinationDigest(): ByteArray? {
+    if (size <= RequiredFrame.size || !RequiredFrame.indices.all { this[it] == RequiredFrame[it] }) return null
+    // Find the UID, room and port terminators. Native input validates the fields.
+    var end = RequiredFrame.size
+    repeat(3) {
+        while (end < size && this[end] != '\n'.code.toByte()) end++
+        if (end == size) return null
+        end++
+    }
+    val digest = MessageDigest.getInstance("SHA-256")
+    digest.update(this, RequiredFrame.size, end - RequiredFrame.size)
+    return digest.digest()
 }
 
 private inline fun captureCleanupFailure(first: Throwable?, operation: () -> Unit): Throwable? {
