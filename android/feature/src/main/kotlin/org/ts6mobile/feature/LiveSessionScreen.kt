@@ -119,10 +119,13 @@ private fun LiveChannelBrowser(
         generateSequence(current) { channel -> channel.parent?.let(byId::get) }.take(channels.size)
             .toList().asReversed().joinToString(" › ") { it.name }
     }
-    val duplicateOrdinal = remember(rows, current) {
-        val sameNameRows = rows.filter { it.channel.name == current?.name }
-        val index = sameNameRows.indexOfFirst { it.channel.id == current?.id }
-        (index + 1).takeIf { index >= 0 && sameNameRows.size > 1 }
+    val channelPosition = remember(rows, current) {
+        val channel = current ?: return@remember null
+        val name = channel.name
+        // Reserve the position prefix even for unique names that start with it.
+        val hasPositionPrefix = name.length > 1 && name[0] == '#' && name[1] in '0'..'9'
+        val index = rows.indexOfFirst { it.channel.id == channel.id }
+        (index + 1).takeIf { index >= 0 && (hasPositionPrefix || rows.count { it.channel.name == name } > 1) }
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val compact = maxHeight < 240.dp
@@ -153,7 +156,7 @@ private fun LiveChannelBrowser(
                             )
                         }
                     }
-                    LiveMutedBar(current?.name, location, duplicateOrdinal, onDisconnect, compact, wide)
+                    LiveMutedBar(current?.name, location, channelPosition, onDisconnect, compact, wide)
                 },
             ) { measurables, limits ->
                 val (heading, search, roster, connection) = measurables
@@ -214,7 +217,7 @@ private fun CurrentServerRail() {
 private fun LiveMutedBar(
     room: String?,
     location: String,
-    duplicateOrdinal: Int?,
+    channelPosition: Int?,
     onDisconnect: () -> Unit,
     compact: Boolean,
     wide: Boolean,
@@ -233,12 +236,12 @@ private fun LiveMutedBar(
         if (!compact) Symbol(Glyph.MicOff, tint = palette.danger)
         Column(Modifier.weight(1f).padding(vertical = if (compact) 0.dp else DesignTokens.spaceUnit)) {
             if (!compact && room != null) {
-                val placement = if (duplicateOrdinal == null) room else "#$duplicateOrdinal $location"
+                val placement = if (channelPosition == null) room else "#$channelPosition $location"
                 Box(Modifier.clearAndSetSemantics { contentDescription = "Current channel: $placement" }) {
                     Text(
                         placement,
                         style = MaterialTheme.typography.titleMedium,
-                        maxLines = if (duplicateOrdinal == null) 1 else 2,
+                        maxLines = if (channelPosition == null) 1 else 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
