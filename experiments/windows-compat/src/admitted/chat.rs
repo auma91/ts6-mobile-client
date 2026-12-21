@@ -2,6 +2,7 @@
 
 mod control;
 mod interactive;
+pub(crate) use control::bind_pair;
 pub use control::{
     ChatCaller, ChatControlError, ChatOwner, ChatReady, ChatReception, chat_control,
 };

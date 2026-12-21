@@ -30,7 +30,9 @@ use tsclient_rs::{Client, ClientStatus};
 use zeroize::Zeroizing;
 
 mod chat;
+mod interactive;
 mod retained;
+pub use interactive::RetainedChat;
 pub use retained::RetainedAttempt;
 #[cfg(feature = "retained-ffi")]
 pub use retained::RetainedUpdate;
@@ -73,6 +75,7 @@ impl Drop for Lifetime {
 enum Owner {
     Muted(oneshot::Sender<MutedSnapshot>),
     Retained(updates::Owner),
+    Interactive(interactive::Owner),
     Paired(ChatOwner, PairSide),
 }
 
@@ -342,6 +345,11 @@ async fn run(
                         .run(&placement, handle, admission_revision, deadline)
                         .await,
                 ),
+                Owner::Interactive(owner) => {
+                    owner
+                        .run(&placement, handle, admission_revision, deadline, stop)
+                        .await
+                }
                 Owner::Paired(owner, side) => {
                     chat::run(
                         &placement,

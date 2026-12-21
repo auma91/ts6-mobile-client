@@ -1,11 +1,12 @@
 //! Rust control for one retained, capture-closed compatibility attempt.
 
-use super::{Attempt, End, LocalProfile, LocalRoute, Owner};
+use super::{Attempt, End, LocalProfile, LocalRoute, Owner, RetainedChat, interactive};
 #[cfg(feature = "retained-ffi")]
 use crate::admitted::MutedSnapshot;
 use crate::admitted::updates::{self, VerifiedSnapshot};
 use std::sync::Arc;
 use tokio::sync::Mutex;
+use tsclient_rs::AbortSignal;
 
 /// One reader consumes successive views. Stop can run independently of the
 /// reader and of the worker join. Reconnect requires a fresh attempt after a
@@ -15,6 +16,7 @@ pub struct RetainedAttempt {
     attempt: Attempt,
     reader: Mutex<updates::Caller>,
     feed_stop: updates::Stop,
+    chat_stop: Option<Arc<AbortSignal>>,
 }
 
 #[cfg(feature = "retained-ffi")]
@@ -30,6 +32,27 @@ impl RetainedAttempt {
         Self::open_on(LocalRoute::Loopback, profile)
     }
 
+    /// Explicit private opt-in on the numeric loopback owner.
+    pub fn open_interactive(profile: LocalProfile) -> Option<(Self, RetainedChat)> {
+        Self::open_interactive_on(LocalRoute::Loopback, profile)
+    }
+
+    pub(super) fn open_interactive_on(
+        route: LocalRoute,
+        profile: LocalProfile,
+    ) -> Option<(Self, RetainedChat)> {
+        let (reader, owner) = updates::channel();
+        let (chat, owner) = interactive::channel(owner, reader.stop_handle());
+        let attempt = Attempt::spawn_owner(route, profile, Owner::Interactive(owner), None, None)?;
+        Some((
+            Self {
+                chat_stop: Some(chat.stop_signal()),
+                ..Self::new(attempt, reader)
+            },
+            chat,
+        ))
+    }
+
     pub(super) fn open_on(route: LocalRoute, profile: LocalProfile) -> Option<Self> {
         let (reader, owner) = updates::channel();
         let attempt = Attempt::spawn_owner(route, profile, Owner::Retained(owner), None, None)?;
@@ -42,6 +65,7 @@ impl RetainedAttempt {
             attempt,
             reader: Mutex::new(reader),
             feed_stop,
+            chat_stop: None,
         }
     }
 
@@ -90,6 +114,9 @@ impl RetainedAttempt {
 impl RetainedAttempt {
     /// Retire the reader immediately and cancel setup or the admitted feed.
     pub fn request_stop(&self) {
+        if let Some(cancel) = &self.chat_stop {
+            cancel.abort();
+        }
         self.attempt.request_stop();
         self.feed_stop.request();
     }
