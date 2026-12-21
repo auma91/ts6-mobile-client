@@ -40,11 +40,13 @@ internal fun DebugChatClient(port: NativeSessionPort) {
         return
     }
 
-    LiveClientWithAttempt(
+    LiveClient(
         port = port,
         selectableChannel = port.selectableChannel,
         onChannelSelected = port.onChannelSelected,
-        connectedContent = chat@{ disconnect, currentEvents ->
+        connectedContent = null,
+        selectionIssuer = { events -> port.sessionForEvents(events)?.takeIf { port.currentSession() === it } },
+        attemptContent = chat@{ disconnect, currentEvents ->
             val admitted = port.renderedChat() ?: return@chat false
             val events = currentEvents() ?: return@chat false
             val dispatch = DebugChatDispatch(port, admitted, events, currentEvents)
