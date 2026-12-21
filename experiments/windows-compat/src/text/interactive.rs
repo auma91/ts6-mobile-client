@@ -168,7 +168,10 @@ impl<'a, T: Transport, A: AudioSource, C: Clock> InteractiveChannel<'a, T, A, C>
             .sender
             .send(approval, text, ack_sequence, active_grant)
             .await?;
-        let receipt = checked_receipt(receipt, still_approved, || live.check())?;
+        let receipt = checked_receipt(receipt, still_approved, || {
+            live.check()?;
+            live.sender.check_inbox()
+        })?;
         self.live = Some(live);
         Ok(receipt)
     }
