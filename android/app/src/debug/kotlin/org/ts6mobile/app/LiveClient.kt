@@ -7,7 +7,9 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.NonSkippableComposable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.Lifecycle
@@ -15,7 +17,9 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
 import org.ts6mobile.feature.LinkPhase
+import org.ts6mobile.feature.LiveChannelSelection
 import org.ts6mobile.feature.LiveSessionScreen
 import org.ts6mobile.feature.LiveSessionState
 
@@ -23,8 +27,41 @@ import org.ts6mobile.feature.LiveSessionState
 @Composable
 @NonSkippableComposable
 internal fun LiveClient(port: NativeSessionPort, modifier: Modifier = Modifier) {
+    LiveClient(port, { null }, {}, null, modifier)
+}
+
+@Composable
+@NonSkippableComposable
+internal fun LiveClient(
+    port: NativeSessionPort,
+    selectableChannel: (LiveSessionState) -> Long?,
+    onChannelSelected: (Long) -> Unit,
+    connectedContent: (@Composable (disconnect: () -> Unit) -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val callbackQueue = remember {
+        val main = Handler(Looper.getMainLooper())
+        Executor { if (!main.post(it)) throw RejectedExecutionException() }
+    }
+    LiveClient(port, selectableChannel, onChannelSelected, connectedContent, callbackQueue, modifier)
+}
+
+@Composable
+@NonSkippableComposable
+internal fun LiveClient(
+    port: NativeSessionPort,
+    selectableChannel: (LiveSessionState) -> Long?,
+    onChannelSelected: (Long) -> Unit,
+    connectedContent: (@Composable (disconnect: () -> Unit) -> Unit)?,
+    callbackQueue: Executor,
+    modifier: Modifier = Modifier,
+) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val client = remember(lifecycle, PortIdentity(port)) { LiveClientSession(port, lifecycle) }
+    val selectChannel by rememberUpdatedState(selectableChannel)
+    val dispatchSelection by rememberUpdatedState(onChannelSelected)
+    val client = remember(lifecycle, PortIdentity(port), callbackQueue) {
+        LiveClientSession(port, lifecycle, callbackQueue) { state -> selectChannel(state) }
+    }
 
     DisposableEffect(client) {
         lifecycle.addObserver(client)
@@ -34,8 +71,23 @@ internal fun LiveClient(port: NativeSessionPort, modifier: Modifier = Modifier) 
         }
     }
 
-    LiveSessionScreen(client.state, client::connect, client::disconnect, modifier)
+    val state = client.state
+    val disconnect = client.disconnectAction()
+    if (state.isConnectedMuted && connectedContent != null && disconnect != null) {
+        connectedContent(disconnect)
+    } else {
+        LiveSessionScreen(
+            state, client::connect, disconnect ?: {}, modifier,
+            selectableChannel = client::currentSelection,
+            onChannelSelected = { channel ->
+                if (client.currentSelection()?.channel == channel) dispatchSelection(channel)
+            },
+        )
+    }
 }
+
+private val LiveSessionState.isConnectedMuted: Boolean
+    get() = phase == LinkPhase.Connected && muted
 
 // Equal configuration does not imply ownership of the same native resources.
 private class PortIdentity(private val port: NativeSessionPort) {
@@ -46,27 +98,58 @@ private class PortIdentity(private val port: NativeSessionPort) {
 private class LiveClientSession(
     private val port: NativeSessionPort,
     private val lifecycle: Lifecycle,
+    private val callbackQueue: Executor,
+    private val selectableChannel: (LiveSessionState) -> Long?,
 ) : LifecycleEventObserver {
-    private val main = Handler(Looper.getMainLooper())
-    private val callbackQueue = Executor { main.post(it) }
     private var session: NativeSession? = null
     private var disposed = false
+    // Main-thread grant identity. Resolving it during rendering does not invalidate composition.
+    private var selection: LiveChannelSelection? = null
+    private var publishedFence by mutableStateOf<Any?>(null)
 
-    var state by mutableStateOf(LiveSessionState(LinkPhase.Disconnected))
+    // Each delivery can restore selection even when its roster equals the previous one.
+    var state by mutableStateOf(LiveSessionState(LinkPhase.Disconnected), referentialEqualityPolicy())
         private set
+
+    fun disconnectAction(): (() -> Unit)? = session?.disconnectAction()
+
+    fun currentSelection(): LiveChannelSelection? {
+        val channel = eligibleChannel(state)
+        val fence = publishedFence
+        if (fence == null || session?.selectionFence() !== fence) return null
+        val current = selection
+        if (current?.channel == channel) return current
+        return channel?.let(::LiveChannelSelection).also { selection = it }
+    }
+
+    private fun eligibleChannel(snapshot: LiveSessionState): Long? =
+        if (!disposed && snapshot.isConnectedMuted) selectableChannel(snapshot) else null
+
+    private fun publish(snapshot: LiveSessionState) {
+        val fence = session?.deliveredSelectionFence()
+        val current = selection
+        if (fence !== publishedFence || (current != null && eligibleChannel(snapshot) != current.channel)) {
+            selection = null
+        }
+        // A coalesced return to an identical roster can still require a new rendered selection.
+        publishedFence = fence
+        state = snapshot
+    }
 
     fun connect() {
         if (disposed || lifecycle.currentState != Lifecycle.State.RESUMED) return
-        val active = session ?: NativeSession(port, callbackQueue) { state = it }.also { session = it }
+        val active = session ?: NativeSession(port, callbackQueue, ::publish).also { session = it }
         active.connect()
     }
 
-    fun disconnect() {
+    private fun disconnect() {
+        selection = null
         session?.disconnect()
     }
 
     override fun onStateChanged(source: LifecycleOwner, event: Lifecycle.Event) {
         when (event) {
+            Lifecycle.Event.ON_START, Lifecycle.Event.ON_RESUME -> session?.reconcileClose()
             Lifecycle.Event.ON_PAUSE -> if (state.phase == LinkPhase.Connecting) disconnect()
             Lifecycle.Event.ON_STOP -> disconnect()
             Lifecycle.Event.ON_DESTROY -> dispose()
@@ -76,6 +159,8 @@ private class LiveClientSession(
 
     fun dispose() {
         disposed = true
+        selection = null
+        publishedFence = null
         val active = session ?: return
         session = null
         active.close()

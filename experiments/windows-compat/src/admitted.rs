@@ -200,7 +200,7 @@ pub async fn run_muted(
     handle: Id,
     deadline: Instant,
     ready: oneshot::Sender<MutedSnapshot>,
-    mut stop: oneshot::Receiver<()>,
+    stop: oneshot::Receiver<()>,
 ) -> Result<(), Error> {
     let revision = placement.client().view_revision();
     let (mut caller, requests) = native::channel();
@@ -219,11 +219,7 @@ pub async fn run_muted(
         if Instant::now() >= deadline {
             return Err(Error::Deadline);
         }
-        if matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
-            ready.send(view).map_err(|_| Error::ReplyDropped)?;
-            let _ = stop.await;
-        }
-        Ok(())
+        publish_muted_ready(stop, || ready.send(view).is_ok()).await
     };
     tokio::pin!(owner);
     let result = tokio::select! {
@@ -233,6 +229,21 @@ pub async fn run_muted(
     };
     let (retired, closed) = tokio::join!(owner, caller.close());
     retired.and(closed).and(result)
+}
+
+async fn publish_muted_ready(
+    mut stop: oneshot::Receiver<()>,
+    send_ready: impl FnOnce() -> bool,
+) -> Result<(), Error> {
+    if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+        return Ok(());
+    }
+    if send_ready() {
+        let _ = stop.await;
+    } else if stop.try_recv().is_err() {
+        return Err(Error::ReplyDropped);
+    }
+    Ok(())
 }
 
 /// Serve one validated loopback placement with the parent's handle for its
@@ -349,6 +360,29 @@ fn install(
 mod tests {
     use super::*;
     use ts6_bindings::Room;
+
+    #[tokio::test]
+    async fn muted_readiness_distinguishes_racing_stop_from_reply_loss() {
+        for (cancel, expected) in [(true, Ok(())), (false, Err(Error::ReplyDropped))] {
+            let (send_stop, stop) = oneshot::channel();
+            let mut send_stop = Some(send_stop);
+            let (ready, waiter) = oneshot::channel();
+            let publication = publish_muted_ready(stop, || {
+                // The owner's first stop check has passed. Drop the waiter before send.
+                if cancel {
+                    send_stop.take().unwrap().send(()).unwrap();
+                }
+                drop(waiter);
+                ready.send(()).is_ok()
+            });
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), publication)
+                    .await
+                    .expect("a dropped readiness receiver must not delay the result"),
+                expected,
+            );
+        }
+    }
 
     #[test]
     fn native_view_requires_current_names_explicit_mute_and_signed_handles() {

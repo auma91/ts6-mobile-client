@@ -7,7 +7,7 @@ use crate::{
         chat::{ChatCaller, ChatOwner, chat_control},
         updates,
     },
-    connection::{self, LocalRoute},
+    connection::{self, LocalRoute, Milestone},
     lab_policy::Placement,
     native,
     text::PairSide,
@@ -16,14 +16,14 @@ use std::{
     num::{NonZeroU16, NonZeroU64},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
 };
 use tokio::{
     runtime::Builder,
-    sync::oneshot,
+    sync::{Notify, oneshot},
     time::{Instant, timeout},
 };
 use tsclient_rs::{Client, ClientStatus};
@@ -66,6 +66,7 @@ pub enum End {
 pub struct Attempt {
     stop: Mutex<Option<oneshot::Sender<()>>>,
     ready: Mutex<Option<oneshot::Receiver<MutedSnapshot>>>,
+    ready_stopped: Notify,
     chat: Option<ChatCaller>,
     worker: Mutex<Option<JoinHandle<End>>>,
     retired: Arc<AtomicBool>,
@@ -83,8 +84,28 @@ impl Drop for Lifetime {
 enum Owner {
     Muted(oneshot::Sender<MutedSnapshot>),
     Retained(updates::Owner),
-    Interactive(interactive::Owner),
+    Interactive(interactive::Owner, Option<AdmissionStage>),
     Paired(ChatOwner, PairSide),
+}
+
+#[derive(Clone, Default)]
+struct AdmissionStage(Arc<AtomicU8>);
+
+impl AdmissionStage {
+    fn record(&self, milestone: Milestone) {
+        let code = match milestone {
+            Milestone::Connecting => 1,
+            Milestone::Login { .. } => 2,
+            Milestone::Welcome => 3,
+            Milestone::MuteUpdate => 5,
+            Milestone::MuteSeen { .. } => 6,
+        };
+        self.0.store(code, Ordering::Relaxed);
+    }
+
+    fn placement_verified(&self) {
+        self.0.store(4, Ordering::Relaxed);
+    }
 }
 
 impl Attempt {
@@ -139,6 +160,7 @@ impl Attempt {
         Some(Self {
             stop: Mutex::new(Some(stop)),
             ready: Mutex::new(ready),
+            ready_stopped: Notify::new(),
             chat,
             worker: Mutex::new(Some(worker)),
             retired,
@@ -155,7 +177,13 @@ impl Attempt {
     /// Call once off the UI thread and outside any async runtime.
     pub fn await_ready(&self) -> Option<MutedSnapshot> {
         let ready = self.ready.lock().ok()?.take()?;
-        self.current_view(ready.blocking_recv().ok()?)
+        Builder::new_current_thread().build().ok()?.block_on(async {
+            tokio::select! {
+                biased;
+                _ = self.ready_stopped.notified() => None,
+                view = ready => self.current_view(view.ok()?),
+            }
+        })
     }
 
     pub fn request_stop(&self) {
@@ -168,6 +196,8 @@ impl Attempt {
         {
             let _ = stop.send(());
         }
+        // Signal the owner before waking a waiter that can drop the ready receiver.
+        self.ready_stopped.notify_one();
     }
 
     /// Call once on the consumer thread, including after a failed admission.
@@ -318,7 +348,16 @@ async fn run(
     // the SDK client is dropped, including when the admitted worker unwinds.
     let (retirement, owner) = (lifetime, owner);
     let admission = async {
-        connection::welcome(&mut client, |_| {}).await?;
+        let stage = match &owner {
+            Owner::Interactive(_, stage) => stage.as_ref(),
+            _ => None,
+        };
+        let report = |milestone| {
+            if let Some(stage) = stage {
+                stage.record(milestone);
+            }
+        };
+        connection::welcome(&mut client, report).await?;
         let placement = Placement::local(
             &client,
             &profile.expected_server,
@@ -328,7 +367,10 @@ async fn run(
         )
         .await?;
         let slot = placement.current_local_slot().ok_or("lab_destination")?;
-        mute.observe(&client, slot, profile.room, |_| {}).await?;
+        if let Some(stage) = stage {
+            stage.placement_verified();
+        }
+        mute.observe(&client, slot, profile.room, report).await?;
         // This SDK owner runs on one thread. Stamp the confirmed mute before
         // yielding to any later roster update.
         Ok::<_, &'static str>((placement, client.view_revision()))
@@ -353,7 +395,7 @@ async fn run(
                         .run(&placement, handle, admission_revision, deadline)
                         .await,
                 ),
-                Owner::Interactive(owner) => {
+                Owner::Interactive(owner, _) => {
                     owner
                         .run(&placement, handle, admission_revision, deadline, stop)
                         .await
@@ -412,6 +454,39 @@ async fn verify_shutdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_stage_reports_only_the_last_milestone_for_each_attempt() {
+        let first = AdmissionStage::default();
+        let first_worker = first.clone();
+        let second = AdmissionStage::default();
+        let read = |stage: &AdmissionStage| stage.0.load(Ordering::Relaxed);
+
+        assert_eq!(read(&first), 0);
+        first_worker.record(Milestone::Connecting);
+        assert_eq!(read(&first), 1);
+        first_worker.record(Milestone::Login { major: 6 });
+        assert_eq!(read(&first), 2);
+        first_worker.record(Milestone::Login { major: 3 });
+        assert_eq!(read(&first), 2);
+        first_worker.record(Milestone::Welcome);
+        assert_eq!(read(&first), 3);
+        first_worker.placement_verified();
+        assert_eq!(read(&first), 4);
+        first_worker.record(Milestone::MuteUpdate);
+        assert_eq!(read(&first), 5);
+        first_worker.record(Milestone::MuteSeen {
+            update_event: false,
+        });
+        assert_eq!(read(&first), 6);
+        first_worker.record(Milestone::MuteSeen { update_event: true });
+        assert_eq!(read(&first), 6);
+
+        assert_eq!(read(&second), 0);
+        second.record(Milestone::Connecting);
+        assert_eq!(read(&second), 1);
+        assert_eq!(read(&first), 6);
+    }
 
     #[test]
     fn local_records_require_the_selected_header_and_a_canonical_port() {
@@ -552,6 +627,7 @@ mod tests {
         let attempt = Attempt {
             stop: Mutex::new(Some(stop)),
             ready: Mutex::new(Some(ready)),
+            ready_stopped: Notify::new(),
             chat: None,
             worker: Mutex::new(Some(worker)),
             retired,
@@ -572,6 +648,44 @@ mod tests {
         attempt.request_stop();
         attempt.request_stop();
         assert_eq!(attempt.await_end(), End::UnverifiedRelease);
+    }
+
+    #[test]
+    fn stop_wakes_in_flight_readiness_before_publisher_drops() {
+        let (publish, ready) = oneshot::channel();
+        let (stop, mut cancelled) = oneshot::channel();
+        let attempt = Arc::new(Attempt {
+            stop: Mutex::new(Some(stop)),
+            ready: Mutex::new(Some(ready)),
+            ready_stopped: Notify::new(),
+            chat: None,
+            worker: Mutex::new(None),
+            retired: Arc::new(AtomicBool::new(false)),
+        });
+        let (completed, completion) = std::sync::mpsc::channel();
+        let consumer = {
+            let attempt = Arc::clone(&attempt);
+            thread::spawn(move || {
+                let _ = completed.send(attempt.await_ready().is_none());
+            })
+        };
+
+        let limit = Duration::from_secs(3);
+        let deadline = Instant::now() + limit;
+        while !attempt.ready.try_lock().is_ok_and(|ready| ready.is_none()) {
+            assert!(Instant::now() < deadline, "consumer did not take readiness");
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        attempt.request_stop();
+        assert_eq!(
+            completion.recv_timeout(limit),
+            Ok(true),
+            "readiness did not return without a view while the publisher was open",
+        );
+        drop(publish);
+        assert!(cancelled.try_recv().is_ok());
+        consumer.join().unwrap();
     }
 
     #[tokio::test]

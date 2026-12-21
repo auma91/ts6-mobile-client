@@ -1,6 +1,8 @@
 //! Rust control for one retained, capture-closed compatibility attempt.
 
-use super::{Attempt, End, LocalProfile, LocalRoute, Owner, RetainedChat, interactive};
+use super::{
+    AdmissionStage, Attempt, End, LocalProfile, LocalRoute, Owner, RetainedChat, interactive,
+};
 #[cfg(feature = "retained-ffi")]
 use crate::admitted::MutedSnapshot;
 use crate::admitted::updates::{self, VerifiedSnapshot};
@@ -34,16 +36,23 @@ impl RetainedAttempt {
 
     /// Explicit private opt-in on the numeric loopback owner.
     pub fn open_interactive(profile: LocalProfile) -> Option<(Self, RetainedChat)> {
-        Self::open_interactive_on(LocalRoute::Loopback, profile)
+        Self::open_interactive_on(LocalRoute::Loopback, profile, None)
     }
 
     pub(super) fn open_interactive_on(
         route: LocalRoute,
         profile: LocalProfile,
+        admission_stage: Option<AdmissionStage>,
     ) -> Option<(Self, RetainedChat)> {
         let (reader, owner) = updates::channel();
         let (chat, owner) = interactive::channel(owner, reader.stop_handle());
-        let attempt = Attempt::spawn_owner(route, profile, Owner::Interactive(owner), None, None)?;
+        let attempt = Attempt::spawn_owner(
+            route,
+            profile,
+            Owner::Interactive(owner, admission_stage),
+            None,
+            None,
+        )?;
         Some((
             Self {
                 chat_stop: Some(chat.stop_signal()),
@@ -150,6 +159,7 @@ mod tests {
         let attempt = Attempt {
             stop: StdMutex::new(Some(stop)),
             ready: StdMutex::new(None),
+            ready_stopped: Default::default(),
             chat: None,
             worker: StdMutex::new(None),
             retired: Arc::new(AtomicBool::new(false)),

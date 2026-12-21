@@ -36,6 +36,8 @@ pub enum InteractiveChatError {
     Stopped(Stop),
     Send(SendError),
     Busy,
+    /// The owner closed its queue before accepting this request.
+    QueueClosed,
     Closed,
 }
 
@@ -117,12 +119,21 @@ impl InteractiveChatCaller {
             .try_send(request(reply))
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => InteractiveChatError::Busy,
-                mpsc::error::TrySendError::Closed(_) => InteractiveChatError::Closed,
+                mpsc::error::TrySendError::Closed(_) => {
+                    self.cancel.abort();
+                    InteractiveChatError::QueueClosed
+                }
             })?;
-        cancel_on_drop(&self.cancel, response)
-            .await
-            .ok()
-            .transpose()
+        let cancel = &self.cancel;
+        cancel_on_drop(cancel, async {
+            tokio::select! {
+                biased;
+                // Preserve an already buffered predispatch error.
+                response = response => response.ok().transpose(),
+                _ = cancel.wait_for_abort() => Ok(None),
+            }
+        })
+        .await
     }
 }
 
@@ -313,7 +324,8 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::{
         future::Future,
-        task::{Context as TaskContext, Poll, Waker},
+        sync::atomic::{AtomicBool, Ordering},
+        task::{Context as TaskContext, Poll, Wake, Waker},
         time::Duration,
     };
     use ts6_bindings::Session;
@@ -340,16 +352,54 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn abandoning_a_queued_call_revokes_it_without_owner_polling() {
-        let (requests, mut pending) = mpsc::channel(1);
-        let cancel = Arc::new(AbortSignal::new());
-        let mut caller = InteractiveChatCaller {
+    fn caller_with_pending() -> (InteractiveChatCaller, mpsc::Receiver<Request>) {
+        let (requests, pending) = mpsc::channel(1);
+        let caller = InteractiveChatCaller {
             requests,
-            cancel: Arc::clone(&cancel),
+            cancel: Arc::new(AbortSignal::new()),
             revision: 1,
             deadline: Instant::now() + Duration::from_secs(5),
         };
+        (caller, pending)
+    }
+
+    #[derive(Default)]
+    struct CallWake(AtomicBool);
+
+    impl Wake for CallWake {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_queue_is_distinct_from_lost_reply_after_enqueue() {
+        let (mut caller, pending) = caller_with_pending();
+        drop(pending);
+        assert_eq!(
+            caller.send("before").await,
+            Err(InteractiveChatError::QueueClosed)
+        );
+        assert!(caller.cancel.is_aborted());
+
+        let (mut caller, mut pending) = caller_with_pending();
+        let mut sent = Box::pin(caller.send("after"));
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        assert!(sent.as_mut().poll(&mut cx).is_pending());
+        let Request::Send(_, reply) = pending.try_recv().unwrap() else {
+            panic!("expected the queued send");
+        };
+        drop(reply);
+        assert_eq!(
+            sent.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(InteractiveSendOutcome::Uncertain))
+        );
+    }
+
+    #[test]
+    fn abandoning_a_queued_call_revokes_it_without_owner_polling() {
+        let (mut caller, mut pending) = caller_with_pending();
+        let cancel = Arc::clone(&caller.cancel);
         let mut call = Box::pin(caller.send("synthetic"));
         let mut cx = TaskContext::from_waker(Waker::noop());
         assert_eq!(call.as_mut().poll(&mut cx), Poll::Pending);
@@ -369,6 +419,67 @@ mod tests {
     }
 
     #[test]
+    fn revoked_send_wakes_and_closes_retained_reply() {
+        let (mut caller, mut pending) = caller_with_pending();
+        let cancel = Arc::clone(&caller.cancel);
+        let wake = Arc::new(CallWake::default());
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut cx = TaskContext::from_waker(&waker);
+
+        let mut call = Box::pin(caller.send("synthetic"));
+        assert_eq!(call.as_mut().poll(&mut cx), Poll::Pending);
+        let Request::Send(_, reply) = pending.try_recv().unwrap() else {
+            panic!("expected one queued send");
+        };
+        assert!(!reply.is_closed());
+        assert!(!wake.0.load(Ordering::Relaxed));
+
+        cancel.abort();
+
+        assert!(wake.0.load(Ordering::Relaxed));
+        assert_eq!(
+            call.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(InteractiveSendOutcome::Uncertain))
+        );
+        assert!(reply.is_closed());
+        drop(call);
+
+        let mut retry = Box::pin(caller.send("synthetic"));
+        assert_eq!(
+            retry.as_mut().poll(&mut cx),
+            Poll::Ready(Err(InteractiveChatError::Stopped(Stop::Cancelled)))
+        );
+        assert!(pending.try_recv().is_err());
+    }
+
+    #[test]
+    fn revoked_take_wakes_and_closes_retained_reply() {
+        let (mut caller, mut pending) = caller_with_pending();
+        let cancel = Arc::clone(&caller.cancel);
+        let wake = Arc::new(CallWake::default());
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut cx = TaskContext::from_waker(&waker);
+
+        let mut call = Box::pin(caller.take());
+        assert!(matches!(call.as_mut().poll(&mut cx), Poll::Pending));
+        let Request::Take(reply) = pending.try_recv().unwrap() else {
+            panic!("expected one queued take");
+        };
+        assert!(!reply.is_closed());
+        assert!(!wake.0.load(Ordering::Relaxed));
+
+        cancel.abort();
+
+        assert!(wake.0.load(Ordering::Relaxed));
+        assert!(matches!(
+            call.as_mut().poll(&mut cx),
+            Poll::Ready(Err(InteractiveChatError::Stopped(Stop::Cancelled)))
+        ));
+        assert!(reply.is_closed());
+        assert!(pending.try_recv().is_err());
+    }
+
+    #[test]
     fn cancelled_send_suppresses_queued_outcomes_and_preserves_predispatch_failure() {
         use InteractiveSendOutcome::{Accepted, Denied, Uncertain};
 
@@ -381,14 +492,8 @@ mod tests {
             (None, Ok(Uncertain)),
             (Some(predispatch), predispatch),
         ] {
-            let (requests, mut pending) = mpsc::channel(1);
-            let cancel = Arc::new(AbortSignal::new());
-            let mut caller = InteractiveChatCaller {
-                requests,
-                cancel: Arc::clone(&cancel),
-                revision: 1,
-                deadline: Instant::now() + Duration::from_secs(5),
-            };
+            let (mut caller, mut pending) = caller_with_pending();
+            let cancel = Arc::clone(&caller.cancel);
             let mut call = Box::pin(caller.send("synthetic"));
             let mut cx = TaskContext::from_waker(Waker::noop());
             assert_eq!(call.as_mut().poll(&mut cx), Poll::Pending);

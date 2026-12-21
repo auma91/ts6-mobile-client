@@ -68,12 +68,23 @@ impl From<SpeechSendError> for SpeechSessionError {
 /// Borrowed endpoint for the parent's synchronized pump. Both directions use
 /// the same local Session and consent until the pump returns.
 pub trait SpeechIo {
+    /// Check the identity of the gate held by this endpoint's capture.
+    fn owns_gate(&self, gate: &PairGate) -> bool;
     fn has_next_frame(&self) -> bool;
     fn send_frame(&mut self, pcm: &PcmFrame) -> Result<Zeroizing<Vec<u8>>, SpeechSessionError>;
     fn try_recv_pcm(
         &self,
         reference: &mut Receiver,
-    ) -> Result<Option<Zeroizing<PcmFrame>>, SpeechSessionError>;
+    ) -> Result<Option<Zeroizing<PcmFrame>>, SpeechSessionError> {
+        self.try_recv_timed_pcm(reference)
+            .map(|received| received.map(|(_, pcm)| pcm))
+    }
+
+    /// Return verified PCM with the SDK packet's receive time.
+    fn try_recv_timed_pcm(
+        &self,
+        reference: &mut Receiver,
+    ) -> Result<Option<(Instant, Zeroizing<PcmFrame>)>, SpeechSessionError>;
     fn revocation(&self) -> CaptureRevocation;
 }
 
@@ -83,6 +94,10 @@ struct Endpoint<'a, 'session, 'port, 'client> {
 }
 
 impl SpeechIo for Endpoint<'_, '_, '_, '_> {
+    fn owns_gate(&self, gate: &PairGate) -> bool {
+        ptr::eq(self.capture.gate().as_ref(), gate)
+    }
+
     fn has_next_frame(&self) -> bool {
         self.capture.has_next_frame()
     }
@@ -93,12 +108,12 @@ impl SpeechIo for Endpoint<'_, '_, '_, '_> {
             .map_err(SpeechSessionError::Send)
     }
 
-    fn try_recv_pcm(
+    fn try_recv_timed_pcm(
         &self,
         reference: &mut Receiver,
-    ) -> Result<Option<Zeroizing<PcmFrame>>, SpeechSessionError> {
+    ) -> Result<Option<(Instant, Zeroizing<PcmFrame>)>, SpeechSessionError> {
         self.sender
-            .try_recv_pcm(self.capture, reference)
+            .try_recv_timed_pcm(self.capture, reference)
             .map_err(SpeechSessionError::Receive)
     }
 
