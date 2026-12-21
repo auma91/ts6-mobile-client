@@ -1,0 +1,176 @@
+package org.ts6mobile.app
+
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeUnit.MILLISECONDS
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.ts6mobile.feature.LiveSessionState
+import uniffi.windows_compat.End
+import uniffi.windows_compat.RetainedAttemptInterface
+import uniffi.windows_compat.RetainedUpdate
+
+class RetainedLabRetirementTest {
+    @Test
+    fun assertionDuringOpenWaitsForOneStopEndAndDisposal() {
+        assertRetirement(disposeFails = false)
+    }
+
+    @Test
+    fun disposalFailureKeepsFirstSanitizedAssertionAndDeniesRelease() {
+        assertRetirement(disposeFails = true)
+    }
+
+    @Test
+    fun unverifiedEndFailsRetirementButDisposalAllowsInputCleanup() {
+        assertRetirement(disposeFails = false, end = End.UNVERIFIED_RELEASE)
+    }
+
+    @Test
+    fun noDemandCanStartAfterSealAndInFlightDemandCannotBeForgotten() {
+        val reading = CountDownLatch(1)
+        val finishRead = CountDownLatch(1)
+        val inputsClosed = CountDownLatch(1)
+        val attempts = RetainedLabAttempts({
+            reading.countDown()
+            check(finishRead.await(JourneyTimeoutMillis, MILLISECONDS))
+            null
+        }) { error("Unexpected input allocation") }
+        val phase = attempts.next()
+        val admission = attempts.adapter.port.connectMuted(IgnoreEvents)
+        val cleanup = RetainedLabCleanup()
+        try {
+            assertTrue(reading.await(JourneyTimeoutMillis, MILLISECONDS))
+            assertThrows(IllegalStateException::class.java) { attempts.next() }
+            val timeout = assertThrows(AssertionError::class.java) {
+                attempts.retire(cleanup, timeoutMillis = 0) { admission.close {} }
+            }
+            assertEquals("Open retained attempt (retirement timed out)", timeout.message)
+            assertFalse(phase.retired.isDone)
+            assertNull(attempts.adapter.openMuted())
+            attempts.closeInputs(inputsClosed::countDown)
+            assertEquals(1L, inputsClosed.count)
+        } finally {
+            finishRead.countDown()
+        }
+        assertEquals(LabRetirement.VERIFIED, cleanup.await(phase.retired, JourneyTimeoutMillis))
+        assertTrue(inputsClosed.await(JourneyTimeoutMillis, MILLISECONDS))
+
+        val unclaimed = RetainedLabAttempts({ error("Unexpected record read") }) { error("Unexpected allocation") }
+        unclaimed.next()
+        unclaimed.retire(cleanup) { error("Unexpected lifecycle Stop") }
+        assertNull(unclaimed.adapter.openMuted())
+    }
+
+    @Test
+    fun restoresInterruptOnEntryAndDuringWait() {
+        for (interruptOnEntry in listOf(false, true)) {
+            val cleanup = RetainedLabCleanup()
+            var waits = 0
+            val retired = object : CompletableFuture<Unit>() {
+                override fun get(timeout: Long, unit: TimeUnit) {
+                    assertFalse(Thread.currentThread().isInterrupted)
+                    if (++waits == 1 && !interruptOnEntry) throw InterruptedException("Synthetic wait interruption")
+                    complete(Unit)
+                }
+            }
+            try {
+                if (interruptOnEntry) {
+                    val failure = assertThrows(AssertionError::class.java) {
+                        retainedPhase("Verify fixture") {
+                            throw IllegalStateException("Synthetic wrapper", InterruptedException("Synthetic interruption"))
+                        }
+                    }
+                    assertEquals("Verify fixture", failure.message)
+                    assertNull(failure.cause)
+                    assertTrue(Thread.currentThread().isInterrupted)
+                }
+                assertEquals(Unit, cleanup.await(retired, JourneyTimeoutMillis))
+                assertEquals(if (interruptOnEntry) 1 else 2, waits)
+                assertFalse(Thread.currentThread().isInterrupted)
+                cleanup.restoreInterrupt()
+                assertTrue(Thread.currentThread().isInterrupted)
+            } finally {
+                Thread.interrupted()
+            }
+        }
+    }
+
+    private fun assertRetirement(disposeFails: Boolean, end: End = End.STOPPED) {
+        val opening = CountDownLatch(1)
+        val finishOpen = CountDownLatch(1)
+        val order = mutableListOf<String>()
+        lateinit var phase: LabAttemptPhases
+        val attempts = RetainedLabAttempts({ byteArrayOf(7) }) {
+            object : RetainedAdmission.Input {
+                override fun appendByte(index: Int, value: Byte) = index == 0 && value == 7.toByte()
+                override fun openRetained(): RetainedAdmission.Handle {
+                    opening.countDown()
+                    check(finishOpen.await(JourneyTimeoutMillis, MILLISECONDS))
+                    return RetainedAdmission.Handle(object : RetainedAttemptInterface {
+                        override fun awaitNext(): RetainedUpdate? {
+                            order.add("Read")
+                            return null
+                        }
+                        override fun requestStop() { order.add("Stop") }
+                        override fun awaitEnd(): End {
+                            check(!phase.retired.isDone)
+                            order.add("End")
+                            return end
+                        }
+                    }) {
+                        check(!phase.retired.isDone)
+                        order.add("Dispose")
+                        if (disposeFails) error("Synthetic disposal detail")
+                    }
+                }
+                override fun destroy() { order.add("Dispose input") }
+            }
+        }
+        phase = attempts.next()
+        val admission = attempts.adapter.port.connectMuted(IgnoreEvents)
+        try {
+            assertTrue(opening.await(JourneyTimeoutMillis, MILLISECONDS))
+            val first = assertThrows(AssertionError::class.java) {
+                AutoCloseable {
+                    attempts.retire(RetainedLabCleanup()) {
+                        admission.close {}
+                        finishOpen.countDown()
+                    }
+                }.use { retainedPhase("Verify fixture") { throw AssertionError("Synthetic assertion detail") } }
+            }
+            assertEquals("Verify fixture", first.message)
+            val expected = when {
+                disposeFails -> LabRetirement.UNVERIFIED
+                end == End.UNVERIFIED_RELEASE -> LabRetirement.DISPOSED
+                else -> LabRetirement.VERIFIED
+            }
+            val suppressed = if (expected == LabRetirement.VERIFIED) {
+                emptyList()
+            } else {
+                listOf("Verify retained End and disposal")
+            }
+            assertEquals(suppressed, first.suppressed.map { it.message })
+            assertEquals(listOf("Dispose input", "Stop", "End", "Dispose"), order)
+            assertEquals(expected, phase.retired.getNow(null))
+            var closed = false
+            attempts.closeInputs { closed = true }
+            assertEquals(!disposeFails, closed)
+            assertNull(attempts.adapter.openMuted())
+        } finally {
+            admission.close {}
+            finishOpen.countDown()
+        }
+    }
+
+    private object IgnoreEvents : NativeSessionPort.Events {
+        override fun connected(owner: NativeSessionPort.Owner, snapshot: LiveSessionState) = Unit
+        override fun snapshot(snapshot: LiveSessionState) = Unit
+        override fun failed() = Unit
+    }
+}

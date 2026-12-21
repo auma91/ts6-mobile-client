@@ -63,7 +63,7 @@ private fun rosterRow(marker: String) = SemanticsMatcher("Roster row marker") { 
     node.config.getOrNull(SemanticsProperties.Text)?.getOrNull(1)?.text == marker
 } and hasAnyAncestor(rosterTree)
 
-private fun ComposeTestRule.runConnections(
+internal fun ComposeTestRule.runConnections(
     beforeConnect: (Int) -> Unit,
     connected: (Int) -> Unit,
     stopping: (Int) -> Unit,
@@ -112,9 +112,11 @@ internal inline fun <T> retainedPhase(phase: String, block: () -> T): T = retain
 
 internal inline fun <T> retainedPhase(phase: () -> String, block: () -> T): T = try {
     block()
-} catch (failure: LinkageError) {
-    throw AssertionError("${phase()} (${failure.javaClass.simpleName})")
-} catch (_: Throwable) {
+} catch (failure: Throwable) {
+    if (generateSequence(failure) { it.cause }.take(16).any { it is InterruptedException }) {
+        Thread.currentThread().interrupt()
+    }
     // A Compose assertion can include an entire live semantics tree in its message.
-    throw AssertionError(phase())
+    val label = phase()
+    throw AssertionError(if (failure is LinkageError) "$label (${failure.javaClass.simpleName})" else label)
 }

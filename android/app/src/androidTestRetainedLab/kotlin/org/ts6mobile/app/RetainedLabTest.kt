@@ -1,0 +1,253 @@
+package org.ts6mobile.app
+
+import android.os.Looper
+import android.util.Log
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit.MILLISECONDS
+import java.util.concurrent.TimeUnit.NANOSECONDS
+import java.util.concurrent.TimeoutException
+import uniffi.windows_compat.End
+import uniffi.windows_compat.RetainedAttemptInterface
+
+// Allow the SDK's 20-second admission window plus startup, UI delivery or retirement.
+private const val LabAttemptTimeoutMillis = 30_000L
+
+internal class RetainedLabAttempts(
+    private val record: () -> ByteArray?,
+    allocate: (Int) -> RetainedAdmission.Input?,
+) {
+    private val lock = Any()
+    private var sealed = false
+    private var current: LabAttemptPhases? = null
+    private var demanded = false
+
+    val adapter = RetainedAdmission(
+        recordForAttempt = {
+            val attempt = synchronized(lock) {
+                current?.takeUnless { sealed || demanded }?.also { demanded = true }
+            }
+            attempt?.takeRecord(record)
+        },
+        newInput = { size ->
+            val attempt = synchronized(lock) { checkNotNull(current) }
+            attempt.newInput { allocate(size) }
+        },
+    )
+
+    // Keep the demand's phase object current until its handle has retired.
+    fun next(): LabAttemptPhases = synchronized(lock) {
+        check(!sealed && current?.stopped != false)
+        demanded = false
+        LabAttemptPhases().also { current = it }
+    }
+
+    private fun seal(): LabAttemptPhases? = synchronized(lock) {
+        sealed = true
+        current.takeIf { demanded }
+    }
+
+    fun retire(cleanup: RetainedLabCleanup, timeoutMillis: Long = LabAttemptTimeoutMillis, stopActivity: () -> Unit) {
+        check(Looper.myLooper() !== Looper.getMainLooper())
+        val attempt = seal() ?: return
+        AutoCloseable {
+            var timedOut = false
+            retainedPhase({
+                val phase = attempt.retirementFailure()
+                if (timedOut) "$phase (retirement timed out)" else phase
+            }) {
+                val outcome = cleanup.await(attempt.retired, timeoutMillis)
+                timedOut = outcome == null
+                check(outcome == LabRetirement.VERIFIED)
+            }
+        }.use {
+            if (!attempt.retired.isDone) cleanup.step(stopActivity)
+        }
+    }
+
+    fun closeInputs(close: () -> Unit) {
+        val retired = seal()?.retired
+        val outcome = retired?.getNow(null)
+        if (retired == null || outcome?.canCloseInputs == true) {
+            retainedPhase("Remove retained lab input", close)
+        } else if (outcome == null) {
+            // After a timeout, the existing admission worker can finish cleanup on late disposal.
+            retired.thenAccept {
+                if (it.canCloseInputs && runCatching(close).isFailure) {
+                    Log.e("RetainedLabTest", "Deferred retained input cleanup failed")
+                }
+            }
+        }
+    }
+}
+
+// Disposal after a returned End permits file cleanup even when the SDK release is unverified.
+internal enum class LabRetirement(val canCloseInputs: Boolean) {
+    VERIFIED(true),
+    DISPOSED(true),
+    UNVERIFIED(false),
+}
+
+internal class RetainedLabCleanup {
+    private var interrupted = false
+
+    fun <T> step(block: () -> T): T {
+        captureInterrupt()
+        return try {
+            block()
+        } finally {
+            captureInterrupt()
+        }
+    }
+
+    fun <T> await(retired: CompletableFuture<T>, timeoutMillis: Long): T? {
+        check(Looper.myLooper() !== Looper.getMainLooper())
+        val deadline = System.nanoTime() + MILLISECONDS.toNanos(timeoutMillis)
+        captureInterrupt()
+        try {
+            while (true) {
+                val remaining = deadline - System.nanoTime()
+                if (remaining <= 0L) return retired.getNow(null)
+                try {
+                    return retired.get(remaining, NANOSECONDS)
+                } catch (_: TimeoutException) {
+                    return null
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+        } finally {
+            captureInterrupt()
+        }
+    }
+
+    fun restoreInterrupt() {
+        if (interrupted) Thread.currentThread().interrupt()
+    }
+
+    private fun captureInterrupt() {
+        if (Thread.interrupted()) interrupted = true
+    }
+}
+
+internal class LabAttemptPhases {
+    private val opening = LabPhase("Open retained attempt")
+    private val firstUpdate = LabPhase("Receive first retained update")
+    private val stop = LabPhase("Request retained Stop")
+    private val end = LabPhase("Verify retained End and disposal")
+    val retired = CompletableFuture<LabRetirement>()
+    val stopped: Boolean get() = retired.isDone && end.complete
+
+    fun rosterFailure(): String = when {
+        !opening.complete -> opening.failure()
+        !firstUpdate.complete -> firstUpdate.failure()
+        else -> "Verify muted roster screen"
+    }
+
+    fun stopFailure(): String = when {
+        !stop.complete -> stop.failure()
+        !end.complete -> end.failure()
+        else -> "Verify stopped screen"
+    }
+
+    fun retirementFailure(): String = if (opening.complete) end.failure() else opening.failure()
+
+    fun takeRecord(read: () -> ByteArray?): ByteArray? = try {
+        opening.call(read).also { if (it == null) retired.complete(LabRetirement.VERIFIED) }
+    } catch (failure: Throwable) {
+        retired.complete(LabRetirement.VERIFIED)
+        throw failure
+    }
+
+    fun newInput(allocate: () -> RetainedAdmission.Input?): RetainedAdmission.Input? {
+        val input = try {
+            opening.call(allocate)
+        } catch (failure: Throwable) {
+            retired.complete(LabRetirement.UNVERIFIED)
+            throw failure
+        }
+        if (input == null) {
+            retired.complete(LabRetirement.VERIFIED)
+            return null
+        }
+        return object : RetainedAdmission.Input {
+            private var opened = false
+            private var uncertainOpen = false
+            private var inputDisposed = false
+
+            override fun appendByte(index: Int, value: Byte) = opening.call { input.appendByte(index, value) }
+
+            override fun openRetained(): RetainedAdmission.Handle? {
+                uncertainOpen = true
+                val handle = opening.call(input::openRetained)
+                if (handle == null) {
+                    uncertainOpen = false
+                    return null
+                }
+                val attempt = handle.attempt
+                var outcome: End? = null
+                val observed = object : RetainedAttemptInterface {
+                    override fun awaitNext() = firstUpdate.call {
+                        attempt.awaitNext().also { if (it != null) firstUpdate.complete = true }
+                    }
+
+                    override fun requestStop() = stop.call {
+                        attempt.requestStop()
+                        stop.complete = true
+                    }
+
+                    override fun awaitEnd(): End = end.call {
+                        attempt.awaitEnd().also { outcome = it }
+                    }
+                }
+                opened = true
+                return RetainedAdmission.Handle(observed) {
+                    var disposed = false
+                    try {
+                        end.call(handle.destroy)
+                        disposed = true
+                    } finally {
+                        end.complete = inputDisposed && disposed && outcome == End.STOPPED
+                        val result = when {
+                            !inputDisposed || !disposed || outcome == null -> LabRetirement.UNVERIFIED
+                            outcome == End.UNVERIFIED_RELEASE -> LabRetirement.DISPOSED
+                            else -> LabRetirement.VERIFIED
+                        }
+                        retired.complete(result)
+                    }
+                }
+            }
+
+            override fun destroy() {
+                try {
+                    opening.call(input::destroy)
+                    inputDisposed = true
+                    opening.complete = opened
+                } finally {
+                    if (!opened) {
+                        retired.complete(
+                            if (inputDisposed && !uncertainOpen) LabRetirement.VERIFIED else LabRetirement.UNVERIFIED,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private class LabPhase(private val label: String) {
+    @Volatile
+    var complete = false
+    @Volatile
+    private var linkageClass: String? = null
+
+    fun failure(): String = linkageClass?.let { "$label ($it)" } ?: label
+
+    fun <T> call(block: () -> T): T = try {
+        block()
+    } catch (failure: LinkageError) {
+        linkageClass = failure.javaClass.simpleName
+        throw IllegalStateException()
+    } catch (_: Throwable) {
+        throw IllegalStateException()
+    }
+}
