@@ -15,6 +15,7 @@ use tsclient_rs::{ClientInfo, Codec};
 use zeroize::Zeroizing;
 
 mod capture;
+pub(super) use capture::CaptureClaim;
 pub use capture::{CaptureRevocation, GeneratedPtt};
 
 /// Terminal failure of the scoped lab send. The pair must be retired.
