@@ -314,10 +314,7 @@ pub(crate) async fn bind_pair(
     if !local.member().valid() || !placement.current_muted_loopback() {
         return Err(ChatControlError::Scope);
     }
-    running(cancel, deadline)?;
-    identity
-        .send(local.member().proof())
-        .map_err(|_| ChatControlError::Closed)?;
+    publish_proof(cancel, deadline, identity, || local.member().proof())?;
 
     let proof = before_binding(cancel, deadline, peer)
         .await?
@@ -426,6 +423,20 @@ async fn exchange(
     Ok(ChatReception {
         peer: number(result.peer.0).map_err(|_| ChatControlError::Scope)?,
         received_text: result.received_text,
+    })
+}
+
+fn publish_proof(
+    cancel: &AbortSignal,
+    deadline: Instant,
+    identity: oneshot::Sender<Proof>,
+    proof: impl FnOnce() -> Proof,
+) -> Result<(), ChatControlError> {
+    running(cancel, deadline)?;
+    identity.send(proof()).or_else(|_| {
+        // Stop can release the waiting receiver after the running check.
+        running(cancel, deadline)?;
+        Err(ChatControlError::Closed)
     })
 }
 
@@ -595,6 +606,33 @@ mod tests {
         let (caller, owner) = chat_control();
         assert_stop_wakes(&caller, caller.receive_notice(&caller.ready));
         assert!(owner.handshake.ready.is_closed());
+    }
+
+    #[test]
+    fn proof_publication_distinguishes_stop_from_unexpected_closure() {
+        for (stop, expected) in [
+            (true, ChatControlError::Stopped),
+            (false, ChatControlError::Closed),
+        ] {
+            let (caller, owner) = chat_control();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut cx = Context::from_waker(Waker::noop());
+            let result = publish_proof(&owner.cancel, deadline, owner.handshake.identity, || {
+                // The publisher has passed its running check. The wait drops
+                // the receiver before the publisher resumes the send.
+                let mut wait = pin!(caller.receive_notice(&caller.identity));
+                assert!(wait.as_mut().poll(&mut cx).is_pending());
+                if stop {
+                    caller.request_stop();
+                    assert_eq!(
+                        wait.as_mut().poll(&mut cx),
+                        Poll::Ready(Err(ChatControlError::Stopped))
+                    );
+                }
+                [1; 32]
+            });
+            assert_eq!(result, Err(expected));
+        }
     }
 
     #[test]
