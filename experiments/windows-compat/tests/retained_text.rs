@@ -2,9 +2,15 @@
 
 //! Two Windows clients, one disposable loopback room. No speech feature or audio sink.
 
-use std::io::{self, IsTerminal, Read, Write};
-use std::time::Duration;
-use tokio::time::{sleep, timeout};
+use std::{
+    fmt,
+    fs::File,
+    io::{self, Read, Write},
+    os::windows::io::OwnedHandle,
+    time::Duration,
+};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
+use winapi_util::AsHandleRef;
 use windows_compat::{
     admitted::chat::{InteractiveChatCaller, InteractiveSendOutcome},
     local::{End, LocalProfile, RetainedAttempt, RetainedChat},
@@ -13,6 +19,15 @@ use zeroize::Zeroizing;
 
 const FRAME: &[u8] = b"isolated-two-party-text-only-v1\n";
 type Check<T = ()> = Result<T, &'static str>;
+
+fn pipe_stdio(input: impl AsHandleRef, output: impl AsHandleRef) -> bool {
+    winapi_util::file::typ(input).is_ok_and(|kind| kind.is_pipe())
+        && winapi_util::file::typ(output).is_ok_and(|kind| kind.is_pipe())
+}
+
+fn write_status(line: fmt::Arguments<'_>) -> Check {
+    writeln!(io::stdout(), "{line}").map_err(|_| "pipe")
+}
 
 async fn pair(
     left: &RetainedAttempt,
@@ -54,18 +69,37 @@ async fn pair(
             return Err("placement");
         }
     }
-    println!("server_membership=both_same_room");
+    write_status(format_args!("server_membership=both_same_room"))?;
     for round in 1..=2 {
         transfer(&mut sender, &mut receiver, &format!("North {round}")).await?;
-        println!("first_to_second={round}");
+        write_status(format_args!("first_to_second={round}"))?;
         transfer(&mut receiver, &mut sender, &format!("South {round}")).await?;
-        println!("second_to_first={round}");
+        write_status(format_args!("second_to_first={round}"))?;
     }
     // Leave both owners connected for the independent post-exchange server check.
-    println!("ready_for_observation");
+    write_status(format_args!("ready_for_observation"))?;
     io::stdout().flush().map_err(|_| "pipe")?;
-    sleep(Duration::from_secs(3)).await;
-    Ok(())
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        let started = Instant::now();
+        let (left_text, right_text) = timeout(Duration::from_secs(1), async {
+            tokio::join!(sender.take(), receiver.take())
+        })
+        .await
+        .map_err(|_| "observation_timeout")?;
+        for result in [left_text, right_text] {
+            match result {
+                Ok(None) => {}
+                Ok(Some(_)) => return Err("unexpected_message"),
+                Err(_) => return Err("observation_stopped"),
+            }
+        }
+        // Take once more at the end so a poll that started early cannot end the check.
+        if started >= until {
+            return Ok(());
+        }
+        sleep_until((started + Duration::from_millis(25)).min(until)).await;
+    }
 }
 
 async fn transfer(
@@ -94,9 +128,25 @@ async fn transfer(
 }
 
 #[test]
-#[ignore = "coordinator only, requires an empty two-slot loopback server and a private pipe"]
+fn pipe_stdio_rejects_regular_files_in_either_direction() {
+    let (reader, writer) = io::pipe().expect("synthetic pipe");
+    let reader = File::from(OwnedHandle::from(reader));
+    let writer = File::from(OwnedHandle::from(writer));
+    let file = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .expect("regular file fixture");
+    assert!(pipe_stdio(&reader, &writer));
+    assert!(!pipe_stdio(&file, &writer));
+    assert!(!pipe_stdio(&reader, &file));
+}
+
+#[test]
+#[ignore = "coordinator only, requires an empty two-slot loopback server and private pipes"]
 fn two_rounds_without_voice() {
-    assert!(!io::stdin().is_terminal() && !io::stdout().is_terminal());
+    // The parent is responsible for the privacy of both pipes.
+    assert!(
+        pipe_stdio(io::stdin(), io::stdout()),
+        "stdin and stdout must be pipes"
+    );
     const LIMIT: usize = FRAME.len() + 1281;
     let mut bytes = Zeroizing::new(Vec::with_capacity(LIMIT));
     io::stdin()
@@ -118,18 +168,23 @@ fn two_rounds_without_voice() {
             .ok()
             .flatten()
     });
-    if !first_view.is_some_and(|snapshot| {
+    let first_alone = first_view.is_some_and(|snapshot| {
         let view = snapshot.view();
         view.muted
             && view.members.len() == 1
             && view.members[0].id == view.local
             && view.members[0].channel == view.channel
-    }) {
+    });
+    let first_status = if first_alone {
+        write_status(format_args!("first_alone_before_peer"))
+    } else {
+        Err("initial placement")
+    };
+    if let Err(error) = first_status {
         left.request_stop();
         let _ = left.await_end();
-        panic!("initial placement");
+        panic!("{error}");
     }
-    println!("first_alone_before_peer");
     let Some((right, second)) = RetainedAttempt::open_interactive(b) else {
         left.request_stop();
         assert_eq!(left.await_end(), End::Stopped);

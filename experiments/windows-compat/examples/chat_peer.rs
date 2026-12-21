@@ -6,7 +6,7 @@ use std::{
     convert::identity,
     fmt,
     future::Future,
-    io::{self, IsTerminal, Read, Write},
+    io::{self, Read, Write},
     time::Duration,
 };
 #[cfg(windows)]
@@ -302,7 +302,10 @@ async fn verify_idle(chat: &mut InteractiveChatCaller) -> Result<(), ChatControl
 
 #[cfg(windows)]
 fn main() -> Result<(), PeerError> {
-    if io::stdin().is_terminal() || io::stdout().is_terminal() {
+    // The parent is responsible for the privacy of both pipes.
+    if !winapi_util::file::typ(io::stdin()).is_ok_and(|kind| kind.is_pipe())
+        || !winapi_util::file::typ(io::stdout()).is_ok_and(|kind| kind.is_pipe())
+    {
         return Err(ChatControlError::Scope.into());
     }
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
