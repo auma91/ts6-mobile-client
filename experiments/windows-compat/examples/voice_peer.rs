@@ -5,13 +5,17 @@ mod lab {
     use std::{
         fmt,
         io::{self, Read, Write},
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::mpsc,
+        thread,
+        time::Duration,
     };
     use ts6_codec_probe::{generated::parse_sources, track::has_paired_reference_codec};
     use windows_compat::{
         local::{Attempt, End},
         text::PairSide,
         voice::{
-            VoicePortError,
+            VOICE_INCOMING_CAPACITY, VoicePortError,
             duplex::{VoiceCaller, pump_code},
         },
     };
@@ -19,6 +23,7 @@ mod lab {
 
     type Result<T, E = &'static str> = std::result::Result<T, E>;
     const PRE_WORKER: &str = "pre_worker";
+    const RECEIVE_POLL: Duration = Duration::from_millis(4);
 
     pub(super) struct PeerError {
         code: &'static str,
@@ -115,6 +120,43 @@ mod lab {
             .map_err(|_| "output")
     }
 
+    fn with_receive_drain(
+        mut consume: impl FnMut() -> Option<bool> + Send,
+        send_and_release: impl FnOnce() -> Result<()>,
+    ) -> Result<(usize, usize)> {
+        thread::scope(|scope| {
+            // Dropping the sender also wakes the worker during unwinding.
+            let (stop, stopped) = mpsc::sync_channel::<()>(0);
+            let drain = thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    let mut heard = 0;
+                    let mut active = 0;
+                    loop {
+                        for _ in 0..VOICE_INCOMING_CAPACITY {
+                            let Some(is_active) = consume() else {
+                                break;
+                            };
+                            heard += 1;
+                            if is_active {
+                                active += 1;
+                            }
+                        }
+                        // A busy receive turn can look like an empty queue.
+                        // Retry independently of sends, with a wait after each batch.
+                        match stopped.recv_timeout(RECEIVE_POLL) {
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            _ => return (heard, active),
+                        }
+                    }
+                })
+                .map_err(|_| "drain")?;
+            let result = send_and_release();
+            drop(stop);
+            let counts = drain.join().map_err(|_| "drain");
+            result.and(counts)
+        })
+    }
+
     fn exchange(
         voice: &VoiceCaller,
         side: PairSide,
@@ -141,39 +183,22 @@ mod lab {
         let port = voice.port();
         port.begin_talk().map_err(|_| "press")?;
         let sent = acknowledged.insert(0);
-        let mut heard = 0;
-        let mut active = 0;
-        let mut drain = || {
-            while let Some(is_active) =
-                port.consume_voice(|pcm| pcm.iter().any(|sample| sample.unsigned_abs() > 100))
-            {
-                heard += 1;
-                if is_active {
-                    active += 1;
+        let (heard, active) = with_receive_drain(
+            || port.consume_voice(|pcm| pcm.iter().any(|sample| sample.unsigned_abs() > 100)),
+            || {
+                for pcm in &frames {
+                    // The port paces and acknowledges every frame before accepting more.
+                    port.send_voice(pcm).map_err(|_| "frame")?;
+                    *sent += 1;
                 }
-            }
-        };
-        for pcm in &frames {
-            drain();
-            // The port paces and acknowledges every frame before accepting more.
-            port.send_voice(pcm).map_err(|_| "frame")?;
-            *sent += 1;
-        }
-        port.end_talk();
-        // The owner still delivers the tail of the other phrase after PTT
-        // release. Keep consuming it before the release proof seals the gate.
-        let released = std::thread::scope(|scope| {
-            let proof = scope.spawn(|| voice.released());
-            while !proof.is_finished() {
-                drain();
-                std::thread::sleep(std::time::Duration::from_millis(4));
-            }
-            proof.join().unwrap_or(false)
-        });
-        if !released {
-            return Err("release");
-        }
-        drain();
+                port.end_talk();
+                // The owner still delivers the tail while release proof is pending.
+                catch_unwind(AssertUnwindSafe(|| voice.released()))
+                    .unwrap_or(false)
+                    .then_some(())
+                    .ok_or("release")
+            },
+        )?;
         reply(b"L")?;
         if read::<1>()? != *b"M" || !voice.restore_mute() {
             return Err("restore");
@@ -241,6 +266,51 @@ mod lab {
                     voice.and_then(|voice| voice.port().first_pcm_cancel_code()),
                 )
             })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn consumes_during_pending_send_and_release() {
+        let (frames, pending) = mpsc::sync_channel(1);
+        let (consumed, observed) = mpsc::sync_channel(1);
+        let watchdog = Duration::from_secs(5);
+        let counts = with_receive_drain(
+            move || {
+                let frame = pending.try_recv().ok()?;
+                consumed.try_send(frame).unwrap();
+                frame
+            },
+            || {
+                // Simulate a busy receive turn while the send is still in flight.
+                frames.try_send(None).unwrap();
+                assert_eq!(observed.recv_timeout(watchdog), Ok(None));
+                // The send cannot complete until a later poll consumes the frame.
+                frames.try_send(Some(true)).unwrap();
+                assert_eq!(observed.recv_timeout(watchdog), Ok(Some(true)));
+                // Release proof also waits for consumption of its tail.
+                frames.try_send(Some(false)).unwrap();
+                assert_eq!(observed.recv_timeout(watchdog), Ok(Some(false)));
+                Ok(())
+            },
+        );
+        assert_eq!(counts, Ok((2, 1)));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn joins_consumer_on_send_or_release_failure() {
+        for error in ["frame", "release"] {
+            let (worker_lifetime, joined) = mpsc::channel::<()>();
+            let result = with_receive_drain(
+                move || {
+                    let _keep_alive = &worker_lifetime;
+                    None
+                },
+                || Err(error),
+            );
+            assert_eq!(result, Err(error));
+            assert_eq!(joined.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        }
     }
 
     #[cfg(test)]
