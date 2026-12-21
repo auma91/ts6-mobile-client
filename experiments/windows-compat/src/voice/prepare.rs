@@ -119,6 +119,14 @@ impl Prepared<'_> {
         if Instant::now() >= self.pair.deadline {
             return Err(Deadline);
         }
+        let rows = self.policy_rows()?;
+        self.pair.gate.admit().then_some(rows).ok_or(Scope)
+    }
+
+    fn policy_rows(&self) -> Result<Vec<ClientInfo>> {
+        if !self.pair.placement.owns_speech_dispatch() {
+            return Err(Scope);
+        }
         let (policy, rows) = self
             .pair
             .placement
@@ -128,10 +136,7 @@ impl Prepared<'_> {
                 (TALK, self.talk),
             )
             .map_err(|_| Scope)?;
-        if self.policy != policy || !self.pair.gate.admit() {
-            return Err(Scope);
-        }
-        Ok(rows)
+        (self.policy == policy).then_some(rows).ok_or(Scope)
     }
 
     /// Publish this endpoint's fingerprint only on first poll of the barrier.
@@ -158,19 +163,14 @@ impl Prepared<'_> {
             pair.gate.revoke();
             return Err(Scope);
         }
+        let admitted = || self.policy_rows().is_ok() && pair.gate.admit();
+        let released = || self.policy_rows().is_ok() && pair.gate.revoked_and_idle();
         let run = async {
-            if timeout_at(pair.deadline.into(), peer_policy)
-                .await
-                .map_err(|_| Deadline)??
-                != self.fingerprint()
-            {
+            if while_current(pair.deadline, admitted, peer_policy).await? != self.fingerprint() {
                 return Err(Scope);
             }
             // Only memory-backed generated input and output are attached.
-            unmute_while_admitted(&pair.gate, pair.deadline, async {
-                if !pair.placement.owns_speech_dispatch() {
-                    return Err(Scope);
-                }
+            while_current(pair.deadline, admitted, async {
                 let update = unmute_properties(&self.current()?)?;
                 client.update_client(&update).await.map_err(|_| Scope)
             })
@@ -193,13 +193,12 @@ impl Prepared<'_> {
             };
             let done =
                 run_reserved(&projection, pair.placement, grant, track, pump, reservation).await?;
-            // Both sessions must retire before changing either SDK mute row.
-            timeout_at(pair.deadline.into(), both_released)
-                .await
-                .map_err(|_| Deadline)??;
+            // run_reserved retires with the gate revoked. Wait for the peer
+            // while the agreed policy and that clean retirement still hold.
+            while_current(pair.deadline, released, both_released).await?;
             Ok(done)
         };
-        restore_after(&pair.gate, run, async {
+        restore_after(&pair.gate, released, run, async {
             if !pair.placement.owns_speech_dispatch() {
                 return Err(Scope);
             }
@@ -238,27 +237,27 @@ fn unmute_properties(rows: &[ClientInfo]) -> Result<ClientUpdateProperties> {
         .ok_or(Scope)
 }
 
-async fn unmute_while_admitted(
-    gate: &PairGate,
+async fn while_current<T>(
     deadline: Instant,
-    update: impl Future<Output = Result<()>>,
-) -> Result<()> {
-    let mut update = std::pin::pin!(update);
+    current: impl Fn() -> bool,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let mut work = std::pin::pin!(work);
     let checked = poll_fn(|cx| {
-        if !gate.admit() {
+        if !current() {
             return Poll::Ready(Err(Scope));
         }
-        let result = update.as_mut().poll(cx);
-        if !gate.admit() {
+        let result = work.as_mut().poll(cx);
+        if !current() {
             return Poll::Ready(Err(Scope));
         }
         result
     });
     tokio::select! {
         biased;
-        // The SDK update may stay pending without waking on gate loss.
+        // A pending operation may not wake when the policy or gate changes.
         () = async {
-            while gate.admit() {
+            while current() {
                 sleep(CHECK_INTERVAL).await;
             }
         } => Err(Scope),
@@ -268,6 +267,7 @@ async fn unmute_while_admitted(
 
 async fn restore_after<T>(
     gate: &PairGate,
+    released: impl FnOnce() -> bool,
     run: impl Future<Output = Result<T>>,
     restore: impl Future<Output = Result<()>>,
 ) -> Result<T> {
@@ -275,9 +275,7 @@ async fn restore_after<T>(
     gate.revoke();
     restore.await?;
     let done = result?;
-    // Normal retirement has already revoked the gate. Scope loss stays
-    // latched across the release barrier and SDK mute restoration.
-    gate.revoked_and_idle().then_some(done).ok_or(Scope)
+    released().then_some(done).ok_or(Scope)
 }
 
 #[cfg(test)]
@@ -308,36 +306,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn withdrawal_during_pending_unmute_restores_mute_promptly() {
-        let gate = PairGate::default();
-        let muted = Cell::new(true);
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let unmute = unmute_while_admitted(&gate, deadline, async {
-            muted.set(false);
-            pending().await
-        });
-        let restore = async {
-            assert!(!muted.replace(true));
-            Ok(())
-        };
-        let withdraw = async {
-            assert!(!muted.get());
-            gate.permissions_changed();
-        };
-        let (result, ()) = timeout(Duration::from_secs(2), async {
-            tokio::join!(biased; restore_after(&gate, unmute, restore), withdraw)
-        })
-        .await
-        .expect("mute restoration should not wait for the update deadline");
-        assert_eq!(result, Err(Scope));
-        assert!(muted.get());
+    async fn pending_unmute_and_release_restore_mute_on_scope_loss() {
+        for (retired, policy_loss) in [(false, false), (true, false), (true, true)] {
+            let gate = PairGate::default();
+            if retired {
+                gate.revoke();
+            }
+            let policy_matches = Cell::new(true);
+            let released = || policy_matches.get() && gate.revoked_and_idle();
+            let current = || if retired { released() } else { gate.admit() };
+            let muted = Cell::new(true);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let wait = while_current(deadline, current, async {
+                muted.set(false);
+                pending::<Result<()>>().await
+            });
+            let restore = async {
+                assert!(!muted.replace(true));
+                Ok(())
+            };
+            let withdraw = async {
+                assert!(!muted.get());
+                if policy_loss {
+                    policy_matches.set(false);
+                } else {
+                    gate.permissions_changed();
+                }
+            };
+            let (result, ()) = timeout(Duration::from_secs(2), async {
+                tokio::join!(biased; restore_after(&gate, released, wait, restore), withdraw)
+            })
+            .await
+            .expect("mute restoration should not wait for the admission deadline");
+            assert_eq!(result, Err(Scope));
+            assert!(muted.get());
+        }
     }
 
     #[tokio::test]
     async fn withdrawal_as_unmute_completes_blocks_speech() {
         let gate = PairGate::default();
         let deadline = Instant::now() + Duration::from_secs(1);
-        let result = unmute_while_admitted(&gate, deadline, async {
+        let result = while_current(deadline, || gate.admit(), async {
             gate.permissions_changed();
             Ok(())
         })
@@ -368,33 +378,43 @@ mod tests {
             None,
             Release,
             Restore,
+            PolicyAtRestore,
         }
-        for withdrawal in [Withdrawal::None, Withdrawal::Release, Withdrawal::Restore] {
+        use Withdrawal::*;
+        for withdrawal in [None, Release, Restore, PolicyAtRestore] {
             let gate = Arc::new(PairGate::default());
             let listener_gate = Arc::downgrade(&gate);
             let restored = Cell::new(false);
+            let policy_matches = Cell::new(true);
+            let released = || policy_matches.get() && gate.revoked_and_idle();
+            let deadline = Instant::now() + Duration::from_secs(1);
             let run = async {
                 gate.revoke();
-                tokio::task::yield_now().await;
-                if matches!(withdrawal, Withdrawal::Release) {
-                    latch_scope_loss(&listener_gate);
-                }
-                Ok(7)
+                while_current(deadline, released, async {
+                    tokio::task::yield_now().await;
+                    if matches!(withdrawal, Release) {
+                        latch_scope_loss(&listener_gate);
+                    }
+                    Ok(7)
+                })
+                .await
             };
             let restore = async {
                 assert!(!gate.admit());
                 tokio::task::yield_now().await;
-                if matches!(withdrawal, Withdrawal::Restore) {
-                    latch_scope_loss(&listener_gate);
+                match withdrawal {
+                    Restore => latch_scope_loss(&listener_gate),
+                    PolicyAtRestore => policy_matches.set(false),
+                    _ => {}
                 }
                 restored.set(true);
                 Ok(())
             };
-            let result = restore_after(&gate, run, restore).await;
+            let result = restore_after(&gate, released, run, restore).await;
             assert!(restored.get());
             assert_eq!(
                 result,
-                if matches!(withdrawal, Withdrawal::None) {
+                if matches!(withdrawal, None) {
                     Ok(7)
                 } else {
                     Err(Scope)
