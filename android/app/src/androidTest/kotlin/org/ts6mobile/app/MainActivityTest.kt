@@ -17,8 +17,10 @@ import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Rule
 import org.junit.Test
@@ -143,13 +145,19 @@ class MainActivityTest {
         val currentIssuer = AtomicReference<LiveChatSession?>()
         val chat = mutableStateOf<InteractiveChannelChat?>(null)
         val published = mutableStateOf<LiveChatConversation?>(null)
-        val sendAccess = mutableStateOf(LiveChatTextAccess.Allowed)
+        lateinit var workerTask: Runnable
+        val worker = Executor { workerTask = it }
+        val ui = Executor {
+            if (Looper.myLooper() != Looper.getMainLooper()) throw RejectedExecutionException()
+            it.run()
+        }
         var stops = 0
         val owner = TestChatOwner("Verified sample room") { stops++ }
         val failedDraft = "Sample failed draft"
         fun offeredText(admitted: InteractiveChannelChat, text: String = failedDraft): LiveChatConversation? {
             val request = checkNotNull(admitted.conversation?.requestId)
             check(admitted.onEvent(LiveChannelChatEvent.Send(admitted.scope, request, text)))
+            workerTask.run()
             return admitted.conversation
         }
         fun assertReadOnlyChat(text: String = failedDraft) {
@@ -165,14 +173,14 @@ class MainActivityTest {
             selectableChannel = { state -> state.channels.singleOrNull { it.members.any(LiveMember::self) }?.id },
             onChannelSelected = { selected ->
                 assertEquals(owner.scope.channel.value, selected)
-                val admitted = owner.admit(currentIssuer::get, sendEnabled = true)
+                val admitted = owner.admit(currentIssuer::get, sendEnabled = true, worker = worker, ui = ui)
                 chat.value = admitted
                 if (published.value == null) published.value = offeredText(admitted)
             },
             renderedChat = { chat.value },
             conversation = { published.value },
             currentSession = currentIssuer::get,
-            textDestination = { it.readOnlyDestination().copy(sendAccess = sendAccess.value) },
+            textDestination = { it.readOnlyDestination().copy(sendAccess = LiveChatTextAccess.Allowed) },
             onStop = { issuer, rendered, disconnect ->
                 assertSame(owner.session, issuer)
                 assertSame(chat.value, rendered)
@@ -198,11 +206,12 @@ class MainActivityTest {
             val nextDraft = "Second failed draft"
             compose.runOnIdle { published.value = offeredText(checkNotNull(chat.value), nextDraft) }
             assertReadOnlyChat(nextDraft)
-            compose.runOnIdle {
-                val admitted = checkNotNull(chat.value)
-                admitted.updateScope(admitted.scope, rosterChanged = true)
-                sendAccess.value = LiveChatTextAccess.Denied
-            }
+            val admitted = checkNotNull(chat.value)
+            val cached = checkNotNull(published.value)
+            compose.runOnIdle { check(admitted.poll(admitted.scope)) }
+            workerTask.run()
+            assertNull(admitted.conversation)
+            assertSame(cached, published.value)
             compose.onNodeWithText(failedDraft).assertDoesNotExist()
             compose.onNodeWithText(nextDraft).assertDoesNotExist()
             val stop = compose.onNodeWithContentDescription("Stop connection")
@@ -218,10 +227,7 @@ class MainActivityTest {
             compose.onNodeWithTag("live-selectable-channel").performClick()
             compose.onNodeWithText(owner.channelName).assertDoesNotExist()
             stop.assertIsEnabled()
-            compose.runOnIdle {
-                sendAccess.value = LiveChatTextAccess.Allowed
-                published.value = offeredText(checkNotNull(chat.value))
-            }
+            compose.runOnIdle { published.value = offeredText(checkNotNull(chat.value)) }
             assertReadOnlyChat()
             stop.performClick()
             compose.onNodeWithText("Disconnected").assertIsDisplayed()
@@ -437,12 +443,12 @@ class MainActivityTest {
             onClosed(CloseResult.STOPPED)
         }
 
-        fun admit(currentSession: () -> LiveChatSession?, sendEnabled: Boolean = false): InteractiveChannelChat {
-            val immediate = Executor { it.run() }
-            return checkNotNull(InteractiveChannelChat.admit(
-                this, currentSession, scope.channel, immediate, immediate, sendEnabled = sendEnabled, onConversationChanged = {},
-            ))
-        }
+        fun admit(
+            currentSession: () -> LiveChatSession?, sendEnabled: Boolean = false,
+            worker: Executor = Executor(Runnable::run), ui: Executor = Executor(Runnable::run),
+        ): InteractiveChannelChat = checkNotNull(InteractiveChannelChat.admit(
+            this, currentSession, scope.channel, worker, ui, sendEnabled = sendEnabled, onConversationChanged = {},
+        ))
     }
 
     private class TestPort : NativeSessionPort {
