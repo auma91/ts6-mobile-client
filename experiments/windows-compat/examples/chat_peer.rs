@@ -294,9 +294,7 @@ fn retained_rounds(
         })
         .and_then(identity)
         .map_err(at_rounds)?;
-        let outcome = before_deadline(runtime, deadline, chat.send(response))
-            .map_err(|error| ("send-uncertain", error))?;
-        retained_send_result(outcome)?;
+        retained_send_before_deadline(runtime, deadline, chat.send(response))?;
     }
     before_deadline(runtime, deadline, verify_idle(chat))
         .and_then(identity)
@@ -304,12 +302,18 @@ fn retained_rounds(
 }
 
 #[cfg(windows)]
-fn retained_send_result(
-    outcome: Result<InteractiveSendOutcome, InteractiveChatError>,
+fn retained_send_before_deadline(
+    runtime: &Runtime,
+    deadline: Instant,
+    send: impl Future<Output = Result<InteractiveSendOutcome, InteractiveChatError>>,
 ) -> Result<(), StagedError> {
+    let uncertain_deadline = ("send-uncertain", ChatControlError::Deadline);
+    let outcome = runtime
+        .block_on(async { timeout_at(deadline, send).await })
+        .map_err(|_| uncertain_deadline)?;
+    let expired = Instant::now() >= deadline;
     let stage = match outcome {
-        Ok(InteractiveSendOutcome::Accepted) => return Ok(()),
-        Ok(InteractiveSendOutcome::Denied) => "send-denied",
+        // A returned pre-dispatch rejection still determines whether the send ran.
         Err(
             InteractiveChatError::Busy
             | InteractiveChatError::QueueClosed
@@ -319,6 +323,9 @@ fn retained_send_result(
         Err(InteractiveChatError::Send(
             SendError::InvalidPayload | SendError::SendUsed | SendError::Stopped(_),
         )) => "send-unavailable",
+        _ if expired => return Err(uncertain_deadline),
+        Ok(InteractiveSendOutcome::Accepted) => return Ok(()),
+        Ok(InteractiveSendOutcome::Denied) => "send-denied",
         _ => "send-uncertain",
     };
     Err((stage, ChatControlError::Closed))
@@ -361,11 +368,18 @@ fn main() {
 #[cfg(all(windows, test))]
 #[test]
 fn retained_send_results_survive_cleanup() {
+    use std::future::ready;
+
     use InteractiveChatError::{Busy, Closed, QueueClosed, Send, Stopped};
     use InteractiveSendOutcome::{Accepted, Denied, Uncertain};
     use windows_compat::text::Stop;
 
-    assert_eq!(retained_send_result(Ok(Accepted)), Ok(()));
+    let runtime = Builder::new_current_thread().enable_time().build().unwrap();
+    let deadline = || Instant::now() + Duration::from_secs(5);
+    assert_eq!(
+        retained_send_before_deadline(&runtime, deadline(), ready(Ok(Accepted))),
+        Ok(())
+    );
     for (outcome, stage) in [
         (Ok(Denied), "send-denied"),
         (Ok(Uncertain), "send-uncertain"),
@@ -380,7 +394,7 @@ fn retained_send_results_survive_cleanup() {
         ),
     ] {
         let first = (stage, ChatControlError::Closed);
-        let result = retained_send_result(outcome);
+        let result = retained_send_before_deadline(&runtime, deadline(), ready(outcome));
         assert_eq!(result, Err(first));
         assert_eq!(
             retained_result(result, End::UnverifiedRelease),
@@ -390,6 +404,42 @@ fn retained_send_results_survive_cleanup() {
             })
         );
     }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn retained_send_distinguishes_rejection_from_deadline() {
+    let runtime = Builder::new_current_thread().enable_time().build().unwrap();
+    let uncertain_deadline = ("send-uncertain", ChatControlError::Deadline);
+    for (outcome, expected) in [
+        (
+            Err(InteractiveChatError::QueueClosed),
+            ("send-not-queued", ChatControlError::Closed),
+        ),
+        (
+            Err(InteractiveChatError::Send(SendError::InvalidPayload)),
+            ("send-unavailable", ChatControlError::Closed),
+        ),
+        (Ok(InteractiveSendOutcome::Accepted), uncertain_deadline),
+    ] {
+        let deadline = Instant::now() + Duration::from_millis(1);
+        let send = async {
+            // Complete within one poll after the deadline becomes due.
+            while Instant::now() < deadline {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            }
+            outcome
+        };
+        assert_eq!(
+            retained_send_before_deadline(&runtime, deadline, send),
+            Err(expected)
+        );
+    }
+    let deadline = Instant::now() + Duration::from_millis(1);
+    assert_eq!(
+        retained_send_before_deadline(&runtime, deadline, std::future::pending()),
+        Err(uncertain_deadline)
+    );
 }
 
 #[cfg(all(windows, test))]
