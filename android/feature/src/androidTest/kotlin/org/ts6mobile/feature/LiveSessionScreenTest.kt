@@ -6,6 +6,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
@@ -19,12 +20,14 @@ import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -96,7 +99,9 @@ class LiveSessionScreenTest {
             }
         }
 
-        compose.onNodeWithText("Connected · Microphone muted").assertIsDisplayed()
+        val muted = compose.onNodeWithContentDescription("Microphone muted")
+        muted.assertIsDisplayed()
+        compose.onNodeWithContentDescription("Current channel: Side room").assertIsDisplayed()
         compose.onNodeWithText("Atrium › Side room").assertIsDisplayed()
         val list = compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex))
         list.performScrollToIndex(2)
@@ -119,10 +124,29 @@ class LiveSessionScreenTest {
 
         compose.runOnIdle { snapshot.value = LiveSessionState(LinkPhase.Connected, tree, muted = false) }
         compose.onNodeWithText("Muted connection could not be verified").assertIsDisplayed()
-        compose.onNodeWithText("Connected · Microphone muted").assertDoesNotExist()
+        muted.assertDoesNotExist()
         assertTreeHidden()
         stop.performClick()
         assertEquals(2, compose.runOnIdle { disconnectRequests })
+    }
+
+    @Test
+    fun rtlBrowserKeepsTheRailAtStartAndStopBelowSearch() {
+        compose.setContent {
+            TestViewport(320.dp, 400.dp, fontScale = 2f) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    LiveSessionScreen(LiveSessionState(LinkPhase.Connected, tree, muted = true), {}, {})
+                }
+            }
+        }
+
+        val rail = compose.onNodeWithContentDescription("Current server").assertIsDisplayed().getBoundsInRoot()
+        val search = compose.onNodeWithContentDescription("Search channels and members")
+            .assertIsDisplayed().getBoundsInRoot()
+        val stop = compose.onNodeWithText("Stop connection").assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+        assertTrue(rail.left >= search.right)
+        assertTrue(stop.getBoundsInRoot().top > search.bottom)
+        assertEquals(stop.getUnclippedBoundsInRoot(), stop.getBoundsInRoot())
     }
 
     @Test
@@ -152,7 +176,7 @@ class LiveSessionScreenTest {
 
         val action = hasText(eligible.name) and hasTestTag("live-selectable-channel")
         list.performScrollToNode(action)
-        val eligibleRow = compose.onNode(action).assertIsDisplayed().assertHasClickAction()
+        val eligibleRow = compose.onNode(action).assertIsDisplayed().assertHasClickAction().assertHeightIsAtLeast(48.dp)
         assertEquals(emptyList<Long>(), compose.runOnIdle { selectedChannels.toList() })
         eligibleRow.performTouchInput { click() }
 
