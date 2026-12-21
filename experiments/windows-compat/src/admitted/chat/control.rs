@@ -263,6 +263,8 @@ impl ChatOwner {
 pub(crate) struct BoundPair {
     local: PrivateChatIdentity,
     peer: PrivateChatIdentity,
+    pub(crate) proof: Proof,
+    pub(crate) revision: u64,
 }
 
 impl BoundPair {
@@ -301,7 +303,7 @@ pub(crate) async fn bind_pair(
     if proof == local.member().proof() {
         return Err(ChatControlError::InvalidPeer);
     }
-    let peer = before_binding(cancel, deadline, async {
+    let (peer, revision) = before_binding(cancel, deadline, async {
         loop {
             if !placement.current_muted_loopback() {
                 return Err(ChatControlError::Scope);
@@ -321,8 +323,8 @@ pub(crate) async fn bind_pair(
                 {
                     return Err(ChatControlError::InvalidPeer);
                 }
-                if muted_pair(placement, &local, &peer)?.is_some() {
-                    return Ok(peer);
+                if let Some(revision) = muted_pair(placement, &local, &peer)? {
+                    return Ok((peer, revision));
                 }
             }
             sleep(VIEW_CHECK).await;
@@ -330,7 +332,12 @@ pub(crate) async fn bind_pair(
     })
     .await??;
     running(cancel, deadline)?;
-    Ok(BoundPair { local, peer })
+    Ok(BoundPair {
+        local,
+        peer,
+        proof,
+        revision,
+    })
 }
 
 async fn exchange(
