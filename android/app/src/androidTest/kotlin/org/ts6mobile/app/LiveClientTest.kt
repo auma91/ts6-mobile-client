@@ -6,6 +6,9 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.referentialEqualityPolicy
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteractionsProvider
@@ -157,7 +160,8 @@ class LiveClientTest {
                             if (source === issuer && isStopOwnerCurrent()) {
                                 disconnect()
                                 selected.value = null
-                            }
+                                true
+                            } else false
                         },
                         recoverFailedDraft = { _, _, _ -> null },
                     )
@@ -270,6 +274,77 @@ class LiveClientTest {
     }
 
     @Test
+    fun browserSelectionIsSingleUseAcrossDeclineChatAndBrowserReturn() {
+        val port = TestPort()
+        val issuer = LiveChatSession()
+        val inChat = mutableStateOf(false)
+        var navigate = false
+        var duringEligibility: () -> Unit = {}
+        var duringSelection: () -> Unit = {}
+        lateinit var currentStop: () -> Unit
+        val selections = mutableListOf<Long>()
+        compose.setContent {
+            LiveClient(
+                port = port,
+                selectableChannel = { state ->
+                    duringEligibility()
+                    state.channels.singleOrNull()?.id
+                },
+                onChannelSelected = {
+                    selections.add(it)
+                    if (navigate) inChat.value = true
+                    duringSelection()
+                },
+                connectedContent = null,
+                selectionIssuer = { events -> issuer.takeIf { port.requests.singleOrNull()?.events === events } },
+                attemptContent = { disconnect, _ ->
+                    if (inChat.value) {
+                        SideEffect { currentStop = disconnect }
+                        Layout({}, Modifier.testTag("mounted-chat")) { _, constraints ->
+                            layout(constraints.maxWidth, constraints.maxHeight) {}
+                        }
+                        true
+                    } else false
+                },
+            )
+        }
+        val owner = TestOwner()
+        connect(port).events.connected(owner, snapshot("Sample listener"))
+        val selectable = hasTestTag("live-selectable-channel")
+        val row = compose.onNode(selectable)
+        fun choose(openChat: Boolean, count: Int) {
+            compose.onNode(liveRosterList).performScrollToNode(selectable)
+            val click = checkNotNull(row.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+            compose.runOnIdle {
+                navigate = openChat
+                duringEligibility = { duringEligibility = {}; click() }
+                duringSelection = { duringSelection = {}; click() }
+                click()
+                click() // The old row is still attached here, even when chat was requested.
+                assertEquals(List(count) { 1L }, selections)
+            }
+        }
+
+        choose(openChat = false, count = 1)
+        choose(openChat = true, count = 2)
+        compose.onNodeWithTag("mounted-chat").assertIsDisplayed()
+        row.assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(listOf(1L, 1L), selections)
+            inChat.value = false
+        }
+        compose.onNode(liveRosterList).assertIsDisplayed()
+        compose.runOnIdle { assertEquals(listOf(1L, 1L), selections) }
+        choose(openChat = true, count = 3)
+        compose.onNodeWithTag("mounted-chat").assertIsDisplayed()
+        assertEquals(1, compose.runOnIdle { port.requests.size })
+        assertEquals(0, owner.closes.get())
+        compose.runOnIdle { currentStop() }
+        compose.onNodeWithText("Disconnected").assertIsDisplayed()
+        assertEquals(1, owner.closes.get())
+    }
+
+    @Test
     fun staleChatStopCannotDisconnectSamePortSameChannelReconnect() {
         val port = TestPort()
         val chatSession = mutableStateOf(LiveChatSession())
@@ -295,7 +370,12 @@ class LiveClientTest {
                         activeCall = null,
                         onSend = { _, _ -> error("Send requires chat access") },
                         isStopOwnerCurrent = ::isStopOwnerCurrent,
-                        onStop = { source -> if (source === issuer && isStopOwnerCurrent()) disconnect() },
+                        onStop = { source ->
+                            if (source === issuer && isStopOwnerCurrent()) {
+                                disconnect()
+                                true
+                            } else false
+                        },
                         recoverFailedDraft = { _, _, _ -> null },
                     )
                 },
