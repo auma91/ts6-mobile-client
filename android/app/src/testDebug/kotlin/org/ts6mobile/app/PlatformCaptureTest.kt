@@ -158,6 +158,43 @@ class PlatformCaptureTest {
     }
 
     @Test(timeout = 15000)
+    fun retirementDuringRecorderPreflightPreventsStartCommit() {
+        val retirements = listOf<(PlatformCapture) -> Unit>(
+            PlatformCapture::cancel,
+            PlatformCapture::requestClose,
+            PlatformCapture::retireOnOutputFailure,
+        )
+        for (retire in retirements) {
+            val f = Fixture()
+            val preparing = CountDownLatch(1)
+            val finishPreflight = CountDownLatch(1)
+            f.record.beforeStart = {
+                preparing.countDown()
+                assertTrue(finishPreflight.await(5, SECONDS))
+            }
+            assertTrue(f.capture.press())
+            val worker = runOnThread { f.capture.pumpFrame() }
+            try {
+                assertTrue(preparing.await(5, SECONDS))
+                assertTrue(f.voice.gateOpen)
+                runOnThread { retire(f.capture) }.get(2, SECONDS)
+                assertFalse(f.voice.gateOpen)
+                assertFalse(f.capture.press())
+                assertEquals(0, f.record.releases)
+            } finally {
+                finishPreflight.countDown()
+                worker.get(5, SECONDS)
+            }
+            f.capture.closeOnWorker()
+            assertEquals(0, f.record.starts)
+            assertEquals(0, f.record.reads)
+            assertEquals(0, f.record.stops)
+            assertEquals(1, f.record.releases)
+            assertTrue(f.voice.sent.isEmpty())
+        }
+    }
+
+    @Test(timeout = 15000)
     fun closeOrCancelReturnsWhileStartIsPendingAndWorkerDisposesWithoutReading() {
         for (retire in listOf(PlatformCapture::requestClose, PlatformCapture::cancel)) {
             val f = Fixture()
@@ -177,6 +214,7 @@ class PlatformCaptureTest {
                 runOnThread { retire(f.capture) }.get(2, SECONDS)
                 assertFalse(f.voice.gateOpen)
                 assertFalse(worker.isDone)
+                assertFalse(f.capture.press())
                 assertEquals(0, f.record.stops)
                 assertEquals(0, f.record.releases)
             } finally {
@@ -202,6 +240,7 @@ class PlatformCaptureTest {
             PlatformCapture::cancel,
             { it.onFocusLost() },
             PlatformCapture::requestClose,
+            PlatformCapture::retireOnOutputFailure,
         )
         for (retire in retireActions) {
             val f = Fixture()
@@ -228,6 +267,10 @@ class PlatformCaptureTest {
                 assertTrue(reading.await(5, SECONDS))
                 retire(f.capture)
                 assertTrue(stopped.await(5, SECONDS))
+                val stopper = requireNotNull(f.record.stoppedBy)
+                assertFalse(stopper === Thread.currentThread())
+                assertFalse(stopper === workerThread)
+                stopper.awaitExit()
                 assertEquals(1, f.record.stops)
                 assertEquals(0, f.record.releases)
                 assertFalse(worker.isDone)
@@ -260,13 +303,17 @@ class PlatformCaptureTest {
             val f = Fixture()
             val paused = CountDownLatch(1)
             val finishRead = CountDownLatch(1)
+            val stopping = CountDownLatch(1)
             val pauseRead: () -> Unit = {
                 paused.countDown()
                 assertTrue(finishRead.await(5, SECONDS))
             }
             if (beforeRecorderAccess) f.record.beforeRead = pauseRead else f.record.duringRead = pauseRead
             f.record.failStop = true
-            f.record.duringStop = { assertFalse(f.voice.gateOpen) }
+            f.record.duringStop = {
+                assertFalse(f.voice.gateOpen)
+                stopping.countDown()
+            }
             assertTrue(f.capture.press())
             val worker = runOnThread {
                 val workerThread = Thread.currentThread()
@@ -278,6 +325,8 @@ class PlatformCaptureTest {
                 assertTrue(paused.await(5, SECONDS))
                 runOnThread { retire(f.capture) }.get(2, SECONDS)
                 assertFalse(f.voice.gateOpen)
+                assertTrue(stopping.await(5, SECONDS))
+                requireNotNull(f.record.stoppedBy).awaitExit()
                 assertEquals(if (beforeRecorderAccess) 0 else 1, f.record.reads)
                 assertEquals(0, f.record.releases)
             } finally {
@@ -319,9 +368,12 @@ class PlatformCaptureTest {
         assertTrue(f.capture.press())
         val worker = runOnThread { f.capture.pumpFrame() }
         assertTrue(reading.await(5, SECONDS))
-        val control = runOnThread { f.capture.requestClose() }
+        val control = runOnThread { f.capture.cancel() }
         try {
             assertTrue(stopping.await(5, SECONDS))
+            control.get(2, SECONDS)
+            assertFalse(f.capture.press())
+            runOnThread { f.capture.requestClose() }.get(2, SECONDS)
             finishRead.countDown()
             worker.get(2, SECONDS)
             assertFalse(f.voice.gateOpen)
@@ -331,6 +383,7 @@ class PlatformCaptureTest {
             finishRead.countDown()
             finishStop.countDown()
             control.get(5, SECONDS)
+            requireNotNull(f.record.stoppedBy).awaitExit()
         }
 
         f.capture.closeOnWorker()
@@ -348,10 +401,13 @@ class PlatformCaptureTest {
         f.capture.pumpFrame()
         f.capture.cancel()
         assertFalse(f.capture.press())
-        assertEquals(1, f.playbackCloses)
-        assertEquals(1, f.record.stops)
+        assertEquals(0, f.playbackCloses)
+        assertEquals(0, f.record.stops)
         assertEquals(0, f.record.releases)
 
+        f.capture.pumpFrame()
+        assertEquals(1, f.playbackCloses)
+        assertFalse(f.capture.press())
         f.capture.closeOnWorker()
         f.capture.closeOnWorker()
         assertEquals(1, f.record.stops)
@@ -361,16 +417,20 @@ class PlatformCaptureTest {
     }
 
     @Test
-    fun releaseOrCancelDuringReadDropsOldFrameAndKeepsNewPress() {
+    fun releaseOrCancelDuringReadDropsOldFrameAndRequiresFreshPressAfterCleanup() {
         for (retire in listOf(PlatformCapture::release, PlatformCapture::cancel)) {
             val f = Fixture()
             val fresh = Record(value = -12)
             f.records.add(fresh)
+            val stopping = CountDownLatch(1)
+            f.record.duringStop = { stopping.countDown() }
             f.record.duringRead = {
                 retire(f.capture)
+                assertTrue(stopping.await(5, SECONDS))
+                requireNotNull(f.record.stoppedBy).awaitExit()
                 assertEquals(1, f.record.stops)
                 assertEquals(0, f.record.releases)
-                assertTrue(f.capture.press())
+                assertFalse(f.capture.press())
             }
 
             assertTrue(f.capture.press())
@@ -381,6 +441,7 @@ class PlatformCaptureTest {
             assertArrayEquals(pcm(0), f.record.buffer)
             assertEquals(0, fresh.starts)
 
+            assertTrue(f.capture.press())
             f.capture.pumpFrame()
             assertArrayEquals(pcm(-12), f.voice.sent.single())
             assertArrayEquals(pcm(0), fresh.buffer)
@@ -412,6 +473,8 @@ class PlatformCaptureTest {
         f.capture.release()
         val fresh = Record(value = 27)
         f.records.add(fresh)
+        assertFalse(f.capture.press())
+        f.capture.pumpFrame()
         assertTrue(f.capture.press())
         f.capture.pumpFrame()
         assertEquals(1, f.record.releases)
@@ -449,6 +512,11 @@ class PlatformCaptureTest {
         FutureTask<Unit> { action() }.also { task ->
             Thread(task).apply { isDaemon = true }.start()
         }
+
+    private fun Thread.awaitExit() {
+        join(SECONDS.toMillis(5))
+        assertFalse(isAlive)
+    }
 
     private class Fixture {
         val voice = Voice()
@@ -509,16 +577,20 @@ class PlatformCaptureTest {
         var reads = 0
         var stops = 0
         var releases = 0
+        var stoppedBy: Thread? = null
         var releasedBy: Thread? = null
         var failStart = false
         var failStop = false
+        var beforeStart: () -> Unit = {}
         var duringStart: () -> Unit = {}
         var beforeRead: () -> Unit = {}
         var duringRead: () -> Unit = {}
         var duringStop: () -> Unit = {}
         var duringRelease: () -> Unit = {}
 
-        override fun start() {
+        override fun start(commitStart: () -> Boolean) {
+            beforeStart()
+            if (!commitStart()) return
             starts++
             duringStart()
             check(!failStart)
@@ -538,6 +610,7 @@ class PlatformCaptureTest {
             assertEquals(0, stops)
             assertEquals(0, releases)
             stops++
+            stoppedBy = Thread.currentThread()
             duringStop()
             check(!failStop)
         }
