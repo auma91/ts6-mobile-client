@@ -18,9 +18,14 @@ import org.ts6mobile.feature.LiveChatChannel
 import org.ts6mobile.feature.LiveChatConversation
 import org.ts6mobile.feature.LiveChatEpoch
 import org.ts6mobile.feature.LiveChatMessage
+import org.ts6mobile.feature.LiveChatMessage.Outgoing
 import org.ts6mobile.feature.LiveChatMessage.VerifiedRemote
 import org.ts6mobile.feature.LiveChatRequestId
 import org.ts6mobile.feature.LiveChatScope
+import org.ts6mobile.feature.LiveChatSendStatus.AcceptedLocally
+import org.ts6mobile.feature.LiveChatSendStatus.Failed
+import org.ts6mobile.feature.LiveChatSendStatus.Pending
+import org.ts6mobile.feature.LiveChatSendStatus.Uncertain
 import org.ts6mobile.feature.LiveChatSession
 
 class InteractiveChannelChatTest {
@@ -47,6 +52,8 @@ class InteractiveChannelChatTest {
         assertTrue(conversations.isEmpty())
         assertTrue(chat.onEvent(Stop(chat.scope)))
     }
+
+    private enum class IssuerChange { Scheduling, Worker, Delivery }
 
     @Test
     fun changedIssuerFencesNewQueuedAndPostedReads() {
@@ -80,20 +87,50 @@ class InteractiveChannelChatTest {
     }
 
     @Test
+    fun sendOnlyDenialAtAdmissionCanRegrantOnlyToAnOptedInSender() {
+        val allowed = requireNotNull(port.destination).copy(sendAccess = TextAccess.Allowed)
+        port.destination = allowed.copy(sendAccess = TextAccess.Denied)
+        val receiver = object : InteractiveChannelChat.VerifiedInteractiveOwner by port {}
+        val readOnly = listOf(
+            requireNotNull(admit(port)),
+            requireNotNull(admit(receiver, sendEnabled = true, connection = port.connection)),
+        )
+        val active = requireNotNull(admit(port, sendEnabled = true))
+        val admissions = readOnly + active
+        assertTrue(admissions.all { it.conversation != null && it.conversation?.requestId == null })
+        assertFalse(active.onEvent(send(active)))
+        port.destination = allowed
+        admissions.forEach { it.updateScope(it.scope, rosterChanged = false) }
+        assertTrue(readOnly.all { it.conversation?.requestId == null && !it.onEvent(send(it)) })
+        assertTrue(worker.isEmpty())
+        assertTrue(port.sendAttempts.isEmpty())
+
+        val first = grant(active)
+        assertEquals(LiveChatRequestId(1), first.requestId)
+        port.sendResult = { true }
+        assertTrue(active.onEvent(first))
+        drain()
+        assertEquals(listOf(first.text), port.sent)
+        assertTrue(active.onEvent(Stop(active.scope)))
+    }
+
+    @Test
     fun admissionRequiresExplicitAccessForTheSelectedChannelAndSettledPlacement() {
         val owner = TestPort()
         val allowed = requireNotNull(owner.destination)
         for (unavailable in listOf(
             null,
-            allowed.copy(access = TextAccess.Unknown),
-            allowed.copy(access = TextAccess.Denied),
-            allowed.copy(access = TextAccess.MembershipRequired),
-            allowed.copy(access = TextAccess.MembershipRequired, actualSettledChannel = LiveChatChannel(6)),
+            allowed.copy(readAccess = TextAccess.Unknown),
+            allowed.copy(readAccess = TextAccess.Unknown, sendAccess = TextAccess.Allowed),
+            allowed.copy(readAccess = TextAccess.Denied),
+            allowed.copy(readAccess = TextAccess.MembershipRequired),
+            allowed.copy(readAccess = TextAccess.MembershipRequired, actualSettledChannel = LiveChatChannel(6)),
             allowed.copy(actualSettledChannel = null),
             allowed.copy(selectedChannel = LiveChatChannel(6)),
         )) {
             owner.destination = unavailable
             assertNull(admit(owner))
+            assertNull(admit(owner, sendEnabled = true))
         }
         assertEquals(0, owner.takes)
         assertTrue(worker.isEmpty())
@@ -169,8 +206,8 @@ class InteractiveChannelChatTest {
     fun destinationLossRevokesReadsAndPreservesOneStop() {
         val allowed = requireNotNull(port.destination)
         for (unavailable in listOf(
-            allowed.copy(access = TextAccess.Denied),
-            allowed.copy(access = TextAccess.MembershipRequired, actualSettledChannel = LiveChatChannel(6)),
+            allowed.copy(readAccess = TextAccess.Denied),
+            allowed.copy(readAccess = TextAccess.MembershipRequired, actualSettledChannel = LiveChatChannel(6)),
             allowed.copy(actualSettledChannel = null),
         )) {
             assertInvalidation(canStop = true) { active, owner ->
@@ -186,7 +223,12 @@ class InteractiveChannelChatTest {
             { it.scope = it.scope.copy(epoch = LiveChatEpoch(20)) },
             { it.destination = null },
             { it.destination = requireNotNull(it.destination).copy(actualSettledChannel = null) },
-            { it.destination = requireNotNull(it.destination).copy(access = TextAccess.Unknown) },
+            { it.destination = requireNotNull(it.destination).copy(readAccess = TextAccess.Unknown) },
+            {
+                it.destination = requireNotNull(it.destination).copy(
+                    readAccess = TextAccess.Unknown, sendAccess = TextAccess.Allowed,
+                )
+            },
             { it.destination = requireNotNull(it.destination).copy(selectedChannel = LiveChatChannel(6)) },
         )
         for (revoke in invalidate) {
@@ -325,6 +367,7 @@ class InteractiveChannelChatTest {
         assertNull(chat.conversation)
         assertNull(conversations.last())
     }
+
     @Test
     fun reentrantStopFromThrowingObserverFencesTheNextRead() {
         val stop = Stop(chat.scope)
@@ -498,7 +541,84 @@ class InteractiveChannelChatTest {
     }
 
     private enum class ClearTrigger { Scope, Stop, Close, Replacement }
-    private enum class IssuerChange { Scheduling, Worker, Delivery }
+
+    @Test
+    fun denialCrossingRegrantFencesUnusedAndQueuedSends() {
+        for (queued in listOf(false, true)) {
+            val owner = TestPort()
+            val active = enableSending(owner)
+            val allowed = requireNotNull(owner.destination)
+            val denied = allowed.copy(sendAccess = TextAccess.Denied)
+            owner.destination = denied
+            active.updateScope(active.scope, rosterChanged = false)
+
+            lateinit var crossed: Send
+            owner.beforeDestination = {
+                owner.beforeDestination = {}
+                owner.destination = allowed
+                active.updateScope(active.scope, rosterChanged = false)
+                crossed = grant(active, "draft across regrant")
+                if (queued) assertTrue(active.onEvent(crossed))
+                owner.destination = denied
+            }
+            active.updateScope(active.scope, rosterChanged = false)
+            assertNull(active.conversation?.requestId)
+            assertEquals(
+                if (queued) listOf(Outgoing(crossed.text, Failed)) else emptyList(),
+                active.conversation?.messages,
+            )
+            assertEquals(
+                crossed.text.takeIf { queued },
+                active.recoverFailedDraft(crossed.scope, crossed.requestId),
+            )
+
+            owner.destination = allowed
+            active.updateScope(active.scope, rosterChanged = false)
+            if (queued) worker.runNext()
+            assertTrue(owner.sendAttempts.isEmpty())
+            assertTrue(worker.isEmpty())
+            assertTrue(ui.isEmpty())
+            assertFalse(active.onEvent(crossed))
+            val fresh = grant(active, crossed.text)
+            assertNotEquals(crossed.requestId, fresh.requestId)
+            assertTrue(active.onEvent(fresh))
+            drain()
+            assertEquals(listOf(fresh.text), owner.sent)
+            assertEquals(Outgoing(fresh.text, AcceptedLocally), active.conversation?.messages?.last())
+            assertTrue(active.onEvent(Stop(active.scope)))
+        }
+    }
+
+    @Test
+    fun submitObservesDenialAndRetiresTheUnusedGrantWithoutLosingAFailedDraft() {
+        val active = enableSending()
+        val failed = grant(active, "recoverable draft")
+        port.sendResult = { false }
+        assertTrue(active.onEvent(failed))
+        drain()
+        val unused = grant(active, failed.text)
+        val allowed = requireNotNull(port.destination)
+        port.destination = allowed.copy(sendAccess = TextAccess.Denied)
+        assertFalse(active.onEvent(unused))
+        assertNull(active.conversation?.requestId)
+        assertEquals(failed.text, active.recoverFailedDraft(failed.scope, failed.requestId))
+
+        port.destination = allowed
+        assertFalse(active.onEvent(unused))
+        assertEquals(failed.text, active.recoverFailedDraft(failed.scope, failed.requestId))
+        assertFalse(active.onEvent(unused))
+        assertTrue(worker.isEmpty())
+        assertEquals(1, port.sendAttempts.size)
+        val fresh = grant(active, failed.text)
+        assertNotEquals(unused.requestId, fresh.requestId)
+        port.sendResult = { true }
+        assertTrue(active.onEvent(fresh))
+        drain()
+        assertEquals(Outgoing(failed.text, AcceptedLocally), active.conversation?.messages?.last())
+        assertTrue(active.onEvent(Stop(active.scope)))
+    }
+
+    private enum class SendCheck { BeforeDispatch, Queued, OwnerSubmission }
     private enum class ReadStage { Queued, Claimed, Posted }
     private fun assertInvalidation(canStop: Boolean, invalidate: (InteractiveChannelChat, TestPort) -> Unit) {
         for (stage in ReadStage.values()) {
@@ -528,19 +648,31 @@ class InteractiveChannelChatTest {
     private fun changeRoster(active: InteractiveChannelChat) {
         active.updateScope(active.scope, rosterChanged = true)
     }
-    private fun admit(owner: TestPort?, selectedChannel: LiveChatChannel = LiveChatChannel(5)): InteractiveChannelChat? {
-        val connection = owner?.connection
-        return InteractiveChannelChat.admit(owner, { connection?.session }, selectedChannel, worker, ui) {
-            conversations.add(it)
-            observe(it)
-        }
+    private fun admit(
+        owner: InteractiveChannelChat.VerifiedInteractiveOwner?,
+        selectedChannel: LiveChatChannel = LiveChatChannel(5),
+        sendEnabled: Boolean = false,
+        connection: TestConnection? = (owner as? TestPort)?.connection,
+    ) = InteractiveChannelChat.admit(owner, { connection?.session }, selectedChannel, worker, ui, sendEnabled) {
+        conversations.add(it)
+        observe(it)
     }
+
+    private fun enableSending(owner: TestPort = port): InteractiveChannelChat {
+        owner.destination = requireNotNull(owner.destination).copy(sendAccess = TextAccess.Allowed)
+        owner.sendResult = { true }
+        return requireNotNull(admit(owner, sendEnabled = true))
+    }
+
+    private fun grant(active: InteractiveChannelChat, text: String = "explicit send") =
+        Send(active.scope, requireNotNull(active.conversation?.requestId), text)
+
     private fun send(active: InteractiveChannelChat = chat) =
         Send(active.scope, LiveChatRequestId(1), "refused send")
     private fun messages() = requireNotNull(chat.conversation).messages
-    private fun poll(text: String) {
+    private fun poll(text: String, active: InteractiveChannelChat = chat) {
         port.incoming.addLast(text)
-        assertTrue(chat.poll(chat.scope))
+        assertTrue(active.poll(active.scope))
         drain()
     }
     private fun drain() {
@@ -556,6 +688,12 @@ class InteractiveChannelChatTest {
         }
 
         fun runNext() = tasks.removeFirst().run()
+
+        fun runNextTwice() {
+            val task = tasks.removeFirst()
+            repeat(2) { task.run() }
+        }
+
         fun isEmpty() = tasks.isEmpty()
     }
     private class TestConnection {
@@ -563,7 +701,7 @@ class InteractiveChannelChatTest {
     }
 
     private class TestPort(val connection: TestConnection = TestConnection()) :
-        InteractiveChannelChat.VerifiedInteractiveOwner {
+        InteractiveChannelChat.VerifiedInteractiveSender {
         override val session = requireNotNull(connection.session)
         override var scope = LiveChatScope(LiveChatEpoch(19), LiveChatChannel(5))
         override val channelName = "Atrium"
@@ -575,9 +713,28 @@ class InteractiveChannelChatTest {
         var beforeTake: () -> Unit = {}
         var readFails = false
         val takes get() = readTargets.size
+        var rosterVerified = true
+        val sendAttempts = mutableListOf<Pair<LiveChatScope, LiveChatChannel>>()
+        val sent = mutableListOf<String>()
+        var beforeDestination: () -> Unit = {}
+        var beforeSend: () -> Unit = {}
+        var sendResult: () -> Boolean = { throw AssertionError("unexpected send") }
 
-        override fun textDestination(scope: LiveChatScope, target: LiveChatChannel): TextDestination? =
-            destination.takeIf { scope == this.scope && target == this.scope.channel }
+        override fun textDestination(scope: LiveChatScope, target: LiveChatChannel): TextDestination? {
+            beforeDestination()
+            return destination.takeIf { rosterVerified && scope == this.scope && target == this.scope.channel }
+        }
+
+        override fun sendChannel(scope: LiveChatScope, target: LiveChatChannel, text: String): Boolean {
+            sendAttempts.add(scope to target)
+            beforeSend()
+            val current = textDestination(scope, target)
+            if (current == null || current.selectedChannel != target || current.actualSettledChannel == null ||
+                current.readAccess != TextAccess.Allowed || current.sendAccess != TextAccess.Allowed
+            ) return false
+            sent.add(text)
+            return sendResult()
+        }
 
         override fun takeChannel(scope: LiveChatScope, target: LiveChatChannel): String? {
             readTargets.add(target)
@@ -585,7 +742,7 @@ class InteractiveChannelChatTest {
             check(!readFails) { "synthetic read failure" }
             val current = textDestination(scope, target)
             check(current != null && current.selectedChannel == target && current.actualSettledChannel != null &&
-                current.access == TextAccess.Allowed)
+                current.readAccess == TextAccess.Allowed)
             return incoming.pollFirst()
         }
     }
