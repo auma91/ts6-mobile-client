@@ -1,5 +1,6 @@
 package org.ts6mobile.app
 
+import androidx.compose.runtime.snapshots.Snapshot
 import java.util.ArrayDeque
 import java.util.concurrent.Executor
 import java.util.concurrent.FutureTask
@@ -674,6 +675,91 @@ class InteractiveChannelChatTest {
             assertEquals(if (sameIssuer) listOf<LiveChatConversation?>(null) else emptyList(), conversations.drop(count))
             assertSame(replacementProjection, replacement.conversation)
         }
+    }
+
+    @Test
+    fun issuerLookupDuringPublicationCannotRestoreRevokedTextOrNotifyAReplacement() {
+        for (replaceIssuer in listOf(false, true)) {
+            val owner = TestPort()
+            owner.destination = requireNotNull(owner.destination).copy(sendAccess = TextAccess.Allowed)
+            var duringLookup: () -> Unit = {}
+            val currentSession = {
+                duringLookup()
+                owner.connection.session
+            }
+            val active = requireNotNull(InteractiveChannelChat.admit(
+                owner, currentSession, owner.scope.channel, worker, ui, sendEnabled = true,
+                onConversationChanged = { conversations.add(it) },
+            ))
+            val grant = requireNotNull(active.conversation?.requestId)
+            val count = conversations.size
+            val incoming = VerifiedRemote("sample message")
+            owner.incoming.addLast(incoming.text)
+            assertTrue(active.poll(active.scope))
+            worker.runNext()
+            var lookedUpAfterDelivery = false
+            duringLookup = {
+                val delivered = active.conversation
+                if (delivered != null && delivered.messages == listOf(incoming)) {
+                    duringLookup = {}
+                    lookedUpAfterDelivery = true
+                    assertEquals(grant, delivered.requestId)
+                    if (replaceIssuer) {
+                        owner.connection.session = LiveChatSession()
+                    } else {
+                        active.updateScope(active.scope, rosterChanged = true)
+                    }
+                }
+            }
+            ui.runNext()
+
+            assertTrue(lookedUpAfterDelivery)
+            if (replaceIssuer) {
+                assertEquals(count, conversations.size)
+            } else {
+                assertEquals(listOf<LiveChatConversation?>(null), conversations.drop(count))
+                assertNull(active.conversation)
+                assertTrue(active.onEvent(Stop(active.scope)))
+                assertFalse(active.onEvent(Stop(active.scope)))
+            }
+        }
+    }
+
+    @Test
+    fun rejectedRevokedUncertaintyInvalidatesTheProjectionWithoutAnObserverCallback() {
+        val active = enableSending()
+        port.sendResult = { throw InteractiveChannelChat.RevokedSendUncertain() }
+        assertTrue(active.onEvent(grant(active)))
+        val pending = requireNotNull(conversations.single())
+        val reads = mutableSetOf<Any>()
+        Snapshot.observe(readObserver = { reads.add(it) }) { assertSame(pending, active.conversation) }
+        assertTrue(reads.isNotEmpty())
+
+        var invalidated = false
+        val observer = Snapshot.registerApplyObserver { changed, _ ->
+            if (changed.any { it in reads }) invalidated = true
+        }
+        try {
+            ui.reject = true
+            val delivery = FutureTask<Unit> { worker.runNext() }
+            Thread(delivery).start()
+            delivery.get()
+        } finally {
+            observer.dispose()
+            ui.reject = false
+        }
+
+        assertTrue(invalidated)
+        assertEquals(listOf(pending), conversations)
+        assertEquals(
+            LiveChatConversation(active.scope, "", "", "", session = active.session, revokedSendUncertain = true),
+            active.conversation,
+        )
+        ui.runNext()
+        assertEquals(listOf(pending), conversations)
+        assertTrue(active.onEvent(Stop(active.scope)))
+        assertFalse(active.onEvent(Stop(active.scope)))
+        assertEquals(listOf(pending, null), conversations)
     }
 
     private enum class SendCheck { BeforeDispatch, Queued, OwnerSubmission }

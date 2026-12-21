@@ -1,5 +1,7 @@
 package org.ts6mobile.app
 
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshots.Snapshot
 import java.nio.CharBuffer
 import java.nio.charset.CharacterCodingException
 import java.util.Collections
@@ -117,9 +119,12 @@ internal class InteractiveChannelChat private constructor(
     private var failedDraft: LiveChannelChatEvent.Send? = null
     private var clearPending = false
     private var retired = false
+    private val uiDeliveryRejected = mutableStateOf(false)
 
     val conversation: LiveChatConversation?
         get() {
+            // A rejected UI post withdraws the projection without notifying the UI observer.
+            uiDeliveryRejected.value
             val (current, notice) = synchronized(lock) { projection to revokedSendNotice }
             return current ?: notice?.takeIf {
                 issuerIsCurrent() && synchronized(lock) { revokedSendNotice === it }
@@ -414,8 +419,10 @@ internal class InteractiveChannelChat private constructor(
             }
         } catch (_: RejectedExecutionException) {
             synchronized(lock) {
-                if (dispatchedRequest == requestId) dispatchedRequest = null
+                if (dispatchedRequest != requestId) return
+                dispatchedRequest = null
             }
+            Snapshot.withMutableSnapshot { uiDeliveryRejected.value = true }
         }
     }
 
@@ -468,6 +475,7 @@ internal class InteractiveChannelChat private constructor(
                 // Fence even a callback retained by the executor. Only the UI may publish the clear.
                 clearPending = revokeLocked()
             }
+            Snapshot.withMutableSnapshot { uiDeliveryRejected.value = true }
         }
     }
 
@@ -508,7 +516,11 @@ internal class InteractiveChannelChat private constructor(
         }
         try {
             val current = conversation
-            if (currentIssuerOnly && (!issuerIsCurrent() || synchronized(lock) { retired })) return
+            if (currentIssuerOnly) {
+                if (!issuerIsCurrent()) return
+                // The issuer lookup may have synchronously published a revocation on this session.
+                if (synchronized(lock) { retired || current !== (projection ?: revokedSendNotice) }) return
+            }
             onConversationChanged(current)
         } catch (failure: Exception) {
             // Observer failures cannot interrupt dispatch or the owner's Stop acknowledgement.
