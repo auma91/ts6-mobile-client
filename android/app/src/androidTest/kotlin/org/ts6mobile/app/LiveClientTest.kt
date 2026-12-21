@@ -281,6 +281,7 @@ class LiveClientTest {
         var navigate = false
         var duringEligibility: () -> Unit = {}
         var duringSelection: () -> Unit = {}
+        lateinit var currentStop: () -> Unit
         val selections = mutableListOf<Long>()
         compose.setContent {
             LiveClient(
@@ -296,8 +297,9 @@ class LiveClientTest {
                 },
                 connectedContent = null,
                 selectionIssuer = { events -> issuer.takeIf { port.requests.singleOrNull()?.events === events } },
-                attemptContent = { _, _ ->
+                attemptContent = { disconnect, _ ->
                     if (inChat.value) {
+                        SideEffect { currentStop = disconnect }
                         Layout({}, Modifier.testTag("mounted-chat")) { _, constraints ->
                             layout(constraints.maxWidth, constraints.maxHeight) {}
                         }
@@ -310,7 +312,7 @@ class LiveClientTest {
         connect(port).events.connected(owner, snapshot("Sample listener"))
         val selectable = hasTestTag("live-selectable-channel")
         val row = compose.onNode(selectable)
-        fun choose(openChat: Boolean, count: Int) {
+        fun choose(openChat: Boolean, count: Int): () -> Boolean {
             compose.onNode(liveRosterList).performScrollToNode(selectable)
             val click = checkNotNull(row.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
             compose.runOnIdle {
@@ -321,17 +323,30 @@ class LiveClientTest {
                 click() // The old row is still attached here, even when chat was requested.
                 assertEquals(List(count) { 1L }, selections)
             }
+            return click
         }
 
         choose(openChat = false, count = 1)
-        choose(openChat = true, count = 2)
+        val oldClick = choose(openChat = true, count = 2)
         compose.onNodeWithTag("mounted-chat").assertIsDisplayed()
         row.assertDoesNotExist()
-        compose.runOnIdle { inChat.value = false }
+        compose.runOnIdle {
+            oldClick()
+            assertEquals(listOf(1L, 1L), selections)
+            inChat.value = false
+        }
+        compose.onNode(liveRosterList).assertIsDisplayed()
+        compose.runOnIdle {
+            oldClick()
+            assertEquals(listOf(1L, 1L), selections)
+        }
         choose(openChat = true, count = 3)
         compose.onNodeWithTag("mounted-chat").assertIsDisplayed()
         assertEquals(1, compose.runOnIdle { port.requests.size })
         assertEquals(0, owner.closes.get())
+        compose.runOnIdle { currentStop() }
+        compose.onNodeWithText("Disconnected").assertIsDisplayed()
+        assertEquals(1, owner.closes.get())
     }
 
     @Test
