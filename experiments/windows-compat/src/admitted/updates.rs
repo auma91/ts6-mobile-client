@@ -381,6 +381,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn observer_detects_retirement_without_consuming_or_retaining_the_view() {
+        let (mut caller, owner) = channel();
+        let mut observer = owner.observe();
+        let deadline = Instant::now() + LIMIT;
+        let snapshot = Arc::new(VerifiedSnapshot {
+            revision: 1,
+            deadline,
+            view: view(2),
+        });
+        let unread = Arc::downgrade(&snapshot);
+        owner.0.send_replace(State::Live(snapshot));
+
+        assert_eq!(observer.wait_for_revision(1, deadline).await, Ok(()));
+        assert_eq!(caller.next().await.unwrap().revision(), 1);
+        {
+            let loss = observer.wait_for_loss(1, deadline);
+            tokio::pin!(loss);
+            tokio::select! {
+                biased;
+                () = &mut loss => panic!("observer lost a current revision"),
+                () = std::future::ready(()) => {}
+            }
+            caller.stop_handle().request();
+            timeout(LIMIT, loss).await.unwrap();
+        }
+        assert_eq!(
+            observer.wait_for_revision(1, deadline).await,
+            Err(Error::Closed)
+        );
+        assert!(unread.upgrade().is_none());
+        assert!(caller.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn observer_rejects_gaps_and_expiry_without_retiring_the_feed() {
+        let (_caller, owner) = channel();
+        let mut observer = owner.observe();
+        let deadline = Instant::now() + LIMIT;
+        owner.0.send_replace(State::Live(Arc::new(VerifiedSnapshot {
+            revision: 3,
+            deadline,
+            view: view(2),
+        })));
+        assert_eq!(
+            observer.wait_for_revision(2, deadline).await,
+            Err(Error::Scope)
+        );
+        observer.wait_for_loss(2, deadline).await;
+
+        owner.0.send_replace(State::Live(Arc::new(VerifiedSnapshot {
+            revision: 4,
+            deadline: Instant::now(),
+            view: view(2),
+        })));
+        assert_eq!(
+            observer.wait_for_revision(4, deadline).await,
+            Err(Error::Deadline)
+        );
+        observer.wait_for_loss(4, deadline).await;
+        assert!(matches!(&*owner.0.borrow(), State::Live(_)));
+    }
+
+    #[tokio::test]
     async fn rejects_change_between_admission_and_initial_projection() {
         let (mut caller, owner) = channel();
         let result = owner
