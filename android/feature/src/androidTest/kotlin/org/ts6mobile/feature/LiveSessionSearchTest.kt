@@ -163,9 +163,15 @@ class LiveSessionSearchTest {
 
         showResult("channel:${anchor.id}", anchor.name)
         val longRow = compose.onNodeWithText(anchor.name)
+        val list = results()
+        val listNode = list.fetchSemanticsNode()
+        val rowNode = longRow.fetchSemanticsNode()
+        val topPadding = with(listNode.layoutInfo.density) { DesignTokens.spaceCompact.roundToPx() }
+        assertEquals(listNode.positionInRoot.y + topPadding, rowNode.positionInRoot.y, 0f)
         val alignedTop = longRow.getUnclippedBoundsInRoot().top
-        results().performSemanticsAction(SemanticsActions.ScrollBy) { scrollBy ->
-            assertTrue(scrollBy(0f, 96f))
+        val scrollDistancePx = rowNode.size.height / 2f
+        list.performSemanticsAction(SemanticsActions.ScrollBy) { scrollBy ->
+            assertTrue(scrollBy(0f, scrollDistancePx))
         }
         val savedOffset = alignedTop - longRow.assertIsDisplayed().getUnclippedBoundsInRoot().top
 
@@ -178,7 +184,8 @@ class LiveSessionSearchTest {
         clearSearch().performClick()
 
         val restored = compose.onNodeWithText(shortened.name).assertIsDisplayed().getUnclippedBoundsInRoot()
-        assertTrue(savedOffset > restored.height + DesignTokens.spaceCompact)
+        val shortRowHeight = restored.bottom - restored.top
+        assertTrue(savedOffset > shortRowHeight + DesignTokens.spaceCompact)
         assertTrue(restored.top == alignedTop)
     }
 
