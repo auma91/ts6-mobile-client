@@ -515,67 +515,69 @@ class InteractiveChannelChatTest {
     private enum class ClearTrigger { Scope, Stop, Close, Replacement }
 
     @Test
-    fun observedSendDenialFencesQueuedSendAfterRegrant() {
-        val active = enableSending()
-        val old = grant(active, "old draft")
-        val allowed = requireNotNull(port.destination)
-        assertTrue(active.onEvent(old))
-        port.destination = allowed.copy(sendAccess = TextAccess.Denied)
-        active.updateScope(active.scope, rosterChanged = false)
-        assertEquals(listOf(Outgoing(old.text, Failed)), active.conversation?.messages)
-        assertEquals(old.text, active.recoverFailedDraft(old.scope, old.requestId))
-        port.incoming.addLast("read while denied")
-        assertTrue(active.poll(active.scope))
+    fun denialCrossingRegrantFencesUnusedAndQueuedSends() {
+        for (queued in listOf(false, true)) {
+            val owner = TestPort()
+            val active = enableSending(owner)
+            val allowed = requireNotNull(owner.destination)
+            val denied = allowed.copy(sendAccess = TextAccess.Denied)
+            owner.destination = denied
+            active.updateScope(active.scope, rosterChanged = false)
 
-        port.destination = allowed
-        active.updateScope(active.scope, rosterChanged = false)
-        worker.runNext()
-        assertTrue(port.sendAttempts.isEmpty())
-        assertTrue(ui.isEmpty())
-        drain()
-        assertEquals(VerifiedRemote("read while denied"), active.conversation?.messages?.last())
-        assertFalse(active.onEvent(old))
-        val fresh = grant(active, "fresh draft")
-        assertTrue(active.onEvent(fresh))
-        drain()
-        assertEquals(listOf(fresh.text), port.sent)
-        assertEquals(Outgoing(fresh.text, AcceptedLocally), active.conversation?.messages?.last())
-        assertTrue(active.onEvent(Stop(active.scope)))
+            lateinit var crossed: Send
+            owner.beforeDestination = {
+                owner.beforeDestination = {}
+                owner.destination = allowed
+                active.updateScope(active.scope, rosterChanged = false)
+                crossed = grant(active, "draft across regrant")
+                if (queued) assertTrue(active.onEvent(crossed))
+                owner.destination = denied
+            }
+            active.updateScope(active.scope, rosterChanged = false)
+            assertNull(active.conversation?.requestId)
+            assertEquals(
+                if (queued) listOf(Outgoing(crossed.text, Failed)) else emptyList(),
+                active.conversation?.messages,
+            )
+            assertEquals(
+                crossed.text.takeIf { queued },
+                active.recoverFailedDraft(crossed.scope, crossed.requestId),
+            )
+
+            owner.destination = allowed
+            active.updateScope(active.scope, rosterChanged = false)
+            if (queued) worker.runNext()
+            assertTrue(owner.sendAttempts.isEmpty())
+            assertTrue(worker.isEmpty())
+            assertTrue(ui.isEmpty())
+            assertFalse(active.onEvent(crossed))
+            val fresh = grant(active, crossed.text)
+            assertNotEquals(crossed.requestId, fresh.requestId)
+            assertTrue(active.onEvent(fresh))
+            drain()
+            assertEquals(listOf(fresh.text), owner.sent)
+            assertEquals(Outgoing(fresh.text, AcceptedLocally), active.conversation?.messages?.last())
+            assertTrue(active.onEvent(Stop(active.scope)))
+        }
     }
 
     @Test
-    fun observedSendDenialRetiresUnusedGrantUntilRegrant() {
+    fun allowanceCrossingDenialDoesNotRenewTheGrant() {
         val active = enableSending()
-        val unused = grant(active, "unsent draft")
+        val old = grant(active)
         val allowed = requireNotNull(port.destination)
-        val denied = allowed.copy(sendAccess = TextAccess.Denied)
-        port.destination = denied
-        active.updateScope(active.scope, rosterChanged = false)
-        assertNull(active.conversation?.requestId)
-        poll("read while denied", active)
-        assertEquals(listOf(VerifiedRemote("read while denied")), active.conversation?.messages)
-
-        port.destination = allowed
-        active.updateScope(active.scope, rosterChanged = false)
-        assertFalse(active.onEvent(unused))
-        assertTrue(worker.isEmpty())
-        assertTrue(port.sendAttempts.isEmpty())
-        val fresh = grant(active, unused.text)
-        assertNotEquals(unused.requestId, fresh.requestId)
-        port.sendResult = {
-            port.destination = denied
+        port.beforeDestination = {
+            port.beforeDestination = {}
+            port.destination = allowed.copy(sendAccess = TextAccess.Denied)
             active.updateScope(active.scope, rosterChanged = false)
-            error("synthetic uncertain send")
+            port.destination = allowed
         }
-        assertTrue(active.onEvent(fresh))
-        worker.runNext()
         active.updateScope(active.scope, rosterChanged = false)
-        ui.runNext()
-        assertEquals(listOf(fresh.text), port.sent)
-        assertEquals(Outgoing(fresh.text, Uncertain), active.conversation?.messages?.last())
         assertNull(active.conversation?.requestId)
-        assertNull(active.recoverFailedDraft(fresh.scope, fresh.requestId))
-        assertTrue(active.onEvent(Stop(active.scope)))
+        assertFalse(active.onEvent(old))
+        assertTrue(worker.isEmpty())
+        active.updateScope(active.scope, rosterChanged = false)
+        assertNotEquals(old.requestId, grant(active).requestId)
     }
 
     @Test

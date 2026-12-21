@@ -287,8 +287,10 @@ internal class InteractiveChannelChat private constructor(
         if (!issuerIsCurrent()) return null
         return synchronized(lock) {
             if (activeOwner !== owner) return null
-            // A reentrant or concurrent observation can supersede this send evidence.
-            if (revision != sendAccessRevision) return@synchronized destination.copy(sendAccess = TextAccess.Unknown)
+            // A lookup crossing an access change can revoke the current grant, but cannot renew it.
+            if (revision != sendAccessRevision && destination.sendAccess == TextAccess.Allowed) {
+                return@synchronized destination.copy(sendAccess = TextAccess.Unknown)
+            }
             sendAccessChanged = updateSendAccessLocked(destination.sendAccess) || sendAccessChanged
             destination
         }
