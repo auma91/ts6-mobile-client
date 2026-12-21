@@ -4,7 +4,7 @@ use super::{PairGate, SpeechIo, SpeechSessionError};
 use std::{
     sync::{
         Arc, Mutex, TryLockError, Weak,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc as replies,
     },
     time::{Duration, Instant},
@@ -64,6 +64,7 @@ struct Request {
 pub(super) struct Shared {
     state: AtomicU8,
     next_send: Mutex<Option<Instant>>,
+    receive_busy: AtomicBool,
     gate: Arc<PairGate>,
     deadline: Instant,
     publication: Mutex<()>,
@@ -71,17 +72,41 @@ pub(super) struct Shared {
     stopped: Notify,
 }
 
+// The local owner and consumer can both defer without waiting. SDK callbacks
+// still reserve PairGate independently.
+struct ReceiveTurn<'a> {
+    shared: &'a Shared,
+}
+
+impl Drop for ReceiveTurn<'_> {
+    fn drop(&mut self) {
+        // A panic must fence quiet completion before another turn can start.
+        if std::thread::panicking() {
+            self.shared.gate.revoke();
+        }
+        self.shared.receive_busy.store(false, Ordering::Release);
+    }
+}
+
 impl Shared {
     fn new(gate: Arc<PairGate>, deadline: Instant) -> Self {
         Self {
             state: AtomicU8::new(FRESH),
             next_send: Mutex::new(None),
+            receive_busy: AtomicBool::new(false),
             gate,
             deadline,
             publication: Mutex::new(()),
             abort_signal: AbortSignal::new(),
             stopped: Notify::new(),
         }
+    }
+
+    fn try_receive_turn(&self) -> Option<ReceiveTurn<'_>> {
+        self.receive_busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        Some(ReceiveTurn { shared: self })
     }
 
     fn state(&self) -> u8 {
@@ -228,15 +253,28 @@ impl VoicePort {
         self.request(TALKING, SENDING, Some(Zeroizing::new(*pcm)))
     }
 
-    /// Process one borrowed frame under the endpoint's consumer lock.
+    /// Process one borrowed frame when the endpoint's receive turn is free.
     /// Keep `consume` immediate and bounded. Publish effects only from an
     /// accepted result, and use a zeroizing result for derived private data.
     pub fn consume_voice<T>(&self, consume: impl FnOnce(&PcmFrame) -> T) -> Option<T> {
         self.shared.check().ok()?;
+        let _turn = self.shared.try_receive_turn()?;
         let mut incoming = self.incoming.try_lock().ok()?;
+        if incoming.is_empty() {
+            return None;
+        }
+        if !self.shared.gate.admit() {
+            drop(incoming);
+            self.shared.cancel();
+            return None;
+        }
         let (received_at, pcm) = incoming.try_recv().ok()?;
+        drop(incoming);
+
         self.check_pcm(received_at)?;
         let result = consume(&pcm);
+        // A failed observation revokes the gate before releasing its reservation.
+        // A successful one can finish before this admission.
         self.check_pcm(received_at)?;
         Some(result)
     }
@@ -421,7 +459,13 @@ impl VoicePump {
             let active = reference
                 .as_mut()
                 .ok_or(VoicePortError::IncompleteReceive)?;
-            let Some(timed_pcm) = receive(active).map_err(VoicePortError::Speech)? else {
+            let received = {
+                let Some(_turn) = self.shared.try_receive_turn() else {
+                    return Ok(None);
+                };
+                receive(active).map_err(VoicePortError::Speech)?
+            };
+            let Some(timed_pcm) = received else {
                 break;
             };
             self.check()?;
@@ -496,7 +540,10 @@ impl VoicePump {
 
     fn receive_drained(&self) -> Result<bool, VoicePortError> {
         let consumer = self.consumer.upgrade().ok_or(VoicePortError::Closed)?;
-        // A consumer holds this lock through processing and the final checks.
+        // Queue emptiness counts only after any consumer's final checks.
+        let Some(_turn) = self.shared.try_receive_turn() else {
+            return Ok(false);
+        };
         let incoming = match consumer.try_lock() {
             Ok(incoming) => incoming,
             Err(TryLockError::WouldBlock) => return Ok(false),
@@ -877,6 +924,113 @@ mod tests {
     }
 
     #[test]
+    fn owner_receive_reservation_defers_consumer_without_losing_queued_pcm() {
+        let gate = Arc::new(PairGate::default());
+        let observation = crate::voice::Observation::new((), gate.clone());
+        let (port, mut pump) =
+            voice_port(gate.clone(), Instant::now() + Duration::from_secs(60)).unwrap();
+        let queued = [17; FRAME_SAMPLES];
+        pump.incoming
+            .try_send((Instant::now(), Zeroizing::new(queued)))
+            .unwrap();
+
+        assert_eq!(
+            pump.poll_receive(
+                &mut None,
+                &mut Some(()),
+                |_| {
+                    observation
+                        .poll(|_| {
+                            assert!(!gate.admit());
+                            assert_eq!(
+                                port.consume_voice::<()>(|_| panic!("consumer entered")),
+                                None
+                            );
+                            Ok(None)
+                        })
+                        .map_err(SpeechSessionError::Receive)
+                },
+                Some,
+                Instant::now,
+            ),
+            Ok(None)
+        );
+        assert!(gate.admit(), "the owner's receive poll revoked the gate");
+        assert_eq!(port.consume_voice(|pcm| pcm == &queued), Some(true));
+    }
+
+    #[test]
+    fn consumer_defers_owner_receive_at_quiet_completion() {
+        let now = Instant::now();
+        let gate = Arc::new(PairGate::default());
+        let (port, mut pump) = voice_port(gate.clone(), now + Duration::from_secs(60)).unwrap();
+        port.shared.transition(FRESH, SENT).unwrap();
+        port.end_talk();
+        pump.incoming
+            .try_send((now, Zeroizing::new([17; FRAME_SAMPLES])))
+            .unwrap();
+        let mut drain_until = Some(now);
+        let mut reference = Some(());
+
+        assert_eq!(
+            port.consume_voice(|pcm| {
+                assert_eq!(
+                    pump.poll_receive(
+                        &mut drain_until,
+                        &mut reference,
+                        |_| panic!("owner receive entered"),
+                        Some,
+                        || now,
+                    ),
+                    Ok(None)
+                );
+                pcm[0]
+            }),
+            Some(17)
+        );
+        assert_eq!(port.shared.state(), RELEASED);
+        assert_eq!(reference, Some(()));
+        assert_eq!(
+            pump.poll_receive(
+                &mut drain_until,
+                &mut reference,
+                |_| {
+                    gate.record(|| {
+                        assert!(!gate.admit());
+                        true
+                    });
+                    Ok(None)
+                },
+                Some,
+                || now,
+            ),
+            Ok(Some(()))
+        );
+        assert_eq!(port.shared.state(), FINISHED);
+        assert!(gate.admit());
+    }
+
+    #[test]
+    fn consumer_panic_fences_quiet_completion() {
+        let gate = Arc::new(PairGate::default());
+        let (port, pump) =
+            voice_port(gate.clone(), Instant::now() + Duration::from_secs(60)).unwrap();
+        port.shared.transition(FRESH, SENT).unwrap();
+        port.end_talk();
+        pump.incoming
+            .try_send((Instant::now(), Zeroizing::new([17; FRAME_SAMPLES])))
+            .unwrap();
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            port.consume_voice::<()>(|_| panic!("consumer failed"))
+        }));
+
+        assert!(result.is_err());
+        assert!(gate.revoked_and_idle());
+        assert_eq!(pump.receive_drained(), Err(VoicePortError::Stopped));
+    }
+
+    #[test]
     fn pending_gate_observer_prevents_consumer_entry() {
         let gate = Arc::new(PairGate::default());
         let (port, pump) =
@@ -894,8 +1048,72 @@ mod tests {
             true
         });
 
+        assert_eq!(port.incoming.lock().unwrap().len(), 1);
         assert!(gate.revoked_and_idle());
         assert_eq!(pump.receive_drained(), Err(VoicePortError::Stopped));
+    }
+
+    #[test]
+    fn pending_gate_observer_does_not_cancel_an_empty_queue() {
+        let gate = Arc::new(PairGate::default());
+        let (port, _pump) =
+            voice_port(gate.clone(), Instant::now() + Duration::from_secs(60)).unwrap();
+
+        gate.record(|| {
+            assert!(!gate.admit());
+            assert_eq!(
+                port.consume_voice::<()>(|_| panic!("consumer entered")),
+                None
+            );
+            true
+        });
+
+        assert!(gate.admit());
+        assert!(!port.handoff().abort_signal().is_aborted());
+    }
+
+    #[test]
+    fn completed_observation_during_consumption_preserves_only_valid_pcm() {
+        use crate::voice::{Observation, ObservationError};
+
+        for (lost, expected) in [(false, Some(17)), (true, None)] {
+            let gate = Arc::new(PairGate::default());
+            let observation = Observation::new((), gate.clone());
+            let (port, pump) =
+                voice_port(gate.clone(), Instant::now() + Duration::from_secs(60)).unwrap();
+            pump.incoming
+                .try_send((Instant::now(), Zeroizing::new([17; FRAME_SAMPLES])))
+                .unwrap();
+
+            let result = port.consume_voice(|pcm| {
+                assert!(port.incoming.try_lock().is_ok());
+                let observed = std::thread::scope(|scope| {
+                    let observer = scope.spawn(|| {
+                        observation.poll(|_| {
+                            assert!(!gate.admit());
+                            if lost {
+                                // A callback misses the observer lock held by this poll.
+                                assert!(observation.try_observe().is_none());
+                            }
+                            Ok(())
+                        })
+                    });
+                    observer.join().unwrap()
+                });
+                let expected_observation = if lost {
+                    Err(ObservationError::Dropped)
+                } else {
+                    Ok(())
+                };
+                assert_eq!(observed, expected_observation);
+                assert_eq!(gate.is_closed(), lost);
+                pcm[0]
+            });
+
+            assert_eq!(result, expected);
+            assert_eq!(gate.admit(), !lost);
+            assert_eq!(port.handoff().abort_signal().is_aborted(), lost);
+        }
     }
 
     #[test]
