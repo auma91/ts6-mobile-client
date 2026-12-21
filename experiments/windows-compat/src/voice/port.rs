@@ -56,6 +56,32 @@ pub enum VoicePortError {
     Speech(SpeechSessionError),
 }
 
+#[repr(u8)]
+enum PcmCancelStage {
+    BeforeDequeue = 0x10,
+    BeforeCompute = 0x20,
+    AfterCompute = 0x30,
+}
+
+#[repr(u8)]
+enum PcmCancelCause {
+    GateClosed = 1,
+    PendingReservation = 2,
+    StaleTiming = 3,
+    Deadline = 4,
+}
+
+impl PairGate {
+    fn pcm_admission_failure(&self) -> Option<PcmCancelCause> {
+        let state = self.admission_failure()?;
+        Some(if Self::snapshot_is_closed(state) {
+            PcmCancelCause::GateClosed
+        } else {
+            PcmCancelCause::PendingReservation
+        })
+    }
+}
+
 struct Request {
     pcm: Option<VoicePcm>,
     reply: Reply,
@@ -198,6 +224,7 @@ pub struct VoicePort {
     shared: Arc<Shared>,
     requests: mpsc::Sender<Request>,
     incoming: Arc<Mutex<mpsc::Receiver<TimedPcm>>>,
+    first_pcm_cancel_code: AtomicU8,
 }
 
 pub struct VoicePump {
@@ -232,6 +259,7 @@ pub fn voice_port(
             shared: shared.clone(),
             requests: request_tx,
             incoming,
+            first_pcm_cancel_code: AtomicU8::new(0),
         },
         VoicePump {
             shared,
@@ -263,34 +291,58 @@ impl VoicePort {
         if incoming.is_empty() {
             return None;
         }
-        if !self.shared.gate.admit() {
+        if let Some(cause) = self.shared.gate.pcm_admission_failure() {
             drop(incoming);
-            self.shared.cancel();
+            self.cancel_pcm(PcmCancelStage::BeforeDequeue, cause);
             return None;
         }
         let (received_at, pcm) = incoming.try_recv().ok()?;
         drop(incoming);
 
-        self.check_pcm(received_at)?;
+        self.check_pcm(received_at, PcmCancelStage::BeforeCompute)?;
         let result = consume(&pcm);
         // A failed observation revokes the gate before releasing its reservation.
         // A successful one can finish before this admission.
-        self.check_pcm(received_at)?;
+        self.check_pcm(received_at, PcmCancelStage::AfterCompute)?;
         Some(result)
     }
 
-    fn check_pcm(&self, received_at: Instant) -> Option<()> {
+    fn check_pcm(&self, received_at: Instant, stage: PcmCancelStage) -> Option<()> {
         let permission = self.shared.check();
-        // A pending observer can block admission before publishing a loss.
-        if !super::is_recent(received_at)
-            || permission == Err(VoicePortError::Deadline)
-            || !self.shared.gate.admit()
-        {
+        let cause = if !super::is_recent(received_at) {
+            Some(PcmCancelCause::StaleTiming)
+        } else if permission == Err(VoicePortError::Deadline) {
+            Some(PcmCancelCause::Deadline)
+        } else {
+            // A pending observer can block admission before publishing a loss.
+            self.shared.gate.pcm_admission_failure()
+        };
+        if let Some(cause) = cause {
             // Revoke while the consumer still excludes quiet completion.
-            self.shared.cancel();
+            self.cancel_pcm(stage, cause);
             return None;
         }
         permission.ok()
+    }
+
+    fn cancel_pcm(&self, stage: PcmCancelStage, cause: PcmCancelCause) {
+        let code = stage as u8 | cause as u8;
+        let _ = self.first_pcm_cancel_code.compare_exchange(
+            0,
+            code,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        self.shared.cancel();
+    }
+
+    /// The first cancellation recorded by the local PCM consumer.
+    /// The high nibble is 1 before dequeue, 2 before computation, or 3 after
+    /// computation. The low nibble is 1 for a closed gate, 2 for a pending
+    /// reservation on an open gate, 3 for stale timing, or 4 for the deadline.
+    pub fn first_pcm_cancel_code(&self) -> Option<u8> {
+        let code = self.first_pcm_cancel_code.load(Ordering::Relaxed);
+        (code != 0).then_some(code)
     }
 
     /// Seal outgoing admission immediately. After the last acknowledged frame
@@ -875,6 +927,14 @@ mod tests {
         assert!(port.consume_voice(|_| ()).is_none());
         assert!(!gate.admit());
         assert_eq!(pump.receive_drained(), Err(VoicePortError::Stopped));
+        assert_eq!(port.first_pcm_cancel_code(), Some(0x23));
+
+        port.cancel();
+        assert_eq!(
+            port.check_pcm(Instant::now(), PcmCancelStage::AfterCompute),
+            None
+        );
+        assert_eq!(port.first_pcm_cancel_code(), Some(0x23));
     }
 
     #[test]
@@ -901,6 +961,20 @@ mod tests {
         assert_eq!(result, None);
         assert!(!gate.admit());
         assert_eq!(pump.receive_drained(), Err(VoicePortError::Stopped));
+        assert_eq!(port.first_pcm_cancel_code(), Some(0x33));
+    }
+
+    #[test]
+    fn pcm_check_records_deadline_for_recent_pcm() {
+        let (mut port, _pump) =
+            voice_port(Arc::default(), Instant::now() + Duration::from_secs(60)).unwrap();
+        let now = Instant::now();
+        // Expire the check deterministically after a successful construction.
+        port.shared = Arc::new(Shared::new(Arc::default(), now));
+
+        assert_eq!(port.check_pcm(now, PcmCancelStage::AfterCompute), None);
+        assert_eq!(port.first_pcm_cancel_code(), Some(0x34));
+        assert!(port.handoff().abort_signal().is_aborted());
     }
 
     #[test]
@@ -921,6 +995,7 @@ mod tests {
 
         assert!(entered);
         assert_eq!(result, None);
+        assert_eq!(port.first_pcm_cancel_code(), Some(0x31));
     }
 
     #[test]
@@ -957,6 +1032,7 @@ mod tests {
         );
         assert!(gate.admit(), "the owner's receive poll revoked the gate");
         assert_eq!(port.consume_voice(|pcm| pcm == &queued), Some(true));
+        assert_eq!(port.first_pcm_cancel_code(), None);
     }
 
     #[test]
@@ -1008,6 +1084,10 @@ mod tests {
         );
         assert_eq!(port.shared.state(), FINISHED);
         assert!(gate.admit());
+        assert_eq!(port.first_pcm_cancel_code(), None);
+        gate.revoke();
+        assert_eq!(port.consume_voice(|_| ()), None);
+        assert_eq!(port.first_pcm_cancel_code(), None);
     }
 
     #[test]
@@ -1051,6 +1131,24 @@ mod tests {
         assert_eq!(port.incoming.lock().unwrap().len(), 1);
         assert!(gate.revoked_and_idle());
         assert_eq!(pump.receive_drained(), Err(VoicePortError::Stopped));
+        assert_eq!(port.first_pcm_cancel_code(), Some(0x12));
+    }
+
+    #[test]
+    fn pending_gate_observer_rejects_pcm_at_pre_computation_check() {
+        let gate = Arc::new(PairGate::default());
+        let (port, _pump) =
+            voice_port(gate.clone(), Instant::now() + Duration::from_secs(60)).unwrap();
+
+        gate.record(|| {
+            assert_eq!(
+                port.check_pcm(Instant::now(), PcmCancelStage::BeforeCompute),
+                None
+            );
+            assert_eq!(port.first_pcm_cancel_code(), Some(0x22));
+            true
+        });
+        assert!(gate.revoked_and_idle());
     }
 
     #[test]
@@ -1070,6 +1168,7 @@ mod tests {
 
         assert!(gate.admit());
         assert!(!port.handoff().abort_signal().is_aborted());
+        assert_eq!(port.first_pcm_cancel_code(), None);
     }
 
     #[test]
@@ -1157,6 +1256,7 @@ mod tests {
         assert_eq!(result, None);
         assert!(gate.revoked_and_idle());
         assert_eq!(pump.receive_drained(), Err(VoicePortError::Stopped));
+        assert_eq!(port.first_pcm_cancel_code(), Some(0x32));
         assert_eq!(
             pump.shared.transition(RELEASED, FINISHED),
             Err(VoicePortError::Stopped)
