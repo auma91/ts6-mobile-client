@@ -11,6 +11,7 @@ import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertWidthIsAtLeast
@@ -26,6 +27,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
@@ -82,6 +84,106 @@ class LiveSessionSearchTest {
         val index = resultIndex()
         assertEquals(-1, index("no-matches"))
         assertEquals(index("channel:5") + 1, index("empty:5"))
+    }
+
+    @Test
+    fun clearRestoresDistantBrowseAnchorAndReconnectStartsAtTop() {
+        val rooms = (10L..39L).map { LiveChannel(it, null, "Browse room $it", emptyList()) }
+        val browseRoom = rooms[12]
+        val searchRoom = rooms[20]
+        val snapshot = mutableStateOf(connected.copy(channels = connected.channels + rooms))
+        compose.setContent {
+            TestViewport(320.dp, 400.dp, fontScale = 1f) {
+                LiveSessionScreen(snapshot.value, {}, {
+                    snapshot.value = snapshot.value.copy(phase = LinkPhase.Disconnecting)
+                })
+            }
+        }
+
+        showResult("channel:${browseRoom.id}", browseRoom.name)
+        val browseRow = compose.onNodeWithText(browseRoom.name)
+        val alignedTop = browseRow.getUnclippedBoundsInRoot().top
+        results().performSemanticsAction(SemanticsActions.ScrollBy) { scrollBy ->
+            assertTrue(scrollBy(0f, 12f))
+        }
+        val browseTop = browseRow.assertIsDisplayed().getUnclippedBoundsInRoot().top
+        assertTrue(browseTop < alignedTop)
+        compose.onNodeWithText("Your location").assertIsNotDisplayed()
+
+        typeQuery("Browse")
+        compose.onNodeWithText("Your location").assertIsDisplayed()
+        compose.onNodeWithText(rooms.first().name).assertIsDisplayed()
+        showResult("channel:${searchRoom.id}", searchRoom.name)
+        typeQuery(" room")
+        compose.onNodeWithText("Your location").assertIsDisplayed()
+        compose.onNodeWithText(rooms.first().name).assertIsDisplayed()
+
+        val renamed = browseRoom.copy(name = "Renamed room")
+        val added = (100L..399L).map { LiveChannel(it, null, "New arrival $it", emptyList()) }
+        compose.runOnIdle {
+            snapshot.value = snapshot.value.copy(
+                channels = connected.channels + added + rooms.map { if (it.id == renamed.id) renamed else it },
+            )
+        }
+        clearSearch().performClick()
+        val restored = compose.onNodeWithText(renamed.name).assertIsDisplayed()
+        assertTrue(browseTop == restored.getUnclippedBoundsInRoot().top)
+        compose.onNodeWithText("Your location").assertIsNotDisplayed()
+
+        typeQuery("Browse")
+        compose.runOnIdle {
+            snapshot.value = snapshot.value.copy(channels = connected.channels + rooms.filter { it.id != renamed.id })
+        }
+        clearSearch().performClick()
+        restored.assertDoesNotExist()
+        val lastRoom = compose.onNodeWithText(rooms.last().name).assertIsDisplayed()
+        compose.onNodeWithText("Your location").assertIsNotDisplayed()
+
+        typeQuery("Browse")
+        compose.onNodeWithText("Stop connection").assertIsDisplayed().performClick()
+        assertRosterHidden()
+        compose.runOnIdle { snapshot.value = snapshot.value.copy(phase = LinkPhase.Disconnected) }
+        compose.onNodeWithText("Connect muted").assertIsDisplayed()
+        compose.runOnIdle { snapshot.value = snapshot.value.copy(phase = LinkPhase.Connected) }
+        clearSearch().assertDoesNotExist()
+        compose.onNodeWithText("Your location").assertIsDisplayed()
+        compose.onNodeWithText("Harbor").assertIsDisplayed()
+        lastRoom.assertIsNotDisplayed()
+    }
+
+    @Test
+    fun clearKeepsBrowseAnchorVisibleWhenItsLabelShrinks() {
+        val longName = (1..10).joinToString("\n") { "Planning review $it" }
+        val anchor = LiveChannel(10L, null, longName, emptyList())
+        val followingRooms = (11L..20L).map { LiveChannel(it, null, "Browse room $it", emptyList()) }
+        val snapshot = mutableStateOf(connected.copy(channels = connected.channels + anchor + followingRooms))
+        compose.setContent {
+            TestViewport(320.dp, 400.dp, fontScale = 1f) { LiveSessionScreen(snapshot.value, {}, {}) }
+        }
+
+        showResult("channel:${anchor.id}", anchor.name)
+        val longRow = compose.onNodeWithText(anchor.name)
+        val initialTop = longRow.getUnclippedBoundsInRoot().top
+        val scrollDistancePx = longRow.fetchSemanticsNode().size.height / 2f
+        results().performSemanticsAction(SemanticsActions.ScrollBy) { scrollBy ->
+            assertTrue(scrollBy(0f, scrollDistancePx))
+        }
+        val savedOffset = initialTop - longRow.assertIsDisplayed().getUnclippedBoundsInRoot().top
+
+        typeQuery("Robin")
+        compose.onNodeWithText("Your location").assertIsDisplayed()
+        val shortened = anchor.copy(name = "Planning")
+        compose.runOnIdle {
+            snapshot.value = snapshot.value.copy(channels = connected.channels + shortened + followingRooms)
+        }
+        clearSearch().performClick()
+
+        val restored = compose.onNodeWithText(shortened.name).assertIsDisplayed().getUnclippedBoundsInRoot()
+        val shortRowHeight = restored.bottom - restored.top
+        assertTrue(
+            "Scrolled $savedOffset before search. The shortened row is $shortRowHeight tall.",
+            savedOffset > shortRowHeight + DesignTokens.spaceCompact,
+        )
     }
 
     @Test
