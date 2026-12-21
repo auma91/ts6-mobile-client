@@ -78,7 +78,9 @@ impl<'a> Pair<'a> {
         client.on_client_leave(scope_lost.clone());
         client.on_client_moved(scope_lost.clone());
         client.on_channel_edited(scope_lost.clone());
-        client.on_channel_deleted(scope_lost);
+        client.on_channel_deleted(scope_lost.clone());
+        // Invalidate on every delivered server snapshot, including refreshes.
+        client.on_server_info_updated(scope_lost);
         let permission = timeout_at(self.deadline.into(), client.get_own_permission(TALK))
             .await
             .map_err(|_| Deadline)?
@@ -378,10 +380,11 @@ mod tests {
             None,
             Release,
             Restore,
-            PolicyAtRestore,
+            PolicyLost,
+            Reverted,
         }
         use Withdrawal::*;
-        for withdrawal in [None, Release, Restore, PolicyAtRestore] {
+        for withdrawal in [None, Release, Restore, PolicyLost, Reverted] {
             let gate = Arc::new(PairGate::default());
             let listener_gate = Arc::downgrade(&gate);
             let restored = Cell::new(false);
@@ -404,7 +407,14 @@ mod tests {
                 tokio::task::yield_now().await;
                 match withdrawal {
                     Restore => latch_scope_loss(&listener_gate),
-                    PolicyAtRestore => policy_matches.set(false),
+                    PolicyLost => policy_matches.set(false),
+                    Reverted => {
+                        policy_matches.set(false);
+                        tokio::task::yield_now().await;
+                        policy_matches.set(true);
+                        // The notification can be delivered after the policy reverts.
+                        latch_scope_loss(&listener_gate);
+                    }
                     _ => {}
                 }
                 restored.set(true);
