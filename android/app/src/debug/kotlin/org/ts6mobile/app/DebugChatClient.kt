@@ -49,15 +49,16 @@ internal fun DebugChatClient(port: NativeSessionPort) {
                     port.currentSession() === it && port.renderedChat() === admitted && currentEvents() === events
             }
             val issuer = currentSession() ?: return@chat false
-            val conversation = port.conversation()?.takeIf { it.session === issuer && it.scope == admitted.scope }
-                ?.copy(requestId = null)
+            val projection = port.conversation()
             val destination = port.textDestination(admitted)?.takeIf {
                 it.session === issuer && it.authorizedScope == admitted.scope && it.selectedChannel == admitted.scope.channel
             }?.copy(sendAccess = LiveChatTextAccess.Unknown)
             val activeCall = port.currentCall()?.takeIf { it.issuer === issuer }?.call
             if (currentSession() == null) return@chat false
             InteractiveChannelChatScreen(
-                conversation = conversation,
+                conversation = projection?.takeIf {
+                    it === admitted.conversation && it.session === issuer && it.scope == admitted.scope
+                }?.copy(requestId = null),
                 admittedScope = admitted.scope,
                 session = issuer,
                 isStopOwnerCurrent = {

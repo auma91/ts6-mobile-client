@@ -117,11 +117,9 @@ private class LiveClientSession(
     private var disposed = false
     // Main-thread grant identity. Resolving it during rendering does not invalidate composition.
     private var selection: Pair<LiveChannelSelection, SelectionAuthority?>? = null
-    private var publishedFence by mutableStateOf<Any?>(null)
-
-    // Each delivery can restore selection even when its roster equals the previous one.
-    var state by mutableStateOf(LiveSessionState(LinkPhase.Disconnected), referentialEqualityPolicy())
-        private set
+    private class Publication(val state: LiveSessionState, val fence: Any? = null)
+    private var publication by mutableStateOf(Publication(LiveSessionState(LinkPhase.Disconnected)), referentialEqualityPolicy())
+    val state: LiveSessionState get() = publication.state
 
     fun disconnectAction(): (() -> Unit)? = session?.disconnectAction()
 
@@ -139,10 +137,10 @@ private class LiveClientSession(
     }
 
     fun currentSelection(authority: SelectionAuthority?): LiveChannelSelection? {
-        val before = publishedFence
+        val before = publication.fence
         if (selectionIssuer != null && (before == null || session?.selectionFence() !== before)) return null
         val channel = eligibleChannel(state, authority)
-        val fence = publishedFence
+        val fence = publication.fence
         if (fence == null || session?.selectionFence() !== fence || (selectionIssuer != null && fence !== before)) return null
         val current = selection
         if (current != null && current.first.channel == channel && current.second == authority) return current.first
@@ -161,14 +159,15 @@ private class LiveClientSession(
     }
 
     private fun publish(snapshot: LiveSessionState) {
-        val fence = session?.deliveredSelectionFence()
+        val active = session ?: return
+        val previous = publication
+        val fence = active.deliveredSelectionFence()
         val current = selection
-        if (fence !== publishedFence || (current != null && eligibleChannel(snapshot, current.second) != current.first.channel)) {
-            selection = null
-        }
-        // A coalesced return to an identical roster can still require a new rendered selection.
-        publishedFence = fence
-        state = snapshot
+        val clearSelection = fence !== previous.fence || (current != null && eligibleChannel(snapshot, current.second) != current.first.channel)
+        // Eligibility can synchronously publish a disconnect.
+        if (disposed || session !== active || active.state !== snapshot || publication !== previous) return
+        if (clearSelection) selection = null
+        publication = Publication(snapshot, fence)
     }
 
     fun connect() {
@@ -195,10 +194,9 @@ private class LiveClientSession(
     fun dispose() {
         disposed = true
         selection = null
-        publishedFence = null
         val active = session ?: return
         session = null
         active.close()
-        state = active.state
+        publication = Publication(active.state)
     }
 }
