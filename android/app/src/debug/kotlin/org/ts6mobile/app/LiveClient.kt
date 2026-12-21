@@ -7,6 +7,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.NonSkippableComposable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -89,7 +90,8 @@ private class LiveClientSession(
     private var selection: LiveChannelSelection? = null
     private var publishedFence by mutableStateOf<Any?>(null)
 
-    var state by mutableStateOf(LiveSessionState(LinkPhase.Disconnected))
+    // Each delivery can restore selection even when its roster equals the previous one.
+    var state by mutableStateOf(LiveSessionState(LinkPhase.Disconnected), referentialEqualityPolicy())
         private set
 
     fun disconnectAction(): (() -> Unit)? = session?.disconnectAction()
@@ -107,7 +109,7 @@ private class LiveClientSession(
         if (!disposed && snapshot.isConnectedMuted) selectableChannel(snapshot) else null
 
     private fun publish(snapshot: LiveSessionState) {
-        val fence = session?.selectionFence()
+        val fence = session?.deliveredSelectionFence()
         val current = selection
         if (fence !== publishedFence || (current != null && eligibleChannel(snapshot) != current.channel)) {
             selection = null

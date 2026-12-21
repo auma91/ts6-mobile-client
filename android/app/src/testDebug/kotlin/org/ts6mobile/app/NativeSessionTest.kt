@@ -132,19 +132,21 @@ class NativeSessionTest {
     }
 
     @Test
-    fun initialAndSinglePendingUpdateKeepSelectionFence() {
+    fun initialIsDeliveredFirstAndSelectionWaitsForAnEqualPendingUpdate() {
         session.connect()
         val events = port.requests.single().events
         events.connected(TestOwner(), connected)
-        val renamed = connected.copy(channels = listOf(root, child.copy(name = "Renamed room")))
-        events.snapshot(renamed)
+        events.snapshot(connected)
 
         tasks.removeFirst().run()
-        assertEquals(connected, session.state)
-        val initialFence = checkNotNull(session.selectionFence())
+        val initial = session.state
+        assertEquals(connected, initial)
+        assertNull(session.selectionFence())
+        val initialFence = checkNotNull(session.deliveredSelectionFence())
         drain()
 
-        assertEquals(renamed, session.state)
+        assertEquals(connected, session.state)
+        assertNotSame(initial, session.state)
         assertSame(initialFence, session.selectionFence())
     }
 
@@ -155,7 +157,7 @@ class NativeSessionTest {
         val original = checkNotNull(session.selectionFence())
         val renamed = connected.copy(channels = listOf(root, child.copy(name = "Renamed room")))
         events.snapshot(renamed)
-        assertSame(original, session.selectionFence())
+        assertNull(session.selectionFence())
         drain()
         assertSame(original, session.selectionFence())
 

@@ -188,11 +188,21 @@ class LiveClientTest {
             channels = listOf(room.copy(members = emptyList()), decoy.copy(members = listOf(renamed))),
         )
 
-        compose.runOnIdle {
-            request.events.snapshot(unchangedPlacement)
-            cachedClick()
-            assertEquals(listOf(1L), selections)
-            selections.clear()
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.runOnIdle {
+                request.events.snapshot(unchangedPlacement)
+                cachedClick()
+                assertEquals(emptyList<Long>(), selections)
+            }
+            // The posted delivery runs before this action, with recomposition still paused.
+            compose.runOnUiThread {
+                cachedClick()
+                assertEquals(listOf(1L), selections)
+                selections.clear()
+            }
+        } finally {
+            compose.mainClock.autoAdvance = true
         }
         compose.assertRosterRowsDisplayed("Sample room", "Renamed listener")
         compose.onNode(liveRosterList).performScrollToNode(selectable)
@@ -209,7 +219,7 @@ class LiveClientTest {
     }
 
     @Test
-    fun cachedPeerDependentSelectionRejectsCoalescedDepartureAndReturn() {
+    fun cachedPeerDependentSelectionRejectsSingleAndCoalescedDepartures() {
         val port = TestPort()
         val selections = mutableListOf<Long>()
         val peer = LiveMember(2, "Sample peer", self = false)
@@ -237,8 +247,29 @@ class LiveClientTest {
 
         compose.runOnIdle {
             request.events.snapshot(peerAbsent)
-            request.events.snapshot(peerPresent)
             cachedClick()
+            assertEquals(emptyList<Long>(), selections)
+        }
+        compose.assertRosterRowsDisplayed("Sample room", "Sample listener", "Sample peer")
+        compose.onNode(liveRosterList).performScrollToNode(hasText(room.name) and hasText("Current channel"))
+        row.assertDoesNotExist()
+        request.events.snapshot(peerPresent)
+        compose.onNode(liveRosterList).performScrollToNode(selectable)
+        compose.runOnIdle {
+            cachedClick()
+            assertEquals(emptyList<Long>(), selections)
+        }
+        row.performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(room.id), selections)
+            selections.clear()
+        }
+
+        val regrantedClick = checkNotNull(row.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+        compose.runOnIdle {
+            request.events.snapshot(peerAbsent)
+            request.events.snapshot(peerPresent)
+            regrantedClick()
             assertEquals(emptyList<Long>(), selections)
         }
 

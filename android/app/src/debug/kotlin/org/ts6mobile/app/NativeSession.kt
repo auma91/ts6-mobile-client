@@ -57,7 +57,10 @@ internal class NativeSession(
         else -> null
     }
 
-    /** Selection requires continuous local placement and no skipped roster since this fence. */
+    /** Identity of the last delivered placement, used to reconcile selection on the UI thread. */
+    fun deliveredSelectionFence(): Any? = deliveredPlacement
+
+    /** Activation requires a continuous placement and no undelivered roster evidence. */
     fun selectionFence(): Any? = deliveredPlacement?.takeIf { current?.hasSelectionFence(it) == true }
 
     fun connect() {
@@ -132,6 +135,7 @@ internal class NativeSession(
         private var ownership: Ownership = Ownership.Pending
         private var ended = false
         private var latestPlacement: LocalPlacement? = null
+        private var validatingRosters = 0
         private var pendingInitial: Roster? = null
         private var pendingUpdate: Roster? = null
         private var deliveryScheduled = false
@@ -139,7 +143,8 @@ internal class NativeSession(
         val disconnectAction: () -> Unit = { if (current === this) disconnect() }
 
         fun hasSelectionFence(placement: LocalPlacement): Boolean = synchronized(lock) {
-            latestPlacement === placement
+            latestPlacement === placement && validatingRosters == 0 &&
+                pendingInitial == null && pendingUpdate == null
         }
 
         fun retire(): NativeSessionPort.Owner? {
@@ -176,7 +181,10 @@ internal class NativeSession(
         override fun failed() = enqueue(null)
 
         private fun enqueue(snapshot: LiveSessionState?, initial: Boolean = false) {
-            if (synchronized(lock) { ended || ownership === Ownership.Retired }) return
+            synchronized(lock) {
+                if (ended || ownership === Ownership.Retired) return
+                validatingRosters++
+            }
             // Validate every snapshot before coalescing so a later update cannot hide a failure.
             val next = try {
                 snapshot?.validatedCopy()
@@ -184,6 +192,7 @@ internal class NativeSession(
                 null
             }
             val schedule = synchronized(lock) {
+                validatingRosters--
                 if (ended || ownership === Ownership.Retired) return
                 if (next == null || ownership === Ownership.Pending) {
                     ended = true
