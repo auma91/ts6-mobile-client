@@ -1,16 +1,9 @@
 package org.ts6mobile.app
 
-import android.Manifest
-import android.content.Context
-import android.content.pm.PackageManager
-import android.media.AudioFormat
-import android.media.AudioRecord
-import android.media.MediaRecorder
-import androidx.annotation.RequiresPermission
-
 internal interface PlatformCaptureRecord {
     fun start()
     fun read(samples: ShortArray, offset: Int, count: Int): Int
+    // Control events may stop the recorder while the worker is in read.
     fun stop()
     fun release()
 }
@@ -23,19 +16,37 @@ internal interface PlatformCaptureRecord {
 internal class PlatformCapture(
     private val playback: MutedPlayback,
     private val hasMicPermission: () -> Boolean,
+    private val closePlayback: () -> Unit = playback::close,
     private val openRecord: () -> PlatformCaptureRecord,
 ) {
     private class Press(var armed: Boolean = false)
-    private class Recording(val press: Press, val resource: PlatformCaptureRecord)
-    private enum class Stop { Release, Cancel, FocusLost, Close }
+
+    private class Recording(val press: Press, val resource: PlatformCaptureRecord) {
+        private var needsStop = false
+
+        @Synchronized
+        fun start() {
+            // Start can fail after the resource has started recording.
+            needsStop = true
+            resource.start()
+        }
+
+        @Synchronized
+        fun stop() {
+            if (!needsStop) return
+            needsStop = false
+            resource.stop()
+        }
+    }
 
     private val gate = Any()
     private var currentPress: Press? = null
     private var stopsInProgress = 0
     private var closeRequested = false
 
-    // Worker only. Control events retire the press without waiting for platform I/O.
+    // Only the worker replaces the recording, publishing it under gate for control events.
     private var recording: Recording? = null
+    // PCM stays on the worker, including while a control event is stopping the recorder.
     private val partial = ShortArray(MutedPlayback.FrameSamples)
     private var filled = 0
 
@@ -57,12 +68,27 @@ internal class PlatformCapture(
         }
     }
 
-    fun release() = stop(Stop.Release)
+    fun release() {
+        stop { playback.release() }
+    }
 
     /** Use for gesture cancellation, mute, interruption or permission loss. */
-    fun cancel() = stop(Stop.Cancel)
-    fun onFocusLost() = stop(Stop.FocusLost)
-    fun requestClose() = stop(Stop.Close)
+    fun cancel() {
+        stop { playback.cancel() }
+    }
+
+    /** Return the controller's loss token, or null if teardown has already begun. */
+    fun onFocusLost(): MutedPlayback.FocusLossToken? = stop { playback.onFocusLost() }
+
+    fun onFocusGained(token: MutedPlayback.FocusLossToken) {
+        synchronized(gate) {
+            if (!closeRequested) playback.onFocusGained(token)
+        }
+    }
+
+    fun requestClose() {
+        stop(closing = true, action = closePlayback)
+    }
 
     fun pumpFrame() {
         val press = synchronized(gate) { currentPress?.takeIf { it.armed } }
@@ -101,18 +127,22 @@ internal class PlatformCapture(
         try {
             val resource = recording?.resource ?: run {
                 if (!canCapture(press)) return null
-                val opened = openRecord()
-                recording = Recording(press, opened)
+                val opened = Recording(press, openRecord())
+                synchronized(gate) { recording = opened }
                 if (!canCapture(press)) return null
-                opened.start()
-                opened
+                synchronized(gate) {
+                    // Start and press retirement share this handoff. Read runs outside it.
+                    if (currentPress !== press) return null
+                    opened.start()
+                }
+                opened.resource
             }
             if (!canCapture(press)) return null
             val remaining = partial.size - filled
             val count = resource.read(partial, filled, remaining)
             if (!canCapture(press)) return null
             when {
-                count !in 0..remaining -> stop(Stop.Release, press)
+                count !in 0..remaining -> stop(press) { playback.release() }
                 count == 0 -> clearPartial() // Drop a partial across an empty tick.
                 else -> {
                     filled += count
@@ -125,7 +155,7 @@ internal class PlatformCapture(
                 }
             }
         } catch (_: RuntimeException) {
-            stop(Stop.Release, press)
+            stop(press) { playback.release() }
         }
         return null
     }
@@ -141,28 +171,35 @@ internal class PlatformCapture(
     private fun canCapture(press: Press): Boolean {
         if (!isCurrent(press)) return false
         if (!permissionGranted()) {
-            stop(Stop.Cancel, press)
+            stop(press) { playback.cancel() }
             return false
         }
         return isCurrent(press)
     }
 
-    private fun stop(reason: Stop, expected: Press? = null) {
-        synchronized(gate) {
-            if (closeRequested || (expected != null && currentPress !== expected)) return
+    private inline fun <T> stop(
+        expected: Press? = null,
+        closing: Boolean = false,
+        action: () -> T,
+    ): T? {
+        val retired = synchronized(gate) {
+            if (closeRequested || (expected != null && currentPress !== expected)) return null
             currentPress = null
-            if (reason == Stop.Close) closeRequested = true
+            if (closing) closeRequested = true
             stopsInProgress++
+            recording
         }
-        try {
-            when (reason) {
-                Stop.Release -> playback.release()
-                Stop.Cancel -> playback.cancel()
-                Stop.FocusLost -> playback.onFocusLost()
-                Stop.Close -> playback.close()
-            }
+        return try {
+            action()
         } finally {
-            synchronized(gate) { stopsInProgress-- }
+            try {
+                // The playback gate is retired now, even if the voice worker is still reading.
+                retired?.stop()
+            } catch (_: RuntimeException) {
+                requestClose()
+            } finally {
+                synchronized(gate) { stopsInProgress-- }
+            }
         }
     }
 
@@ -177,64 +214,20 @@ internal class PlatformCapture(
     }
 
     private fun disposeRecording() {
-        val resource = recording?.resource ?: return
-        recording = null
+        val retired = synchronized(gate) {
+            recording.also { recording = null }
+        } ?: return
         clearPartial()
         try {
             try {
-                resource.stop()
+                // A control stop may still be in progress. Release stays on this worker.
+                retired.stop()
             } finally {
-                resource.release()
+                retired.resource.release()
             }
         } catch (_: RuntimeException) {
             // A failed teardown leaves capture closed for this attempt.
             requestClose()
         }
-    }
-
-    companion object {
-        @RequiresPermission(Manifest.permission.RECORD_AUDIO)
-        fun forAndroid(context: Context, playback: MutedPlayback): PlatformCapture {
-            val appContext = context.applicationContext
-            return PlatformCapture(
-                playback,
-                hasMicPermission = {
-                    appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                },
-                openRecord = { openAndroidRecord(appContext) },
-            )
-        }
-    }
-}
-
-@RequiresPermission(Manifest.permission.RECORD_AUDIO)
-private fun openAndroidRecord(context: Context): PlatformCaptureRecord {
-    val sampleRate = 48_000
-    val mono = AudioFormat.CHANNEL_IN_MONO
-    val pcm16 = AudioFormat.ENCODING_PCM_16BIT
-    val minimum = AudioRecord.getMinBufferSize(sampleRate, mono, pcm16)
-    check(minimum > 0)
-    if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-        throw SecurityException()
-    }
-    val record = AudioRecord(
-        MediaRecorder.AudioSource.MIC, sampleRate, mono, pcm16,
-        maxOf(minimum, MutedPlayback.FrameSamples * Short.SIZE_BYTES),
-    )
-    return object : PlatformCaptureRecord {
-        override fun start() {
-            check(record.state == AudioRecord.STATE_INITIALIZED)
-            record.startRecording()
-            check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING)
-        }
-
-        override fun read(samples: ShortArray, offset: Int, count: Int): Int =
-            record.read(samples, offset, count, AudioRecord.READ_NON_BLOCKING)
-
-        override fun stop() {
-            if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) record.stop()
-        }
-
-        override fun release() = record.release()
     }
 }
