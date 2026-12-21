@@ -204,6 +204,36 @@ impl Attempt {
             report.matched.try_into().ok()?,
         ])
     }
+
+    /// Call only after `await_end` returns, before disposing of the attempt.
+    /// Reports the recorded pump failure and PCM cancellation code, when present.
+    pub fn voice_failure_code(&self) -> Option<String> {
+        let voice = self.voice_caller()?;
+        format_voice_failure(voice.pump_failure(), voice.port().first_pcm_cancel_code())
+    }
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "paired-ffi",
+        target_os = "android",
+        target_arch = "x86_64",
+        debug_assertions
+    )
+))]
+fn format_voice_failure(
+    pump: Option<crate::voice::VoicePortError>,
+    pcm: Option<u8>,
+) -> Option<String> {
+    use crate::voice::duplex::pump_code;
+
+    match (pump.map(pump_code), pcm) {
+        (Some(pump), Some(pcm)) => Some(format!("pump={pump} pcm={pcm}")),
+        (Some(pump), None) => Some(format!("pump={pump}")),
+        (None, Some(pcm)) => Some(format!("pcm={pcm}")),
+        (None, None) => None,
+    }
 }
 
 pub(super) async fn run(
@@ -247,6 +277,24 @@ mod tests {
     };
     use std::task::{Context, Poll, Waker};
     use tsclient_rs::ClientStatus;
+
+    #[test]
+    fn voice_failure_formats_independent_pump_and_pcm_evidence() {
+        use crate::voice::VoicePortError;
+
+        for (pump, pcm, expected) in [
+            (None, None, None),
+            (None, Some(0), Some("pcm=0")),
+            (Some(VoicePortError::Stopped), None, Some("pump=stopped")),
+            (
+                Some(VoicePortError::Speech(SpeechSessionError::Deadline)),
+                Some(u8::MAX),
+                Some("pump=deadline pcm=255"),
+            ),
+        ] {
+            assert_eq!(format_voice_failure(pump, pcm).as_deref(), expected);
+        }
+    }
 
     #[tokio::test]
     async fn late_stop_waits_for_the_owner_and_preserves_its_failure() {
