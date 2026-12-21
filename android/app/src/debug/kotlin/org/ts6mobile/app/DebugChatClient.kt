@@ -18,7 +18,9 @@ internal data class DebugChatCallEvidence(val issuer: LiveChatSession, val call:
 
 /**
  * The startup owner resolves [sessionForEvents] against the exact sink passed to connectMuted.
- * [currentText] reads current authority with the same bridge projection as [conversation].
+ * [currentText] is the final authority read before Send. It must report the current attempt and
+ * bridge's text authority at return, or an empty snapshot if the read lost that owner.
+ * [onSend] checks the issuer, scope, request and live text authority when accepting the send.
  * [onStop] acknowledges acceptance by the exact rendered owner.
  */
 internal class DebugChatPort(
@@ -109,13 +111,12 @@ internal class DebugChatDispatch(
         if (scope != admitted.scope || currentSession() !== issuer) return null
         val projection = port.conversation() ?: return null
         val destination = port.textDestination(admitted) ?: return null
-        val text = port.currentText()
-        return text.takeIf {
+        if (currentConversation(issuer, projection) == null || currentSession() !== issuer) return null
+        return port.currentText().takeIf {
             it.admittedScope == scope && it.conversation === projection && it.textDestination == destination &&
                 destination.session === issuer && destination.authorizedScope == scope &&
                 destination.selectedChannel == scope.channel && destination.actualSettledChannel != null &&
-                destination.readAccess == LiveChatTextAccess.Allowed && currentSession() === issuer &&
-                currentConversation(issuer, projection) != null
+                destination.readAccess == LiveChatTextAccess.Allowed
         }
     }
 }

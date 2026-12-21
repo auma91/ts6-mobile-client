@@ -479,11 +479,18 @@ class MainActivityTest {
         var sends = 0
         var recoveries = 0
         var withdrawDuringRecovery = false
+        var ownerChecksUntilDenial = 0
         val port = DebugChatPort(
             port = TestPort(),
             selectableChannel = { null },
             onChannelSelected = {},
-            renderedChat = { rendered },
+            renderedChat = {
+                if (ownerChecksUntilDenial > 0 && --ownerChecksUntilDenial == 0) {
+                    destination = firstDestination.copy(sendAccess = LiveChatTextAccess.Denied)
+                    text = LiveChatTextSnapshot(first.scope, projection, destination)
+                }
+                rendered
+            },
             conversation = { cached },
             currentSession = { owner.session },
             currentText = { text },
@@ -510,6 +517,14 @@ class MainActivityTest {
         assertTrue(original.send(owner.session, event))
         assertEquals(event.text, original.recoverFailedDraft(owner.session, first.scope, request))
         assertFalse(original.send(owner.session, event.copy(requestId = LiveChatRequestId(request.value + 1))))
+
+        // Revoke on the last owner lookup without changing the bridge, issuer or transcript.
+        ownerChecksUntilDenial = 2
+        assertFalse(original.send(owner.session, event))
+        assertEquals(0, ownerChecksUntilDenial)
+        assertEquals(1, sends)
+        assertSame(projection, first.conversation)
+        assertEquals(event.text, original.recoverFailedDraft(owner.session, first.scope, request))
 
         destination = firstDestination.copy(sendAccess = LiveChatTextAccess.Denied)
         text = LiveChatTextSnapshot(first.scope, projection, destination)
@@ -544,7 +559,7 @@ class MainActivityTest {
         assertNull(first.conversation)
         assertDispatchBlocked(original)
         assertEquals(1, sends)
-        assertEquals(2, recoveries)
+        assertEquals(3, recoveries)
     }
 
     private fun withRegisteredActivity(port: NativeSessionPort, run: () -> Unit) {
