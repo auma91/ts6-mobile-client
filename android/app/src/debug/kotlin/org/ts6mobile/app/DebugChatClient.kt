@@ -2,11 +2,6 @@ package org.ts6mobile.app
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.NonSkippableComposable
-import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import org.ts6mobile.feature.InteractiveChannelChat as InteractiveChannelChatScreen
 import org.ts6mobile.feature.LiveChannelChatEvent
 import org.ts6mobile.feature.LiveChatCall
@@ -20,7 +15,7 @@ import org.ts6mobile.feature.LiveSessionState
 
 internal data class DebugChatCallEvidence(val issuer: LiveChatSession, val call: LiveChatCall)
 
-/** The trusted startup owner supplies both the muted port and its chat callbacks. */
+/** The startup owner resolves [sessionForEvents] against the exact sink passed to connectMuted. */
 internal class DebugChatPort(
     port: NativeSessionPort,
     val selectableChannel: (LiveSessionState) -> Long?,
@@ -34,6 +29,7 @@ internal class DebugChatPort(
     val onStop: (LiveChatSession, InteractiveChannelChat, () -> Unit) -> Unit,
     val recoverFailedDraft: (LiveChatSession, LiveChatScope, LiveChatRequestId) -> String?,
     val currentCall: () -> DebugChatCallEvidence? = { null },
+    val sessionForEvents: (NativeSessionPort.Events) -> LiveChatSession? = { null },
 ) : NativeSessionPort by port
 
 @Composable
@@ -44,25 +40,15 @@ internal fun DebugChatClient(port: NativeSessionPort) {
         return
     }
 
-    var attempt by remember(port) { mutableStateOf<DebugChatAttempt?>(null) }
     LiveClientWithAttempt(
         port = port,
         selectableChannel = port.selectableChannel,
         onChannelSelected = port.onChannelSelected,
-        onAttemptStarted = { disconnect ->
-            val previous = attempt
-            val issuerAtStart = port.currentSession() ?: port.renderedChat()?.session
-            attempt = DebugChatAttempt(disconnect, issuerAtStart, previous?.issuer ?: previous?.retiredIssuer)
-        },
-        connectedContent = chat@{ disconnect, isCurrent ->
-            val binding = attempt?.takeIf { it.disconnect === disconnect } ?: return@chat false
-            val rendered = port.renderedChat()
-            val issuer = port.currentSession()?.takeIf(binding::accepts) ?: return@chat false
-            SideEffect {
-                if (isCurrent() && port.currentSession() === issuer) binding.issuer = issuer
-            }
-            val admitted = rendered?.takeIf { it.session === issuer } ?: return@chat false
-            val dispatch = DebugChatDispatch(port, admitted, isCurrent)
+        connectedContent = chat@{ disconnect, currentEvents ->
+            val admitted = port.renderedChat() ?: return@chat false
+            val events = currentEvents() ?: return@chat false
+            val dispatch = DebugChatDispatch(port, admitted, events, currentEvents)
+            val issuer = dispatch.currentSession() ?: return@chat false
             val conversation = port.conversation()?.takeIf { it.session === issuer && it.scope == admitted.scope }
             val destination = port.textDestination(admitted)?.takeIf {
                 it.session === issuer && it.authorizedScope == admitted.scope && it.selectedChannel == admitted.scope.channel
@@ -88,24 +74,15 @@ internal fun DebugChatClient(port: NativeSessionPort) {
     )
 }
 
-private class DebugChatAttempt(
-    val disconnect: () -> Unit,
-    private val issuerAtStart: LiveChatSession?,
-    val retiredIssuer: LiveChatSession?,
-) {
-    var issuer: LiveChatSession? = null
-
-    fun accepts(candidate: LiveChatSession): Boolean =
-        candidate !== issuerAtStart && candidate !== retiredIssuer && (issuer == null || candidate === issuer)
-}
-
 internal class DebugChatDispatch(
     private val port: DebugChatPort,
     private val admitted: InteractiveChannelChat,
-    private val isCurrentAttempt: () -> Boolean,
+    private val events: NativeSessionPort.Events,
+    private val currentEvents: () -> NativeSessionPort.Events?,
 ) {
     fun currentSession(): LiveChatSession? = admitted.session.takeIf {
-        isCurrentAttempt() && port.currentSession() === it && port.renderedChat() === admitted
+        currentEvents() === events && port.sessionForEvents(events) === it &&
+            port.currentSession() === it && port.renderedChat() === admitted && currentEvents() === events
     }
 
     fun send(issuer: LiveChatSession, event: LiveChannelChatEvent.Send): Boolean =

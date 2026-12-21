@@ -144,6 +144,7 @@ class MainActivityTest {
                 }
             },
             recoverFailedDraft = { _, _, _ -> null },
+            sessionForEvents = { events -> currentIssuer.get().takeIf { port.requests.singleOrNull() === events } },
         )
         val registration = compose.runOnUiThread { MainActivity.installNativeSessionPort(application, chatPort) }
         try {
@@ -181,7 +182,14 @@ class MainActivityTest {
     }
 
     @Test
-    fun registeredChatPortKeepsOnlyCurrentIssuerCallEvidenceAcrossReconnectOffline() {
+    fun registeredChatPortKeepsOnlyCurrentIssuerCallEvidenceAcrossReconnectOffline() =
+        checkChatReconnect(latePriorIssuer = false)
+
+    @Test
+    fun unrecordedPriorIssuerCannotClaimReplacementAdmissionOffline() =
+        checkChatReconnect(latePriorIssuer = true)
+
+    private fun checkChatReconnect(latePriorIssuer: Boolean) {
         val application = ApplicationProvider.getApplicationContext<Application>()
         val port = TestPort()
         val stopped = mutableListOf<LiveChatSession>()
@@ -192,20 +200,23 @@ class MainActivityTest {
         val rendered = mutableStateOf<InteractiveChannelChat?>(null)
         val conversation = mutableStateOf<LiveChatConversation?>(null)
         val call = LiveChatCall(LiveChatChannel(2), confirmedMuted = true)
-        val currentCall = mutableStateOf(DebugChatCallEvidence(first.session, call))
+        val currentCall = mutableStateOf<DebugChatCallEvidence?>(null)
         val priorMessage = "Previous sample transcript"
+        fun publishChat(owner: TestChatOwner) {
+            rendered.value?.close()
+            val chat = owner.admit(currentSession)
+            rendered.value = chat
+            conversation.value = chat.conversation?.copy(
+                messages = if (owner === first) listOf(LiveChatMessage.VerifiedRemote(priorMessage)) else emptyList(),
+            )
+        }
         val chatPort = DebugChatPort(
             port = port,
             selectableChannel = { state -> state.channels.singleOrNull { it.members.any(LiveMember::self) }?.id },
             onChannelSelected = { selected ->
                 val owner = checkNotNull(currentOwner.get())
                 assertEquals(owner.scope.channel.value, selected)
-                rendered.value?.close()
-                val chat = owner.admit(currentSession)
-                rendered.value = chat
-                conversation.value = chat.conversation?.copy(
-                    messages = if (owner === first) listOf(LiveChatMessage.VerifiedRemote(priorMessage)) else emptyList(),
-                )
+                publishChat(owner)
             },
             renderedChat = { rendered.value },
             conversation = { conversation.value },
@@ -217,6 +228,7 @@ class MainActivityTest {
             textDestination = { it.readOnlyDestination() },
             onSend = { _, _ -> error("Unexpected send") },
             onStop = { issuer, chat, disconnect ->
+                check(!latePriorIssuer) { "Expected browser Stop" }
                 assertSame(currentSession(), issuer)
                 assertSame(rendered.value, chat)
                 try {
@@ -225,29 +237,51 @@ class MainActivityTest {
                     disconnect()
                 }
             },
-            recoverFailedDraft = { _, _, _ -> null },
+            recoverFailedDraft = { _, _, _ -> error("Unexpected recovery") },
             currentCall = { currentCall.value },
+            sessionForEvents = { events ->
+                val owner = currentOwner.get()
+                val index = if (owner === first) 0 else 1
+                owner?.session?.takeIf { events === port.requests.getOrNull(index) }
+            },
         )
         val registration = compose.runOnUiThread { MainActivity.installNativeSessionPort(application, chatPort) }
         try {
             ActivityScenario.launch(MainActivity::class.java).use {
                 val mutedCall = compose.onNode(hasText("Mic muted") or hasContentDescription("Mic muted"))
                 val stop = compose.onNodeWithContentDescription("Stop connection")
+                val browserStop = compose.onNodeWithText("Stop connection")
                 val row = compose.onNodeWithTag("live-selectable-channel")
                 val initial = connect(port, 1)
-                currentOwner.set(first)
+                if (!latePriorIssuer) {
+                    currentOwner.set(first)
+                    currentCall.value = DebugChatCallEvidence(first.session, call)
+                }
                 initial.connected(first, snapshot("First room", "First listener"))
-                row.performClick()
-                compose.onNodeWithText(priorMessage).assertIsDisplayed()
-                mutedCall.assertIsDisplayed()
-                stop.performClick()
+                if (latePriorIssuer) {
+                    browserStop.performClick()
+                } else {
+                    row.performClick()
+                    compose.onNodeWithText(priorMessage).assertIsDisplayed()
+                    mutedCall.assertIsDisplayed()
+                    stop.performClick()
+                }
                 compose.onNodeWithText("Disconnected").assertIsDisplayed()
 
                 val reconnect = connect(port, 2)
-                // The replacement connects while the port still exposes the old issuer and chat.
                 reconnect.connected(second, snapshot("Second room", "Second listener"))
+                if (latePriorIssuer) compose.runOnIdle {
+                    currentOwner.set(first)
+                    currentCall.value = DebugChatCallEvidence(first.session, call)
+                    publishChat(first)
+                    val stale = checkNotNull(rendered.value)
+                    val dispatch = DebugChatDispatch(chatPort, stale, reconnect) { reconnect }
+                    val request = LiveChatRequestId(1)
+                    assertFalse(dispatch.send(first.session, LiveChannelChatEvent.Send(stale.scope, request, "old draft")))
+                    assertNull(dispatch.recoverFailedDraft(first.session, stale.scope, request))
+                }
                 assertRosterDisplayed("Second room", "Second listener", first.channelName, priorMessage)
-                compose.onNodeWithText("Stop connection").assertIsEnabled()
+                browserStop.assertIsEnabled()
 
                 currentOwner.set(second)
                 row.performClick()
@@ -256,7 +290,15 @@ class MainActivityTest {
                 mutedCall.assertDoesNotExist()
                 compose.runOnIdle { currentCall.value = DebugChatCallEvidence(second.session, call) }
                 mutedCall.assertIsDisplayed()
-                stop.performClick()
+                if (latePriorIssuer) {
+                    compose.runOnIdle {
+                        currentOwner.set(first)
+                        publishChat(first)
+                    }
+                    browserStop.performClick()
+                } else {
+                    stop.performClick()
+                }
                 compose.onNodeWithText("Disconnected").assertIsDisplayed()
                 assertEquals(listOf(first.session, second.session), compose.runOnIdle { stopped.toList() })
             }
@@ -271,7 +313,12 @@ class MainActivityTest {
         val first = owner.admit { owner.session }
         val replacement = owner.admit { owner.session }
         var rendered = first
-        var currentAttempt = true
+        val events = object : NativeSessionPort.Events {
+            override fun connected(owner: NativeSessionPort.Owner, snapshot: LiveSessionState) = Unit
+            override fun snapshot(snapshot: LiveSessionState) = Unit
+            override fun failed() = Unit
+        }
+        var currentAttempt: NativeSessionPort.Events? = events
         var sends = 0
         var recoveries = 0
         val port = DebugChatPort(
@@ -292,22 +339,23 @@ class MainActivityTest {
                 recoveries++
                 "sample draft"
             },
+            sessionForEvents = { expected -> owner.session.takeIf { events === expected } },
         )
-        val original = DebugChatDispatch(port, first) { currentAttempt }
+        val original = DebugChatDispatch(port, first, events) { currentAttempt }
         val request = LiveChatRequestId(1)
         val event = LiveChannelChatEvent.Send(first.scope, request, "sample draft")
         assertTrue(original.send(owner.session, event))
         assertEquals(event.text, original.recoverFailedDraft(owner.session, first.scope, request))
 
-        currentAttempt = false
+        currentAttempt = null
         assertFalse(original.send(owner.session, event))
         assertNull(original.recoverFailedDraft(owner.session, first.scope, request))
 
-        currentAttempt = true
+        currentAttempt = events
         rendered = replacement
         assertFalse(original.send(owner.session, event))
         assertNull(original.recoverFailedDraft(owner.session, first.scope, request))
-        val next = DebugChatDispatch(port, replacement) { true }
+        val next = DebugChatDispatch(port, replacement, events) { currentAttempt }
         assertFalse(next.send(owner.session, event))
         assertNull(next.recoverFailedDraft(owner.session, first.scope, request))
         assertEquals(1, sends)

@@ -76,15 +76,13 @@ internal fun LiveClientWithAttempt(
     onChannelSelected: (Long) -> Unit,
     callbackQueue: Executor = rememberLiveClientCallbackQueue(),
     modifier: Modifier = Modifier,
-    onAttemptStarted: (() -> Unit) -> Unit = {},
-    connectedContent: (@Composable (disconnect: () -> Unit, isCurrent: () -> Boolean) -> Boolean)?,
+    connectedContent: (@Composable (disconnect: () -> Unit, currentEvents: () -> NativeSessionPort.Events?) -> Boolean)?,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val selectChannel by rememberUpdatedState(selectableChannel)
     val dispatchSelection by rememberUpdatedState(onChannelSelected)
-    val attemptStarted by rememberUpdatedState(onAttemptStarted)
     val client = remember(lifecycle, PortIdentity(port), callbackQueue) {
-        LiveClientSession(port, lifecycle, callbackQueue, { attemptStarted(it) }) { state -> selectChannel(state) }
+        LiveClientSession(port, lifecycle, callbackQueue) { state -> selectChannel(state) }
     }
 
     DisposableEffect(client) {
@@ -98,7 +96,7 @@ internal fun LiveClientWithAttempt(
     val state = client.state
     val disconnect = client.disconnectAction()
     val showingConnectedContent = state.isConnectedMuted && disconnect != null &&
-        connectedContent?.invoke(disconnect) { client.disconnectAction() === disconnect } == true
+        connectedContent?.invoke(disconnect) { client.connectedEvents(disconnect) } == true
     if (!showingConnectedContent) {
         LiveSessionScreen(
             state, client::connect, disconnect ?: {}, modifier,
@@ -123,7 +121,6 @@ private class LiveClientSession(
     private val port: NativeSessionPort,
     private val lifecycle: Lifecycle,
     private val callbackQueue: Executor,
-    private val onAttemptStarted: (() -> Unit) -> Unit,
     private val selectableChannel: (LiveSessionState) -> Long?,
 ) : LifecycleEventObserver {
     private var session: NativeSession? = null
@@ -138,6 +135,8 @@ private class LiveClientSession(
 
     fun disconnectAction(): (() -> Unit)? = session?.disconnectAction()
 
+    fun connectedEvents(disconnect: () -> Unit): NativeSessionPort.Events? = session?.connectedEvents(disconnect)
+
     fun currentSelection(): LiveChannelSelection? {
         val channel = eligibleChannel(state)
         val fence = publishedFence
@@ -151,7 +150,6 @@ private class LiveClientSession(
         if (!disposed && snapshot.isConnectedMuted) selectableChannel(snapshot) else null
 
     private fun publish(snapshot: LiveSessionState) {
-        if (snapshot.phase == LinkPhase.Connecting) disconnectAction()?.let(onAttemptStarted)
         val fence = session?.deliveredSelectionFence()
         val current = selection
         if (fence !== publishedFence || (current != null && eligibleChannel(snapshot) != current.channel)) {
