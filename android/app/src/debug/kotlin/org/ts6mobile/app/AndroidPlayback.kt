@@ -9,7 +9,7 @@ internal class AndroidPlayback(
     voice: VoicePort,
     openOutput: () -> PlatformPlaybackOutput = ::openAudioTrack,
 ) : AutoCloseable {
-    private val output = PlatformPlayback(openOutput)
+    private val output = PlatformPlayback(::onOutputFailure, openOutput)
 
     /** PTT and focus events call the controller synchronously. */
     val playback = MutedPlayback(voice, output)
@@ -31,6 +31,11 @@ internal class AndroidPlayback(
         }
         // An empty receive tick can still advance a partially written frame.
         if (!closeRequested) output.drain()
+    }
+
+    private fun onOutputFailure() {
+        // Let a delegated pump observe the closed controller and retire its own resources.
+        playback.close()
     }
 
     /** Retire the transmit gate synchronously and wake the output worker for cleanup. */
@@ -67,13 +72,17 @@ private fun openAudioTrack(): PlatformPlaybackOutput {
         .setBufferSizeInBytes(maxOf(minimumBytes, 2 * MutedPlayback.FrameSamples * Short.SIZE_BYTES))
         .build()
 
-    if (track.state != AudioTrack.STATE_INITIALIZED) {
-        track.release()
-        error("Playback track failed to initialize")
-    }
-
     return object : PlatformPlaybackOutput {
-        override fun play() = track.play()
+        override fun checkInitialized() {
+            check(track.state == AudioTrack.STATE_INITIALIZED) {
+                "Playback track failed to initialize"
+            }
+        }
+
+        override fun play() {
+            track.play()
+            check(track.playState == AudioTrack.PLAYSTATE_PLAYING)
+        }
 
         override fun write(pcm: ShortArray, offset: Int, count: Int): Int =
             track.write(pcm, offset, count, AudioTrack.WRITE_NON_BLOCKING)
