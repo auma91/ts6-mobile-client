@@ -3,8 +3,11 @@ package org.ts6mobile.app
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.NonSkippableComposable
 import org.ts6mobile.feature.InteractiveChannelChat as InteractiveChannelChatScreen
+import org.ts6mobile.feature.LiveChannelChatEvent
 import org.ts6mobile.feature.LiveChatCall
 import org.ts6mobile.feature.LiveChatConversation
+import org.ts6mobile.feature.LiveChatRequestId
+import org.ts6mobile.feature.LiveChatScope
 import org.ts6mobile.feature.LiveChatSession
 import org.ts6mobile.feature.LiveChatTextAccess
 import org.ts6mobile.feature.LiveChatTextDestination
@@ -15,6 +18,7 @@ internal data class DebugChatCallEvidence(val issuer: LiveChatSession, val call:
 
 /**
  * The startup owner resolves [sessionForEvents] against the exact sink passed to connectMuted.
+ * [currentText] reads current authority with the same bridge projection as [conversation].
  * [onStop] acknowledges acceptance by the exact rendered owner.
  */
 internal class DebugChatPort(
@@ -24,8 +28,11 @@ internal class DebugChatPort(
     val renderedChat: () -> InteractiveChannelChat?,
     val conversation: () -> LiveChatConversation?,
     val currentSession: () -> LiveChatSession?,
+    val currentText: () -> LiveChatTextSnapshot,
     val textDestination: (InteractiveChannelChat) -> LiveChatTextDestination?,
+    val onSend: (LiveChatSession, LiveChannelChatEvent.Send) -> Boolean,
     val onStop: (LiveChatSession, InteractiveChannelChat, () -> Unit) -> Boolean,
+    val recoverFailedDraft: (LiveChatSession, LiveChatScope, LiveChatRequestId) -> String?,
     val currentCall: () -> DebugChatCallEvidence? = { null },
     val sessionForEvents: (NativeSessionPort.Events) -> LiveChatSession? = { null },
 ) : NativeSessionPort by port
@@ -44,38 +51,71 @@ internal fun DebugChatClient(port: NativeSessionPort) {
         attemptContent = chat@{ disconnect, currentEvents ->
             val admitted = port.renderedChat() ?: return@chat false
             val events = currentEvents() ?: return@chat false
-            // Compose stores this lookup across renders, so capture the exact bridge and Events in the lambda.
-            val currentSession = {
-                admitted.session.takeIf {
-                    currentEvents() === events && port.sessionForEvents(events) === it &&
-                        port.currentSession() === it && port.renderedChat() === admitted && currentEvents() === events
-                }
-            }
-            val issuer = currentSession() ?: return@chat false
+            val dispatch = DebugChatDispatch(port, admitted, events, currentEvents)
+            val issuer = dispatch.currentSession() ?: return@chat false
             val projection = port.conversation()
             val destination = port.textDestination(admitted)?.takeIf {
                 it.session === issuer && it.authorizedScope == admitted.scope && it.selectedChannel == admitted.scope.channel
-            }?.copy(sendAccess = LiveChatTextAccess.Unknown)
+            }
             val activeCall = port.currentCall()?.takeIf { it.issuer === issuer }?.call
-            if (currentSession() == null) return@chat false
+            if (dispatch.currentSession() !== issuer) return@chat false
             InteractiveChannelChatScreen(
-                conversation = projection?.takeIf {
-                    it === admitted.conversation && it.session === issuer && it.scope == admitted.scope
-                }?.copy(requestId = null),
+                conversation = dispatch.currentConversation(issuer, projection),
                 admittedScope = admitted.scope,
                 session = issuer,
-                isStopOwnerCurrent = { currentSession() === issuer },
-                currentSession = currentSession,
-                currentText = { LiveChatTextSnapshot(null, null, null) },
+                isStopOwnerCurrent = { dispatch.currentSession() === issuer },
+                currentSession = dispatch::currentSession,
+                currentText = port.currentText,
                 textDestination = destination,
                 activeCall = activeCall,
-                onSend = { _, _ -> false },
+                onSend = dispatch::send,
                 onStop = { source ->
-                    currentSession() === source && port.onStop(source, admitted, disconnect)
+                    dispatch.currentSession() === source && port.onStop(source, admitted, disconnect)
                 },
-                recoverFailedDraft = { _, _, _ -> null },
+                recoverFailedDraft = dispatch::recoverFailedDraft,
             )
             true
         },
     )
+}
+
+internal class DebugChatDispatch(
+    private val port: DebugChatPort,
+    private val admitted: InteractiveChannelChat,
+    private val events: NativeSessionPort.Events,
+    private val currentEvents: () -> NativeSessionPort.Events?,
+) {
+    fun currentSession(): LiveChatSession? = admitted.session.takeIf {
+        currentEvents() === events && port.sessionForEvents(events) === it &&
+            port.currentSession() === it && port.renderedChat() === admitted && currentEvents() === events
+    }
+
+    fun currentConversation(issuer: LiveChatSession, projection: LiveChatConversation?): LiveChatConversation? =
+        projection?.takeIf { it === admitted.conversation && it.session === issuer && it.scope == admitted.scope }
+
+    fun send(issuer: LiveChatSession, event: LiveChannelChatEvent.Send): Boolean {
+        val text = authorizedText(issuer, event.scope) ?: return false
+        return text.textDestination?.sendAccess == LiveChatTextAccess.Allowed &&
+            text.conversation?.requestId == event.requestId && port.onSend(issuer, event)
+    }
+
+    fun recoverFailedDraft(issuer: LiveChatSession, scope: LiveChatScope, request: LiveChatRequestId): String? {
+        val text = authorizedText(issuer, scope) ?: return null
+        val draft = port.recoverFailedDraft(issuer, scope, request) ?: return null
+        return draft.takeIf { authorizedText(issuer, scope)?.conversation === text.conversation }
+    }
+
+    private fun authorizedText(issuer: LiveChatSession, scope: LiveChatScope): LiveChatTextSnapshot? {
+        if (scope != admitted.scope || currentSession() !== issuer) return null
+        val projection = port.conversation() ?: return null
+        val destination = port.textDestination(admitted) ?: return null
+        val text = port.currentText()
+        return text.takeIf {
+            it.admittedScope == scope && it.conversation === projection && it.textDestination == destination &&
+                destination.session === issuer && destination.authorizedScope == scope &&
+                destination.selectedChannel == scope.channel && destination.actualSettledChannel != null &&
+                destination.readAccess == LiveChatTextAccess.Allowed && currentSession() === issuer &&
+                currentConversation(issuer, projection) != null
+        }
+    }
 }
