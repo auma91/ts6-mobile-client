@@ -1,5 +1,6 @@
 package org.ts6mobile.app
 
+import android.os.Handler
 import android.os.Looper
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
@@ -25,7 +26,9 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -518,6 +521,81 @@ class LiveClientTest {
         assertEquals(1, compose.runOnIdle { replacement.requests.size })
     }
 
+    @Test
+    fun mountedResumeReconcilesRejectedStopAcknowledgement() {
+        val port = TestPort()
+        val queue = RejectingUiQueue()
+        val host = mountWithQueue(port, queue)
+        lateinit var acknowledgeClose: (CloseResult) -> Unit
+        val owner = TestOwner { acknowledgeClose = it }
+        connect(port).events.connected(owner, snapshot("Initial listener"))
+        compose.assertRosterRowsDisplayed("Sample room", "Initial listener")
+        compose.onNodeWithText("Stop connection").performClick()
+        compose.onNodeWithText("Disconnecting").assertIsDisplayed()
+        compose.onNodeWithText("Stop connection").assertDoesNotExist()
+        compose.runOnIdle { host.lifecycle.currentState = Lifecycle.State.STARTED }
+
+        queue.rejectNext()
+        acknowledgeClose(CloseResult.STOPPED)
+        assertEquals(1, queue.rejections.get())
+        compose.onNodeWithText("Disconnecting").assertIsDisplayed()
+
+        compose.runOnIdle { host.lifecycle.currentState = Lifecycle.State.RESUMED }
+        compose.onNodeWithText("Disconnected").assertIsDisplayed()
+        assertEquals(1, owner.closes.get())
+        assertEquals(1, compose.runOnIdle { port.requests.size })
+    }
+
+    @Test
+    fun mountedResumeClearsRejectedRosterAndWaitsForRetirement() {
+        val port = TestPort()
+        val queue = RejectingUiQueue()
+        val host = mountWithQueue(port, queue)
+        lateinit var acknowledgeClose: (CloseResult) -> Unit
+        val owner = TestOwner { acknowledgeClose = it }
+        val request = connect(port)
+        request.events.connected(owner, snapshot("Initial listener"))
+        compose.assertRosterRowsDisplayed("Sample room", "Initial listener")
+
+        queue.rejectNext()
+        request.events.snapshot(snapshot("Undeliverable listener"))
+        assertEquals(1, queue.rejections.get())
+        assertEquals(1, owner.closes.get())
+        compose.assertRosterRowsDisplayed("Sample room", "Initial listener", "Undeliverable listener")
+
+        compose.runOnIdle {
+            host.lifecycle.currentState = Lifecycle.State.STARTED
+            host.lifecycle.currentState = Lifecycle.State.RESUMED
+        }
+        compose.onNodeWithText("Disconnecting").assertIsDisplayed()
+        compose.assertRosterHidden("Initial listener", "Undeliverable listener")
+        compose.onNodeWithText("Connect muted").assertDoesNotExist()
+
+        queue.rejectNext()
+        acknowledgeClose(CloseResult.STOPPED)
+        assertEquals(2, queue.rejections.get())
+        compose.onNodeWithText("Disconnecting").assertIsDisplayed()
+        compose.runOnIdle {
+            host.lifecycle.currentState = Lifecycle.State.STARTED
+            host.lifecycle.currentState = Lifecycle.State.RESUMED
+        }
+        compose.onNodeWithText("Connection failed").assertIsDisplayed()
+        assertEquals(1, owner.closes.get())
+        assertEquals(1, compose.runOnIdle { port.requests.size })
+    }
+
+    private fun mountWithQueue(port: TestPort, queue: Executor): TestLifecycleOwner {
+        val host = compose.runOnUiThread {
+            TestLifecycleOwner().apply { lifecycle.currentState = Lifecycle.State.RESUMED }
+        }
+        compose.setContent {
+            CompositionLocalProvider(LocalLifecycleOwner provides host) {
+                LiveClient(port, { null }, {}, null, callbackQueue = queue)
+            }
+        }
+        return host
+    }
+
     private fun connect(port: TestPort): Request {
         compose.onNodeWithText("Connect muted").performClick()
         compose.onNodeWithText("Cancel connection").assertIsDisplayed()
@@ -532,6 +610,23 @@ class LiveClientTest {
 
     private class TestLifecycleOwner : LifecycleOwner {
         override val lifecycle = LifecycleRegistry(this)
+    }
+
+    private class RejectingUiQueue : Executor {
+        private val main = Handler(Looper.getMainLooper())
+        private val rejectNextPost = AtomicBoolean()
+        val rejections = AtomicInteger()
+
+        fun rejectNext() {
+            check(rejectNextPost.compareAndSet(false, true))
+        }
+
+        override fun execute(command: Runnable) {
+            if (rejectNextPost.compareAndSet(true, false) || !main.post(command)) {
+                rejections.incrementAndGet()
+                throw RejectedExecutionException()
+            }
+        }
     }
 
     // Different owners can use equal configuration.

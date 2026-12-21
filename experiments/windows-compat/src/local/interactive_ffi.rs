@@ -1,12 +1,14 @@
 //! Private Android binding for the retained interactive lab owner.
 
 #[cfg(target_os = "android")]
-use super::RetainedAttempt;
+use super::{AdmissionStage, RetainedAttempt};
 use super::{LocalInput, LocalProfile, LocalRoute, RetainedChat};
 use crate::{
     admitted::chat::{InteractiveChatCaller, InteractiveChatError, InteractiveSendOutcome},
     text::SendError,
 };
+#[cfg(target_os = "android")]
+use std::sync::atomic::Ordering;
 use std::{
     mem,
     sync::{Arc, Mutex, MutexGuard, OnceLock},
@@ -33,10 +35,16 @@ impl LocalInput {
     /// Consumes the private record even on rejection.
     pub fn open_retained_interactive(&self) -> Option<Arc<RetainedInteractiveAttempt>> {
         let profile = self.consume_interactive_profile()?;
-        let (retained, chat) = RetainedAttempt::open_interactive_on(LocalRoute::FFI, profile)?;
+        let admission_stage = AdmissionStage::default();
+        let (retained, chat) = RetainedAttempt::open_interactive_on(
+            LocalRoute::FFI,
+            profile,
+            Some(admission_stage.clone()),
+        )?;
         Some(Arc::new(RetainedInteractiveAttempt {
             retained: Arc::new(retained),
             chat: ChatCalls::new(chat),
+            admission_stage,
         }))
     }
 }
@@ -68,6 +76,7 @@ pub enum ChannelSendOutcome {
 pub struct RetainedInteractiveAttempt {
     retained: Arc<RetainedAttempt>,
     chat: ChatCalls,
+    admission_stage: AdmissionStage,
 }
 
 #[cfg(target_os = "android")]
@@ -75,6 +84,13 @@ pub struct RetainedInteractiveAttempt {
 impl RetainedInteractiveAttempt {
     pub fn retained_attempt(&self) -> Arc<RetainedAttempt> {
         Arc::clone(&self.retained)
+    }
+
+    /// Read the last admission milestone for this debug attempt. Diagnostic only.
+    /// Codes are 0 created, 1 connecting, 2 login, 3 welcome view, 4 placement
+    /// verified including the local slot, 5 mute update, and 6 mute observed.
+    pub fn admission_stage(&self) -> u8 {
+        self.admission_stage.0.load(Ordering::Relaxed)
     }
 
     /// Blocking foreign worker only. Relay the proof through the private parent.
