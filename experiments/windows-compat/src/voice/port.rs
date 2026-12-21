@@ -24,6 +24,7 @@ const FRAME: Duration = Duration::from_millis(FRAME_MS);
 // Same minimum spacing as the Android lab pump. Never burst after a stall.
 const MIN_GAP: Duration = Duration::from_millis(15);
 const DRAIN_QUIET: Duration = Duration::from_millis(270);
+const PCM_SETTLE_LIMIT: Duration = Duration::from_millis(1);
 
 fn following_tick(due: Option<Instant>, sent: Instant) -> Instant {
     (due.unwrap_or(sent) + FRAME).max(sent + MIN_GAP)
@@ -270,6 +271,18 @@ pub fn voice_port(
     ))
 }
 
+fn pcm_settle_budget() -> impl FnMut() -> bool {
+    let mut until = None;
+    move || {
+        let now = Instant::now();
+        if now >= *until.get_or_insert_with(|| now + PCM_SETTLE_LIMIT) {
+            return false;
+        }
+        std::hint::spin_loop();
+        true
+    }
+}
+
 impl VoicePort {
     pub fn begin_talk(&self) -> Result<(), VoicePortError> {
         self.request(FRESH, BEGINNING, None)
@@ -282,9 +295,18 @@ impl VoicePort {
     }
 
     /// Process one borrowed frame when the endpoint's receive turn is free.
+    /// Pending observations share a short settle budget across admissions.
     /// Keep `consume` immediate and bounded. Publish effects only from an
     /// accepted result, and use a zeroizing result for derived private data.
     pub fn consume_voice<T>(&self, consume: impl FnOnce(&PcmFrame) -> T) -> Option<T> {
+        self.consume_voice_with_settle(consume, pcm_settle_budget())
+    }
+
+    fn consume_voice_with_settle<T>(
+        &self,
+        consume: impl FnOnce(&PcmFrame) -> T,
+        mut settle: impl FnMut() -> bool,
+    ) -> Option<T> {
         self.shared.check().ok()?;
         let _turn = self.shared.try_receive_turn()?;
         let mut incoming = self.incoming.try_lock().ok()?;
@@ -292,37 +314,61 @@ impl VoicePort {
             return None;
         }
         if let Some(cause) = self.shared.gate.pcm_admission_failure() {
+            // The receive turn keeps the front frame queued during settlement.
             drop(incoming);
-            self.cancel_pcm(PcmCancelStage::BeforeDequeue, cause);
-            return None;
+            if !matches!(cause, PcmCancelCause::PendingReservation) || !settle() {
+                self.cancel_pcm(PcmCancelStage::BeforeDequeue, cause);
+                return None;
+            }
+            self.check_pcm_admission(None, PcmCancelStage::BeforeDequeue, &mut settle)?;
+            incoming = self.incoming.try_lock().ok()?;
         }
         let (received_at, pcm) = incoming.try_recv().ok()?;
         drop(incoming);
 
-        self.check_pcm(received_at, PcmCancelStage::BeforeCompute)?;
+        self.check_pcm_admission(
+            Some(received_at),
+            PcmCancelStage::BeforeCompute,
+            &mut settle,
+        )?;
         let result = consume(&pcm);
         // A failed observation revokes the gate before releasing its reservation.
         // A successful one can finish before this admission.
-        self.check_pcm(received_at, PcmCancelStage::AfterCompute)?;
+        self.check_pcm_admission(Some(received_at), PcmCancelStage::AfterCompute, &mut settle)?;
         Some(result)
     }
 
+    #[cfg(test)]
     fn check_pcm(&self, received_at: Instant, stage: PcmCancelStage) -> Option<()> {
-        let permission = self.shared.check();
-        let cause = if !super::is_recent(received_at) {
-            Some(PcmCancelCause::StaleTiming)
-        } else if permission == Err(VoicePortError::Deadline) {
-            Some(PcmCancelCause::Deadline)
-        } else {
-            // A pending observer can block admission before publishing a loss.
-            self.shared.gate.pcm_admission_failure()
-        };
-        if let Some(cause) = cause {
-            // Revoke while the consumer still excludes quiet completion.
-            self.cancel_pcm(stage, cause);
-            return None;
+        self.check_pcm_admission(Some(received_at), stage, pcm_settle_budget())
+    }
+
+    fn check_pcm_admission(
+        &self,
+        received_at: Option<Instant>,
+        stage: PcmCancelStage,
+        mut settle: impl FnMut() -> bool,
+    ) -> Option<()> {
+        loop {
+            let permission = self.shared.check();
+            let cause = if received_at.is_some_and(|at| !super::is_recent(at)) {
+                Some(PcmCancelCause::StaleTiming)
+            } else if permission == Err(VoicePortError::Deadline) {
+                // Before dequeue, use the same deadline handling as entry.
+                received_at.map(|_| PcmCancelCause::Deadline)
+            } else {
+                self.shared.gate.pcm_admission_failure()
+            };
+            match cause {
+                Some(PcmCancelCause::PendingReservation) if permission.is_ok() && settle() => {}
+                Some(cause) => {
+                    // Revoke while the consumer still excludes quiet completion.
+                    self.cancel_pcm(stage, cause);
+                    return None;
+                }
+                None => return permission.ok(),
+            }
         }
-        permission.ok()
     }
 
     fn cancel_pcm(&self, stage: PcmCancelStage, cause: PcmCancelCause) {
@@ -1169,6 +1215,71 @@ mod tests {
         assert!(gate.admit());
         assert!(!port.handoff().abort_signal().is_aborted());
         assert_eq!(port.first_pcm_cancel_code(), None);
+    }
+
+    #[test]
+    fn pending_observation_settles_before_dequeue_only_on_success() {
+        use crate::voice::{Observation, ObservationError};
+
+        for lost in [false, true] {
+            let gate = Arc::new(PairGate::default());
+            let observation = Observation::new((), gate.clone());
+            let (port, pump) =
+                voice_port(gate.clone(), Instant::now() + Duration::from_secs(60)).unwrap();
+
+            let result = std::thread::scope(|scope| {
+                let (entered, pending) = replies::channel();
+                let (resume, release) = replies::channel();
+                let wait = Duration::from_secs(5);
+                let observation = &observation;
+                let observer = scope.spawn(move || {
+                    observation.poll(|_| {
+                        entered.send(()).unwrap();
+                        release.recv_timeout(wait).unwrap();
+                        if lost {
+                            assert!(observation.try_observe().is_none());
+                        }
+                        Ok(())
+                    })
+                });
+
+                let mut finish_observation = Some(move || {
+                    resume.send(()).unwrap();
+                    observer.join().unwrap()
+                });
+                pending.recv_timeout(wait).unwrap();
+                pump.incoming
+                    .try_send((Instant::now(), Zeroizing::new([17; FRAME_SAMPLES])))
+                    .unwrap();
+
+                let result = port.consume_voice_with_settle(
+                    |pcm| {
+                        assert!(!lost, "consumer entered after a dropped observation");
+                        pcm[0]
+                    },
+                    || {
+                        assert_eq!(port.incoming.try_lock().unwrap().len(), 1);
+                        assert!(port.shared.try_receive_turn().is_none());
+                        let observed = finish_observation.take().unwrap()();
+                        let expected = if lost {
+                            Err(ObservationError::Dropped)
+                        } else {
+                            Ok(())
+                        };
+                        assert_eq!(observed, expected);
+                        true
+                    },
+                );
+                assert!(finish_observation.is_none());
+                result
+            });
+
+            assert_eq!(result, (!lost).then_some(17));
+            assert_eq!(port.incoming.lock().unwrap().len(), usize::from(lost));
+            assert_eq!(gate.admit(), !lost);
+            assert_eq!(port.handoff().abort_signal().is_aborted(), lost);
+            assert_eq!(port.first_pcm_cancel_code(), lost.then_some(0x11));
+        }
     }
 
     #[test]
