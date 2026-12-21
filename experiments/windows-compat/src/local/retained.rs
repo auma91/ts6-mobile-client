@@ -139,11 +139,16 @@ impl RetainedAttempt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local::{Lifetime, run, verify_shutdown};
+    use crate::{
+        admitted::chat::ChatControlError,
+        local::{Lifetime, run, verify_shutdown},
+    };
     use std::{
         future::ready,
         num::{NonZeroU16, NonZeroU64},
+        pin::pin,
         sync::{Mutex as StdMutex, atomic::AtomicBool, mpsc},
+        task::{Context, Poll, Waker},
         thread,
         time::Duration,
     };
@@ -165,6 +170,18 @@ mod tests {
             retired: Arc::new(AtomicBool::new(false)),
         };
         (RetainedAttempt::new(attempt, reader), owner, cancelled)
+    }
+
+    fn pending_interactive_attempt() -> (
+        RetainedAttempt,
+        RetainedChat,
+        interactive::Owner,
+        oneshot::Receiver<()>,
+    ) {
+        let (mut attempt, roster, cancelled) = pending_attempt();
+        let (chat, owner) = interactive::channel(roster, attempt.feed_stop.clone());
+        attempt.chat_stop = Some(chat.stop_signal());
+        (attempt, chat, owner, cancelled)
     }
 
     #[cfg(feature = "retained-ffi")]
@@ -241,6 +258,43 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn stop_retires_pending_interactive_waits_without_affecting_a_fresh_attempt() {
+        let (attempt, mut chat, owner, mut cancelled) = pending_interactive_attempt();
+        let (fresh, mut fresh_chat, fresh_owner, mut fresh_cancelled) =
+            pending_interactive_attempt();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut roster = pin!(attempt.next_snapshot());
+        let mut fresh_roster = pin!(fresh.next_snapshot());
+        let mut fresh_proof = pin!(fresh_chat.await_pair_proof());
+
+        {
+            let mut proof = pin!(chat.await_pair_proof());
+            assert!(roster.as_mut().poll(&mut cx).is_pending());
+            assert!(proof.as_mut().poll(&mut cx).is_pending());
+            assert!(fresh_roster.as_mut().poll(&mut cx).is_pending());
+            assert!(fresh_proof.as_mut().poll(&mut cx).is_pending());
+
+            attempt.request_stop();
+
+            assert!(matches!(roster.as_mut().poll(&mut cx), Poll::Ready(None)));
+            assert_eq!(
+                proof.as_mut().poll(&mut cx),
+                Poll::Ready(Err(ChatControlError::Stopped))
+            );
+            cancelled.try_recv().unwrap();
+        }
+
+        assert_eq!(chat.supply_peer([1; 32]), Err(ChatControlError::Stopped));
+        assert!(fresh_roster.as_mut().poll(&mut cx).is_pending());
+        assert!(fresh_proof.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            fresh_cancelled.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+        drop((owner, fresh_owner));
     }
 
     #[test]
