@@ -191,7 +191,11 @@ impl VoicePort {
 
     fn check_pcm(&self, received_at: Instant) -> Option<()> {
         let permission = self.shared.check();
-        if !super::is_recent(received_at) || permission == Err(VoicePortError::Deadline) {
+        // A pending observer can block admission before publishing a loss.
+        if !super::is_recent(received_at)
+            || permission == Err(VoicePortError::Deadline)
+            || !self.shared.gate.admit()
+        {
             // Revoke while the consumer still excludes quiet completion.
             self.shared.cancel();
             return None;
