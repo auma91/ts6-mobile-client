@@ -260,7 +260,6 @@ class MainActivityTest {
                 val stop = compose.onNodeWithContentDescription("Stop connection")
                 val browserStop = compose.onNodeWithText("Stop connection")
                 val row = compose.onNodeWithTag("live-selectable-channel")
-                var priorClick: (() -> Boolean)? = null
                 val initial = connect(port, 1)
                 if (!latePriorIssuer) {
                     currentOwner.value = first
@@ -270,14 +269,21 @@ class MainActivityTest {
                 if (latePriorIssuer) {
                     browserStop.performClick()
                 } else {
-                    priorClick = checkNotNull(row.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+                    val priorClick = checkNotNull(row.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+                    compose.runOnIdle {
+                        val before = eligibilityCalls to selectionCalls
+                        currentOwner.value = second
+                        priorClick()
+                        assertEquals(before, eligibilityCalls to selectionCalls)
+                        currentOwner.value = first
+                    }
                     row.performClick()
                     compose.onNodeWithText(priorMessage).assertIsDisplayed()
                     mutedCall.assertIsDisplayed()
                     stop.performClick()
                 }
                 compose.onNodeWithText("Disconnected").assertIsDisplayed()
-                val priorChecks = compose.runOnIdle { eligibilityCalls }
+                val beforeReconnect = compose.runOnIdle { eligibilityCalls to selectionCalls }
 
                 val reconnect = connect(port, 2)
                 reconnect.connected(second, snapshot("Second room", "Second listener"))
@@ -295,8 +301,7 @@ class MainActivityTest {
                 browserStop.assertIsEnabled()
                 row.assertDoesNotExist()
                 compose.runOnIdle {
-                    priorClick?.invoke()
-                    assertEquals(priorChecks, eligibilityCalls)
+                    assertEquals(beforeReconnect, eligibilityCalls to selectionCalls)
                     currentOwner.value = second
                 }
 
