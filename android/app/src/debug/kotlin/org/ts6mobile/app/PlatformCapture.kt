@@ -2,8 +2,9 @@ package org.ts6mobile.app
 
 internal interface PlatformCaptureRecord {
     fun start()
+    /** Read available samples without waiting for more data, stop, or release. */
     fun read(samples: ShortArray, offset: Int, count: Int): Int
-    // Control events may stop the recorder during read, or release it if stop fails.
+    // Control stop may overlap a read. Release waits for the worker and any in-flight stop.
     fun stop()
     fun release()
 }
@@ -26,7 +27,6 @@ internal class PlatformCapture(
     // Lifecycle claims are guarded by gate. Platform calls run after leaving it.
     private class Recording(val press: Press, val resource: PlatformCaptureRecord) {
         var phase = Phase.OPEN
-        var reading = false
 
         fun claimStop(): Boolean {
             if (phase != Phase.START_FINISHED) return false
@@ -40,7 +40,7 @@ internal class PlatformCapture(
     private var stopsInProgress = 0
     private var closeRequested = false
 
-    // Only the worker replaces the recording, publishing it under gate for control events.
+    // The worker keeps the recording attached until it has finished using the resource.
     private var recording: Recording? = null
     // PCM stays on the worker, including while a control event is stopping the recorder.
     private val partial = ShortArray(MutedPlayback.FrameSamples)
@@ -124,15 +124,7 @@ internal class PlatformCapture(
             val active = recording ?: openAndStart(press) ?: return null
             if (!canCapture(press)) return null
             val remaining = partial.size - filled
-            synchronized(gate) {
-                if (currentPress !== press) return null
-                active.reading = true
-            }
-            val count = try {
-                active.resource.read(partial, filled, remaining)
-            } finally {
-                synchronized(gate) { active.reading = false }
-            }
+            val count = active.resource.read(partial, filled, remaining)
             if (!canCapture(press)) return null
             when {
                 count !in 0..remaining -> stop(press) { playback.release() }
@@ -240,19 +232,15 @@ internal class PlatformCapture(
     }
 
     private fun stopRecording(retired: Recording) {
-        var failed = false
         try {
             retired.resource.stop()
         } catch (_: RuntimeException) {
-            failed = true
             requestClose()
         } finally {
             val releaseHere = synchronized(gate) {
-                // A failed stop may leave read waiting for release. If the worker has
-                // already detached, the stop owner also owns release.
-                val release = recording !== retired || (failed && retired.reading)
-                retired.phase = if (release) Phase.RELEASE_CLAIMED else Phase.STOP_FINISHED
-                release
+                val detached = recording !== retired
+                retired.phase = if (detached) Phase.RELEASE_CLAIMED else Phase.STOP_FINISHED
+                detached
             }
             if (releaseHere) releaseRecording(retired)
         }
