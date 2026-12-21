@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{future::Future, num::NonZeroU64, pin::pin, sync::Mutex, time::Duration};
 use tokio::{
+    runtime::Builder,
     sync::oneshot,
     time::{Instant, sleep, sleep_until},
 };
@@ -144,10 +145,7 @@ pub fn chat_control() -> (ChatCaller, ChatOwner) {
 
 impl ChatCaller {
     pub fn await_pair_proof(&self) -> Result<Proof, ChatControlError> {
-        self.check_running()?;
-        let identity = receive(&self.identity)?;
-        self.check_running()?;
-        Ok(identity)
+        self.wait_for_notice(&self.identity)
     }
 
     pub fn supply_peer(&self, peer: Proof) -> Result<(), ChatControlError> {
@@ -157,9 +155,7 @@ impl ChatCaller {
     }
 
     pub fn await_ready(&self) -> Result<ChatReady, ChatControlError> {
-        self.check_running()?;
-        let (ready, request) = receive(&self.ready)?;
-        self.check_running()?;
+        let (ready, request) = self.wait_for_notice(&self.ready)?;
         *self.request.lock().map_err(|_| ChatControlError::Closed)? = Some(request);
         Ok(ready)
     }
@@ -204,6 +200,32 @@ impl ChatCaller {
     pub fn request_stop(&self) {
         self.stop_requested.store(true, Ordering::Release);
         self.cancel.abort();
+    }
+
+    fn wait_for_notice<T>(
+        &self,
+        slot: &Mutex<Option<oneshot::Receiver<T>>>,
+    ) -> Result<T, ChatControlError> {
+        self.check_running()?;
+        let runtime = Builder::new_current_thread()
+            .build()
+            .map_err(|_| ChatControlError::Closed)?;
+        runtime.block_on(self.receive_notice(slot))
+    }
+
+    async fn receive_notice<T>(
+        &self,
+        slot: &Mutex<Option<oneshot::Receiver<T>>>,
+    ) -> Result<T, ChatControlError> {
+        let receiver = take(slot)?;
+        let notice = tokio::select! {
+            biased;
+            // Keep a publisher close visible when it also aborts the worker.
+            result = receiver => result.map_err(|_| ChatControlError::Closed)?,
+            _ = self.cancel.wait_for_abort() => return Err(ChatControlError::Stopped),
+        };
+        self.check_running()?;
+        Ok(notice)
     }
 
     fn check_running(&self) -> Result<(), ChatControlError> {
@@ -484,7 +506,8 @@ mod tests {
     use super::*;
     use std::{
         future::poll_fn,
-        task::{Context, Poll, Waker},
+        sync::{Arc, mpsc},
+        task::{Context, Poll, Wake, Waker},
     };
 
     #[test]
@@ -533,6 +556,45 @@ mod tests {
             wait.as_mut().poll(&mut cx),
             Poll::Ready(Err(ChatControlError::Stopped))
         );
+    }
+
+    #[test]
+    fn stop_wakes_pending_proof_and_readiness_with_publishers_held() {
+        struct NotifyOnWake(mpsc::Sender<()>);
+
+        impl Wake for NotifyOnWake {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.send(());
+            }
+        }
+
+        fn assert_stop_wakes<T>(
+            caller: &ChatCaller,
+            wait: impl Future<Output = Result<T, ChatControlError>>,
+        ) {
+            let (notify, notified) = mpsc::channel();
+            let waker = Waker::from(Arc::new(NotifyOnWake(notify)));
+            let mut cx = Context::from_waker(&waker);
+            let mut wait = pin!(wait);
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+
+            caller.request_stop();
+            notified
+                .recv_timeout(Duration::from_secs(2))
+                .expect("Stop did not wake the notice wait");
+            assert!(matches!(
+                wait.as_mut().poll(&mut cx),
+                Poll::Ready(Err(ChatControlError::Stopped))
+            ));
+        }
+
+        let (caller, owner) = chat_control();
+        assert_stop_wakes(&caller, caller.receive_notice(&caller.identity));
+        assert!(owner.handshake.identity.is_closed());
+
+        let (caller, owner) = chat_control();
+        assert_stop_wakes(&caller, caller.receive_notice(&caller.ready));
+        assert!(owner.handshake.ready.is_closed());
     }
 
     #[test]
